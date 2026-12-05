@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from core.contracts.m01 import Scope
@@ -262,7 +262,38 @@ class M01RealDataAcceptance(unittest.TestCase):
         self.assertEqual(("000001.SZ@2026-12-03",), partial.returned_keys)
         self.assertIn("MISSING_REQUESTED_KEY", {item.code for item in partial.diagnostics})
 
-    def test_securities_purpose_and_identifier_are_fully_authorized(self):
+    def test_f1_equity_basic_expected_keys_use_sse_trading_days(self):
+        result = self.adapter.read_equity_basic(
+            start_date=date(2026, 11, 27),
+            end_date=date(2026, 11, 30),
+            scope=Scope.ids("000001.SZ"),
+            purpose=PURPOSE,
+        )
+        expected = ("000001.SZ@2026-11-27", "000001.SZ@2026-11-30")
+        self.assertEqual("OK", result.quality)
+        self.assertEqual(expected, result.requested_keys)
+        self.assertEqual(expected, result.returned_keys)
+        self.assertNotIn(
+            "MISSING_REQUESTED_KEY", {item.code for item in result.diagnostics}
+        )
+
+    def test_f1_unavailable_calendar_is_explicit_unknown(self):
+        unavailable = PostgresM01Adapter(
+            psycopg2_connection_factory(
+                "dbname=m01_intentionally_absent host=127.0.0.1 port=5432 connect_timeout=1"
+            ),
+            allowed_all_purposes={PURPOSE},
+        )
+        result = unavailable.read_equity_basic(
+            start_date=date(2026, 11, 27),
+            end_date=date(2026, 11, 30),
+            scope=Scope.ids("000001.SZ"),
+            purpose=PURPOSE,
+        )
+        self.assertEqual("UNKNOWN", result.quality)
+        self.assertEqual("UNKNOWN_TRADING_CALENDAR", result.diagnostics[0].code)
+
+    def test_f2_every_read_path_requires_an_authorized_purpose(self):
         unauthorized_equity = self.adapter.read_equity_daily(
             start_date=DAY,
             end_date=DAY,
@@ -298,6 +329,38 @@ class M01RealDataAcceptance(unittest.TestCase):
             scope=Scope.ids("000001.SZ"),
             purpose="NONEMPTY_BUT_UNAUTHORIZED",
         )
+        unauthorized_calendar = self.adapter.read_calendar(
+            exchange="SSE",
+            start_date=DAY,
+            end_date=DAY,
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_members = self.adapter.read_theme_members(
+            trade_date=DAY,
+            subject_ids=("1",),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_directory = self.adapter.read_theme_directory(
+            scope=Scope.all(),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_news = self.adapter.read_raw_news(
+            start_date=DAY,
+            end_date=DAY,
+            source_name="cls",
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_jiuyan = self.adapter.read_jiuyan_batch(
+            trade_date=DAY,
+            batch_id="6f63c016-f755-4e2a-a1bc-fdd51ac43c28",
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_jyhf = self.adapter.read_jyhf_raw(
+            start_at=datetime(2026, 12, 3),
+            end_at=datetime(2026, 12, 4),
+            endpoint_key="market",
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
         bare_id = self.adapter.read_equity_daily(
             start_date=DAY,
             end_date=DAY,
@@ -311,26 +374,42 @@ class M01RealDataAcceptance(unittest.TestCase):
             unauthorized_factor,
             unauthorized_attributes,
             unauthorized_moneyflow,
+            unauthorized_calendar,
+            unauthorized_members,
+            unauthorized_directory,
+            unauthorized_news,
+            unauthorized_jiuyan,
+            unauthorized_jyhf,
         ):
             self.assertEqual("BLOCKED", result.quality)
             self.assertEqual("BLOCKED_SOURCE_PERMISSION", result.diagnostics[0].code)
         self.assertEqual("INVALID_SECURITY_ID", bare_id.diagnostics[0].code)
 
-    def test_database_failure_is_failed_not_empty(self):
+    def test_n01_source_faults_are_failed_not_raised(self):
         unavailable = PostgresM01Adapter(
             psycopg2_connection_factory(
                 "dbname=m01_intentionally_absent host=127.0.0.1 port=5432 connect_timeout=1"
             ),
             allowed_all_purposes={PURPOSE},
         )
-        result = unavailable.read_equity_basic(
-            start_date=DAY,
-            end_date=DAY,
-            scope=Scope.ids("000001.SZ"),
-            purpose=PURPOSE,
+        results = (
+            unavailable.read_theme_directory(scope=Scope.all(), purpose=PURPOSE),
+            unavailable.read_raw_news(
+                start_date=DAY,
+                end_date=DAY,
+                source_name="cls",
+                purpose=PURPOSE,
+            ),
+            unavailable.read_jyhf_raw(
+                start_at=datetime(2026, 12, 3),
+                end_at=datetime(2026, 12, 4),
+                endpoint_key="market",
+                purpose=PURPOSE,
+            ),
         )
-        self.assertEqual("FAILED", result.quality)
-        self.assertEqual("FAILED_SOURCE", result.diagnostics[0].code)
+        for result in results:
+            self.assertEqual("FAILED", result.quality)
+            self.assertEqual("FAILED_SOURCE", result.diagnostics[0].code)
 
     def test_t5_moneyflow_units_and_net(self):
         flows = self.adapter.read_moneyflow(

@@ -285,10 +285,10 @@ class PostgresM01Adapter:
             return invalid_window
         if not purpose.strip():
             return Diagnostic("PURPOSE_REQUIRED", "a non-empty purpose is required")
-        if identifier_pattern is not None and purpose not in self._allowed_all_purposes:
+        if purpose not in self._allowed_all_purposes:
             return Diagnostic(
                 "BLOCKED_SOURCE_PERMISSION",
-                "securities access is not authorized for this purpose",
+                "source access is not authorized for this purpose",
             )
         if identifier_pattern is not None and scope.kind is ScopeKind.IDS:
             invalid = tuple(i for i in scope.identifiers if not identifier_pattern.fullmatch(i))
@@ -336,6 +336,51 @@ class PostgresM01Adapter:
             for identifier in scope.identifiers
             for offset in range(day_count)
         )
+
+    @staticmethod
+    def _requested_keys_for_dates(
+        scope: Scope, trading_dates: Sequence[date]
+    ) -> tuple[str, ...]:
+        if scope.kind is not ScopeKind.IDS:
+            return ()
+        return tuple(
+            f"{identifier}@{trade_date}"
+            for identifier in scope.identifiers
+            for trade_date in trading_dates
+        )
+
+    def _sse_trading_dates(
+        self, start_date: date, end_date: date
+    ) -> tuple[tuple[date, ...], Diagnostic | None]:
+        try:
+            rows = self._query(
+                """SELECT cal_date, is_open
+                   FROM trade_calendar
+                   WHERE exchange = 'SSE' AND cal_date BETWEEN %s AND %s
+                   ORDER BY cal_date""",
+                (start_date, end_date),
+            )
+        except Exception as error:
+            return (), Diagnostic(
+                "UNKNOWN_TRADING_CALENDAR",
+                f"SSE trading calendar is unavailable: {type(error).__name__}",
+            )
+        expected_calendar_dates = {
+            start_date + timedelta(days=offset)
+            for offset in range((end_date - start_date).days + 1)
+        }
+        returned_calendar_dates = {row["cal_date"] for row in rows}
+        if returned_calendar_dates != expected_calendar_dates:
+            return (), Diagnostic(
+                "UNKNOWN_TRADING_CALENDAR",
+                "SSE trading calendar does not cover the complete requested window",
+            )
+        if any(row["is_open"] not in (0, 1) for row in rows):
+            return (), Diagnostic(
+                "UNKNOWN_TRADING_CALENDAR",
+                "SSE trading calendar contains an invalid open state",
+            )
+        return tuple(row["cal_date"] for row in rows if row["is_open"] == 1), None
 
     @staticmethod
     def _scoped_result(
@@ -461,11 +506,14 @@ class PostgresM01Adapter:
         purpose: str,
     ) -> ReadResult[CalendarRow]:
         scope = Scope.ids(exchange)
-        invalid = self._validate_window(start_date, end_date)
+        invalid = self._validate_request(
+            start_date=start_date,
+            end_date=end_date,
+            scope=scope,
+            purpose=purpose,
+        )
         if invalid:
             return self._blocked("trade_calendar", scope, invalid)
-        if not purpose.strip():
-            return self._blocked("trade_calendar", scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
         if exchange != "SSE":
             return self._blocked(
                 "trade_calendar",
@@ -688,6 +736,17 @@ class PostgresM01Adapter:
             return self._blocked(source, scope, invalid)
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
+        trading_dates: tuple[date, ...] = ()
+        if scope.kind is ScopeKind.IDS:
+            trading_dates, calendar_diagnostic = self._sse_trading_dates(start_date, end_date)
+            if calendar_diagnostic:
+                return ReadResult(
+                    (),
+                    AvailabilityStatus.UNKNOWN.value,
+                    source,
+                    scope,
+                    diagnostics=(calendar_diagnostic,),
+                )
         clause, scope_params = self._scope_sql(scope, "stock_id")
         try:
             rows = self._query(
@@ -706,7 +765,7 @@ class PostgresM01Adapter:
             rows=typed,
             source=source,
             scope=scope,
-            requested_keys=self._requested_keys(scope, start_date, end_date),
+            requested_keys=self._requested_keys_for_dates(scope, trading_dates),
             returned_keys=(f"{row.stock_id}@{row.trade_date}" for row in typed),
             diagnostics=conflicts,
         )
@@ -811,8 +870,14 @@ class PostgresM01Adapter:
     def read_theme_members(self, *, trade_date: date, subject_ids: Sequence[str], purpose: str) -> ReadResult[ThemeMemberRow]:
         scope = Scope.ids(*subject_ids) if subject_ids else Scope.empty()
         source = "subject_stock_daily_snapshot"
-        if not purpose.strip():
-            return self._blocked(source, scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
+        invalid = self._validate_request(
+            start_date=trade_date,
+            end_date=trade_date,
+            scope=scope,
+            purpose=purpose,
+        )
+        if invalid:
+            return self._blocked(source, scope, invalid)
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
         try:
@@ -845,12 +910,15 @@ class PostgresM01Adapter:
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
         clause, scope_params = self._scope_sql(scope, "subject_key")
-        rows = self._query(
-            """SELECT subject_key, name, level, parent_subject_key, ancestors,
-                      source_system, source_version, ingest_batch_id
-               FROM jyhf_subject_node_staging WHERE 1=1""" + clause + " ORDER BY subject_key, source_version, ingest_batch_id",
-            scope_params,
-        )
+        try:
+            rows = self._query(
+                """SELECT subject_key, name, level, parent_subject_key, ancestors,
+                          source_system, source_version, ingest_batch_id
+                   FROM jyhf_subject_node_staging WHERE 1=1""" + clause + " ORDER BY subject_key, source_version, ingest_batch_id",
+                scope_params,
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("subject_key", "source_system", "source_version", "ingest_batch_id"))
         typed = tuple(ThemeDirectoryRow(r["subject_key"], r["name"], r["level"], r["parent_subject_key"], r["ancestors"], r["source_system"], r["source_version"], r["ingest_batch_id"]) for r in unique)
         diagnostics = conflicts + (Diagnostic("UNKNOWN_L1_COMPLETENESS", "observed directory is not an evidenced complete official L1 hierarchy"),)
@@ -904,21 +972,29 @@ class PostgresM01Adapter:
     def read_raw_news(self, *, start_date: date, end_date: date, source_name: str, purpose: str, strict_pit: bool = False) -> ReadResult[RawNewsRow]:
         scope = Scope.ids(source_name)
         source = "news_raw"
-        invalid = self._validate_window(start_date, end_date)
+        invalid = self._validate_request(
+            start_date=start_date,
+            end_date=end_date,
+            scope=scope,
+            purpose=purpose,
+        )
         if invalid:
             return self._blocked(source, scope, invalid)
-        if not source_name or not purpose.strip():
-            return self._blocked(source, scope, Diagnostic("INVALID_REQUEST", "source and purpose are required"))
+        if not source_name:
+            return self._blocked(source, scope, Diagnostic("INVALID_REQUEST", "source is required"))
         if strict_pit:
             return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("BLOCKED_TIME_PROFILE", "publish_time has no evidenced timezone"),), read_semantics="PIT_REJECTED")
-        rows = self._query(
-            """SELECT id, news_id, title, content, source, publish_date,
-                      publish_time, url, created_at, updated_at
-               FROM news_raw
-               WHERE publish_date BETWEEN %s AND %s AND source = %s
-               ORDER BY publish_date, publish_time, id""",
-            (start_date, end_date, source_name),
-        )
+        try:
+            rows = self._query(
+                """SELECT id, news_id, title, content, source, publish_date,
+                          publish_time, url, created_at, updated_at
+                   FROM news_raw
+                   WHERE publish_date BETWEEN %s AND %s AND source = %s
+                   ORDER BY publish_date, publish_time, id""",
+                (start_date, end_date, source_name),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         typed = tuple(RawNewsRow(str(r["news_id"] or r["id"]), r["title"], r["content"], r["source"], r["publish_date"], r["publish_time"], r["url"], r["created_at"], r["updated_at"]) for r in rows)
         diagnostics = (Diagnostic("TZ_UNVERIFIED", "publish_time timezone is unverified"),) if typed else ()
         return ReadResult(typed, "PARTIAL" if diagnostics else "OK", source, scope, diagnostics=diagnostics)
@@ -926,8 +1002,14 @@ class PostgresM01Adapter:
     def read_jiuyan_batch(self, *, trade_date: date, batch_id: str | None, purpose: str) -> ReadResult[JiuyanBatchRow]:
         scope = Scope.ids(batch_id) if batch_id else Scope.all()
         source = "jiuyan_attribution_raw"
-        if not purpose.strip():
-            return self._blocked(source, scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
+        invalid = self._validate_request(
+            start_date=trade_date,
+            end_date=trade_date,
+            scope=scope,
+            purpose=purpose,
+        )
+        if invalid:
+            return self._blocked(source, scope, invalid)
         if batch_id is None:
             return self._blocked(source, scope, Diagnostic("EXPLICIT_VERSION_REQUIRED", "batch_id is required; batches are never merged"))
         try:
@@ -981,16 +1063,27 @@ class PostgresM01Adapter:
         source = "jyhf_market_raw_capture"
         if start_at > end_at:
             return self._blocked(source, scope, Diagnostic("INVALID_TIME_WINDOW", "start_at is after end_at"))
-        if not purpose.strip() or not endpoint_key:
-            return self._blocked(source, scope, Diagnostic("INVALID_REQUEST", "endpoint and purpose are required"))
-        rows = self._query(
-            """SELECT id, captured_at, endpoint_key, endpoint, request_params,
-                      response_hash, raw_json, parse_status
-               FROM jyhf_market_raw_capture
-               WHERE captured_at BETWEEN %s AND %s AND endpoint_key = %s
-               ORDER BY captured_at, id""",
-            (start_at, end_at, endpoint_key),
+        invalid = self._validate_request(
+            start_date=start_at.date(),
+            end_date=end_at.date(),
+            scope=scope,
+            purpose=purpose,
         )
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if not endpoint_key:
+            return self._blocked(source, scope, Diagnostic("INVALID_REQUEST", "endpoint is required"))
+        try:
+            rows = self._query(
+                """SELECT id, captured_at, endpoint_key, endpoint, request_params,
+                          response_hash, raw_json, parse_status
+                   FROM jyhf_market_raw_capture
+                   WHERE captured_at BETWEEN %s AND %s AND endpoint_key = %s
+                   ORDER BY captured_at, id""",
+                (start_at, end_at, endpoint_key),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         typed = tuple(JyhfRawCaptureRow(r["id"], r["captured_at"], r["endpoint_key"], r["endpoint"], r["request_params"], r["response_hash"], r["raw_json"], r["parse_status"]) for r in rows)
         diagnostics = (Diagnostic("UNKNOWN_OFFICIAL_HOTSPOT_ENTRYPOINT", "raw capture is not an official hotspot match"),)
         return ReadResult(typed, "PARTIAL", source, scope, diagnostics=diagnostics)
