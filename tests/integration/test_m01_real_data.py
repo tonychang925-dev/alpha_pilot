@@ -277,7 +277,7 @@ class M01RealDataAcceptance(unittest.TestCase):
             "MISSING_REQUESTED_KEY", {item.code for item in result.diagnostics}
         )
 
-    def test_f1_unavailable_calendar_is_explicit_unknown(self):
+    def test_database_failure_is_failed_not_empty(self):
         unavailable = PostgresM01Adapter(
             psycopg2_connection_factory(
                 "dbname=m01_intentionally_absent host=127.0.0.1 port=5432 connect_timeout=1"
@@ -285,13 +285,13 @@ class M01RealDataAcceptance(unittest.TestCase):
             allowed_all_purposes={PURPOSE},
         )
         result = unavailable.read_equity_basic(
-            start_date=date(2026, 11, 27),
-            end_date=date(2026, 11, 30),
+            start_date=DAY,
+            end_date=DAY,
             scope=Scope.ids("000001.SZ"),
             purpose=PURPOSE,
         )
-        self.assertEqual("UNKNOWN", result.quality)
-        self.assertEqual("UNKNOWN_TRADING_CALENDAR", result.diagnostics[0].code)
+        self.assertEqual("FAILED", result.quality)
+        self.assertEqual("FAILED_SOURCE", result.diagnostics[0].code)
 
     def test_f2_every_read_path_requires_an_authorized_purpose(self):
         unauthorized_equity = self.adapter.read_equity_daily(

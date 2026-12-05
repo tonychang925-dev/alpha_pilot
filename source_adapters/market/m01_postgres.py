@@ -352,19 +352,13 @@ class PostgresM01Adapter:
     def _sse_trading_dates(
         self, start_date: date, end_date: date
     ) -> tuple[tuple[date, ...], Diagnostic | None]:
-        try:
-            rows = self._query(
-                """SELECT cal_date, is_open
-                   FROM trade_calendar
-                   WHERE exchange = 'SSE' AND cal_date BETWEEN %s AND %s
-                   ORDER BY cal_date""",
-                (start_date, end_date),
-            )
-        except Exception as error:
-            return (), Diagnostic(
-                "UNKNOWN_TRADING_CALENDAR",
-                f"SSE trading calendar is unavailable: {type(error).__name__}",
-            )
+        rows = self._query(
+            """SELECT cal_date, is_open
+               FROM trade_calendar
+               WHERE exchange = 'SSE' AND cal_date BETWEEN %s AND %s
+               ORDER BY cal_date""",
+            (start_date, end_date),
+        )
         expected_calendar_dates = {
             start_date + timedelta(days=offset)
             for offset in range((end_date - start_date).days + 1)
@@ -738,7 +732,12 @@ class PostgresM01Adapter:
             return self._empty(source, scope)
         trading_dates: tuple[date, ...] = ()
         if scope.kind is ScopeKind.IDS:
-            trading_dates, calendar_diagnostic = self._sse_trading_dates(start_date, end_date)
+            try:
+                trading_dates, calendar_diagnostic = self._sse_trading_dates(
+                    start_date, end_date
+                )
+            except Exception as error:
+                return self._failed(source, scope, error)
             if calendar_diagnostic:
                 return ReadResult(
                     (),
