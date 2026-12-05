@@ -1,0 +1,819 @@
+"""Unified SELECT-only PostgreSQL adapter for M01 Contract v0.3.
+
+The adapter deliberately does not depend on ATA's gateway/factory.  Every
+connection is forced read-only, every transaction is rolled back, and only
+static SELECT statements with bound values are accepted.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from core.contracts.m01 import (
+    AvailabilityStatus,
+    Diagnostic,
+    ProviderCapability,
+    ReadResult,
+    Scope,
+    ScopeKind,
+)
+
+
+ConnectionFactory = Callable[[], Any]
+_EQUITY_ID = re.compile(r"^[0-9]{6}\.(?:SZ|SH|BJ)$")
+_INDEX_ID = re.compile(r"^[^:]+:[^:]+$")
+
+
+@dataclass(frozen=True)
+class CalendarRow:
+    exchange: str
+    trade_date: date
+    is_open: bool
+    prev_trade_date: date | None
+    next_trade_date: date | None
+    loaded_at: datetime | None
+    source: str = "trade_calendar"
+
+
+@dataclass(frozen=True)
+class EquityDailyRow:
+    stock_id: str
+    trade_date: date
+    name: str | None
+    open: Decimal | None
+    high: Decimal | None
+    low: Decimal | None
+    close: Decimal | None
+    pre_close: Decimal | None
+    pct_chg: Decimal | None
+    volume_shou: Decimal | None
+    amount_yuan: Decimal | None
+    source: str
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+@dataclass(frozen=True)
+class IndexDailyRow:
+    index_id: str
+    market: str
+    index_code: str
+    trade_date: date
+    name: str | None
+    open: Decimal | None
+    high: Decimal | None
+    low: Decimal | None
+    close: Decimal | None
+    pre_close: Decimal | None
+    pct_chg: Decimal | None
+    volume_raw: Decimal | None
+    amount_yuan: Decimal | None
+    source: str
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+@dataclass(frozen=True)
+class EquityBasicRow:
+    stock_id: str
+    trade_date: date
+    turnover_rate_pct: Decimal | None
+    turnover_rate_f_pct: Decimal | None
+    volume_ratio: Decimal | None
+    float_share_raw: Decimal | None
+    source: str
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+@dataclass(frozen=True)
+class AdjustmentFactorRow:
+    stock_id: str
+    trade_date: date
+    factor: Decimal
+    source: str = "stock_adj_factor_daily"
+    known_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SecurityAttributeRow:
+    stock_id: str
+    trade_date: date
+    list_date: date | None
+    delist_date: date | None
+    list_status: str | None
+    name: str | None
+    name_source: str | None
+    name_effective_from: date | None
+    loaded_at: datetime | None
+    board: str | None = None
+    is_st: bool | None = None
+    halt_status: str | None = None
+
+
+@dataclass(frozen=True)
+class ThemeMemberRow:
+    subject_source_id: str
+    stock_source_id: str
+    member_date: date
+    name: str | None
+    subject_name: str | None
+    source_batch: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+
+
+@dataclass(frozen=True)
+class ThemeDirectoryRow:
+    raw_subject_id: str
+    name: str
+    level: int
+    parent_source_id: str | None
+    ancestors_raw: str | None
+    source: str
+    source_version: str | None
+    source_batch: str | None
+
+
+@dataclass(frozen=True)
+class MoneyflowRow:
+    stock_id: str
+    trade_date: date
+    buy_elg_yuan: Decimal | None
+    buy_lg_yuan: Decimal | None
+    sell_elg_yuan: Decimal | None
+    sell_lg_yuan: Decimal | None
+    available_at: datetime | None
+    collected_at: datetime | None
+    created_at: datetime | None
+    source: str
+    source_endpoint: str
+    source_version: str | None
+    semantic_type: str
+    source_quality: str
+    not_owner_identity: bool | None
+
+
+@dataclass(frozen=True)
+class RawNewsRow:
+    source_event_id: str
+    title: str | None
+    content: str | None
+    source: str
+    publish_date: date | None
+    publish_time_raw: time | None
+    url: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+    known_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class JiuyanGroup:
+    group_index: int
+    action_field_id: str | None
+    field_name: str | None
+    reported_count: int | None
+    reason: str | None
+    raw_group: Any
+
+
+@dataclass(frozen=True)
+class JiuyanMember:
+    group_index: int
+    member_index: int
+    source_stock_code: str | None
+    stock_code: str | None
+    exchange_prefix: str | None
+    stock_name: str | None
+    expound: str | None
+    raw_item: Any
+
+
+@dataclass(frozen=True)
+class JiuyanBatchRow:
+    batch_id: str
+    trade_date: date
+    source_file: str
+    source_sha256: str
+    imported_at: datetime
+    declared_group_count: int
+    declared_member_count: int
+    status: str
+    groups: tuple[JiuyanGroup, ...]
+    members: tuple[JiuyanMember, ...]
+
+
+@dataclass(frozen=True)
+class JyhfRawCaptureRow:
+    capture_id: int
+    captured_at: datetime
+    endpoint_key: str
+    endpoint: str
+    request_params: Any
+    response_hash: str
+    raw_payload: Any
+    parse_status: str | None
+
+
+def psycopg2_connection_factory(dsn: str) -> ConnectionFactory:
+    """Build a factory without importing psycopg2 until a real read occurs."""
+
+    def connect() -> Any:
+        import psycopg2  # type: ignore[import-not-found]
+
+        return psycopg2.connect(
+            dsn,
+            options="-c default_transaction_read_only=on "
+            "-c statement_timeout=5000 -c lock_timeout=1000",
+        )
+
+    return connect
+
+
+class PostgresM01Adapter:
+    def __init__(
+        self,
+        connection_factory: ConnectionFactory,
+        *,
+        allowed_all_purposes: Iterable[str] = (),
+    ) -> None:
+        self._connection_factory = connection_factory
+        self._allowed_all_purposes = frozenset(allowed_all_purposes)
+
+    @staticmethod
+    def capabilities() -> tuple[ProviderCapability, ...]:
+        """DF-01 capability declaration; table existence is not availability."""
+
+        available = AvailabilityStatus.AVAILABLE
+        return (
+            ProviderCapability("read_calendar", "trade_calendar:SSE", ("is_open", "prev_trade_date", "next_trade_date"), (), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_equity_daily", "stock_daily_snapshot:tushare", ("open", "high", "low", "close", "pre_close", "pct_chg", "volume_shou", "amount_yuan"), (("price", "CNY/share"), ("volume_shou", "shou"), ("amount_yuan", "CNY")), available, "ATA 77f34fe + Contract-v0.3 §1.1"),
+            ProviderCapability("read_index_daily", "index_daily_kline:akshare", ("open", "high", "low", "close", "volume_raw"), (("ohlc", "index-point"), ("volume_raw", "UNKNOWN")), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_equity_basic", "stock_daily_basic_snapshot:tushare.daily_basic", ("turnover_rate_pct", "turnover_rate_f_pct", "volume_ratio"), (("turnover", "percent"),), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_adjustment_factor", "stock_adj_factor_daily:tushare", ("factor",), (("factor", "dimensionless"),), available, "ATA daily-bar job @77f34fe"),
+            ProviderCapability("read_security_attributes", "stock_listing+stock_name_change", ("list_date", "name"), (), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_theme_members", "subject_stock_daily_snapshot", ("subject_source_id", "stock_source_id", "source_batch"), (), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_theme_directory", "jyhf_subject_node_staging", ("raw_subject_id", "name", "level", "parent_source_id"), (), available, "Contract-v0.3 §1.1; L1 completeness unverified"),
+            ProviderCapability("read_moneyflow", "stock_fund_flow_daily:tushare/moneyflow/order_size_flow", ("buy_elg_yuan", "buy_lg_yuan", "sell_elg_yuan", "sell_lg_yuan"), (("amounts", "CNY-already-converted"),), available, "ATA collection_task_runners @77f34fe"),
+            ProviderCapability("read_raw_news", "news_raw", ("title", "content", "publish_date", "publish_time_raw"), (("publish_time", "TZ_UNVERIFIED"),), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_jiuyan_batch", "jiuyan_attribution_raw", ("groups", "members", "source_sha256"), (), available, "Contract-v0.3 §1.1"),
+            ProviderCapability("read_jyhf_raw", "jyhf_market_raw_capture", ("endpoint_key", "response_hash", "raw_payload"), (), available, "raw capture only; official hotspot UNKNOWN"),
+        )
+
+    @staticmethod
+    def _validate_window(start_date: date, end_date: date) -> Diagnostic | None:
+        if start_date > end_date:
+            return Diagnostic("INVALID_DATE_WINDOW", "start_date is after end_date")
+        return None
+
+    def _validate_request(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        scope: Scope,
+        purpose: str,
+        identifier_pattern: re.Pattern[str] | None = None,
+    ) -> Diagnostic | None:
+        invalid_window = self._validate_window(start_date, end_date)
+        if invalid_window:
+            return invalid_window
+        if not purpose.strip():
+            return Diagnostic("PURPOSE_REQUIRED", "a non-empty purpose is required")
+        if scope.kind is ScopeKind.ALL and purpose not in self._allowed_all_purposes:
+            return Diagnostic("BLOCKED_SOURCE_PERMISSION", "ALL scope is not authorized for this purpose")
+        if identifier_pattern is not None and scope.kind is ScopeKind.IDS:
+            invalid = tuple(i for i in scope.identifiers if not identifier_pattern.fullmatch(i))
+            if invalid:
+                code = "INVALID_SECURITY_ID" if identifier_pattern is _EQUITY_ID else "INVALID_INDEX_ID"
+                return Diagnostic(code, f"invalid fully-qualified identifiers: {invalid!r}")
+        return None
+
+    @staticmethod
+    def _blocked(source: str, scope: Scope, diagnostic: Diagnostic) -> ReadResult[Any]:
+        return ReadResult(
+            (),
+            AvailabilityStatus.BLOCKED.value,
+            source,
+            scope,
+            diagnostics=(diagnostic,),
+        )
+
+    @staticmethod
+    def _empty(source: str, scope: Scope) -> ReadResult[Any]:
+        return ReadResult((), "OK", source, scope)
+
+    def _query(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+        normalized = sql.lstrip().upper()
+        if not (normalized.startswith("SELECT") or normalized.startswith("WITH")):
+            raise RuntimeError("M01 adapter rejected non-SELECT SQL")
+        connection = self._connection_factory()
+        cursor = None
+        try:
+            connection.set_session(readonly=True, autocommit=False)
+            cursor = connection.cursor()
+            cursor.execute(sql, tuple(params))
+            raw_rows = cursor.fetchall()
+            if not raw_rows:
+                return []
+            if isinstance(raw_rows[0], Mapping):
+                return [dict(row) for row in raw_rows]
+            columns = [column[0] for column in cursor.description]
+            return [dict(zip(columns, row)) for row in raw_rows]
+        finally:
+            if cursor is not None:
+                cursor.close()
+            connection.rollback()
+            connection.close()
+
+    @staticmethod
+    def _scope_sql(scope: Scope, column: str) -> tuple[str, list[Any]]:
+        if scope.kind is ScopeKind.ALL:
+            return "", []
+        if scope.kind is ScopeKind.IDS:
+            return f" AND {column} = ANY(%s)", [list(scope.identifiers)]
+        raise AssertionError("EMPTY scope must return before SQL construction")
+
+    @staticmethod
+    def _unique_rows(
+        rows: Sequence[dict[str, Any]], key_fields: Sequence[str]
+    ) -> tuple[list[dict[str, Any]], tuple[Diagnostic, ...]]:
+        grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for row in rows:
+            key = tuple(row[field] for field in key_fields)
+            grouped.setdefault(key, []).append(row)
+        diagnostics = tuple(
+            Diagnostic(
+                "CONFLICT_DUPLICATE_KEY",
+                "multiple rows compete for one business key",
+                key=key,
+            )
+            for key, values in grouped.items()
+            if len(values) != 1
+        )
+        unique = [values[0] for values in grouped.values() if len(values) == 1]
+        return unique, diagnostics
+
+    @staticmethod
+    def _quality(diagnostics: Sequence[Diagnostic]) -> str:
+        return "UNKNOWN" if diagnostics else "OK"
+
+    def read_calendar(
+        self,
+        *,
+        exchange: str,
+        start_date: date,
+        end_date: date,
+        purpose: str,
+    ) -> ReadResult[CalendarRow]:
+        scope = Scope.ids(exchange)
+        invalid = self._validate_window(start_date, end_date)
+        if invalid:
+            return self._blocked("trade_calendar", scope, invalid)
+        if not purpose.strip():
+            return self._blocked("trade_calendar", scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
+        if exchange != "SSE":
+            return self._blocked(
+                "trade_calendar",
+                scope,
+                Diagnostic("BLOCKED_SOURCE_PERMISSION", "only SSE calendar is evidenced"),
+            )
+        rows = self._query(
+            """
+            SELECT c.exchange, c.cal_date, c.is_open, c.pretrade_date, c.loaded_at,
+                   (SELECT max(p.cal_date) FROM trade_calendar p
+                     WHERE p.exchange = c.exchange AND p.is_open = 1 AND p.cal_date < c.cal_date) AS prev_open,
+                   (SELECT min(n.cal_date) FROM trade_calendar n
+                     WHERE n.exchange = c.exchange AND n.is_open = 1 AND n.cal_date > c.cal_date) AS next_open
+            FROM trade_calendar c
+            WHERE c.exchange = %s AND c.cal_date BETWEEN %s AND %s
+            ORDER BY c.cal_date
+            """,
+            (exchange, start_date, end_date),
+        )
+        diagnostics: list[Diagnostic] = []
+        typed: list[CalendarRow] = []
+        for row in rows:
+            if row["is_open"] not in (0, 1):
+                diagnostics.append(Diagnostic("INVALID_CALENDAR_STATE", "is_open is not boolean-like", key=(exchange, row["cal_date"])))
+                continue
+            if row["prev_open"] != row["pretrade_date"]:
+                diagnostics.append(Diagnostic("CONFLICT_PREVIOUS_OPEN", "pretrade_date disagrees with calendar", key=(exchange, row["cal_date"])))
+                continue
+            typed.append(
+                CalendarRow(
+                    exchange,
+                    row["cal_date"],
+                    row["is_open"] == 1,
+                    row["pretrade_date"],
+                    row["next_open"],
+                    row["loaded_at"],
+                )
+            )
+        return ReadResult(tuple(typed), self._quality(diagnostics), "trade_calendar", scope, diagnostics=tuple(diagnostics))
+
+    def read_equity_daily(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        scope: Scope,
+        purpose: str,
+        strict_pit: bool = False,
+    ) -> ReadResult[EquityDailyRow]:
+        source = "stock_daily_snapshot:tushare"
+        invalid = self._validate_request(
+            start_date=start_date,
+            end_date=end_date,
+            scope=scope,
+            purpose=purpose,
+            identifier_pattern=_EQUITY_ID,
+        )
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        if strict_pit:
+            return ReadResult(
+                (),
+                AvailabilityStatus.UNKNOWN.value,
+                source,
+                scope,
+                diagnostics=(Diagnostic("UNKNOWN_KNOWN_AT", "current rows cannot reconstruct historical versions"),),
+                read_semantics="PIT_REJECTED",
+            )
+        clause, scope_params = self._scope_sql(scope, "stock_id")
+        rows = self._query(
+            """
+            SELECT trade_date, stock_id, stock_name, open_price, high_price,
+                   low_price, close_price, pre_close, pct_chg, volume, amount,
+                   source_name, created_at, updated_at
+            FROM stock_daily_snapshot
+            WHERE trade_date BETWEEN %s AND %s
+              AND source_name = 'tushare'
+            """ + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
+            (start_date, end_date, *scope_params),
+        )
+        unique, conflicts = self._unique_rows(rows, ("trade_date", "stock_id", "source_name"))
+        diagnostics = list(conflicts)
+        typed: list[EquityDailyRow] = []
+        for row in unique:
+            name = row["stock_name"] or None
+            if name is None:
+                diagnostics.append(Diagnostic("UNKNOWN_NAME", "source stock_name is empty", "name", (row["stock_id"], row["trade_date"])))
+            def equity_value(field: str) -> Decimal | None:
+                value = row[field]
+                if value == 0:
+                    diagnostics.append(Diagnostic("UNVERIFIED_UPSTREAM_ZERO", "source write path can default missing values to zero", field, (row["stock_id"], row["trade_date"])))
+                    return None
+                return value
+
+            raw_amount = equity_value("amount")
+            amount = raw_amount * Decimal("1000") if raw_amount is not None else None
+            typed.append(
+                EquityDailyRow(
+                    row["stock_id"],
+                    row["trade_date"],
+                    name,
+                    equity_value("open_price"),
+                    equity_value("high_price"),
+                    equity_value("low_price"),
+                    equity_value("close_price"),
+                    equity_value("pre_close"),
+                    row["pct_chg"],
+                    equity_value("volume"),
+                    amount,
+                    row["source_name"],
+                    row["created_at"],
+                    row["updated_at"],
+                )
+            )
+        quality = "UNKNOWN" if conflicts else ("PARTIAL" if diagnostics else "OK")
+        return ReadResult(tuple(typed), quality, source, scope, diagnostics=tuple(diagnostics))
+
+    def read_index_daily(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        scope: Scope,
+        purpose: str,
+    ) -> ReadResult[IndexDailyRow]:
+        source = "index_daily_kline:akshare"
+        invalid = self._validate_request(
+            start_date=start_date,
+            end_date=end_date,
+            scope=scope,
+            purpose=purpose,
+            identifier_pattern=_INDEX_ID,
+        )
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        params: list[Any] = [start_date, end_date]
+        filter_sql = ""
+        if scope.kind is ScopeKind.IDS:
+            parts = [identifier.split(":", 1) for identifier in scope.identifiers]
+            filter_sql = " AND (market, index_code) IN (" + ",".join(["(%s,%s)"] * len(parts)) + ")"
+            params.extend(value for pair in parts for value in pair)
+        rows = self._query(
+            """
+            SELECT index_code, market, trade_date, index_name, open, high, low,
+                   close, pre_close, pct_chg, volume, amount, source,
+                   created_at, updated_at
+            FROM index_daily_kline
+            WHERE trade_date BETWEEN %s AND %s AND lower(source) = 'akshare'
+            """ + filter_sql + " ORDER BY trade_date, market, index_code, updated_at NULLS LAST",
+            params,
+        )
+        unique, conflicts = self._unique_rows(rows, ("trade_date", "market", "index_code", "source"))
+        diagnostics = list(conflicts)
+        typed: list[IndexDailyRow] = []
+        for row in unique:
+            def risky_zero(field: str) -> Decimal | None:
+                value = row[field]
+                if value == 0:
+                    diagnostics.append(Diagnostic("BLOCKED_UPSTREAM_DEFAULT_ZERO", "zero is not accepted as a proven value", field, (row["market"], row["index_code"], row["trade_date"])))
+                    return None
+                return value
+
+            typed.append(
+                IndexDailyRow(
+                    f"{row['market']}:{row['index_code']}",
+                    row["market"],
+                    row["index_code"],
+                    row["trade_date"],
+                    row["index_name"] or None,
+                    row["open"],
+                    row["high"],
+                    row["low"],
+                    row["close"],
+                    risky_zero("pre_close"),
+                    risky_zero("pct_chg"),
+                    row["volume"],
+                    risky_zero("amount"),
+                    row["source"],
+                    row["created_at"],
+                    row["updated_at"],
+                )
+            )
+        quality = "UNKNOWN" if conflicts else ("PARTIAL" if diagnostics else "OK")
+        return ReadResult(tuple(typed), quality, source, scope, diagnostics=tuple(diagnostics))
+
+    def read_equity_basic(self, *, start_date: date, end_date: date, scope: Scope, purpose: str) -> ReadResult[EquityBasicRow]:
+        source = "stock_daily_basic_snapshot:tushare.daily_basic"
+        invalid = self._validate_request(start_date=start_date, end_date=end_date, scope=scope, purpose=purpose, identifier_pattern=_EQUITY_ID)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        clause, scope_params = self._scope_sql(scope, "stock_id")
+        rows = self._query(
+            """SELECT trade_date, stock_id, turnover_rate, turnover_rate_f,
+                      volume_ratio, float_share, source_name, created_at, updated_at
+               FROM stock_daily_basic_snapshot
+               WHERE trade_date BETWEEN %s AND %s
+                 AND source_name = 'tushare.daily_basic'""" + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
+            (start_date, end_date, *scope_params),
+        )
+        unique, conflicts = self._unique_rows(rows, ("trade_date", "stock_id", "source_name"))
+        typed = tuple(EquityBasicRow(r["stock_id"], r["trade_date"], r["turnover_rate"], r["turnover_rate_f"], r["volume_ratio"], r["float_share"], r["source_name"], r["created_at"], r["updated_at"]) for r in unique)
+        return ReadResult(typed, self._quality(conflicts), source, scope, diagnostics=conflicts)
+
+    def read_adjustment_factor(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        scope: Scope,
+        purpose: str,
+        strict_pit: bool = False,
+    ) -> ReadResult[AdjustmentFactorRow]:
+        source = "stock_adj_factor_daily:tushare"
+        invalid = self._validate_request(start_date=start_date, end_date=end_date, scope=scope, purpose=purpose, identifier_pattern=_EQUITY_ID)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        if strict_pit:
+            return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("UNKNOWN_KNOWN_AT", "adjustment factors have no known_at column"),), read_semantics="PIT_REJECTED")
+        clause, scope_params = self._scope_sql(scope, "ts_code")
+        rows = self._query(
+            "SELECT ts_code, trade_date, adj_factor FROM stock_adj_factor_daily WHERE trade_date BETWEEN %s AND %s" + clause + " ORDER BY trade_date, ts_code",
+            (start_date, end_date, *scope_params),
+        )
+        unique, conflicts = self._unique_rows(rows, ("trade_date", "ts_code"))
+        typed: list[AdjustmentFactorRow] = []
+        diagnostics = list(conflicts)
+        for row in unique:
+            factor = Decimal(str(row["adj_factor"]))
+            if not factor.is_finite() or factor <= 0:
+                diagnostics.append(Diagnostic("INVALID_ADJUSTMENT_FACTOR", "factor must be finite and positive", "factor", (row["ts_code"], row["trade_date"])))
+                continue
+            typed.append(AdjustmentFactorRow(row["ts_code"], row["trade_date"], factor))
+        return ReadResult(tuple(typed), self._quality(diagnostics), source, scope, diagnostics=tuple(diagnostics))
+
+    def read_security_attributes(self, *, trade_date: date, scope: Scope, purpose: str) -> ReadResult[SecurityAttributeRow]:
+        source = "stock_listing+stock_name_change"
+        invalid = self._validate_request(start_date=trade_date, end_date=trade_date, scope=scope, purpose=purpose, identifier_pattern=_EQUITY_ID)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        clause, scope_params = self._scope_sql(scope, "sl.ts_code")
+        rows = self._query(
+            """
+            SELECT sl.ts_code, sl.list_date, sl.delist_date, sl.list_status,
+                   sl.loaded_at, sl.name AS listing_name,
+                   nc.name AS historical_name, nc.start_date AS name_start,
+                   nc.loaded_at AS name_loaded_at
+            FROM stock_listing sl
+            LEFT JOIN stock_name_change nc ON nc.ts_code = sl.ts_code
+              AND nc.start_date <= %s AND (nc.end_date IS NULL OR nc.end_date >= %s)
+            WHERE 1=1
+            """ + clause + " ORDER BY sl.ts_code, nc.start_date",
+            (trade_date, trade_date, *scope_params),
+        )
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            grouped.setdefault(row["ts_code"], []).append(row)
+        diagnostics: list[Diagnostic] = []
+        typed: list[SecurityAttributeRow] = []
+        for stock_id, candidates in grouped.items():
+            names = {(r["historical_name"], r["name_start"]) for r in candidates if r["historical_name"]}
+            if len(names) > 1:
+                diagnostics.append(Diagnostic("CONFLICT_EFFECTIVE_INTERVAL", "multiple historical names are effective", "name", (stock_id, trade_date)))
+                name = name_start = None
+                name_source = None
+            elif names:
+                name, name_start = next(iter(names))
+                name_source = "stock_name_change"
+            else:
+                name = None
+                name_start = None
+                name_source = None
+                diagnostics.append(Diagnostic("UNKNOWN_NAME", "no evidenced historical name", "name", (stock_id, trade_date)))
+            base = candidates[0]
+            typed.append(SecurityAttributeRow(stock_id, trade_date, base["list_date"], base["delist_date"], base["list_status"], name, name_source, name_start, base["loaded_at"]))
+        return ReadResult(tuple(typed), "PARTIAL" if diagnostics else "OK", source, scope, diagnostics=tuple(diagnostics))
+
+    def read_theme_members(self, *, trade_date: date, subject_ids: Sequence[str], purpose: str) -> ReadResult[ThemeMemberRow]:
+        scope = Scope.ids(*subject_ids) if subject_ids else Scope.empty()
+        source = "subject_stock_daily_snapshot"
+        if not purpose.strip():
+            return self._blocked(source, scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        rows = self._query(
+            """SELECT trade_date, subject_key, stock_id, stock_name, subject_name,
+                      ingest_batch_id, created_at, updated_at
+               FROM subject_stock_daily_snapshot
+               WHERE trade_date = %s AND subject_key = ANY(%s)
+               ORDER BY subject_key, stock_id, ingest_batch_id""",
+            (trade_date, list(subject_ids)),
+        )
+        unique, conflicts = self._unique_rows(rows, ("trade_date", "subject_key", "stock_id", "ingest_batch_id"))
+        typed = tuple(ThemeMemberRow(r["subject_key"], r["stock_id"], r["trade_date"], r["stock_name"] or None, r["subject_name"] or None, r["ingest_batch_id"], r["created_at"], r["updated_at"]) for r in unique)
+        return ReadResult(typed, self._quality(conflicts), source, scope, diagnostics=conflicts)
+
+    def read_theme_directory(self, *, scope: Scope, purpose: str) -> ReadResult[ThemeDirectoryRow]:
+        source = "jyhf_subject_node_staging"
+        invalid = self._validate_request(start_date=date.min, end_date=date.max, scope=scope, purpose=purpose)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        clause, scope_params = self._scope_sql(scope, "subject_key")
+        rows = self._query(
+            """SELECT subject_key, name, level, parent_subject_key, ancestors,
+                      source_system, source_version, ingest_batch_id
+               FROM jyhf_subject_node_staging WHERE 1=1""" + clause + " ORDER BY subject_key, source_version, ingest_batch_id",
+            scope_params,
+        )
+        unique, conflicts = self._unique_rows(rows, ("subject_key", "source_system", "source_version", "ingest_batch_id"))
+        typed = tuple(ThemeDirectoryRow(r["subject_key"], r["name"], r["level"], r["parent_subject_key"], r["ancestors"], r["source_system"], r["source_version"], r["ingest_batch_id"]) for r in unique)
+        diagnostics = conflicts + (Diagnostic("UNKNOWN_L1_COMPLETENESS", "observed directory is not an evidenced complete official L1 hierarchy"),)
+        return ReadResult(typed, "PARTIAL", source, scope, diagnostics=diagnostics)
+
+    def read_moneyflow(self, *, start_date: date, end_date: date, scope: Scope, purpose: str) -> ReadResult[MoneyflowRow]:
+        source = "stock_fund_flow_daily:tushare/moneyflow/order_size_flow"
+        invalid = self._validate_request(start_date=start_date, end_date=end_date, scope=scope, purpose=purpose, identifier_pattern=_EQUITY_ID)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if scope.kind is ScopeKind.EMPTY:
+            return self._empty(source, scope)
+        clause, scope_params = self._scope_sql(scope, "ts_code")
+        rows = self._query(
+            """SELECT trade_date, ts_code, buy_elg_amount_yuan, buy_lg_amount_yuan,
+                      sell_elg_amount_yuan, sell_lg_amount_yuan, available_at,
+                      collected_at, created_at, source_name, source_endpoint,
+                      source_version, semantic_type, quality, not_owner_identity
+               FROM stock_fund_flow_daily
+               WHERE trade_date BETWEEN %s AND %s
+                 AND source_name = 'tushare' AND source_endpoint = 'moneyflow'
+                 AND semantic_type = 'order_size_flow' AND quality = 'OK'""" + clause + " ORDER BY trade_date, ts_code, source_version, collected_at",
+            (start_date, end_date, *scope_params),
+        )
+        unique, conflicts = self._unique_rows(rows, ("trade_date", "ts_code", "source_name", "source_endpoint", "semantic_type"))
+        typed = tuple(
+            MoneyflowRow(
+                r["ts_code"], r["trade_date"], r["buy_elg_amount_yuan"], r["buy_lg_amount_yuan"],
+                r["sell_elg_amount_yuan"], r["sell_lg_amount_yuan"], r["available_at"], r["collected_at"],
+                r["created_at"], r["source_name"], r["source_endpoint"], r["source_version"],
+                r["semantic_type"], r["quality"], r["not_owner_identity"],
+            )
+            for r in unique
+        )
+        diagnostics = list(conflicts)
+        for row in typed:
+            if None in (row.buy_elg_yuan, row.buy_lg_yuan, row.sell_elg_yuan, row.sell_lg_yuan):
+                diagnostics.append(Diagnostic("MONEYFLOW_COMPONENT_MISSING", "all four amount components are required", key=(row.stock_id, row.trade_date)))
+        quality = "UNKNOWN" if conflicts else ("PARTIAL" if diagnostics else "OK")
+        return ReadResult(typed, quality, source, scope, diagnostics=tuple(diagnostics))
+
+    def read_raw_news(self, *, start_date: date, end_date: date, source_name: str, purpose: str, strict_pit: bool = False) -> ReadResult[RawNewsRow]:
+        scope = Scope.ids(source_name)
+        source = "news_raw"
+        invalid = self._validate_window(start_date, end_date)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        if not source_name or not purpose.strip():
+            return self._blocked(source, scope, Diagnostic("INVALID_REQUEST", "source and purpose are required"))
+        if strict_pit:
+            return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("BLOCKED_TIME_PROFILE", "publish_time has no evidenced timezone"),), read_semantics="PIT_REJECTED")
+        rows = self._query(
+            """SELECT id, news_id, title, content, source, publish_date,
+                      publish_time, url, created_at, updated_at
+               FROM news_raw
+               WHERE publish_date BETWEEN %s AND %s AND source = %s
+               ORDER BY publish_date, publish_time, id""",
+            (start_date, end_date, source_name),
+        )
+        typed = tuple(RawNewsRow(str(r["news_id"] or r["id"]), r["title"], r["content"], r["source"], r["publish_date"], r["publish_time"], r["url"], r["created_at"], r["updated_at"]) for r in rows)
+        diagnostics = (Diagnostic("TZ_UNVERIFIED", "publish_time timezone is unverified"),) if typed else ()
+        return ReadResult(typed, "PARTIAL" if diagnostics else "OK", source, scope, diagnostics=diagnostics)
+
+    def read_jiuyan_batch(self, *, trade_date: date, batch_id: str | None, purpose: str) -> ReadResult[JiuyanBatchRow]:
+        scope = Scope.ids(batch_id) if batch_id else Scope.all()
+        source = "jiuyan_attribution_raw"
+        if not purpose.strip():
+            return self._blocked(source, scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
+        if batch_id is None:
+            return self._blocked(source, scope, Diagnostic("EXPLICIT_VERSION_REQUIRED", "batch_id is required; batches are never merged"))
+        batches = self._query(
+            """SELECT batch_id, trade_date, source_file, source_sha256, imported_at,
+                      group_count, member_count, status
+               FROM jiuyan_attribution_import_batch
+               WHERE trade_date = %s AND batch_id = %s AND status = 'committed'""",
+            (trade_date, batch_id),
+        )
+        if not batches:
+            return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("UNKNOWN_BATCH", "no committed batch matches the request"),))
+        if len(batches) != 1:
+            return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("CONFLICT_DUPLICATE_KEY", "multiple batch headers match"),))
+        groups = self._query(
+            """SELECT group_index, action_field_id, field_name, reported_count,
+                      reason, raw_group_json
+               FROM jiuyan_attribution_raw_group WHERE batch_id = %s ORDER BY group_index""",
+            (batch_id,),
+        )
+        members = self._query(
+            """SELECT group_index, member_index, source_stock_code, stock_code,
+                      exchange_prefix, stock_name, expound, raw_item_json
+               FROM jiuyan_attribution_raw_member
+               WHERE batch_id = %s ORDER BY group_index, member_index""",
+            (batch_id,),
+        )
+        header = batches[0]
+        typed_groups = tuple(JiuyanGroup(r["group_index"], r["action_field_id"], r["field_name"], r["reported_count"], r["reason"], r["raw_group_json"]) for r in groups)
+        typed_members = tuple(JiuyanMember(r["group_index"], r["member_index"], r["source_stock_code"], r["stock_code"].strip() if r["stock_code"] else None, r["exchange_prefix"], r["stock_name"], r["expound"], r["raw_item_json"]) for r in members)
+        diagnostics: list[Diagnostic] = []
+        if len(typed_groups) != header["group_count"] or len(typed_members) != header["member_count"]:
+            diagnostics.append(Diagnostic("CONFLICT_DECLARED_COUNTS", "batch header counts disagree with raw rows"))
+        batch = JiuyanBatchRow(str(header["batch_id"]), header["trade_date"], header["source_file"], header["source_sha256"].strip(), header["imported_at"], header["group_count"], header["member_count"], header["status"], typed_groups, typed_members)
+        return ReadResult((batch,), self._quality(diagnostics), source, scope, diagnostics=tuple(diagnostics))
+
+    def read_jyhf_raw(self, *, start_at: datetime, end_at: datetime, endpoint_key: str, purpose: str) -> ReadResult[JyhfRawCaptureRow]:
+        scope = Scope.ids(endpoint_key)
+        source = "jyhf_market_raw_capture"
+        if start_at > end_at:
+            return self._blocked(source, scope, Diagnostic("INVALID_TIME_WINDOW", "start_at is after end_at"))
+        if not purpose.strip() or not endpoint_key:
+            return self._blocked(source, scope, Diagnostic("INVALID_REQUEST", "endpoint and purpose are required"))
+        rows = self._query(
+            """SELECT id, captured_at, endpoint_key, endpoint, request_params,
+                      response_hash, raw_json, parse_status
+               FROM jyhf_market_raw_capture
+               WHERE captured_at BETWEEN %s AND %s AND endpoint_key = %s
+               ORDER BY captured_at, id""",
+            (start_at, end_at, endpoint_key),
+        )
+        typed = tuple(JyhfRawCaptureRow(r["id"], r["captured_at"], r["endpoint_key"], r["endpoint"], r["request_params"], r["response_hash"], r["raw_json"], r["parse_status"]) for r in rows)
+        diagnostics = (Diagnostic("UNKNOWN_OFFICIAL_HOTSPOT_ENTRYPOINT", "raw capture is not an official hotspot match"),)
+        return ReadResult(typed, "PARTIAL", source, scope, diagnostics=diagnostics)
