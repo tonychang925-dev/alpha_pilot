@@ -114,9 +114,18 @@ class M01RealDataAcceptance(unittest.TestCase):
         self.assertIsNone(index.pre_close)
         self.assertIsNone(index.pct_chg)
         self.assertIsNone(index.amount_yuan)
+        self.assertEqual("PARTIAL", indexes.quality)
+        self.assertEqual(
+            {"pre_close", "pct_chg", "amount"},
+            {
+                item.field
+                for item in indexes.diagnostics
+                if item.code == "BLOCKED_INDEX_B_FIELD_EVIDENCE"
+            },
+        )
         breadth = compute_breadth(
             tuple((row.stock_id, row.pct_chg) for row in equities.rows),
-            expected_total=len(equities.rows),
+            legal_scope_members=tuple(row.stock_id for row in equities.rows),
             scope_complete=True,
         )
         self.assertEqual(5576, len(equities.rows))
@@ -192,17 +201,17 @@ class M01RealDataAcceptance(unittest.TestCase):
             regime=None,
         )
         self.assertEqual(LimitStatus.UNKNOWN, unknown.status)
-        technical_regime = LimitRegimeEvidence(
+        unapproved_regime = LimitRegimeEvidence(
             board=Board.MAIN,
             ratio=Decimal("0.10"),
-            source_ref="contract-math-only-not-positive-B-indicator",
+            source_ref="unapproved-input-must-not-enable-positive-B-indicator",
         )
-        pingan_math = compute_limit_fact(
+        pingan_blocked = compute_limit_fact(
             stock_id=pingan.stock_id,
             trade_date=DAY,
             close=pingan.close,
             pre_close=pingan.pre_close,
-            regime=technical_regime,
+            regime=unapproved_regime,
         )
         statuses = []
         for day in (DAY, date(2026, 12, 2)):
@@ -213,24 +222,115 @@ class M01RealDataAcceptance(unittest.TestCase):
                     trade_date=day,
                     close=row.close,
                     pre_close=row.pre_close,
-                    regime=technical_regime,
+                    regime=unapproved_regime,
                 ).status
             )
         streak = compute_streak(tuple(statuses), chain_start_observed=False)
-        self.assertEqual(Decimal("13.32"), pingan_math.limit_up_price)
-        self.assertEqual(Decimal("10.90"), pingan_math.limit_down_price)
-        self.assertEqual([LimitStatus.LIMIT_UP, LimitStatus.LIMIT_UP], statuses)
+        self.assertIsNone(pingan_blocked.limit_up_price)
+        self.assertIsNone(pingan_blocked.limit_down_price)
+        self.assertEqual(LimitStatus.UNKNOWN, pingan_blocked.status)
+        self.assertEqual([LimitStatus.UNKNOWN, LimitStatus.UNKNOWN], statuses)
         self.assertIsNone(streak.value)
-        self.assertEqual(2, streak.lower_bound)
+        self.assertEqual("BLOCKED", streak.quality)
         self.actual["T4"] = {
             "without_regime": unknown.status.value,
-            "pingan_math_limit_up": str(pingan_math.limit_up_price),
-            "pingan_math_limit_down": str(pingan_math.limit_down_price),
+            "with_unapproved_regime": pingan_blocked.status.value,
             "000062_statuses": [status.value for status in statuses],
             "streak_exact": streak.value,
             "streak_lower_bound": streak.lower_bound,
             "streak_reason": streak.reason,
         }
+
+    def test_quality_keys_cover_missing_and_partial_security_requests(self):
+        missing = self.adapter.read_equity_basic(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("999999.SZ"),
+            purpose=PURPOSE,
+        )
+        partial = self.adapter.read_equity_basic(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001.SZ", "999999.SZ"),
+            purpose=PURPOSE,
+        )
+        self.assertEqual("UNKNOWN", missing.quality)
+        self.assertEqual(("999999.SZ@2026-12-03",), missing.requested_keys)
+        self.assertEqual((), missing.returned_keys)
+        self.assertEqual("PARTIAL", partial.quality)
+        self.assertEqual(2, len(partial.requested_keys))
+        self.assertEqual(("000001.SZ@2026-12-03",), partial.returned_keys)
+        self.assertIn("MISSING_REQUESTED_KEY", {item.code for item in partial.diagnostics})
+
+    def test_securities_purpose_and_identifier_are_fully_authorized(self):
+        unauthorized_equity = self.adapter.read_equity_daily(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001.SZ"),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_index = self.adapter.read_index_daily(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("1:000001"),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_basic = self.adapter.read_equity_basic(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001.SZ"),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_factor = self.adapter.read_adjustment_factor(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001.SZ"),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_attributes = self.adapter.read_security_attributes(
+            trade_date=DAY,
+            scope=Scope.ids("000001.SZ"),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        unauthorized_moneyflow = self.adapter.read_moneyflow(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001.SZ"),
+            purpose="NONEMPTY_BUT_UNAUTHORIZED",
+        )
+        bare_id = self.adapter.read_equity_daily(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001"),
+            purpose=PURPOSE,
+        )
+        for result in (
+            unauthorized_equity,
+            unauthorized_index,
+            unauthorized_basic,
+            unauthorized_factor,
+            unauthorized_attributes,
+            unauthorized_moneyflow,
+        ):
+            self.assertEqual("BLOCKED", result.quality)
+            self.assertEqual("BLOCKED_SOURCE_PERMISSION", result.diagnostics[0].code)
+        self.assertEqual("INVALID_SECURITY_ID", bare_id.diagnostics[0].code)
+
+    def test_database_failure_is_failed_not_empty(self):
+        unavailable = PostgresM01Adapter(
+            psycopg2_connection_factory(
+                "dbname=m01_intentionally_absent host=127.0.0.1 port=5432 connect_timeout=1"
+            ),
+            allowed_all_purposes={PURPOSE},
+        )
+        result = unavailable.read_equity_basic(
+            start_date=DAY,
+            end_date=DAY,
+            scope=Scope.ids("000001.SZ"),
+            purpose=PURPOSE,
+        )
+        self.assertEqual("FAILED", result.quality)
+        self.assertEqual("FAILED_SOURCE", result.diagnostics[0].code)
 
     def test_t5_moneyflow_units_and_net(self):
         flows = self.adapter.read_moneyflow(
@@ -285,6 +385,9 @@ class M01RealDataAcceptance(unittest.TestCase):
         self.assertEqual(Decimal("0.4983"), basic.rows[0].turnover_rate_pct)
         self.assertEqual(Decimal("1.1849"), basic.rows[0].turnover_rate_f_pct)
         self.assertIsNone(basic.rows[0].volume_ratio)
+        self.assertEqual("OK", basic.quality)
+        self.assertEqual(("000001.SZ@2026-12-03",), basic.requested_keys)
+        self.assertEqual(basic.requested_keys, basic.returned_keys)
         self.assertEqual(date(1991, 4, 3), attributes.rows[0].list_date)
         self.assertEqual("平安银行", attributes.rows[0].name)
         member = next(row for row in members.rows if row.stock_source_id == "002826")

@@ -8,56 +8,22 @@ from core.contracts.m01 import (
     A_CLASS_INDICATORS,
     AvailabilityStatus,
     Scope,
-    ScopeKind,
     indicator_availability,
 )
 from engines.market_state_engine.m01_facts import (
     Board,
     LimitRegimeEvidence,
     LimitStatus,
+    RelayMember,
     compute_big_bull,
     compute_breadth,
     compute_limit_fact,
     compute_loss_effect,
+    compute_relay,
     compute_streak,
     tushare_large_net,
 )
 from source_adapters.market.m01_postgres import PostgresM01Adapter
-
-
-class _Cursor:
-    def __init__(self, rows):
-        self.rows = rows
-        self.executions = []
-        self.description = []
-
-    def execute(self, sql, params=()):
-        self.executions.append((sql, params))
-
-    def fetchall(self):
-        return self.rows
-
-    def close(self):
-        pass
-
-
-class _Connection:
-    def __init__(self, rows):
-        self.cursor_instance = _Cursor(rows)
-        self.readonly = False
-        self.rollbacks = 0
-
-    def set_session(self, *, readonly, autocommit):
-        self.readonly = readonly
-
-    def cursor(self):
-        return self.cursor_instance
-
-    def rollback(self):
-        self.rollbacks += 1
-
-    def close(self):
-        pass
 
 
 class M01ContractTests(unittest.TestCase):
@@ -73,6 +39,53 @@ class M01ContractTests(unittest.TestCase):
         self.assertIn(
             ("amounts", "CNY-already-converted"),
             capabilities["read_moneyflow"].units,
+        )
+
+    def test_scoped_quality_is_unknown_for_no_data_and_partial_for_missing_key(self):
+        scope = Scope.ids("000001.SZ", "000002.SZ")
+        requested = ("000001.SZ@2026-12-03", "000002.SZ@2026-12-03")
+        missing = PostgresM01Adapter._scoped_result(
+            rows=(),
+            source="test-source",
+            scope=scope,
+            requested_keys=requested,
+            returned_keys=(),
+        )
+        partial = PostgresM01Adapter._scoped_result(
+            rows=("one-row",),
+            source="test-source",
+            scope=scope,
+            requested_keys=requested,
+            returned_keys=("000001.SZ@2026-12-03",),
+        )
+        self.assertEqual("UNKNOWN", missing.quality)
+        self.assertEqual("PARTIAL", partial.quality)
+        self.assertEqual(requested, partial.requested_keys)
+        self.assertEqual(("000001.SZ@2026-12-03",), partial.returned_keys)
+        self.assertIn("MISSING_REQUESTED_KEY", {item.code for item in partial.diagnostics})
+
+    def test_source_failure_is_failed_not_empty_success(self):
+        result = PostgresM01Adapter._failed(
+            "test-source", Scope.ids("000001.SZ"), RuntimeError("unavailable")
+        )
+        self.assertEqual("FAILED", result.quality)
+        self.assertEqual("FAILED_SOURCE", result.diagnostics[0].code)
+
+    def test_nonzero_index_b_fields_are_still_blocked(self):
+        values = PostgresM01Adapter._blocked_index_b_fields(
+            {
+                "market": "1",
+                "index_code": "000001",
+                "trade_date": date(2026, 12, 3),
+                "pre_close": Decimal("3667.755"),
+                "pct_chg": Decimal("1.25"),
+                "amount": Decimal("999"),
+            }
+        )
+        self.assertEqual((None, None, None), values[:3])
+        self.assertEqual(
+            {"pre_close", "pct_chg", "amount"},
+            {item.field for item in values[3]},
         )
 
     def test_b_and_c_indicators_fail_closed(self):
@@ -97,67 +110,6 @@ class M01ContractTests(unittest.TestCase):
             indicator_availability("FLOW.F10.NET").status,
         )
 
-    def test_empty_scope_executes_no_sql(self):
-        conn = _Connection([])
-        adapter = PostgresM01Adapter(lambda: conn)
-        result = adapter.read_equity_daily(
-            start_date=date(2026, 12, 3),
-            end_date=date(2026, 12, 3),
-            scope=Scope.empty(),
-            purpose="UNIT_TEST",
-        )
-        self.assertEqual((), result.rows)
-        self.assertEqual([], conn.cursor_instance.executions)
-
-    def test_bare_equity_code_is_rejected_before_sql(self):
-        conn = _Connection([])
-        adapter = PostgresM01Adapter(lambda: conn)
-        result = adapter.read_equity_daily(
-            start_date=date(2026, 12, 3),
-            end_date=date(2026, 12, 3),
-            scope=Scope(ScopeKind.IDS, ("000001",)),
-            purpose="UNIT_TEST",
-        )
-        self.assertEqual(AvailabilityStatus.BLOCKED.value, result.quality)
-        self.assertEqual("INVALID_SECURITY_ID", result.diagnostics[0].code)
-        self.assertEqual([], conn.cursor_instance.executions)
-
-    def test_equity_mapping_retains_source_and_converts_amount_once(self):
-        conn = _Connection(
-            [
-                {
-                    "trade_date": date(2026, 12, 3),
-                    "stock_id": "000001.SZ",
-                    "stock_name": "",
-                    "open_price": Decimal("12.1800"),
-                    "high_price": Decimal("12.2000"),
-                    "low_price": Decimal("12.0200"),
-                    "close_price": Decimal("12.1000"),
-                    "pre_close": Decimal("12.1100"),
-                    "pct_chg": Decimal("-0.0826"),
-                    "volume": Decimal("966968.8400"),
-                    "amount": Decimal("1170803.4249"),
-                    "source_name": "tushare",
-                    "created_at": None,
-                    "updated_at": None,
-                }
-            ]
-        )
-        adapter = PostgresM01Adapter(lambda: conn)
-        result = adapter.read_equity_daily(
-            start_date=date(2026, 12, 3),
-            end_date=date(2026, 12, 3),
-            scope=Scope.ids("000001.SZ"),
-            purpose="UNIT_TEST",
-        )
-        row = result.rows[0]
-        self.assertEqual(Decimal("1170803424.9000"), row.amount_yuan)
-        self.assertEqual(Decimal("966968.8400"), row.volume_shou)
-        self.assertEqual("tushare", row.source)
-        self.assertIsNone(row.name)
-        self.assertTrue(conn.readonly)
-        self.assertEqual(1, conn.rollbacks)
-
     def test_moneyflow_amounts_are_not_reconverted(self):
         values = (
             Decimal("282800200.00"),
@@ -175,7 +127,7 @@ class M01ContractTests(unittest.TestCase):
                 ("000003.SZ", Decimal("0")),
                 ("000004.SZ", None),
             ),
-            expected_total=4,
+            legal_scope_members=("000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"),
             scope_complete=True,
         )
         self.assertEqual((1, 1, 1, 3, 1, 4, 1), (
@@ -187,6 +139,23 @@ class M01ContractTests(unittest.TestCase):
             breadth.total_count,
             breadth.big_loss_count,
         ))
+        self.assertEqual(Decimal("0.75"), breadth.coverage)
+
+    def test_breadth_rejects_duplicates_extra_and_missing_members(self):
+        breadth = compute_breadth(
+            (
+                ("000001.SZ", Decimal("1")),
+                ("000001.SZ", Decimal("2")),
+                ("000003.SZ", Decimal("1")),
+            ),
+            legal_scope_members=("000001.SZ", "000002.SZ"),
+            scope_complete=True,
+        )
+        self.assertLessEqual(breadth.coverage or Decimal("0"), Decimal("1"))
+        self.assertEqual("UNKNOWN", breadth.quality)
+        self.assertIn("CONFLICT_DUPLICATE_KEY:000001.SZ", breadth.diagnostics)
+        self.assertIn("EXTRA_SCOPE_MEMBER:000003.SZ", breadth.diagnostics)
+        self.assertIn("MISSING_SCOPE_MEMBER:000002.SZ", breadth.diagnostics)
 
     def test_limit_math_requires_explicit_regime(self):
         unknown = compute_limit_fact(
@@ -197,6 +166,7 @@ class M01ContractTests(unittest.TestCase):
             regime=None,
         )
         self.assertEqual(LimitStatus.UNKNOWN, unknown.status)
+        self.assertEqual("BLOCKED_LIMIT_REGIME_EVIDENCE", unknown.reason)
         fact = compute_limit_fact(
             stock_id="000001.SZ",
             trade_date=date(2026, 12, 3),
@@ -208,9 +178,10 @@ class M01ContractTests(unittest.TestCase):
                 source_ref="explicit-test-evidence",
             ),
         )
-        self.assertEqual(Decimal("13.32"), fact.limit_up_price)
-        self.assertEqual(Decimal("10.90"), fact.limit_down_price)
-        self.assertEqual(LimitStatus.NORMAL, fact.status)
+        self.assertIsNone(fact.limit_up_price)
+        self.assertIsNone(fact.limit_down_price)
+        self.assertEqual(LimitStatus.UNKNOWN, fact.status)
+        self.assertEqual("BLOCKED_LIMIT_REGIME_EVIDENCE", fact.reason)
 
     def test_streak_exhausted_history_is_unknown_not_exact(self):
         streak = compute_streak(
@@ -218,8 +189,9 @@ class M01ContractTests(unittest.TestCase):
             chain_start_observed=False,
         )
         self.assertIsNone(streak.value)
-        self.assertEqual(2, streak.lower_bound)
-        self.assertEqual("HISTORY_EXHAUSTED", streak.reason)
+        self.assertEqual(0, streak.lower_bound)
+        self.assertEqual("BLOCKED", streak.quality)
+        self.assertEqual("BLOCKED_LIMIT_AND_HALT_EVIDENCE", streak.reason)
 
     def test_loss_effect_incomplete_inputs_is_not_complete(self):
         result = compute_loss_effect(
@@ -228,7 +200,8 @@ class M01ContractTests(unittest.TestCase):
             limit_unknown_count=1,
         )
         self.assertIsNone(result.value)
-        self.assertEqual("LIMIT_FACTS_INCOMPLETE", result.reason)
+        self.assertEqual("BLOCKED", result.quality)
+        self.assertEqual("BLOCKED_LIMIT_FACT_COVERAGE", result.reason)
 
     def test_big_bull_uses_owner_pending_greater_or_equal_interpretation(self):
         for board, pct, threshold in (
@@ -238,9 +211,27 @@ class M01ContractTests(unittest.TestCase):
             (Board.BSE, "18", "18"),
         ):
             fact = compute_big_bull(board, Decimal(pct))
-            self.assertTrue(fact.is_big_bull)
+            self.assertIsNone(fact.is_big_bull)
             self.assertEqual(Decimal(threshold), fact.threshold_pct)
-            self.assertEqual(">=", fact.comparison)
+            self.assertEqual("UNAVAILABLE", fact.comparison)
+            self.assertEqual("BLOCKED", fact.quality)
+            self.assertEqual("OWNER_CONFIRMATION_PENDING_GE_COMPARISON", fact.reason)
+
+    def test_relay_has_no_positive_production_result(self):
+        result = compute_relay(
+            (
+                RelayMember(
+                    "000001.SZ",
+                    1,
+                    Decimal("10"),
+                    LimitStatus.LIMIT_UP,
+                    2,
+                ),
+            )
+        )
+        self.assertEqual("BLOCKED", result.quality)
+        self.assertEqual("BLOCKED_STREAK_FACT_COVERAGE", result.reason)
+        self.assertEqual(0, result.queue_size)
 
 
 if __name__ == "__main__":

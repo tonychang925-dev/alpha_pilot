@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -285,8 +285,11 @@ class PostgresM01Adapter:
             return invalid_window
         if not purpose.strip():
             return Diagnostic("PURPOSE_REQUIRED", "a non-empty purpose is required")
-        if scope.kind is ScopeKind.ALL and purpose not in self._allowed_all_purposes:
-            return Diagnostic("BLOCKED_SOURCE_PERMISSION", "ALL scope is not authorized for this purpose")
+        if identifier_pattern is not None and purpose not in self._allowed_all_purposes:
+            return Diagnostic(
+                "BLOCKED_SOURCE_PERMISSION",
+                "securities access is not authorized for this purpose",
+            )
         if identifier_pattern is not None and scope.kind is ScopeKind.IDS:
             invalid = tuple(i for i in scope.identifiers if not identifier_pattern.fullmatch(i))
             if invalid:
@@ -307,6 +310,96 @@ class PostgresM01Adapter:
     @staticmethod
     def _empty(source: str, scope: Scope) -> ReadResult[Any]:
         return ReadResult((), "OK", source, scope)
+
+    @staticmethod
+    def _failed(source: str, scope: Scope, error: Exception) -> ReadResult[Any]:
+        return ReadResult(
+            (),
+            AvailabilityStatus.FAILED.value,
+            source,
+            scope,
+            diagnostics=(
+                Diagnostic(
+                    "FAILED_SOURCE",
+                    f"source read failed: {type(error).__name__}",
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _requested_keys(scope: Scope, start_date: date, end_date: date) -> tuple[str, ...]:
+        if scope.kind is not ScopeKind.IDS:
+            return ()
+        day_count = (end_date - start_date).days + 1
+        return tuple(
+            f"{identifier}@{start_date + timedelta(days=offset)}"
+            for identifier in scope.identifiers
+            for offset in range(day_count)
+        )
+
+    @staticmethod
+    def _scoped_result(
+        *,
+        rows: Sequence[Any],
+        source: str,
+        scope: Scope,
+        requested_keys: Sequence[str],
+        returned_keys: Sequence[str],
+        diagnostics: Sequence[Diagnostic] = (),
+    ) -> ReadResult[Any]:
+        requested = tuple(dict.fromkeys(requested_keys))
+        returned = tuple(dict.fromkeys(returned_keys))
+        requested_set = set(requested)
+        returned_set = set(returned)
+        missing = sorted(requested_set - returned_set)
+        extra = sorted(returned_set - requested_set) if requested else []
+        completed_diagnostics = list(diagnostics)
+        completed_diagnostics.extend(
+            Diagnostic("MISSING_REQUESTED_KEY", "requested key was not returned", key=(key,))
+            for key in missing
+        )
+        completed_diagnostics.extend(
+            Diagnostic("EXTRA_RETURNED_KEY", "returned key is outside the requested scope", key=(key,))
+            for key in extra
+        )
+        conflict = any(item.code.startswith("CONFLICT_") for item in completed_diagnostics)
+        if not returned and (requested or scope.kind is ScopeKind.ALL):
+            if not requested:
+                completed_diagnostics.append(
+                    Diagnostic("MISSING_SCOPE_DATA", "non-empty scope returned no data")
+                )
+            quality = AvailabilityStatus.UNKNOWN.value
+        elif conflict or extra:
+            quality = AvailabilityStatus.UNKNOWN.value
+        elif missing or completed_diagnostics:
+            quality = AvailabilityStatus.PARTIAL.value
+        else:
+            quality = "OK"
+        return ReadResult(
+            tuple(rows),
+            quality,
+            source,
+            scope,
+            requested,
+            returned,
+            tuple(completed_diagnostics),
+        )
+
+    @staticmethod
+    def _blocked_index_b_fields(
+        row: Mapping[str, Any],
+    ) -> tuple[None, None, None, tuple[Diagnostic, ...]]:
+        key = (row["market"], row["index_code"], row["trade_date"])
+        diagnostics = tuple(
+            Diagnostic(
+                "BLOCKED_INDEX_B_FIELD_EVIDENCE",
+                "index B-class field is unavailable without contract evidence",
+                field,
+                key,
+            )
+            for field in ("pre_close", "pct_chg", "amount")
+        )
+        return None, None, None, diagnostics
 
     def _query(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
         normalized = sql.lstrip().upper()
@@ -359,10 +452,6 @@ class PostgresM01Adapter:
         unique = [values[0] for values in grouped.values() if len(values) == 1]
         return unique, diagnostics
 
-    @staticmethod
-    def _quality(diagnostics: Sequence[Diagnostic]) -> str:
-        return "UNKNOWN" if diagnostics else "OK"
-
     def read_calendar(
         self,
         *,
@@ -383,19 +472,22 @@ class PostgresM01Adapter:
                 scope,
                 Diagnostic("BLOCKED_SOURCE_PERMISSION", "only SSE calendar is evidenced"),
             )
-        rows = self._query(
-            """
-            SELECT c.exchange, c.cal_date, c.is_open, c.pretrade_date, c.loaded_at,
-                   (SELECT max(p.cal_date) FROM trade_calendar p
-                     WHERE p.exchange = c.exchange AND p.is_open = 1 AND p.cal_date < c.cal_date) AS prev_open,
-                   (SELECT min(n.cal_date) FROM trade_calendar n
-                     WHERE n.exchange = c.exchange AND n.is_open = 1 AND n.cal_date > c.cal_date) AS next_open
-            FROM trade_calendar c
-            WHERE c.exchange = %s AND c.cal_date BETWEEN %s AND %s
-            ORDER BY c.cal_date
-            """,
-            (exchange, start_date, end_date),
-        )
+        try:
+            rows = self._query(
+                """
+                SELECT c.exchange, c.cal_date, c.is_open, c.pretrade_date, c.loaded_at,
+                       (SELECT max(p.cal_date) FROM trade_calendar p
+                         WHERE p.exchange = c.exchange AND p.is_open = 1 AND p.cal_date < c.cal_date) AS prev_open,
+                       (SELECT min(n.cal_date) FROM trade_calendar n
+                         WHERE n.exchange = c.exchange AND n.is_open = 1 AND n.cal_date > c.cal_date) AS next_open
+                FROM trade_calendar c
+                WHERE c.exchange = %s AND c.cal_date BETWEEN %s AND %s
+                ORDER BY c.cal_date
+                """,
+                (exchange, start_date, end_date),
+            )
+        except Exception as error:
+            return self._failed("trade_calendar", scope, error)
         diagnostics: list[Diagnostic] = []
         typed: list[CalendarRow] = []
         for row in rows:
@@ -415,7 +507,14 @@ class PostgresM01Adapter:
                     row["loaded_at"],
                 )
             )
-        return ReadResult(tuple(typed), self._quality(diagnostics), "trade_calendar", scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=typed,
+            source="trade_calendar",
+            scope=scope,
+            requested_keys=self._requested_keys(scope, start_date, end_date),
+            returned_keys=(f"{row.exchange}@{row.trade_date}" for row in typed),
+            diagnostics=diagnostics,
+        )
 
     def read_equity_daily(
         self,
@@ -448,17 +547,20 @@ class PostgresM01Adapter:
                 read_semantics="PIT_REJECTED",
             )
         clause, scope_params = self._scope_sql(scope, "stock_id")
-        rows = self._query(
-            """
-            SELECT trade_date, stock_id, stock_name, open_price, high_price,
-                   low_price, close_price, pre_close, pct_chg, volume, amount,
-                   source_name, created_at, updated_at
-            FROM stock_daily_snapshot
-            WHERE trade_date BETWEEN %s AND %s
-              AND source_name = 'tushare'
-            """ + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
-            (start_date, end_date, *scope_params),
-        )
+        try:
+            rows = self._query(
+                """
+                SELECT trade_date, stock_id, stock_name, open_price, high_price,
+                       low_price, close_price, pre_close, pct_chg, volume, amount,
+                       source_name, created_at, updated_at
+                FROM stock_daily_snapshot
+                WHERE trade_date BETWEEN %s AND %s
+                  AND source_name = 'tushare'
+                """ + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
+                (start_date, end_date, *scope_params),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("trade_date", "stock_id", "source_name"))
         diagnostics = list(conflicts)
         typed: list[EquityDailyRow] = []
@@ -493,8 +595,14 @@ class PostgresM01Adapter:
                     row["updated_at"],
                 )
             )
-        quality = "UNKNOWN" if conflicts else ("PARTIAL" if diagnostics else "OK")
-        return ReadResult(tuple(typed), quality, source, scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, start_date, end_date),
+            returned_keys=(f"{row.stock_id}@{row.trade_date}" for row in typed),
+            diagnostics=diagnostics,
+        )
 
     def read_index_daily(
         self,
@@ -522,26 +630,27 @@ class PostgresM01Adapter:
             parts = [identifier.split(":", 1) for identifier in scope.identifiers]
             filter_sql = " AND (market, index_code) IN (" + ",".join(["(%s,%s)"] * len(parts)) + ")"
             params.extend(value for pair in parts for value in pair)
-        rows = self._query(
-            """
-            SELECT index_code, market, trade_date, index_name, open, high, low,
-                   close, pre_close, pct_chg, volume, amount, source,
-                   created_at, updated_at
-            FROM index_daily_kline
-            WHERE trade_date BETWEEN %s AND %s AND lower(source) = 'akshare'
-            """ + filter_sql + " ORDER BY trade_date, market, index_code, updated_at NULLS LAST",
-            params,
-        )
+        try:
+            rows = self._query(
+                """
+                SELECT index_code, market, trade_date, index_name, open, high, low,
+                       close, pre_close, pct_chg, volume, amount, source,
+                       created_at, updated_at
+                FROM index_daily_kline
+                WHERE trade_date BETWEEN %s AND %s AND lower(source) = 'akshare'
+                """ + filter_sql + " ORDER BY trade_date, market, index_code, updated_at NULLS LAST",
+                params,
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("trade_date", "market", "index_code", "source"))
         diagnostics = list(conflicts)
         typed: list[IndexDailyRow] = []
         for row in unique:
-            def risky_zero(field: str) -> Decimal | None:
-                value = row[field]
-                if value == 0:
-                    diagnostics.append(Diagnostic("BLOCKED_UPSTREAM_DEFAULT_ZERO", "zero is not accepted as a proven value", field, (row["market"], row["index_code"], row["trade_date"])))
-                    return None
-                return value
+            pre_close, pct_chg, amount_yuan, field_diagnostics = (
+                self._blocked_index_b_fields(row)
+            )
+            diagnostics.extend(field_diagnostics)
 
             typed.append(
                 IndexDailyRow(
@@ -554,17 +663,23 @@ class PostgresM01Adapter:
                     row["high"],
                     row["low"],
                     row["close"],
-                    risky_zero("pre_close"),
-                    risky_zero("pct_chg"),
+                    pre_close,
+                    pct_chg,
                     row["volume"],
-                    risky_zero("amount"),
+                    amount_yuan,
                     row["source"],
                     row["created_at"],
                     row["updated_at"],
                 )
             )
-        quality = "UNKNOWN" if conflicts else ("PARTIAL" if diagnostics else "OK")
-        return ReadResult(tuple(typed), quality, source, scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, start_date, end_date),
+            returned_keys=(f"{row.index_id}@{row.trade_date}" for row in typed),
+            diagnostics=diagnostics,
+        )
 
     def read_equity_basic(self, *, start_date: date, end_date: date, scope: Scope, purpose: str) -> ReadResult[EquityBasicRow]:
         source = "stock_daily_basic_snapshot:tushare.daily_basic"
@@ -574,17 +689,27 @@ class PostgresM01Adapter:
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
         clause, scope_params = self._scope_sql(scope, "stock_id")
-        rows = self._query(
-            """SELECT trade_date, stock_id, turnover_rate, turnover_rate_f,
-                      volume_ratio, float_share, source_name, created_at, updated_at
-               FROM stock_daily_basic_snapshot
-               WHERE trade_date BETWEEN %s AND %s
-                 AND source_name = 'tushare.daily_basic'""" + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
-            (start_date, end_date, *scope_params),
-        )
+        try:
+            rows = self._query(
+                """SELECT trade_date, stock_id, turnover_rate, turnover_rate_f,
+                          volume_ratio, float_share, source_name, created_at, updated_at
+                   FROM stock_daily_basic_snapshot
+                   WHERE trade_date BETWEEN %s AND %s
+                     AND source_name = 'tushare.daily_basic'""" + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
+                (start_date, end_date, *scope_params),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("trade_date", "stock_id", "source_name"))
         typed = tuple(EquityBasicRow(r["stock_id"], r["trade_date"], r["turnover_rate"], r["turnover_rate_f"], r["volume_ratio"], r["float_share"], r["source_name"], r["created_at"], r["updated_at"]) for r in unique)
-        return ReadResult(typed, self._quality(conflicts), source, scope, diagnostics=conflicts)
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, start_date, end_date),
+            returned_keys=(f"{row.stock_id}@{row.trade_date}" for row in typed),
+            diagnostics=conflicts,
+        )
 
     def read_adjustment_factor(
         self,
@@ -604,10 +729,13 @@ class PostgresM01Adapter:
         if strict_pit:
             return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("UNKNOWN_KNOWN_AT", "adjustment factors have no known_at column"),), read_semantics="PIT_REJECTED")
         clause, scope_params = self._scope_sql(scope, "ts_code")
-        rows = self._query(
-            "SELECT ts_code, trade_date, adj_factor FROM stock_adj_factor_daily WHERE trade_date BETWEEN %s AND %s" + clause + " ORDER BY trade_date, ts_code",
-            (start_date, end_date, *scope_params),
-        )
+        try:
+            rows = self._query(
+                "SELECT ts_code, trade_date, adj_factor FROM stock_adj_factor_daily WHERE trade_date BETWEEN %s AND %s" + clause + " ORDER BY trade_date, ts_code",
+                (start_date, end_date, *scope_params),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("trade_date", "ts_code"))
         typed: list[AdjustmentFactorRow] = []
         diagnostics = list(conflicts)
@@ -617,7 +745,14 @@ class PostgresM01Adapter:
                 diagnostics.append(Diagnostic("INVALID_ADJUSTMENT_FACTOR", "factor must be finite and positive", "factor", (row["ts_code"], row["trade_date"])))
                 continue
             typed.append(AdjustmentFactorRow(row["ts_code"], row["trade_date"], factor))
-        return ReadResult(tuple(typed), self._quality(diagnostics), source, scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, start_date, end_date),
+            returned_keys=(f"{row.stock_id}@{row.trade_date}" for row in typed),
+            diagnostics=diagnostics,
+        )
 
     def read_security_attributes(self, *, trade_date: date, scope: Scope, purpose: str) -> ReadResult[SecurityAttributeRow]:
         source = "stock_listing+stock_name_change"
@@ -627,19 +762,22 @@ class PostgresM01Adapter:
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
         clause, scope_params = self._scope_sql(scope, "sl.ts_code")
-        rows = self._query(
-            """
-            SELECT sl.ts_code, sl.list_date, sl.delist_date, sl.list_status,
-                   sl.loaded_at, sl.name AS listing_name,
-                   nc.name AS historical_name, nc.start_date AS name_start,
-                   nc.loaded_at AS name_loaded_at
-            FROM stock_listing sl
-            LEFT JOIN stock_name_change nc ON nc.ts_code = sl.ts_code
-              AND nc.start_date <= %s AND (nc.end_date IS NULL OR nc.end_date >= %s)
-            WHERE 1=1
-            """ + clause + " ORDER BY sl.ts_code, nc.start_date",
-            (trade_date, trade_date, *scope_params),
-        )
+        try:
+            rows = self._query(
+                """
+                SELECT sl.ts_code, sl.list_date, sl.delist_date, sl.list_status,
+                       sl.loaded_at, sl.name AS listing_name,
+                       nc.name AS historical_name, nc.start_date AS name_start,
+                       nc.loaded_at AS name_loaded_at
+                FROM stock_listing sl
+                LEFT JOIN stock_name_change nc ON nc.ts_code = sl.ts_code
+                  AND nc.start_date <= %s AND (nc.end_date IS NULL OR nc.end_date >= %s)
+                WHERE 1=1
+                """ + clause + " ORDER BY sl.ts_code, nc.start_date",
+                (trade_date, trade_date, *scope_params),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             grouped.setdefault(row["ts_code"], []).append(row)
@@ -661,7 +799,14 @@ class PostgresM01Adapter:
                 diagnostics.append(Diagnostic("UNKNOWN_NAME", "no evidenced historical name", "name", (stock_id, trade_date)))
             base = candidates[0]
             typed.append(SecurityAttributeRow(stock_id, trade_date, base["list_date"], base["delist_date"], base["list_status"], name, name_source, name_start, base["loaded_at"]))
-        return ReadResult(tuple(typed), "PARTIAL" if diagnostics else "OK", source, scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, trade_date, trade_date),
+            returned_keys=(f"{row.stock_id}@{row.trade_date}" for row in typed),
+            diagnostics=diagnostics,
+        )
 
     def read_theme_members(self, *, trade_date: date, subject_ids: Sequence[str], purpose: str) -> ReadResult[ThemeMemberRow]:
         scope = Scope.ids(*subject_ids) if subject_ids else Scope.empty()
@@ -670,17 +815,27 @@ class PostgresM01Adapter:
             return self._blocked(source, scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
-        rows = self._query(
-            """SELECT trade_date, subject_key, stock_id, stock_name, subject_name,
-                      ingest_batch_id, created_at, updated_at
-               FROM subject_stock_daily_snapshot
-               WHERE trade_date = %s AND subject_key = ANY(%s)
-               ORDER BY subject_key, stock_id, ingest_batch_id""",
-            (trade_date, list(subject_ids)),
-        )
+        try:
+            rows = self._query(
+                """SELECT trade_date, subject_key, stock_id, stock_name, subject_name,
+                          ingest_batch_id, created_at, updated_at
+                   FROM subject_stock_daily_snapshot
+                   WHERE trade_date = %s AND subject_key = ANY(%s)
+                   ORDER BY subject_key, stock_id, ingest_batch_id""",
+                (trade_date, list(subject_ids)),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("trade_date", "subject_key", "stock_id", "ingest_batch_id"))
         typed = tuple(ThemeMemberRow(r["subject_key"], r["stock_id"], r["trade_date"], r["stock_name"] or None, r["subject_name"] or None, r["ingest_batch_id"], r["created_at"], r["updated_at"]) for r in unique)
-        return ReadResult(typed, self._quality(conflicts), source, scope, diagnostics=conflicts)
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, trade_date, trade_date),
+            returned_keys=(f"{row.subject_source_id}@{row.member_date}" for row in typed),
+            diagnostics=conflicts,
+        )
 
     def read_theme_directory(self, *, scope: Scope, purpose: str) -> ReadResult[ThemeDirectoryRow]:
         source = "jyhf_subject_node_staging"
@@ -709,17 +864,20 @@ class PostgresM01Adapter:
         if scope.kind is ScopeKind.EMPTY:
             return self._empty(source, scope)
         clause, scope_params = self._scope_sql(scope, "ts_code")
-        rows = self._query(
-            """SELECT trade_date, ts_code, buy_elg_amount_yuan, buy_lg_amount_yuan,
-                      sell_elg_amount_yuan, sell_lg_amount_yuan, available_at,
-                      collected_at, created_at, source_name, source_endpoint,
-                      source_version, semantic_type, quality, not_owner_identity
-               FROM stock_fund_flow_daily
-               WHERE trade_date BETWEEN %s AND %s
-                 AND source_name = 'tushare' AND source_endpoint = 'moneyflow'
-                 AND semantic_type = 'order_size_flow' AND quality = 'OK'""" + clause + " ORDER BY trade_date, ts_code, source_version, collected_at",
-            (start_date, end_date, *scope_params),
-        )
+        try:
+            rows = self._query(
+                """SELECT trade_date, ts_code, buy_elg_amount_yuan, buy_lg_amount_yuan,
+                          sell_elg_amount_yuan, sell_lg_amount_yuan, available_at,
+                          collected_at, created_at, source_name, source_endpoint,
+                          source_version, semantic_type, quality, not_owner_identity
+                   FROM stock_fund_flow_daily
+                   WHERE trade_date BETWEEN %s AND %s
+                     AND source_name = 'tushare' AND source_endpoint = 'moneyflow'
+                     AND semantic_type = 'order_size_flow' AND quality = 'OK'""" + clause + " ORDER BY trade_date, ts_code, source_version, collected_at",
+                (start_date, end_date, *scope_params),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("trade_date", "ts_code", "source_name", "source_endpoint", "semantic_type"))
         typed = tuple(
             MoneyflowRow(
@@ -734,8 +892,14 @@ class PostgresM01Adapter:
         for row in typed:
             if None in (row.buy_elg_yuan, row.buy_lg_yuan, row.sell_elg_yuan, row.sell_lg_yuan):
                 diagnostics.append(Diagnostic("MONEYFLOW_COMPONENT_MISSING", "all four amount components are required", key=(row.stock_id, row.trade_date)))
-        quality = "UNKNOWN" if conflicts else ("PARTIAL" if diagnostics else "OK")
-        return ReadResult(typed, quality, source, scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=typed,
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, start_date, end_date),
+            returned_keys=(f"{row.stock_id}@{row.trade_date}" for row in typed),
+            diagnostics=diagnostics,
+        )
 
     def read_raw_news(self, *, start_date: date, end_date: date, source_name: str, purpose: str, strict_pit: bool = False) -> ReadResult[RawNewsRow]:
         scope = Scope.ids(source_name)
@@ -766,30 +930,36 @@ class PostgresM01Adapter:
             return self._blocked(source, scope, Diagnostic("PURPOSE_REQUIRED", "purpose is required"))
         if batch_id is None:
             return self._blocked(source, scope, Diagnostic("EXPLICIT_VERSION_REQUIRED", "batch_id is required; batches are never merged"))
-        batches = self._query(
-            """SELECT batch_id, trade_date, source_file, source_sha256, imported_at,
-                      group_count, member_count, status
-               FROM jiuyan_attribution_import_batch
-               WHERE trade_date = %s AND batch_id = %s AND status = 'committed'""",
-            (trade_date, batch_id),
-        )
+        try:
+            batches = self._query(
+                """SELECT batch_id, trade_date, source_file, source_sha256, imported_at,
+                          group_count, member_count, status
+                   FROM jiuyan_attribution_import_batch
+                   WHERE trade_date = %s AND batch_id = %s AND status = 'committed'""",
+                (trade_date, batch_id),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         if not batches:
             return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("UNKNOWN_BATCH", "no committed batch matches the request"),))
         if len(batches) != 1:
             return ReadResult((), "UNKNOWN", source, scope, diagnostics=(Diagnostic("CONFLICT_DUPLICATE_KEY", "multiple batch headers match"),))
-        groups = self._query(
-            """SELECT group_index, action_field_id, field_name, reported_count,
-                      reason, raw_group_json
-               FROM jiuyan_attribution_raw_group WHERE batch_id = %s ORDER BY group_index""",
-            (batch_id,),
-        )
-        members = self._query(
-            """SELECT group_index, member_index, source_stock_code, stock_code,
-                      exchange_prefix, stock_name, expound, raw_item_json
-               FROM jiuyan_attribution_raw_member
-               WHERE batch_id = %s ORDER BY group_index, member_index""",
-            (batch_id,),
-        )
+        try:
+            groups = self._query(
+                """SELECT group_index, action_field_id, field_name, reported_count,
+                          reason, raw_group_json
+                   FROM jiuyan_attribution_raw_group WHERE batch_id = %s ORDER BY group_index""",
+                (batch_id,),
+            )
+            members = self._query(
+                """SELECT group_index, member_index, source_stock_code, stock_code,
+                          exchange_prefix, stock_name, expound, raw_item_json
+                   FROM jiuyan_attribution_raw_member
+                   WHERE batch_id = %s ORDER BY group_index, member_index""",
+                (batch_id,),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
         header = batches[0]
         typed_groups = tuple(JiuyanGroup(r["group_index"], r["action_field_id"], r["field_name"], r["reported_count"], r["reason"], r["raw_group_json"]) for r in groups)
         typed_members = tuple(JiuyanMember(r["group_index"], r["member_index"], r["source_stock_code"], r["stock_code"].strip() if r["stock_code"] else None, r["exchange_prefix"], r["stock_name"], r["expound"], r["raw_item_json"]) for r in members)
@@ -797,7 +967,14 @@ class PostgresM01Adapter:
         if len(typed_groups) != header["group_count"] or len(typed_members) != header["member_count"]:
             diagnostics.append(Diagnostic("CONFLICT_DECLARED_COUNTS", "batch header counts disagree with raw rows"))
         batch = JiuyanBatchRow(str(header["batch_id"]), header["trade_date"], header["source_file"], header["source_sha256"].strip(), header["imported_at"], header["group_count"], header["member_count"], header["status"], typed_groups, typed_members)
-        return ReadResult((batch,), self._quality(diagnostics), source, scope, diagnostics=tuple(diagnostics))
+        return self._scoped_result(
+            rows=(batch,),
+            source=source,
+            scope=scope,
+            requested_keys=self._requested_keys(scope, trade_date, trade_date),
+            returned_keys=(f"{batch.batch_id}@{batch.trade_date}",),
+            diagnostics=diagnostics,
+        )
 
     def read_jyhf_raw(self, *, start_at: datetime, end_at: datetime, endpoint_key: str, purpose: str) -> ReadResult[JyhfRawCaptureRow]:
         scope = Scope.ids(endpoint_key)
