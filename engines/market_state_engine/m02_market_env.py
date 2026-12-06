@@ -59,6 +59,7 @@ from core.contracts.m02 import (
 )
 from engines.market_state_engine.m01_facts import compute_breadth, tushare_large_net
 from source_adapters.market.m01_postgres import (
+    CalendarRow,
     EquityDailyRow,
     IndexDailyRow,
     MoneyflowRow,
@@ -438,6 +439,7 @@ def _reject_output(
     failure_code: str,
     message: str,
     composite_status: CompositeStatus = CompositeStatus.FAILED,
+    extra_diagnostics: Sequence[Diagnostic] = (),
 ) -> MarketEnvironmentRunOutput:
     raw_td = (
         request.trade_date
@@ -461,7 +463,7 @@ def _reject_output(
         publish_eligibility=PublishEligibility.WITHHELD,
         result_usage=ResultUsage.AUDIT_RECORD_ONLY,
         failure_code=failure_code,
-        diagnostics=(Diagnostic(failure_code, message),),
+        diagnostics=tuple(extra_diagnostics) + (Diagnostic(failure_code, message),),
     )
     return MarketEnvironmentRunOutput(
         composite=None,
@@ -470,6 +472,87 @@ def _reject_output(
         pinned_version_ref=None,
         handover_diagnostics=(),
     )
+
+
+def evaluate_calendar_gate(
+    request: MarketEnvironmentRequest,
+    cal_result: ReadResult[CalendarRow],
+) -> MarketEnvironmentRunOutput | None:
+    """Pure trading-calendar admission gate.
+
+    Returns None ONLY when read_calendar reports quality=='OK' with exactly one
+    valid SSE record matching request.trade_date and is_open is True.
+    All non-OK qualities, missing/conflicting/invalid records, and confirmed
+    non-trading days fail-closed and preserve cal_result.diagnostics.
+    """
+
+    orig_diags = tuple(cal_result.diagnostics)
+    if cal_result.quality == "FAILED":
+        return _reject_output(
+            request,
+            failure_code="M02_CORE_SOURCE_FAILED",
+            message="read_calendar returned FAILED",
+            composite_status=CompositeStatus.FAILED,
+            extra_diagnostics=orig_diags,
+        )
+    if cal_result.quality == "BLOCKED":
+        return _reject_output(
+            request,
+            failure_code="M02_CORE_SOURCE_BLOCKED",
+            message="read_calendar returned BLOCKED",
+            composite_status=CompositeStatus.BLOCKED,
+            extra_diagnostics=orig_diags,
+        )
+    if cal_result.quality != "OK":
+        return _reject_output(
+            request,
+            failure_code="M02_CALENDAR_UNAVAILABLE",
+            message=f"read_calendar returned non-OK quality={cal_result.quality!r}",
+            composite_status=CompositeStatus.UNKNOWN,
+            extra_diagnostics=orig_diags,
+        )
+    if len(cal_result.rows) == 0:
+        return _reject_output(
+            request,
+            failure_code="M02_CALENDAR_MISSING",
+            message=f"read_calendar returned 0 rows for SSE {request.trade_date.isoformat()}",
+            composite_status=CompositeStatus.UNKNOWN,
+            extra_diagnostics=orig_diags,
+        )
+    if len(cal_result.rows) > 1:
+        return _reject_output(
+            request,
+            failure_code="M02_CALENDAR_CONFLICT",
+            message=f"read_calendar returned {len(cal_result.rows)} rows for SSE {request.trade_date.isoformat()}",
+            composite_status=CompositeStatus.UNKNOWN,
+            extra_diagnostics=orig_diags,
+        )
+    row = cal_result.rows[0]
+    if (
+        row.exchange != "SSE"
+        or isinstance(row.trade_date, datetime)
+        or row.trade_date != request.trade_date
+        or not isinstance(row.is_open, bool)
+    ):
+        return _reject_output(
+            request,
+            failure_code="M02_CALENDAR_INVALID_RECORD",
+            message=(
+                f"calendar record mismatch: exchange={row.exchange!r}, "
+                f"trade_date={row.trade_date!r}, is_open={row.is_open!r}"
+            ),
+            composite_status=CompositeStatus.UNKNOWN,
+            extra_diagnostics=orig_diags,
+        )
+    if row.is_open is False:
+        return _reject_output(
+            request,
+            failure_code="M02_NON_TRADING_DAY",
+            message=f"{request.trade_date.isoformat()} is not an SSE trading day",
+            composite_status=CompositeStatus.NOT_EVALUABLE,
+            extra_diagnostics=orig_diags,
+        )
+    return None
 
 
 def validate_request(
@@ -1466,26 +1549,9 @@ def run_market_environment(
                 message=f"read_calendar raised {type(exc).__name__}",
             )
 
-        if cal_result.quality == "FAILED":
-            return _reject_output(
-                request,
-                failure_code="M02_CORE_SOURCE_FAILED",
-                message="read_calendar returned FAILED",
-            )
-        if cal_result.quality == "BLOCKED":
-            return _reject_output(
-                request,
-                failure_code="M02_CORE_SOURCE_BLOCKED",
-                message="read_calendar returned BLOCKED",
-                composite_status=CompositeStatus.BLOCKED,
-            )
-        if cal_result.rows and not cal_result.rows[0].is_open:
-            return _reject_output(
-                request,
-                failure_code="M02_NON_TRADING_DAY",
-                message=f"{request.trade_date.isoformat()} is not an SSE trading day",
-                composite_status=CompositeStatus.NOT_EVALUABLE,
-            )
+        cal_rejected = evaluate_calendar_gate(request, cal_result)
+        if cal_rejected is not None:
+            return cal_rejected
 
         # C2: Upstream reads via M01ReadPort
         try:

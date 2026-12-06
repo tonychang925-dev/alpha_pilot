@@ -42,11 +42,14 @@ from engines.market_state_engine.m02_market_env import (
     canonical_digest_preimage,
     compute_content_digest,
     default_ext_references,
+    evaluate_calendar_gate,
     normalize_decimal,
+    run_market_environment,
     synthesize_status,
     validate_request,
 )
 from source_adapters.market.m01_postgres import (
+    CalendarRow,
     EquityDailyRow,
     IndexDailyRow,
     MoneyflowRow,
@@ -1285,6 +1288,180 @@ class M02ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual(SubResultStatus.UNKNOWN, e08_extra.status)
         self.assertIsNone(e08_extra.tushare_large_net_total_yuan)
         self.assertTrue(any(d.code == "EXTRA_SCOPE_MEMBER" for d in e08_extra.diagnostics))
+
+    # ------------------------------------------------------------------
+    # P1 Targeted Fix: Trading Calendar Admission Gate
+    # ------------------------------------------------------------------
+    def test_calendar_admission_gate_all_branches_and_zero_core_reads_on_reject(self):
+        def _cal_row(
+            *,
+            exchange: str = "SSE",
+            trade_date: date = TRADE_DAY,
+            is_open: bool = True,
+        ) -> CalendarRow:
+            return CalendarRow(
+                exchange=exchange,
+                trade_date=trade_date,
+                is_open=is_open,
+                prev_trade_date=date(2026, 12, 2),
+                next_trade_date=date(2026, 12, 4),
+                loaded_at=None,
+            )
+
+        req = MarketEnvironmentRequest(
+            trade_date=TRADE_DAY,
+            cutoff_at=CUTOFF_UTC,
+            index_ids=("1:000001",),
+            purpose="M02_MARKET_ENV",
+            run_id="r-cal-gate",
+        )
+
+        # Minimal read-only port recording downstream core read counts
+        class _CalendarGatePort:
+            def __init__(self, cal_res: ReadResult[CalendarRow]):
+                self._cal_res = cal_res
+                self.core_calls: list[str] = []
+
+            def read_calendar(self, *, exchange, start_date, end_date, purpose):
+                return self._cal_res
+
+            def read_index_daily(self, *, start_date, end_date, scope, purpose):
+                self.core_calls.append("read_index_daily")
+                return _make_index_read(read_semantics="PIT", quality="OK")
+
+            def read_equity_daily(self, *, start_date, end_date, scope, purpose, strict_pit=False):
+                self.core_calls.append("read_equity_daily")
+                return _make_equity_read((Decimal("1.0"), Decimal("-1.0")), read_semantics="PIT")
+
+            def read_moneyflow(self, *, start_date, end_date, scope, purpose):
+                self.core_calls.append("read_moneyflow")
+                return ReadResult(
+                    rows=(_make_moneyflow_row("000001.SZ"),),
+                    quality="OK",
+                    source="mf",
+                    scope=Scope.all(),
+                    read_semantics="PIT",
+                )
+
+        # 1. Open SSE trading day with quality=OK -> admitted, proceeds to core reads
+        cal_open = ReadResult(
+            rows=(_cal_row(is_open=True),),
+            quality="OK",
+            source="trade_calendar",
+            scope=Scope.ids("SSE"),
+        )
+        self.assertIsNone(evaluate_calendar_gate(req, cal_open))
+        open_port = _CalendarGatePort(cal_open)
+        open_out = run_market_environment(req, m01=open_port, m12=None)
+        self.assertIsNotNone(open_out.composite)
+        self.assertIsNone(open_out.audit_record)
+        self.assertEqual(
+            ["read_index_daily", "read_equity_daily", "read_moneyflow"],
+            open_port.core_calls,
+        )
+
+        # 2. Confirmed closed SSE non-trading day -> NOT_EVALUABLE, zero core reads
+        cal_closed = ReadResult(
+            rows=(_cal_row(is_open=False),),
+            quality="OK",
+            source="trade_calendar",
+            scope=Scope.ids("SSE"),
+            diagnostics=(Diagnostic("CAL_HOLIDAY", "weekend or holiday"),),
+        )
+        closed_port = _CalendarGatePort(cal_closed)
+        closed_out = run_market_environment(req, m01=closed_port, m12=None)
+        self.assertIsNone(closed_out.composite)
+        self.assertIsNotNone(closed_out.audit_record)
+        self.assertEqual(CompositeStatus.NOT_EVALUABLE, closed_out.audit_record.composite_status)
+        self.assertEqual("M02_NON_TRADING_DAY", closed_out.audit_record.failure_code)
+        self.assertEqual(PublishEligibility.WITHHELD, closed_out.audit_record.publish_eligibility)
+        self.assertEqual(ResultUsage.AUDIT_RECORD_ONLY, closed_out.audit_record.result_usage)
+        self.assertEqual(SaveStatus.NOT_ATTEMPTED, closed_out.save_status)
+        self.assertTrue(any(d.code == "CAL_HOLIDAY" for d in closed_out.audit_record.diagnostics))
+        self.assertEqual([], closed_port.core_calls)
+
+        # 3-7. All fail-closed UNKNOWN cases (must NOT convert to FAILED, preserve original diagnostics, zero core reads)
+        orig_diag = Diagnostic("UPSTREAM_CAL_WARN", "original calendar diagnostic")
+        reject_cases = (
+            (
+                "empty_rows",
+                ReadResult(
+                    rows=(),
+                    quality="OK",
+                    source="trade_calendar",
+                    scope=Scope.ids("SSE"),
+                    diagnostics=(orig_diag,),
+                ),
+                "M02_CALENDAR_MISSING",
+            ),
+            (
+                "unknown_quality_with_row",
+                ReadResult(
+                    rows=(_cal_row(is_open=True),),
+                    quality="UNKNOWN",
+                    source="trade_calendar",
+                    scope=Scope.ids("SSE"),
+                    diagnostics=(orig_diag,),
+                ),
+                "M02_CALENDAR_UNAVAILABLE",
+            ),
+            (
+                "partial_quality_with_open_row",
+                ReadResult(
+                    rows=(_cal_row(is_open=True),),
+                    quality="PARTIAL",
+                    source="trade_calendar",
+                    scope=Scope.ids("SSE"),
+                    diagnostics=(orig_diag,),
+                ),
+                "M02_CALENDAR_UNAVAILABLE",
+            ),
+            (
+                "duplicate_or_conflicting_rows",
+                ReadResult(
+                    rows=(_cal_row(is_open=True), _cal_row(is_open=False)),
+                    quality="OK",
+                    source="trade_calendar",
+                    scope=Scope.ids("SSE"),
+                    diagnostics=(orig_diag,),
+                ),
+                "M02_CALENDAR_CONFLICT",
+            ),
+            (
+                "wrong_exchange",
+                ReadResult(
+                    rows=(_cal_row(exchange="SZSE", is_open=True),),
+                    quality="OK",
+                    source="trade_calendar",
+                    scope=Scope.ids("SSE"),
+                    diagnostics=(orig_diag,),
+                ),
+                "M02_CALENDAR_INVALID_RECORD",
+            ),
+            (
+                "wrong_trade_date",
+                ReadResult(
+                    rows=(_cal_row(trade_date=date(2026, 12, 2), is_open=True),),
+                    quality="OK",
+                    source="trade_calendar",
+                    scope=Scope.ids("SSE"),
+                    diagnostics=(orig_diag,),
+                ),
+                "M02_CALENDAR_INVALID_RECORD",
+            ),
+        )
+        for label, cal_res, expected_code in reject_cases:
+            port = _CalendarGatePort(cal_res)
+            out = run_market_environment(req, m01=port, m12=None)
+            self.assertIsNone(out.composite, label)
+            self.assertIsNotNone(out.audit_record, label)
+            self.assertEqual(CompositeStatus.UNKNOWN, out.audit_record.composite_status, label)
+            self.assertEqual(expected_code, out.audit_record.failure_code, label)
+            self.assertEqual(PublishEligibility.WITHHELD, out.audit_record.publish_eligibility, label)
+            self.assertEqual(ResultUsage.AUDIT_RECORD_ONLY, out.audit_record.result_usage, label)
+            self.assertEqual(SaveStatus.NOT_ATTEMPTED, out.save_status, label)
+            self.assertIn(orig_diag, out.audit_record.diagnostics, label)
+            self.assertEqual([], port.core_calls, label)
 
 
 if __name__ == "__main__":
