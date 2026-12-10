@@ -2850,7 +2850,8 @@ def _evaluate_jiuyan_prep(
 
     batch = jiuyan_result.rows[0]
     counts_ok = (
-        batch.trade_date == request.trade_date
+        batch.batch_id == request.jiuyan_batch_id
+        and batch.trade_date == request.trade_date
         and batch.group_count == len(batch.groups)
         and batch.member_count == len(batch.members)
         and is_valid_aware_datetime(batch.imported_at)
@@ -2859,7 +2860,7 @@ def _evaluate_jiuyan_prep(
         jiuyan_diags.append(
             Diagnostic(
                 code="M04_JIUYAN_BATCH_INCONSISTENT",
-                message="jiuyan batch header counts, trade_date, or imported_at timezone failed verification",
+                message="jiuyan batch_id, header counts, trade_date, or imported_at timezone failed verification",
                 field="jiuyan_batch",
             )
         )
@@ -3312,9 +3313,19 @@ def _evaluate_s_leg_and_sort(
     )
 
     expound_map: dict[tuple[int, int], str] = {}
+    member_stock_map: dict[tuple[int, int], str | None] = {}
     if batch is not None:
         for bm in batch.members:
             expound_map[(bm.group_index, bm.member_index)] = bm.expound or ""
+            if bm.stock_code:
+                code = bm.stock_code.strip()
+                member_stock_map[(bm.group_index, bm.member_index)] = (
+                    f"{code}.{bm.exchange_prefix.strip().upper()}"
+                    if bm.exchange_prefix
+                    else code
+                )
+            else:
+                member_stock_map[(bm.group_index, bm.member_index)] = None
 
     batch_id_str = prep.batch_id or ""
     confirmed: list[JiuyanClaimEvidenceRecord] = []
@@ -3393,6 +3404,33 @@ def _evaluate_s_leg_and_sort(
                     attribution_state=attr_s,
                     queue_type=EvidenceQueueType.REJECTED_DIAGNOSTIC,
                     reason_code="M04_MISSING_STOCK_ID",
+                    span_validation=span_res,
+                    timestamps=prep.timestamps,
+                    producer_authority=pa,
+                    candidate_l1_root_id=c.candidate_l1_root_id,
+                    observed_member_l1_root_ids=(),
+                )
+            )
+            continue
+
+        # Step 2b: claim stock must match referenced raw member (Codex PR#3 P1)
+        expected_sid = member_stock_map.get((c.group_index, c.member_index))
+        if expected_sid is None or sid.upper() != expected_sid.upper():
+            attr_s = (
+                AttributionState.UNMAPPED
+                if c.attribution_state is AttributionState.NO_OFFICIAL_MEMBER_ROOT
+                else c.attribution_state
+            )
+            rejected.append(
+                JiuyanRejectedAttributionRecord(
+                    claim_id=c.claim_id,
+                    batch_id=batch_id_str,
+                    group_index=c.group_index,
+                    member_index=c.member_index,
+                    stock_id=sid or None,
+                    attribution_state=attr_s,
+                    queue_type=EvidenceQueueType.REJECTED_DIAGNOSTIC,
+                    reason_code="M04_STOCK_ID_MEMBER_MISMATCH",
                     span_validation=span_res,
                     timestamps=prep.timestamps,
                     producer_authority=pa,
@@ -3823,7 +3861,8 @@ def evaluate_m04_evidence_from_inputs(
             if row.member_date != request.trade_date:
                 continue
             mkey = (row.subject_source_id, row.stock_source_id)
-            if mkey not in mem_dedup:
+            existing = mem_dedup.get(mkey)
+            if existing is None or (row.source_batch or "") < (existing.source_batch or ""):
                 mem_dedup[mkey] = SubjectStockMembershipRecord(
                     subject_key=row.subject_source_id,
                     stock_id=row.stock_source_id,
