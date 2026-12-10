@@ -1009,7 +1009,21 @@ class M04ContractUnitTests(unittest.TestCase):
                     directory_result=dir_ok,
                     members_result=mem_res,
                     jyhf_events_result=_make_blocked_jyhf_result(),
-                    jiuyan_batch_result=_make_jiuyan_batch(expound=expound),
+                    jiuyan_batch_result=replace(
+                        _make_jiuyan_batch(expound=expound),
+                        rows=(
+                            replace(
+                                _make_jiuyan_batch(expound=expound).rows[0],
+                                members=(
+                                    replace(
+                                        _make_jiuyan_batch(expound=expound).rows[0].members[0],
+                                        stock_code=claims[0].stock_id if claims else "000001",
+                                        exchange_prefix=None,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
                     full_enumeration_verified=full_enum,
                     jiuyan_source_visible_at=valid_sv if full_enum else None,
                     jiuyan_captured_at=valid_sv if full_enum else None,
@@ -1761,6 +1775,33 @@ class M04ContractUnitTests(unittest.TestCase):
             RootMapEntry("10", ArtifactStatus.PARTIAL, None, ())
         with self.assertRaises(ValueError):
             RootMapEntry("10", ArtifactStatus.COMPLETE, None, ())
+
+
+class M04CodexPr3RegressionTests(unittest.TestCase):
+    def _req(self):
+        return M04EvidenceRunRequest(trade_date=DAY, cutoff_at=CUTOFF_SH, run_id="r-codex", purpose=PURPOSE, jiuyan_batch_id=BATCH_ID, directory_view=VIEW_SINGLE)
+    def _bundle(self, **kw):
+        base=dict(directory_result=_make_l1_complete_directory(), members_result=ReadResult(rows=(ThemeMemberRow("20","000002.SZ",DAY,"b1"),),quality="PARTIAL",source="subject_stock_daily_snapshot",scope=Scope.ids("20")), jyhf_events_result=_make_blocked_jyhf_result(), jiuyan_batch_result=_make_jiuyan_batch())
+        base.update(kw); return M04PureInputBundle(**base)
+    def test_p1_claim_stock_must_match_raw_member(self):
+        claim=SemanticClaimCandidate("CL-X",1,0,"000002.SZ","x",SpanReference("CL-X",4,13,"算力中心液冷服务器"),AttributionState.ATTRIBUTED,"R2")
+        out=evaluate_m04_evidence_from_inputs(self._req(), self._bundle(industry_logic_leg_enabled=True, industry_logic_leg_output=SemanticLegOutput(ArtifactStatus.COMPLETE,ProducerAuthorityRef(ProducerAuthorityKind.DETERMINISTIC_RULE,"rule-v1","1.0"),(claim,))))
+        art=out.jiuyan_industry_logic_evidence
+        self.assertEqual(0,len(art.confirmed_dataset)); self.assertEqual(0,len(art.candidate_dataset))
+        self.assertIn("M04_STOCK_ID_MEMBER_MISMATCH",{r.reason_code for r in art.rejected_diagnostics})
+    def test_p2_duplicate_membership_digest_order_invariant(self):
+        digests=[]
+        for batches in (("b1","b2"),("b2","b1")):
+            rows=tuple(ThemeMemberRow("20","000001.SZ",DAY,b) for b in batches)
+            out=evaluate_m04_evidence_from_inputs(self._req(), self._bundle(members_result=ReadResult(rows=rows,quality="PARTIAL",source="subject_stock_daily_snapshot",scope=Scope.ids("20"))))
+            digests.append(out.membership_manifest.content_digest)
+            self.assertEqual("b1",out.membership_manifest.memberships[0].source_batch)
+        self.assertEqual(digests[0],digests[1])
+    def test_p2_jiuyan_batch_id_mismatch_rejected(self):
+        batch=_make_jiuyan_batch(); bad=replace(batch, rows=(replace(batch.rows[0],batch_id="other-batch"),))
+        out=evaluate_m04_evidence_from_inputs(self._req(), self._bundle(jiuyan_batch_result=bad))
+        self.assertEqual(ArtifactStatus.UNKNOWN,out.jiuyan_prep.status)
+        self.assertIn("M04_JIUYAN_BATCH_INCONSISTENT",{d.code for d in out.jiuyan_prep.diagnostics})
 
 
 if __name__ == "__main__":
