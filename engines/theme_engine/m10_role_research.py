@@ -742,22 +742,53 @@ def check_m10_invariants(
     if artifact.trading_advice_generated is not False:
         fail("trading_advice_generated", "M10 artifact must have trading_advice_generated=False")
 
-    # Invariant 7: CURRENT_READ, aware cutoff_at, and coexisting NOT_EVALUABLE cap
+    # Invariant 7: CURRENT_READ, aware cutoff_at, and status/eligibility consistency
     if artifact.read_semantics != READ_SEMANTICS_PHASE1A:
         fail("read_semantics", f"Phase 1A read_semantics must be CURRENT_READ, got {artifact.read_semantics!r}")
     if not is_valid_aware_datetime(artifact.cutoff_at):
         fail("cutoff_at", "cutoff_at must be a timezone-aware datetime with non-None utcoffset")
-    if not isinstance(artifact.has_coexisting_not_evaluable, bool):
-        fail("has_coexisting_not_evaluable", "has_coexisting_not_evaluable must be bool")
-    elif (
-        artifact.artifact_status is ArtifactStatus.UNKNOWN
-        and artifact.has_coexisting_not_evaluable is True
-        and artifact.digest_publish_eligibility is not PublishEligibility.WITHHELD
+    if not isinstance(artifact.artifact_status, ArtifactStatus):
+        fail("artifact_status", f"artifact_status must be ArtifactStatus, got {artifact.artifact_status!r}")
+    if (
+        not isinstance(artifact.digest_publish_eligibility, PublishEligibility)
+        or artifact.digest_publish_eligibility is PublishEligibility.NOT_PUBLISHED
     ):
         fail(
             "digest_publish_eligibility",
-            "UNKNOWN with coexisting NOT_EVALUABLE must cap digest_publish_eligibility to WITHHELD",
+            f"digest_publish_eligibility must be PUBLISHABLE/PUBLISHABLE_WITH_LIMITS/WITHHELD, got {artifact.digest_publish_eligibility!r}",
         )
+    if not isinstance(artifact.has_coexisting_not_evaluable, bool):
+        fail("has_coexisting_not_evaluable", "has_coexisting_not_evaluable must be bool")
+    elif isinstance(artifact.artifact_status, ArtifactStatus) and isinstance(artifact.digest_publish_eligibility, PublishEligibility):
+        if (
+            artifact.artifact_status is ArtifactStatus.COMPLETE
+            and artifact.digest_publish_eligibility is not PublishEligibility.PUBLISHABLE
+        ):
+            fail("digest_publish_eligibility", "COMPLETE artifact must have digest_publish_eligibility=PUBLISHABLE")
+        elif (
+            artifact.artifact_status is ArtifactStatus.PARTIAL
+            and artifact.digest_publish_eligibility is not PublishEligibility.PUBLISHABLE_WITH_LIMITS
+        ):
+            fail("digest_publish_eligibility", "PARTIAL artifact must have digest_publish_eligibility=PUBLISHABLE_WITH_LIMITS")
+        elif artifact.artifact_status is ArtifactStatus.UNKNOWN:
+            if artifact.digest_publish_eligibility is PublishEligibility.PUBLISHABLE:
+                fail("digest_publish_eligibility", "UNKNOWN artifact must NEVER have digest_publish_eligibility=PUBLISHABLE")
+            elif (
+                artifact.has_coexisting_not_evaluable is True
+                and artifact.digest_publish_eligibility is not PublishEligibility.WITHHELD
+            ):
+                fail(
+                    "digest_publish_eligibility",
+                    "UNKNOWN with coexisting NOT_EVALUABLE must cap digest_publish_eligibility to WITHHELD",
+                )
+        elif (
+            artifact.artifact_status in (ArtifactStatus.NOT_EVALUABLE, ArtifactStatus.BLOCKED, ArtifactStatus.FAILED)
+            and artifact.digest_publish_eligibility is not PublishEligibility.WITHHELD
+        ):
+            fail(
+                "digest_publish_eligibility",
+                f"{artifact.artifact_status.value} artifact must have digest_publish_eligibility=WITHHELD",
+            )
 
     if isinstance(artifact, PreCycleRoleFactsResult):
         # Invariant 2 (E1): One-way anti-loop & T-1 prior anchor boundary
@@ -937,6 +968,12 @@ def check_m10_invariants(
             if artifact.artifact_status not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL) and len(rjl.role_candidate_proposals) > 0:
                 fail("role_candidate_proposals", "role_candidate_proposals must be empty unless artifact_status in {COMPLETE, PARTIAL}")
             for p in rjl.role_candidate_proposals:
+                if p.mainline_id != artifact.mainline_id:
+                    fail("role_candidate_proposals", f"Proposal {p.proposal_id} mainline_id {p.mainline_id!r} != {artifact.mainline_id!r}")
+                if not is_non_empty_str(p.stock_id):
+                    fail("role_candidate_proposals", f"Proposal {p.proposal_id} requires non-blank stock_id")
+                if not is_non_empty_str(p.rationale_code):
+                    fail("role_candidate_proposals", f"Proposal {p.proposal_id} requires non-blank rationale_code")
                 expected_pid = build_proposal_id(
                     study_version=artifact.study_version,
                     proposal_kind=p.proposal_kind,
@@ -1371,7 +1408,11 @@ def _run_shared_admission(
     m01_port: M10M01FactReadPort,
     m12_history_port: M10M12FormalHistoryReadPort,
 ) -> _AdmissionOutcome:
-    # P2a: Read calendar
+    # P2: Pre-admission read technical failures (Contract §3.1 P2 literal priority over P3).
+    # Both read_calendar and read_pinned_live_snapshot are checked for P2 FAILED before P3
+    # returns BLOCKED / UNKNOWN / NOT_EVALUABLE on calendar state.
+    # (Contract tension registered: Contract §3.1 P2 > P3 literal priority vs Design §3.1 step 2
+    # / Contract §3.1 P3(3b) parenthetical "(仅开市日进入)" which is preserved at P3b below.)
     try:
         cal = m01_port.read_calendar(
             exchange=request.exchange,
@@ -1408,7 +1449,43 @@ def _run_shared_admission(
             ),
         )
 
-    # P3a: Calendar checks
+    try:
+        live = m12_history_port.read_pinned_live_snapshot(
+            live_snapshot_version=request.live_snapshot_version,
+            trade_date=request.trade_date,
+            purpose=request.purpose,
+        )
+    except Exception as exc:
+        return _AdmissionOutcome(
+            kind="PRE_FAILED",
+            artifact_status=ArtifactStatus.FAILED,
+            diagnostics=(
+                Diagnostic(
+                    code=M10_LIVE_SNAPSHOT_READ_FAILED,
+                    field="live_snapshot",
+                    key=(request.live_snapshot_version,),
+                    message=f"read_pinned_live_snapshot raised {type(exc).__name__}: {exc}",
+                ),
+            ),
+        )
+
+    if live is None or live.read_status is ArtifactStatus.FAILED:
+        extra = live.diagnostics if live is not None else ()
+        return _AdmissionOutcome(
+            kind="PRE_FAILED",
+            artifact_status=ArtifactStatus.FAILED,
+            diagnostics=(
+                Diagnostic(
+                    code=M10_LIVE_SNAPSHOT_READ_FAILED,
+                    field="live_snapshot",
+                    key=(request.live_snapshot_version,),
+                    message="read_pinned_live_snapshot returned FAILED.",
+                ),
+                *extra,
+            ),
+        )
+
+    # P3a: Calendar checks (strictly before P3b live_snapshot BLOCKED/mismatch checks)
     if (
         cal.read_status is ArtifactStatus.BLOCKED
         or cal.read_status not in (ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN)
@@ -1460,44 +1537,7 @@ def _run_shared_admission(
             ),
         )
 
-    # P2b: Read pinned live snapshot
-    try:
-        live = m12_history_port.read_pinned_live_snapshot(
-            live_snapshot_version=request.live_snapshot_version,
-            trade_date=request.trade_date,
-            purpose=request.purpose,
-        )
-    except Exception as exc:
-        return _AdmissionOutcome(
-            kind="PRE_FAILED",
-            artifact_status=ArtifactStatus.FAILED,
-            diagnostics=(
-                Diagnostic(
-                    code=M10_LIVE_SNAPSHOT_READ_FAILED,
-                    field="live_snapshot",
-                    key=(request.live_snapshot_version,),
-                    message=f"read_pinned_live_snapshot raised {type(exc).__name__}: {exc}",
-                ),
-            ),
-        )
-
-    if live is None or live.read_status is ArtifactStatus.FAILED:
-        extra = live.diagnostics if live is not None else ()
-        return _AdmissionOutcome(
-            kind="PRE_FAILED",
-            artifact_status=ArtifactStatus.FAILED,
-            diagnostics=(
-                Diagnostic(
-                    code=M10_LIVE_SNAPSHOT_READ_FAILED,
-                    field="live_snapshot",
-                    key=(request.live_snapshot_version,),
-                    message="read_pinned_live_snapshot returned FAILED.",
-                ),
-                *extra,
-            ),
-        )
-
-    # P3b: Live snapshot blocked / echo / cutoff order checks
+    # P3b: Live snapshot blocked / echo / cutoff order checks (entered only on open trading day)
     req_utc = request.cutoff_at.astimezone(timezone.utc)
     if live.cutoff_at is not None:
         if not is_valid_aware_datetime(live.cutoff_at):
@@ -2242,13 +2282,15 @@ def run_pre_cycle_role_facts(
             return _finalize_and_handover_e1(draft, request=request, handover_port=handover_port)
 
         # Parse effective CMD records (AP-R6 dual-timestamp & AP-R13 single-leader check)
+        extract_diags: list[Diagnostic] = []
         eff_leaders, eff_zhongjuns, role_conflict_code = _extract_effective_prior_anchors(
             role_snap,
             mainline_id=request.target_mainline_id,
             scope_member_set=scope_member_set,
-            diags=diags,
+            diags=extract_diags,
         )
         if role_conflict_code is not None:
+            diags.extend(extract_diags)
             draft = _build_e1_early_artifact(
                 request=request,
                 study_version=study_version,
@@ -2267,11 +2309,17 @@ def run_pre_cycle_role_facts(
             )
             return _finalize_and_handover_e1(draft, request=request, handover_port=handover_port)
 
-        # Single-role independent anchor states
+        # Single-role independent anchor states:
+        # When role_snap.read_status is UNKNOWN, NEVER accept snapshot-carried PRESENT/LEGALLY
+        # states or anchor records as verified (Design §6.2 E1-P3, Contract §3.2(1)2);
+        # force IDENTITY_UNKNOWN so the artifact is capped at UNKNOWN (or worse) and never COMPLETE.
         if role_snap.read_status is ArtifactStatus.UNKNOWN:
-            leader_state = role_snap.leader_anchor_state or PriorRoleAnchorState.IDENTITY_UNKNOWN
-            zhongjun_state = role_snap.zhongjun_anchor_state or PriorRoleAnchorState.IDENTITY_UNKNOWN
+            leader_state = PriorRoleAnchorState.IDENTITY_UNKNOWN
+            zhongjun_state = PriorRoleAnchorState.IDENTITY_UNKNOWN
+            eff_leaders = []
+            eff_zhongjuns = []
         else:
+            diags.extend(extract_diags)
             leader_state = role_snap.leader_anchor_state  # validated non-None above
             zhongjun_state = role_snap.zhongjun_anchor_state
             assert leader_state is not None and zhongjun_state is not None
@@ -2625,9 +2673,11 @@ def run_pre_cycle_role_facts(
             if m01_sf.df07_limit_status is ArtifactStatus.BLOCKED:
                 df07_blocked_seen = True
 
+            # Propagate M01 read-level UNKNOWN/PARTIAL into stock fact & slot states (Contract §3.2(1)3(c))
+            m01_row_status = max_artifact_status(m01_sf.m01_fact_status, m01_res.read_status)
             fact = StockObjectivePerfFact(
                 stock_id=sid,
-                m01_fact_status=m01_sf.m01_fact_status,
+                m01_fact_status=m01_row_status,
                 close_price=normalize_decimal_str(m01_sf.close_price),
                 pct_chg=normalize_decimal_str(m01_sf.pct_chg),
                 amount_yuan=normalize_decimal_str(m01_sf.amount_yuan),
@@ -2654,7 +2704,7 @@ def run_pre_cycle_role_facts(
             perf_facts[sid] = fact
 
             # Effective M01 A-class state (optional volume_ratio=None degrades COMPLETE->PARTIAL)
-            m01_eff = m01_sf.m01_fact_status
+            m01_eff = m01_row_status
             if m01_eff is ArtifactStatus.COMPLETE and m01_sf.volume_ratio is None:
                 m01_eff = ArtifactStatus.PARTIAL
             high_amount_states[sid] = _fact_state_from_artifact_status(m01_eff)
@@ -2706,8 +2756,10 @@ def run_pre_cycle_role_facts(
                 [anchor_perf_states[sid] for sid in sorted(formal_zhongjun_ids)]
             )
 
-        # Layer 2: High-amount scope members (strictly current Scope, never out-of-scope anchors, never formal zhongjuns)
-        high_amount_ids = tuple(sorted(scope_member_set - formal_zhongjun_ids))
+        # Layer 2: High-amount scope members (strictly current Scope, never out-of-scope anchors,
+        # never formal zhongjuns, never formal leader per GV-1; zero invented amount threshold per OPEN-M10-03)
+        formal_leader_ids = {formal_leader.stock_id} if formal_leader is not None else set()
+        high_amount_ids = tuple(sorted(scope_member_set - formal_zhongjun_ids - formal_leader_ids))
         high_amount_perf = tuple(perf_facts[sid] for sid in high_amount_ids)
         if high_amount_ids:
             high_amount_state, _ = _merge_fact_states(
@@ -2751,13 +2803,16 @@ def run_pre_cycle_role_facts(
             formal_leader=formal_leader,
             scope_members=scope_members,
             m01_by_id=m01_by_id,
+            m01_read_status=m01_res.read_status,
             diags=diags,
             open_disclosures=open_disclosures,
         )
 
-        member_obs = tuple(perf_facts[sid] for sid in scope_members)
+        # Category 3 member observations exclude formal leader (aligned with GV-1 & height_surpass challengers)
+        challenge_member_ids = tuple(sid for sid in scope_members if sid not in formal_leader_ids)
+        member_obs = tuple(perf_facts[sid] for sid in challenge_member_ids)
         member_obs_merged, member_coexisting_ne = _merge_fact_states(
-            [member_obs_states[sid] for sid in scope_members]
+            [member_obs_states[sid] for sid in challenge_member_ids]
         )
         f_chal, chal_pair_coexisting_ne = _merge_fact_states(
             [height_surpass.evaluation_state, member_obs_merged]
@@ -3167,6 +3222,18 @@ def _validate_m01_echo_guard(
     req_set = set(requested_stock_ids)
     seen: set[str] = set()
     for sf in m01_res.stock_facts:
+        if not isinstance(sf.m01_fact_status, ArtifactStatus) or not isinstance(
+            sf.df07_limit_status, ArtifactStatus
+        ):
+            diags.append(
+                Diagnostic(
+                    code=M10_M01_ECHO_MISMATCH_BLOCKED,
+                    field="m01_stock_facts",
+                    key=(sf.stock_id,),
+                    message=f"M01 returned invalid/None status for stock_id {sf.stock_id!r}.",
+                )
+            )
+            return M10_M01_ECHO_MISMATCH_BLOCKED
         if sf.stock_id in seen:
             diags.append(
                 Diagnostic(
@@ -3261,18 +3328,45 @@ def _validate_pinned_m03_read(
         )
         return ArtifactStatus.BLOCKED, True, view
 
-    if view.artifact_status is ArtifactStatus.BLOCKED:
+    if (
+        not isinstance(view.artifact_status, ArtifactStatus)
+        or not isinstance(view.publish_eligibility, PublishEligibility)
+        or view.publish_eligibility is PublishEligibility.NOT_PUBLISHED
+        or view.artifact_status is ArtifactStatus.BLOCKED
+        or not _is_valid_m03_eligibility_combo(view.artifact_status, view.publish_eligibility)
+    ):
         diags.append(
             Diagnostic(
                 code=M10_M03_BINDING_OR_UNPINNED_BLOCKED,
                 field="m03_tech_status",
                 key=(binding.stock_id, binding.m03_pinned_version_ref),
-                message=f"Pinned M03 result for {binding.stock_id} is BLOCKED.",
+                message=(
+                    f"Pinned M03 result for {binding.stock_id} is BLOCKED, has None/invalid status, "
+                    f"or violates status/publish_eligibility combination ({view.artifact_status!r}, {view.publish_eligibility!r})."
+                ),
             )
         )
         return ArtifactStatus.BLOCKED, False, view
 
     return view.artifact_status, False, view
+
+
+def _is_valid_m03_eligibility_combo(
+    artifact_status: ArtifactStatus,
+    publish_eligibility: PublishEligibility,
+) -> bool:
+    if artifact_status is ArtifactStatus.COMPLETE:
+        return publish_eligibility is PublishEligibility.PUBLISHABLE
+    if artifact_status is ArtifactStatus.PARTIAL:
+        return publish_eligibility is PublishEligibility.PUBLISHABLE_WITH_LIMITS
+    if artifact_status is ArtifactStatus.UNKNOWN:
+        return publish_eligibility in (
+            PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            PublishEligibility.WITHHELD,
+        )
+    if artifact_status is ArtifactStatus.NOT_EVALUABLE:
+        return publish_eligibility is PublishEligibility.WITHHELD
+    return False
 
 
 def _build_height_surpass_facts(
@@ -3282,6 +3376,7 @@ def _build_height_surpass_facts(
     formal_leader: FormalAnchorIdentityRecord | None,
     scope_members: tuple[str, ...],
     m01_by_id: Mapping[str, M01StockFactView],
+    m01_read_status: ArtifactStatus,
     diags: list[Diagnostic],
     open_disclosures: list[str],
 ) -> tuple[HeightSurpassFacts, bool]:
@@ -3363,7 +3458,8 @@ def _build_height_surpass_facts(
     window_tbd = window_ref is None
 
     streak_unknown = (
-        leader_fact is None
+        m01_read_status is ArtifactStatus.UNKNOWN
+        or leader_fact is None
         or leader_fact.df07_limit_status is ArtifactStatus.UNKNOWN
         or any(
             (sid not in m01_by_id)
@@ -3424,7 +3520,10 @@ def _build_height_surpass_facts(
 
     prior_peak = leader_fact.prior_round_peak_streak
     surpass_items: list[HeightSurpassChallengerFact] = []
-    any_partial = leader_fact.df07_limit_status is ArtifactStatus.PARTIAL
+    any_partial = (
+        m01_read_status is ArtifactStatus.PARTIAL
+        or leader_fact.df07_limit_status is ArtifactStatus.PARTIAL
+    )
     for sid in challenger_ids:
         cf = m01_by_id[sid]
         assert cf.streak_count is not None
@@ -3528,6 +3627,33 @@ def _build_e2_early_artifact(
     )
 
 
+def _is_valid_saved_eligibility_combo(
+    artifact_status: object,
+    publish_eligibility: object,
+    has_coexisting_ne: object,
+) -> bool:
+    """Strict fail-closed status x publish_eligibility x has_coexisting_ne guard for saved upstream artifacts."""
+
+    if (
+        not isinstance(artifact_status, ArtifactStatus)
+        or not isinstance(publish_eligibility, PublishEligibility)
+        or not isinstance(has_coexisting_ne, bool)
+        or publish_eligibility is PublishEligibility.NOT_PUBLISHED
+    ):
+        return False
+    if artifact_status is ArtifactStatus.COMPLETE:
+        return publish_eligibility is PublishEligibility.PUBLISHABLE and has_coexisting_ne is False
+    if artifact_status is ArtifactStatus.PARTIAL:
+        return publish_eligibility is PublishEligibility.PUBLISHABLE_WITH_LIMITS and has_coexisting_ne is False
+    if artifact_status is ArtifactStatus.UNKNOWN:
+        if has_coexisting_ne is True:
+            return publish_eligibility is PublishEligibility.WITHHELD
+        return publish_eligibility is PublishEligibility.PUBLISHABLE_WITH_LIMITS
+    if artifact_status is ArtifactStatus.NOT_EVALUABLE:
+        return publish_eligibility is PublishEligibility.WITHHELD
+    return False
+
+
 def _classify_rc08a_upstream(
     read_res: PinnedRC08aReadResult | None,
     *,
@@ -3601,11 +3727,22 @@ def _classify_rc08a_upstream(
         )
         return "U2", False
 
-    # U3: BLOCKED, contract/invariant violation, or illegal publish_eligibility
+    # U3: BLOCKED, None/unrecognized status, inner/outer publish_eligibility mismatch,
+    # contradictory status/eligibility combo, or contract/invariant violation.
     if (
-        res.artifact_status is ArtifactStatus.BLOCKED
+        not isinstance(res.artifact_status, ArtifactStatus)
+        or res.artifact_status is ArtifactStatus.BLOCKED
         or not isinstance(res.has_coexisting_not_evaluable, bool)
-        or read_res.publish_eligibility is PublishEligibility.NOT_PUBLISHED
+        or not isinstance(read_res.publish_eligibility, PublishEligibility)
+        or not isinstance(res.publish_eligibility, PublishEligibility)
+        or not isinstance(res.digest_publish_eligibility, PublishEligibility)
+        or read_res.publish_eligibility is not res.publish_eligibility
+        or read_res.publish_eligibility is not res.digest_publish_eligibility
+        or not _is_valid_saved_eligibility_combo(
+            res.artifact_status,
+            read_res.publish_eligibility,
+            res.has_coexisting_not_evaluable,
+        )
         or len(check_m10_invariants(res)) > 0
     ):
         diags.append(
@@ -3613,48 +3750,45 @@ def _classify_rc08a_upstream(
                 code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
                 field="rc08a_pinned_version_ref",
                 key=(request.rc08a_pinned_version_ref,),
-                message="Pinned RC-08a is BLOCKED, violates isolation invariants, or has illegal publish_eligibility.",
+                message=(
+                    "Pinned RC-08a is BLOCKED, violates isolation invariants, has inner/outer "
+                    "publish_eligibility mismatch, or has None/contradictory status & eligibility."
+                ),
             )
         )
         return "U3", False
 
     if res.artifact_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
-        if (
-            read_res.publish_eligibility not in (PublishEligibility.PUBLISHABLE, PublishEligibility.PUBLISHABLE_WITH_LIMITS)
-            or res.channel_a_facts is None
-        ):
+        if res.channel_a_facts is None:
             diags.append(
                 Diagnostic(
                     code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
                     field="rc08a_pinned_version_ref",
                     key=(request.rc08a_pinned_version_ref,),
-                    message="Pinned COMPLETE/PARTIAL RC-08a has illegal WITHHELD publish_eligibility or missing channel_a_facts.",
+                    message="Pinned COMPLETE/PARTIAL RC-08a is missing channel_a_facts.",
                 )
             )
             return "U3", False
         return "U6", False
 
     if res.artifact_status is ArtifactStatus.UNKNOWN:
-        if (
-            read_res.publish_eligibility is PublishEligibility.WITHHELD
-            and res.has_coexisting_not_evaluable is not True
-        ):
-            diags.append(
-                Diagnostic(
-                    code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
-                    field="rc08a_pinned_version_ref",
-                    key=(request.rc08a_pinned_version_ref,),
-                    message="Pinned UNKNOWN RC-08a is WITHHELD without coexisting NOT_EVALUABLE.",
-                )
-            )
-            return "U3", False
         coexisting = res.has_coexisting_not_evaluable or (
             read_res.publish_eligibility is PublishEligibility.WITHHELD
         )
         return "U4", coexisting
 
-    # NOT_EVALUABLE
-    return "U5", True
+    if res.artifact_status is ArtifactStatus.NOT_EVALUABLE:
+        return "U5", True
+
+    diags.append(
+        Diagnostic(
+            code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
+            field="rc08a_pinned_version_ref",
+            key=(request.rc08a_pinned_version_ref,),
+            message=f"Pinned RC-08a has unrecognized artifact_status {res.artifact_status!r}.",
+        )
+    )
+    return "U3", False
 
 
 def _classify_m09_e1_upstream(
@@ -3762,60 +3896,339 @@ def _classify_m09_e1_upstream(
             )
             return "U2", False
 
-    # U3: BLOCKED, non-E1_SINGLE_CYCLE, missing bool has_coexisting_not_evaluable, or illegal publish_eligibility
+    # U3: BLOCKED, None/unrecognized status, non-E1_SINGLE_CYCLE, missing bool
+    # has_coexisting_not_evaluable, or contradictory status/publish_eligibility combo.
     diags.extend(view.diagnostics)
     if (
-        view.artifact_status is ArtifactStatus.BLOCKED
+        not isinstance(view.artifact_status, ArtifactStatus)
+        or view.artifact_status is ArtifactStatus.BLOCKED
         or view.entry_kind != M09_SINGLE_CYCLE_ENTRY_KIND
         or not isinstance(view.has_coexisting_not_evaluable, bool)
-        or view.publish_eligibility is PublishEligibility.NOT_PUBLISHED
+        or not _is_valid_saved_eligibility_combo(
+            view.artifact_status,
+            view.publish_eligibility,
+            view.has_coexisting_not_evaluable,
+        )
     ):
         diags.append(
             Diagnostic(
                 code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
                 field="m09_e1_pinned_version_ref",
                 key=(request.m09_e1_pinned_version_ref,),
-                message="Pinned M09 E1 is BLOCKED, not E1_SINGLE_CYCLE, missing bool has_coexisting_not_evaluable, or NOT_PUBLISHED.",
+                message=(
+                    "Pinned M09 E1 is BLOCKED, not E1_SINGLE_CYCLE, missing bool "
+                    "has_coexisting_not_evaluable, or has None/contradictory status & eligibility."
+                ),
             )
         )
         return "U3", False
 
     if view.artifact_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
-        if view.publish_eligibility not in (
-            PublishEligibility.PUBLISHABLE,
-            PublishEligibility.PUBLISHABLE_WITH_LIMITS,
-        ):
-            diags.append(
-                Diagnostic(
-                    code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
-                    field="m09_e1_pinned_version_ref",
-                    key=(request.m09_e1_pinned_version_ref,),
-                    message="Pinned COMPLETE/PARTIAL M09 E1 has illegal WITHHELD publish_eligibility.",
-                )
-            )
-            return "U3", False
         return "U6", False
 
     if view.artifact_status is ArtifactStatus.UNKNOWN:
-        if (
-            view.publish_eligibility is PublishEligibility.WITHHELD
-            and view.has_coexisting_not_evaluable is not True
-        ):
-            diags.append(
-                Diagnostic(
-                    code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
-                    field="m09_e1_pinned_version_ref",
-                    key=(request.m09_e1_pinned_version_ref,),
-                    message="Pinned UNKNOWN M09 E1 is WITHHELD without coexisting NOT_EVALUABLE.",
-                )
-            )
-            return "U3", False
         coexisting = view.has_coexisting_not_evaluable or (
             view.publish_eligibility is PublishEligibility.WITHHELD
         )
         return "U4", coexisting
 
-    return "U5", True
+    if view.artifact_status is ArtifactStatus.NOT_EVALUABLE:
+        return "U5", True
+
+    diags.append(
+        Diagnostic(
+            code=M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED,
+            field="m09_e1_pinned_version_ref",
+            key=(request.m09_e1_pinned_version_ref,),
+            message=f"Pinned M09 E1 has unrecognized artifact_status {view.artifact_status!r}.",
+        )
+    )
+    return "U3", False
+
+
+_ALLOWED_B3_SUB_STATUSES: frozenset[ArtifactStatus] = frozenset(
+    {
+        ArtifactStatus.COMPLETE,
+        ArtifactStatus.PARTIAL,
+        ArtifactStatus.NOT_EVALUABLE,
+        ArtifactStatus.UNKNOWN,
+    }
+)
+
+_LEADER_SLOT_PROPOSAL_KINDS: frozenset[RoleCandidateProposalKind] = frozenset(
+    {
+        RoleCandidateProposalKind.FIRST_TIME_LEADER_CANDIDATE,
+        RoleCandidateProposalKind.POSITION_CHALLENGER_CANDIDATE,
+        RoleCandidateProposalKind.LEADER_REPLACEMENT_PROPOSAL,
+        RoleCandidateProposalKind.ROLE_REVOCATION_REVIEW_PROPOSAL,
+    }
+)
+
+_ZHONGJUN_SLOT_PROPOSAL_KINDS: frozenset[RoleCandidateProposalKind] = frozenset(
+    {
+        RoleCandidateProposalKind.ZHONGJUN_CANDIDATE_PROPOSAL,
+        RoleCandidateProposalKind.ROLE_REVOCATION_REVIEW_PROPOSAL,
+    }
+)
+
+
+def _validate_slot_proposals(
+    proposals: object,
+    *,
+    slot_field: str,
+    mainline_id: str,
+    study_version: str,
+    expected_role_type: FormalRoleType,
+    allowed_kinds: frozenset[RoleCandidateProposalKind],
+    anchor_state: PriorRoleAnchorState,
+    leader_four_state: LeaderFourState | None = None,
+) -> list[Diagnostic]:
+    errs: list[Diagnostic] = []
+
+    def bad(msg: str) -> None:
+        errs.append(
+            Diagnostic(
+                code=M10_INVARIANT_VIOLATION,
+                field=slot_field,
+                key=(mainline_id,),
+                message=msg,
+            )
+        )
+
+    if not isinstance(proposals, (tuple, list)):
+        bad(f"{slot_field} proposals must be tuple or list, got {type(proposals).__name__}.")
+        return errs
+
+    for idx, p in enumerate(proposals):
+        if not isinstance(p, RoleCandidateProposal):
+            bad(f"{slot_field} proposal[{idx}] must be RoleCandidateProposal, got {type(p).__name__}.")
+            continue
+        if not isinstance(p.proposal_kind, RoleCandidateProposalKind):
+            bad(f"{slot_field} proposal[{idx}] has invalid proposal_kind {p.proposal_kind!r}.")
+            continue
+        if not isinstance(p.target_role_type, FormalRoleType):
+            bad(f"{slot_field} proposal[{idx}] has invalid target_role_type {p.target_role_type!r}.")
+            continue
+        if p.target_role_type is not expected_role_type:
+            bad(f"{slot_field} proposal {p.proposal_id!r} target_role_type must be {expected_role_type.value}.")
+        if p.proposal_kind not in allowed_kinds:
+            bad(f"{slot_field} proposal {p.proposal_id!r} kind {p.proposal_kind.value} is disallowed for {slot_field}.")
+        if p.mainline_id != mainline_id:
+            bad(f"{slot_field} proposal {p.proposal_id!r} mainline_id {p.mainline_id!r} != {mainline_id!r} (AP-R17b).")
+        if not is_non_empty_str(p.stock_id):
+            bad(f"{slot_field} proposal[{idx}] requires non-blank stock_id.")
+        if not is_non_empty_str(p.rationale_code):
+            bad(f"{slot_field} proposal {p.proposal_id!r} requires non-blank rationale_code.")
+        expected_pid = build_proposal_id(
+            study_version=study_version,
+            proposal_kind=p.proposal_kind,
+            target_role_type=p.target_role_type,
+            stock_id=p.stock_id,
+        )
+        if p.proposal_id != expected_pid:
+            bad(f"{slot_field} proposal_id {p.proposal_id!r} != expected {expected_pid!r}.")
+        if p.requires_ap_r6_authorization is not True:
+            bad(f"{slot_field} proposal {p.proposal_id!r} must set requires_ap_r6_authorization=True.")
+        if p.is_formal_role_ruling is not False:
+            bad(f"{slot_field} proposal {p.proposal_id!r} must set is_formal_role_ruling=False.")
+        if p.trading_advice_generated is not False:
+            bad(f"{slot_field} proposal {p.proposal_id!r} must set trading_advice_generated=False.")
+        if not isinstance(p.evidence_refs, (tuple, list)) or len(p.evidence_refs) < 1 or any(
+            not is_non_empty_str(ref) for ref in p.evidence_refs
+        ):
+            bad(f"{slot_field} proposal {p.proposal_id!r} requires >= 1 non-blank evidence_refs.")
+        if (
+            p.proposal_kind is RoleCandidateProposalKind.FIRST_TIME_LEADER_CANDIDATE
+            and anchor_state is not PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
+        ):
+            bad("FIRST_TIME_LEADER_CANDIDATE requires leader_anchor_state==LEGALLY_NO_FORMAL_ANCHOR.")
+        if p.proposal_kind is RoleCandidateProposalKind.LEADER_REPLACEMENT_PROPOSAL and (
+            anchor_state is not PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+            or leader_four_state is not LeaderFourState.INVALIDATED_WITH_VALID_REPLACEMENT
+        ):
+            bad("LEADER_REPLACEMENT_PROPOSAL requires FORMAL_ANCHOR_PRESENT and INVALIDATED_WITH_VALID_REPLACEMENT (S2).")
+        if (
+            p.proposal_kind is RoleCandidateProposalKind.ROLE_REVOCATION_REVIEW_PROPOSAL
+            and anchor_state is not PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+        ):
+            bad(f"ROLE_REVOCATION_REVIEW_PROPOSAL requires {slot_field} anchor_state==FORMAL_ANCHOR_PRESENT.")
+    return errs
+
+
+def _validate_leader_rule_slot_output(
+    raw_output: object,
+    *,
+    mainline_id: str,
+    study_version: str,
+    leader_anchor_state: PriorRoleAnchorState,
+    factual_layer: E2FactualEvidenceLayer,
+) -> tuple[LeaderFourStateStudy | None, tuple[RoleCandidateProposal, ...], tuple[Diagnostic, ...], list[Diagnostic]]:
+    errs: list[Diagnostic] = []
+
+    def bad(msg: str) -> None:
+        errs.append(
+            Diagnostic(
+                code=M10_INVARIANT_VIOLATION,
+                field="leader_rule_slot",
+                key=(mainline_id,),
+                message=msg,
+            )
+        )
+
+    if not isinstance(raw_output, tuple) or len(raw_output) != 3:
+        bad("leader_rule_slot must return a 3-tuple (LeaderFourStateStudy, proposals, diagnostics).")
+        return None, (), (), errs
+
+    study, proposals, slot_diags = raw_output
+    if not isinstance(study, LeaderFourStateStudy):
+        bad(f"leader_rule_slot[0] must be LeaderFourStateStudy, got {type(study).__name__}.")
+        return None, (), (), errs
+    if not isinstance(slot_diags, (tuple, list)) or any(not isinstance(d, Diagnostic) for d in slot_diags):
+        bad("leader_rule_slot[2] must be a sequence of Diagnostic.")
+        return None, (), (), errs
+
+    if not isinstance(study.study_status, ArtifactStatus) or study.study_status not in _ALLOWED_B3_SUB_STATUSES:
+        bad(f"leader_rule_slot study_status {study.study_status!r} not in allowed B3 states.")
+    if study.single_role_anchor_state is not leader_anchor_state:
+        bad(f"leader_rule_slot single_role_anchor_state {study.single_role_anchor_state!r} != {leader_anchor_state!r}.")
+    if study.prior_leader_stock_id != factual_layer.prior_formal_leader_stock_id:
+        bad("leader_rule_slot prior_leader_stock_id disagrees with factual_evidence_layer.")
+    if study.bound_to_m09_sentiment_axis is not False:
+        bad("leader_rule_slot must set bound_to_m09_sentiment_axis=False (Owner R-c10).")
+    if not isinstance(study.leader_four_state, LeaderFourState):
+        bad(f"leader_rule_slot leader_four_state must be LeaderFourState, got {study.leader_four_state!r}.")
+    else:
+        lfs = study.leader_four_state
+        st = study.study_status
+        if leader_anchor_state is PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT:
+            if lfs in (LeaderFourState.NO_PRIOR_LEADER_LEGALLY, LeaderFourState.PRIOR_IDENTITY_UNKNOWN):
+                bad(f"leader_rule_slot state {lfs.value} contradicts FORMAL_ANCHOR_PRESENT.")
+            elif lfs is LeaderFourState.NOT_EVALUABLE_RULE_TBD:
+                if st is not ArtifactStatus.NOT_EVALUABLE:
+                    bad("NOT_EVALUABLE_RULE_TBD requires study_status=NOT_EVALUABLE.")
+            elif lfs is LeaderFourState.INVALIDATED_REPLACEMENT_UNKNOWN_OR_CANDIDATE_ONLY:
+                if st is not ArtifactStatus.UNKNOWN:
+                    bad("S4 (INVALIDATED_REPLACEMENT_UNKNOWN_OR_CANDIDATE_ONLY) requires study_status=UNKNOWN.")
+                if len(study.replacement_candidate_stock_ids) > 0:
+                    bad("S4 must not fabricate replacement_candidate_stock_ids.")
+            else:
+                if st not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
+                    bad(f"Leader state {lfs.value} requires study_status in {{COMPLETE, PARTIAL}}, got {st!r}.")
+                if lfs is LeaderFourState.INVALIDATED_CONFIRMED_NO_REPLACEMENT and len(study.replacement_candidate_stock_ids) > 0:
+                    bad("S3 (INVALIDATED_CONFIRMED_NO_REPLACEMENT) must not carry replacement_candidate_stock_ids.")
+                if lfs is LeaderFourState.INVALIDATED_WITH_VALID_REPLACEMENT and (
+                    len(study.invalidation_evidence_refs) < 1 or len(study.replacement_candidate_stock_ids) < 1
+                ):
+                    bad("S2 (INVALIDATED_WITH_VALID_REPLACEMENT) requires invalidation_evidence_refs and replacement_candidate_stock_ids.")
+        else:
+            # LEGALLY_NO_FORMAL_ANCHOR
+            if lfs is LeaderFourState.NOT_EVALUABLE_RULE_TBD:
+                if st is not ArtifactStatus.NOT_EVALUABLE:
+                    bad("NOT_EVALUABLE_RULE_TBD requires study_status=NOT_EVALUABLE.")
+            elif lfs is LeaderFourState.NO_PRIOR_LEADER_LEGALLY:
+                if st not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL, ArtifactStatus.UNKNOWN):
+                    bad(f"NO_PRIOR_LEADER_LEGALLY requires study_status in {{COMPLETE, PARTIAL, UNKNOWN}}, got {st!r}.")
+            else:
+                bad(f"LEGALLY_NO_FORMAL_ANCHOR cannot emit prior-leader state {lfs.value}.")
+
+    errs.extend(
+        _validate_slot_proposals(
+            proposals,
+            slot_field="leader_rule_slot",
+            mainline_id=mainline_id,
+            study_version=study_version,
+            expected_role_type=FormalRoleType.FORMAL_LEADER,
+            allowed_kinds=_LEADER_SLOT_PROPOSAL_KINDS,
+            anchor_state=leader_anchor_state,
+            leader_four_state=study.leader_four_state if isinstance(study.leader_four_state, LeaderFourState) else None,
+        )
+    )
+    if errs:
+        return None, (), (), errs
+    return study, tuple(proposals), tuple(slot_diags), errs
+
+
+def _validate_zhongjun_rule_slot_output(
+    raw_output: object,
+    *,
+    mainline_id: str,
+    study_version: str,
+    zhongjun_anchor_state: PriorRoleAnchorState,
+    factual_layer: E2FactualEvidenceLayer,
+    dual_role_sids: tuple[str, ...],
+) -> tuple[ZhongjunContinuityStudy | None, tuple[RoleCandidateProposal, ...], tuple[Diagnostic, ...], list[Diagnostic]]:
+    errs: list[Diagnostic] = []
+
+    def bad(msg: str) -> None:
+        errs.append(
+            Diagnostic(
+                code=M10_INVARIANT_VIOLATION,
+                field="zhongjun_rule_slot",
+                key=(mainline_id,),
+                message=msg,
+            )
+        )
+
+    if not isinstance(raw_output, tuple) or len(raw_output) != 3:
+        bad("zhongjun_rule_slot must return a 3-tuple (ZhongjunContinuityStudy, proposals, diagnostics).")
+        return None, (), (), errs
+
+    study, proposals, slot_diags = raw_output
+    if not isinstance(study, ZhongjunContinuityStudy):
+        bad(f"zhongjun_rule_slot[0] must be ZhongjunContinuityStudy, got {type(study).__name__}.")
+        return None, (), (), errs
+    if not isinstance(slot_diags, (tuple, list)) or any(not isinstance(d, Diagnostic) for d in slot_diags):
+        bad("zhongjun_rule_slot[2] must be a sequence of Diagnostic.")
+        return None, (), (), errs
+
+    if not isinstance(study.study_status, ArtifactStatus) or study.study_status not in _ALLOWED_B3_SUB_STATUSES:
+        bad(f"zhongjun_rule_slot study_status {study.study_status!r} not in allowed B3 states.")
+    if study.single_role_anchor_state is not zhongjun_anchor_state:
+        bad(f"zhongjun_rule_slot single_role_anchor_state {study.single_role_anchor_state!r} != {zhongjun_anchor_state!r}.")
+    if tuple(sorted(set(study.prior_zhongjun_stock_ids))) != factual_layer.prior_formal_zhongjun_stock_ids:
+        bad("zhongjun_rule_slot prior_zhongjun_stock_ids disagrees with factual_evidence_layer.")
+    if tuple(sorted(set(study.dual_role_stock_ids))) != dual_role_sids:
+        bad("zhongjun_rule_slot dual_role_stock_ids disagrees with factual_evidence_layer.")
+    if study.high_amount_members_not_zhongjun_verified is not True:
+        bad("zhongjun_rule_slot must set high_amount_members_not_zhongjun_verified=True.")
+    if not isinstance(study.continuity_state, ZhongjunContinuityState):
+        bad(f"zhongjun_rule_slot continuity_state must be ZhongjunContinuityState, got {study.continuity_state!r}.")
+    else:
+        cs = study.continuity_state
+        st = study.study_status
+        if zhongjun_anchor_state is PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT:
+            if cs in (ZhongjunContinuityState.NO_PRIOR_ZHONGJUN_LEGALLY, ZhongjunContinuityState.PRIOR_IDENTITY_UNKNOWN):
+                bad(f"zhongjun_rule_slot state {cs.value} contradicts FORMAL_ANCHOR_PRESENT.")
+            elif cs is ZhongjunContinuityState.NOT_EVALUABLE_RULE_TBD:
+                if st is not ArtifactStatus.NOT_EVALUABLE:
+                    bad("NOT_EVALUABLE_RULE_TBD requires study_status=NOT_EVALUABLE.")
+            elif st is ArtifactStatus.NOT_EVALUABLE:
+                bad(f"study_status=NOT_EVALUABLE requires NOT_EVALUABLE_RULE_TBD, got {cs.value}.")
+        else:
+            # LEGALLY_NO_FORMAL_ANCHOR
+            if cs is ZhongjunContinuityState.NOT_EVALUABLE_RULE_TBD:
+                if st is not ArtifactStatus.NOT_EVALUABLE:
+                    bad("NOT_EVALUABLE_RULE_TBD requires study_status=NOT_EVALUABLE.")
+            elif cs is ZhongjunContinuityState.NO_PRIOR_ZHONGJUN_LEGALLY:
+                if st not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL, ArtifactStatus.UNKNOWN):
+                    bad(f"NO_PRIOR_ZHONGJUN_LEGALLY requires study_status in {{COMPLETE, PARTIAL, UNKNOWN}}, got {st!r}.")
+            else:
+                bad(f"LEGALLY_NO_FORMAL_ANCHOR cannot emit prior-zhongjun state {cs.value}.")
+
+    errs.extend(
+        _validate_slot_proposals(
+            proposals,
+            slot_field="zhongjun_rule_slot",
+            mainline_id=mainline_id,
+            study_version=study_version,
+            expected_role_type=FormalRoleType.FORMAL_ZHONGJUN,
+            allowed_kinds=_ZHONGJUN_SLOT_PROPOSAL_KINDS,
+            anchor_state=zhongjun_anchor_state,
+        )
+    )
+    if errs:
+        return None, (), (), errs
+    return study, tuple(proposals), tuple(slot_diags), errs
 
 
 def _build_e2_factual_layer(
@@ -4255,15 +4668,74 @@ def run_post_cycle_role_study(
             open_disclosures.extend((OPEN_DISCLOSURE_M10_01, OPEN_DISCLOSURE_M10_04))
         else:
             assert leader_rule_slot is not None
-            leader_study, leader_proposals, l_diags = leader_rule_slot.evaluate_leader_study(
+            try:
+                raw_leader = leader_rule_slot.evaluate_leader_study(
+                    mainline_id=request.target_mainline_id,
+                    trade_date=request.trade_date,
+                    study_version=study_version,
+                    leader_anchor_state=leader_anchor_state,
+                    factual_evidence=factual_layer,
+                    rc08a_result=rc08a_res,
+                    m09_e1_view=m09_view,
+                )
+            except Exception as exc:
+                diags.append(
+                    Diagnostic(
+                        code=M10_INTERNAL_ENGINE_FAILED,
+                        field="leader_rule_slot",
+                        key=(request.target_mainline_id,),
+                        message=f"leader_rule_slot raised {type(exc).__name__}: {exc}",
+                    )
+                )
+                draft = _build_e2_early_artifact(
+                    request=request,
+                    study_version=study_version,
+                    scope_version=scope_version,
+                    m09_consumed_rc08a_ref=m09_consumed_ref,
+                    live_admission_status=ArtifactStatus.COMPLETE,
+                    artifact_status=ArtifactStatus.FAILED,
+                    has_coexisting_ne=False,
+                    digest_pub=PublishEligibility.WITHHELD,
+                    stage_statuses=(
+                        ComponentStatusRecord(M10StageId.REQUEST_GUARD, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.ADMISSION_AND_BINDING, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.POST_CYCLE_STUDY, ArtifactStatus.FAILED, M10_INTERNAL_ENGINE_FAILED),
+                        ComponentStatusRecord(M10StageId.INVARIANT_AND_HANDOVER, ArtifactStatus.COMPLETE),
+                    ),
+                    diagnostics=diags,
+                    m03_refs=supp_m03_refs,
+                )
+                return _finalize_and_handover_e2(draft, request=request, handover_port=handover_port)
+
+            val_leader, leader_proposals, l_diags, l_slot_errs = _validate_leader_rule_slot_output(
+                raw_leader,
                 mainline_id=request.target_mainline_id,
-                trade_date=request.trade_date,
                 study_version=study_version,
                 leader_anchor_state=leader_anchor_state,
-                factual_evidence=factual_layer,
-                rc08a_result=rc08a_res,
-                m09_e1_view=m09_view,
+                factual_layer=factual_layer,
             )
+            if l_slot_errs or val_leader is None:
+                diags.extend(l_slot_errs)
+                draft = _build_e2_early_artifact(
+                    request=request,
+                    study_version=study_version,
+                    scope_version=scope_version,
+                    m09_consumed_rc08a_ref=m09_consumed_ref,
+                    live_admission_status=ArtifactStatus.COMPLETE,
+                    artifact_status=ArtifactStatus.FAILED,
+                    has_coexisting_ne=False,
+                    digest_pub=PublishEligibility.WITHHELD,
+                    stage_statuses=(
+                        ComponentStatusRecord(M10StageId.REQUEST_GUARD, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.ADMISSION_AND_BINDING, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.POST_CYCLE_STUDY, ArtifactStatus.FAILED, M10_INVARIANT_VIOLATION),
+                        ComponentStatusRecord(M10StageId.INVARIANT_AND_HANDOVER, ArtifactStatus.FAILED, M10_INVARIANT_VIOLATION),
+                    ),
+                    diagnostics=diags,
+                    m03_refs=supp_m03_refs,
+                )
+                return _finalize_and_handover_e2(draft, request=request, handover_port=handover_port)
+            leader_study = val_leader
             diags.extend(l_diags)
 
         # Zhongjun single-role independent study
@@ -4284,16 +4756,107 @@ def run_post_cycle_role_study(
             open_disclosures.extend((OPEN_DISCLOSURE_M10_03, OPEN_DISCLOSURE_M10_04))
         else:
             assert zhongjun_rule_slot is not None
-            zhongjun_study, zhongjun_proposals, z_diags = zhongjun_rule_slot.evaluate_zhongjun_study(
+            try:
+                raw_zhongjun = zhongjun_rule_slot.evaluate_zhongjun_study(
+                    mainline_id=request.target_mainline_id,
+                    trade_date=request.trade_date,
+                    study_version=study_version,
+                    zhongjun_anchor_state=zhongjun_anchor_state,
+                    factual_evidence=factual_layer,
+                    rc08a_result=rc08a_res,
+                    m09_e1_view=m09_view,
+                )
+            except Exception as exc:
+                diags.append(
+                    Diagnostic(
+                        code=M10_INTERNAL_ENGINE_FAILED,
+                        field="zhongjun_rule_slot",
+                        key=(request.target_mainline_id,),
+                        message=f"zhongjun_rule_slot raised {type(exc).__name__}: {exc}",
+                    )
+                )
+                draft = _build_e2_early_artifact(
+                    request=request,
+                    study_version=study_version,
+                    scope_version=scope_version,
+                    m09_consumed_rc08a_ref=m09_consumed_ref,
+                    live_admission_status=ArtifactStatus.COMPLETE,
+                    artifact_status=ArtifactStatus.FAILED,
+                    has_coexisting_ne=False,
+                    digest_pub=PublishEligibility.WITHHELD,
+                    stage_statuses=(
+                        ComponentStatusRecord(M10StageId.REQUEST_GUARD, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.ADMISSION_AND_BINDING, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.POST_CYCLE_STUDY, ArtifactStatus.FAILED, M10_INTERNAL_ENGINE_FAILED),
+                        ComponentStatusRecord(M10StageId.INVARIANT_AND_HANDOVER, ArtifactStatus.COMPLETE),
+                    ),
+                    diagnostics=diags,
+                    m03_refs=supp_m03_refs,
+                )
+                return _finalize_and_handover_e2(draft, request=request, handover_port=handover_port)
+
+            val_zhongjun, zhongjun_proposals, z_diags, z_slot_errs = _validate_zhongjun_rule_slot_output(
+                raw_zhongjun,
                 mainline_id=request.target_mainline_id,
-                trade_date=request.trade_date,
                 study_version=study_version,
                 zhongjun_anchor_state=zhongjun_anchor_state,
-                factual_evidence=factual_layer,
-                rc08a_result=rc08a_res,
-                m09_e1_view=m09_view,
+                factual_layer=factual_layer,
+                dual_role_sids=dual_role_sids,
             )
+            if z_slot_errs or val_zhongjun is None:
+                diags.extend(z_slot_errs)
+                draft = _build_e2_early_artifact(
+                    request=request,
+                    study_version=study_version,
+                    scope_version=scope_version,
+                    m09_consumed_rc08a_ref=m09_consumed_ref,
+                    live_admission_status=ArtifactStatus.COMPLETE,
+                    artifact_status=ArtifactStatus.FAILED,
+                    has_coexisting_ne=False,
+                    digest_pub=PublishEligibility.WITHHELD,
+                    stage_statuses=(
+                        ComponentStatusRecord(M10StageId.REQUEST_GUARD, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.ADMISSION_AND_BINDING, ArtifactStatus.COMPLETE),
+                        ComponentStatusRecord(M10StageId.POST_CYCLE_STUDY, ArtifactStatus.FAILED, M10_INVARIANT_VIOLATION),
+                        ComponentStatusRecord(M10StageId.INVARIANT_AND_HANDOVER, ArtifactStatus.FAILED, M10_INVARIANT_VIOLATION),
+                    ),
+                    diagnostics=diags,
+                    m03_refs=supp_m03_refs,
+                )
+                return _finalize_and_handover_e2(draft, request=request, handover_port=handover_port)
+            zhongjun_study = val_zhongjun
             diags.extend(z_diags)
+
+        # Cross-slot duplicate proposal_id check (fail-closed)
+        all_slot_proposals = (*leader_proposals, *zhongjun_proposals)
+        if len({p.proposal_id for p in all_slot_proposals}) != len(all_slot_proposals):
+            diags.append(
+                Diagnostic(
+                    code=M10_INVARIANT_VIOLATION,
+                    field="role_candidate_proposals",
+                    key=(request.target_mainline_id,),
+                    message="Duplicate proposal_id returned by rule slots.",
+                )
+            )
+            draft = _build_e2_early_artifact(
+                request=request,
+                study_version=study_version,
+                scope_version=scope_version,
+                m09_consumed_rc08a_ref=m09_consumed_ref,
+                live_admission_status=ArtifactStatus.COMPLETE,
+                artifact_status=ArtifactStatus.FAILED,
+                has_coexisting_ne=False,
+                digest_pub=PublishEligibility.WITHHELD,
+                stage_statuses=(
+                    ComponentStatusRecord(M10StageId.REQUEST_GUARD, ArtifactStatus.COMPLETE),
+                    ComponentStatusRecord(M10StageId.ADMISSION_AND_BINDING, ArtifactStatus.COMPLETE),
+                    ComponentStatusRecord(M10StageId.POST_CYCLE_STUDY, ArtifactStatus.FAILED, M10_INVARIANT_VIOLATION),
+                    ComponentStatusRecord(M10StageId.INVARIANT_AND_HANDOVER, ArtifactStatus.FAILED, M10_INVARIANT_VIOLATION),
+                ),
+                diagnostics=diags,
+                m03_refs=supp_m03_refs,
+            )
+            return _finalize_and_handover_e2(draft, request=request, handover_port=handover_port)
 
         if leader_unfrozen and zhongjun_unfrozen:
             diags.append(

@@ -7,10 +7,10 @@ and strict fail-closed semantics while M12 RS-05 and M09 E1 remain unprovisioned
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from core.contracts.m01 import Diagnostic, Scope, indicator_availability
-from core.contracts.m03 import FieldStatus, M03ObjectRunOutput
+from core.contracts.m03 import FieldStatus, M03ObjectRunOutput, SaveStatus as M03SaveStatus
 from core.contracts.m05 import ArtifactStatus, PublishEligibility, SaveStatus
 from core.contracts.m10 import (
     F10_SOURCE_RETIRED_STATUS,
@@ -33,7 +33,11 @@ from core.contracts.m10 import (
     PinnedRC08aReadResult,
 )
 from engines.market_state_engine.m01_facts import tushare_large_net
-from engines.theme_engine.m10_role_research import normalize_decimal_str
+from engines.theme_engine.m10_role_research import (
+    is_non_empty_str,
+    is_valid_aware_datetime,
+    normalize_decimal_str,
+)
 from source_adapters.market.m01_postgres import PostgresM01Adapter
 
 
@@ -287,15 +291,32 @@ def project_m03_output_to_m10_view(
     m03_output: M03ObjectRunOutput,
     *,
     pinned_version_ref: str | None,
-    save_status: SaveStatus,
-    fallback_trade_date: date | None = None,
-    fallback_cutoff_at: datetime | None = None,
+    save_status: SaveStatus | M03SaveStatus,
+    context_trade_date: date,
+    context_cutoff_at: datetime,
 ) -> M03StockTechnicalView:
     """Thin projection from real M03ObjectRunOutput to M10 M03StockTechnicalView.
 
     Strictly preserves M03 OPEN #9 Option A non-SSE BLOCKED_SOURCE_PERMISSION isolation,
     rc5_below_ma10 factual-only status, and RC-03.3/03.4 DEFERRED -> NOT_EVALUABLE.
+    Requires explicit context_trade_date & timezone-aware context_cutoff_at with ZERO
+    fallback substitution: any missing/invalid/mismatched audit context or fabricated
+    pinned_version_ref when unsaved fails closed via ValueError.
     """
+
+    if not isinstance(context_trade_date, date) or isinstance(context_trade_date, datetime):
+        raise ValueError("context_trade_date must be an explicit date (no fallback)")
+    if not is_valid_aware_datetime(context_cutoff_at):
+        raise ValueError("context_cutoff_at must be an explicit timezone-aware datetime (no fallback)")
+    if not isinstance(save_status, (SaveStatus, M03SaveStatus)):
+        raise ValueError(f"save_status must be a SaveStatus enum, got {save_status!r}")
+    norm_save_status = SaveStatus(save_status.value)
+    if norm_save_status is SaveStatus.SAVED and not is_non_empty_str(pinned_version_ref):
+        raise ValueError("SAVED M03 projection requires non-empty pinned_version_ref")
+    if norm_save_status is not SaveStatus.SAVED and pinned_version_ref is not None:
+        raise ValueError(
+            "Unsaved M03 projection (save_status != SAVED) must not fabricate pinned_version_ref"
+        )
 
     if m03_output.result is not None:
         res = m03_output.result
@@ -310,7 +331,7 @@ def project_m03_output_to_m10_view(
         )
         return M03StockTechnicalView(
             pinned_version_ref=pinned_version_ref,
-            save_status=save_status,
+            save_status=norm_save_status,
             publish_eligibility=PublishEligibility(res.publish_eligibility.value),
             artifact_status=ArtifactStatus(res.composite_status.value),
             stock_id=res.object_id,
@@ -327,27 +348,52 @@ def project_m03_output_to_m10_view(
         )
 
     audit = m03_output.audit_record
-    assert audit is not None
+    if audit is None:
+        raise ValueError("M03ObjectRunOutput has neither result nor audit_record")
+    if audit.analysis_date is None:
+        raise ValueError("M03 audit_record missing explicit analysis_date; fallback substitution forbidden")
+    if audit.analysis_date != context_trade_date:
+        raise ValueError(
+            f"M03 audit_record analysis_date {audit.analysis_date!r} disagrees with "
+            f"context_trade_date {context_trade_date!r}"
+        )
+    if not is_non_empty_str(audit.cutoff_at_raw):
+        raise ValueError("M03 audit_record missing explicit cutoff_at_raw; fallback substitution forbidden")
+    assert audit.cutoff_at_raw is not None
+    try:
+        parsed_cutoff = datetime.fromisoformat(audit.cutoff_at_raw)
+    except ValueError as exc:
+        raise ValueError(f"M03 audit_record cutoff_at_raw is not valid ISO-8601: {audit.cutoff_at_raw!r}") from exc
+    if not is_valid_aware_datetime(parsed_cutoff):
+        raise ValueError("M03 audit_record cutoff_at_raw must be timezone-aware")
+    if parsed_cutoff.astimezone(timezone.utc) != context_cutoff_at.astimezone(timezone.utc):
+        raise ValueError(
+            f"M03 audit_record cutoff_at {parsed_cutoff.isoformat()!r} disagrees with "
+            f"context_cutoff_at {context_cutoff_at.isoformat()!r} in UTC"
+        )
+    if not is_non_empty_str(audit.object_id):
+        raise ValueError("M03 audit_record missing explicit object_id; fallback substitution forbidden")
+    if not is_non_empty_str(audit.exchange):
+        raise ValueError("M03 audit_record missing explicit exchange; fallback substitution forbidden")
+    assert audit.object_id is not None and audit.exchange is not None
+
     is_non_sse_blocked = (
         audit.composite_status.value == "BLOCKED"
         and (
-            (audit.exchange is not None and audit.exchange != "SSE")
+            audit.exchange != "SSE"
             or "BLOCKED_SOURCE_PERMISSION" in audit.failure_code
             or any("BLOCKED_SOURCE_PERMISSION" in d.code for d in audit.diagnostics)
         )
     )
-    td = audit.analysis_date or fallback_trade_date
-    if td is None or fallback_cutoff_at is None:
-        raise ValueError("fallback_trade_date and fallback_cutoff_at required when projecting audit_record")
     return M03StockTechnicalView(
         pinned_version_ref=pinned_version_ref,
-        save_status=save_status,
+        save_status=norm_save_status,
         publish_eligibility=PublishEligibility(audit.publish_eligibility.value),
         artifact_status=ArtifactStatus(audit.composite_status.value),
-        stock_id=audit.object_id or m03_output.object_id,
-        exchange=audit.exchange or "UNKNOWN",
-        trade_date=td,
-        cutoff_at=fallback_cutoff_at,
+        stock_id=audit.object_id,
+        exchange=audit.exchange,
+        trade_date=audit.analysis_date,
+        cutoff_at=parsed_cutoff,
         read_semantics=READ_SEMANTICS_PHASE1A,
         rc03_1_status=ArtifactStatus(audit.composite_status.value),
         rc03_2_status=ArtifactStatus(audit.composite_status.value),

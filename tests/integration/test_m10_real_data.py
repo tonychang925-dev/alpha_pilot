@@ -144,18 +144,22 @@ class M10RealDataAcceptance(unittest.TestCase):
         m03_proj = {
             r.object_id: project_m03_output_to_m10_view(
                 r,
-                pinned_version_ref=f"m12:m03:20261203:{r.object_id}:v1",
-                save_status=SaveStatus.NOT_ATTEMPTED,
-                fallback_trade_date=DAY,
-                fallback_cutoff_at=CUTOFF_E1_TZ8,
+                pinned_version_ref=r.pinned_version_ref,
+                save_status=r.save_status,
+                context_trade_date=DAY,
+                context_cutoff_at=CUTOFF_E1_TZ8,
             )
             for r in m03_batch.results
         }
+        self.assertEqual(SaveStatus.NOT_ATTEMPTED, m03_proj["600519.SH"].save_status)
+        self.assertIsNone(m03_proj["600519.SH"].pinned_version_ref)
         self.assertEqual(ArtifactStatus.PARTIAL, m03_proj["600519.SH"].artifact_status)
         self.assertFalse(m03_proj["600519.SH"].blocked_source_permission)
         self.assertIsNotNone(m03_proj["600519.SH"].rc5_below_ma10)
         self.assertEqual(ArtifactStatus.NOT_EVALUABLE, m03_proj["600519.SH"].deferred_rc03_3_4_status)
 
+        self.assertEqual(SaveStatus.NOT_ATTEMPTED, m03_proj["000001.SZ"].save_status)
+        self.assertIsNone(m03_proj["000001.SZ"].pinned_version_ref)
         self.assertEqual(ArtifactStatus.BLOCKED, m03_proj["000001.SZ"].artifact_status)
         self.assertTrue(m03_proj["000001.SZ"].blocked_source_permission)
         self.assertIsNone(m03_proj["000001.SZ"].rc5_below_ma10)

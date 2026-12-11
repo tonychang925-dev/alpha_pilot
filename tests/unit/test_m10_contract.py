@@ -14,6 +14,14 @@ from datetime import date, datetime, timedelta, timezone
 import unittest
 
 from core.contracts.m01 import Diagnostic
+from core.contracts.m03 import (
+    CompositeStatus as M03CompositeStatus,
+    M03FrameworkAuditRecord,
+    M03ObjectRunOutput,
+    ObjectType as M03ObjectType,
+    PublishEligibility as M03PublishEligibility,
+    ResultUsage as M03ResultUsage,
+)
 from core.contracts.m05 import ArtifactStatus, PublishEligibility, SaveStatus
 from core.contracts.m10 import (
     DIGEST_SCHEMA_VERSION,
@@ -34,6 +42,7 @@ from core.contracts.m10 import (
     M10_EMPTY_VERIFIED_SCOPE,
     M10_F10_SOURCE_RETIRED,
     M10_FORBIDDEN_INPUT_DETECTED,
+    M10_INTERNAL_ENGINE_FAILED,
     M10_INVALID_CUTOFF,
     M10_INVALID_REQUEST_CONTEXT,
     M10_INVARIANT_VIOLATION,
@@ -132,6 +141,7 @@ from engines.theme_engine.m10_role_research import (
     run_pre_cycle_role_facts,
     serialize_digest_preimage,
 )
+from source_adapters.market.m10_m01_bridge import project_m03_output_to_m10_view
 
 TZ8 = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
@@ -2698,6 +2708,826 @@ class TestM10ContractUnit(unittest.TestCase):
         self.assertEqual(ArtifactStatus.UNKNOWN, out_fp4_fc3.artifact.artifact_status)
         self.assertTrue(out_fp4_fc3.artifact.has_coexisting_not_evaluable)
         self.assertEqual(PublishEligibility.WITHHELD, out_fp4_fc3.artifact.digest_publish_eligibility)
+
+    # -----------------------------------------------------------------------
+    # Pre-Review Revision Regression Tests (Items 1..8)
+    # -----------------------------------------------------------------------
+
+    def test_reg_01_layer2_cat3_composition_and_end_to_end_gv1_gv2(self) -> None:
+        # 1. End-to-end E1 engine run with exact GV-1 inputs MUST produce GV-1 byte-for-byte
+        #    (600001.SH formal leader in Scope excluded from Layer 2 & Cat 3; only 600519.SH in both)
+        gv1_snap = PinnedPriorRoleSnapshotReadResult(
+            read_status=ArtifactStatus.COMPLETE,
+            role_snapshot_version=ROLE_VER,
+            mainline_id=ML_ID,
+            trade_date=DAY,
+            cutoff_at=CUTOFF_LIVE,
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            snapshot_as_of_basis=PRIOR_ANCHOR_BASIS_T_MINUS_1,
+            contains_same_day_t_cmd_changes=False,
+            leader_anchor_state=PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+            prior_formal_leaders=(
+                _make_formal_role("role-ml001-ldr-001", FormalRoleType.FORMAL_LEADER, "600001.SH"),
+            ),
+            zhongjun_anchor_state=PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR,
+            prior_formal_zhongjuns=(),
+            candidate_channel_status=CandidateChannelStatus.COMPLETE,
+            unconfirmed_candidates=(
+                UnconfirmedRoleCandidateView(
+                    candidate_id="cand-ml001-20261202-01",
+                    mainline_id=ML_ID,
+                    target_role_type=FormalRoleType.FORMAL_LEADER,
+                    stock_id="600519.SH",
+                    nominated_on_date=PREV_DAY,
+                    effective_from=DAY,
+                    is_confirmed=False,
+                    source_ref="m12:role-cand:20261202:01",
+                ),
+            ),
+        )
+        gv1_m01 = InMemoryM01FactStore(
+            stock_facts_result=M01ScopeRoleFactsReadResult(
+                read_status=ArtifactStatus.COMPLETE,
+                trade_date=DAY,
+                read_semantics=READ_SEMANTICS_PHASE1A,
+                stock_facts=(
+                    _make_m01_stock(
+                        "600001.SH",
+                        close="24.80",
+                        pct_chg="10.00",
+                        amount="1856000000.50",
+                        turnover="8.32",
+                        turnover_f="12.45",
+                        volume_ratio="1.65",
+                        tushare_net="142000000.25",
+                        is_limit_up=True,
+                        is_limit_down=False,
+                        streak=4,
+                        peak=None,
+                        peak_rule=None,
+                    ),
+                    _make_m01_stock(
+                        "600519.SH",
+                        close="51.20",
+                        pct_chg="3.25",
+                        amount="3120000000.00",
+                        turnover="4.20",
+                        turnover_f="6.10",
+                        volume_ratio="1.20",
+                        tushare_net="210000000.00",
+                        is_limit_up=False,
+                        is_limit_down=False,
+                        streak=0,
+                        peak=None,
+                        peak_rule=None,
+                    ),
+                ),
+            )
+        )
+        gv1_art_store = InMemoryM12ArtifactStore(
+            m03_map={
+                ("m12:m03:20261203:600001.SH:v1", "600001.SH"): _make_m03_view("600001.SH", "m12:m03:20261203:600001.SH:v1"),
+                ("m12:m03:20261203:600519.SH:v1", "600519.SH"): _make_m03_view("600519.SH", "m12:m03:20261203:600519.SH:v1"),
+            }
+        )
+        out_gv1 = run_pre_cycle_role_facts(
+            _make_e1_request(study_version="m10-e1-20261203-ML-2026-001-v1"),
+            m01_port=gv1_m01,
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=gv1_snap),
+            m12_artifact_port=gv1_art_store,
+        )
+        assert out_gv1.artifact is not None and out_gv1.artifact.channel_a_facts is not None
+        ch_a = out_gv1.artifact.channel_a_facts
+        self.assertEqual("600001.SH", ch_a.anchor_t_day_performance_facts.formal_leader_perf.stock_id)  # type: ignore[union-attr]
+        self.assertEqual(
+            ("600519.SH",),
+            tuple(x.stock_id for x in ch_a.anchor_t_day_performance_facts.zhongjun_evidence_partition.high_amount_members_perf),
+        )
+        self.assertEqual(
+            ("600519.SH",),
+            tuple(x.stock_id for x in ch_a.t_day_challenge_facts.member_strength_and_turnover_observations),
+        )
+        self.assertEqual(5307, len(serialize_digest_preimage(out_gv1.artifact)))
+        self.assertEqual(
+            "292c2baedac3f241d07db6d12bc1d975a08dd0c865eb3fd9f50d55e485333a4a",
+            out_gv1.artifact.content_digest,
+        )
+
+        # 2. End-to-end E2 engine run reproduces exact GV-2 (3,816 bytes & SHA-256)
+        rc08a_complete_for_gv2 = _produce_valid_rc08a(
+            leader_state=PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+            leader_stock="600001.SH",
+            zhongjun_state=PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR,
+            peak_rule="RULE-PEAK-V1",
+        )
+        out_gv2 = run_post_cycle_role_study(
+            _make_e2_request(study_version="m10-e2-20261203-ML-2026-001-v1"),
+            m01_port=InMemoryM01FactStore(),
+            m12_history_port=InMemoryM12HistoryStore(),
+            m12_artifact_port=InMemoryM12ArtifactStore(
+                rc08a_map={
+                    RC08A_REF: PinnedRC08aReadResult(
+                        ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc08a_complete_for_gv2
+                    )
+                },
+                m09_map={M09_E1_REF: _make_m09_view()},
+            ),
+        )
+        assert out_gv2.artifact is not None
+        self.assertEqual(3816, len(serialize_digest_preimage(out_gv2.artifact)))
+        self.assertEqual(
+            "e0394265a634d45e484349fb685b77aaa1ebcae8c1ea2189d350c74180f60bc5",
+            out_gv2.artifact.content_digest,
+        )
+
+        # 3. Edge case: Leader + distinct Zhongjun + 3rd member in Scope
+        #    Layer 2 excludes BOTH leader & zhongjun; Cat 3 excludes leader only (zhongjun may challenge leader)
+        hist_3 = InMemoryM12HistoryStore(
+            live_snapshot=PinnedLiveSnapshotReadResult(
+                ArtifactStatus.COMPLETE, LIVE_VER, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A,
+                (LiveScopeEntryView(ML_ID, True, SCOPE_VER, ("600001.SH", "600519.SH", "601318.SH")),),
+            ),
+            prior_role_snapshot=PinnedPriorRoleSnapshotReadResult(
+                ArtifactStatus.COMPLETE, ROLE_VER, ML_ID, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A,
+                PRIOR_ANCHOR_BASIS_T_MINUS_1, False,
+                PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+                (_make_formal_role("r-ldr", FormalRoleType.FORMAL_LEADER, "600001.SH"),),
+                PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+                (_make_formal_role("r-zj", FormalRoleType.FORMAL_ZHONGJUN, "600519.SH"),),
+                CandidateChannelStatus.COMPLETE, (),
+            ),
+        )
+        m01_3 = InMemoryM01FactStore(
+            stock_facts_result=M01ScopeRoleFactsReadResult(
+                ArtifactStatus.COMPLETE, DAY, READ_SEMANTICS_PHASE1A,
+                (
+                    _make_m01_stock("600001.SH", peak=5, peak_rule="RULE-PEAK-V1"),
+                    _make_m01_stock("600519.SH", streak=2),
+                    _make_m01_stock("601318.SH", streak=1),
+                ),
+            )
+        )
+        out_3 = run_pre_cycle_role_facts(
+            _make_e1_request(m03_stock_bindings=()),
+            m01_port=m01_3,
+            m12_history_port=hist_3,
+            m12_artifact_port=InMemoryM12ArtifactStore(),
+        )
+        assert out_3.artifact is not None and out_3.artifact.channel_a_facts is not None
+        ch_a_3 = out_3.artifact.channel_a_facts
+        self.assertEqual(
+            ("600519.SH",),
+            tuple(x.stock_id for x in ch_a_3.anchor_t_day_performance_facts.zhongjun_evidence_partition.formal_zhongjun_anchor_perf),
+        )
+        self.assertEqual(
+            ("601318.SH",),
+            tuple(x.stock_id for x in ch_a_3.anchor_t_day_performance_facts.zhongjun_evidence_partition.high_amount_members_perf),
+        )
+        self.assertEqual(
+            ("600519.SH", "601318.SH"),
+            tuple(x.stock_id for x in ch_a_3.t_day_challenge_facts.member_strength_and_turnover_observations),
+        )
+
+        # 4. Edge case: Leader is sole member in Scope -> Layer 2 & Cat 3 member obs are empty (NOT_APPLICABLE)
+        hist_solo = InMemoryM12HistoryStore(
+            live_snapshot=PinnedLiveSnapshotReadResult(
+                ArtifactStatus.COMPLETE, LIVE_VER, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A,
+                (LiveScopeEntryView(ML_ID, True, SCOPE_VER, ("600001.SH",)),),
+            ),
+            prior_role_snapshot=PinnedPriorRoleSnapshotReadResult(
+                ArtifactStatus.COMPLETE, ROLE_VER, ML_ID, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A,
+                PRIOR_ANCHOR_BASIS_T_MINUS_1, False,
+                PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+                (_make_formal_role("r-ldr", FormalRoleType.FORMAL_LEADER, "600001.SH"),),
+                PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR, (),
+                CandidateChannelStatus.COMPLETE, (),
+            ),
+        )
+        m01_solo = InMemoryM01FactStore(
+            stock_facts_result=M01ScopeRoleFactsReadResult(
+                ArtifactStatus.COMPLETE, DAY, READ_SEMANTICS_PHASE1A,
+                (_make_m01_stock("600001.SH", peak=5, peak_rule="RULE-PEAK-V1"),),
+            )
+        )
+        out_solo = run_pre_cycle_role_facts(
+            _make_e1_request(m03_stock_bindings=()),
+            m01_port=m01_solo,
+            m12_history_port=hist_solo,
+            m12_artifact_port=InMemoryM12ArtifactStore(),
+        )
+        assert out_solo.artifact is not None and out_solo.artifact.channel_a_facts is not None
+        self.assertEqual(ArtifactStatus.COMPLETE, out_solo.artifact.artifact_status)
+        self.assertEqual((), out_solo.artifact.channel_a_facts.anchor_t_day_performance_facts.zhongjun_evidence_partition.high_amount_members_perf)
+        self.assertEqual(FactSectionState.NOT_APPLICABLE, out_solo.artifact.channel_a_facts.anchor_t_day_performance_facts.zhongjun_evidence_partition.high_amount_members_perf_state)
+        self.assertEqual((), out_solo.artifact.channel_a_facts.t_day_challenge_facts.member_strength_and_turnover_observations)
+
+    def test_reg_02_m01_read_status_unknown_and_partial_propagation(self) -> None:
+        # All requested rows present and every per-stock m01_fact_status=COMPLETE,
+        # but read_status is UNKNOWN or PARTIAL -> MUST propagate to affected slots & artifact!
+        snap_pa1 = PinnedPriorRoleSnapshotReadResult(
+            ArtifactStatus.COMPLETE, ROLE_VER, ML_ID, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A,
+            PRIOR_ANCHOR_BASIS_T_MINUS_1, False,
+            PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+            (_make_formal_role("r-ldr", FormalRoleType.FORMAL_LEADER, "600001.SH"),),
+            PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR, (),
+            CandidateChannelStatus.COMPLETE, (),
+        )
+        snap_pa2 = PinnedPriorRoleSnapshotReadResult(
+            ArtifactStatus.COMPLETE, ROLE_VER, ML_ID, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A,
+            PRIOR_ANCHOR_BASIS_T_MINUS_1, False,
+            PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR, (),
+            PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR, (),
+            CandidateChannelStatus.COMPLETE, (),
+        )
+        m03_art = InMemoryM12ArtifactStore(
+            m03_map={
+                ("m12:m03:20261203:600001.SH:v1", "600001.SH"): _make_m03_view("600001.SH", "m12:m03:20261203:600001.SH:v1"),
+                ("m12:m03:20261203:600519.SH:v1", "600519.SH"): _make_m03_view("600519.SH", "m12:m03:20261203:600519.SH:v1"),
+            }
+        )
+
+        # (a) Row-complete, per-stock COMPLETE, read_status=UNKNOWN, peak rule frozen -> UNKNOWN / PUBLISHABLE_WITH_LIMITS
+        m01_unk_complete_rows = M01ScopeRoleFactsReadResult(
+            read_status=ArtifactStatus.UNKNOWN,
+            trade_date=DAY,
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            stock_facts=(
+                _make_m01_stock("600001.SH", status=ArtifactStatus.COMPLETE, peak=5, peak_rule="RULE-PEAK-V1"),
+                _make_m01_stock("600519.SH", status=ArtifactStatus.COMPLETE, streak=3),
+            ),
+        )
+        out_unk = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=InMemoryM01FactStore(stock_facts_result=m01_unk_complete_rows),
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_pa1),
+            m12_artifact_port=m03_art,
+        )
+        assert out_unk.artifact is not None and out_unk.artifact.channel_a_facts is not None
+        self.assertEqual(ArtifactStatus.UNKNOWN, out_unk.artifact.artifact_status)
+        self.assertFalse(out_unk.artifact.has_coexisting_not_evaluable)
+        self.assertEqual(PublishEligibility.PUBLISHABLE_WITH_LIMITS, out_unk.artifact.digest_publish_eligibility)
+        self.assertIn(M10_M01_ROWS_MISSING_UNKNOWN, {d.code for d in out_unk.artifact.diagnostics})
+        ch_unk = out_unk.artifact.channel_a_facts
+        self.assertEqual(FactSectionState.UNKNOWN, ch_unk.anchor_t_day_performance_facts.leader_perf_state)
+        self.assertEqual(FactSectionState.UNKNOWN, ch_unk.anchor_t_day_performance_facts.zhongjun_evidence_partition.high_amount_members_perf_state)
+        self.assertEqual(FactSectionState.UNKNOWN, ch_unk.t_day_challenge_facts.height_surpass_facts.evaluation_state)
+        self.assertEqual(FactSectionState.UNKNOWN, ch_unk.t_day_challenge_facts.challenge_section_state)
+        self.assertEqual(ArtifactStatus.UNKNOWN, ch_unk.anchor_t_day_performance_facts.formal_leader_perf.m01_fact_status)  # type: ignore[union-attr]
+
+        # (b) Row-complete, per-stock COMPLETE, read_status=UNKNOWN + peak rule TBD -> UNKNOWN / WITHHELD (coexisting NE)
+        m01_unk_tbd = M01ScopeRoleFactsReadResult(
+            read_status=ArtifactStatus.UNKNOWN,
+            trade_date=DAY,
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            stock_facts=(
+                _make_m01_stock("600001.SH", status=ArtifactStatus.COMPLETE, peak=None, peak_rule=None),
+                _make_m01_stock("600519.SH", status=ArtifactStatus.COMPLETE, streak=3),
+            ),
+        )
+        out_unk_tbd = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=InMemoryM01FactStore(stock_facts_result=m01_unk_tbd),
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_pa1),
+            m12_artifact_port=m03_art,
+        )
+        assert out_unk_tbd.artifact is not None
+        self.assertEqual(ArtifactStatus.UNKNOWN, out_unk_tbd.artifact.artifact_status)
+        self.assertTrue(out_unk_tbd.artifact.has_coexisting_not_evaluable)
+        self.assertEqual(PublishEligibility.WITHHELD, out_unk_tbd.artifact.digest_publish_eligibility)
+
+        # (c) Row-complete, per-stock COMPLETE, read_status=PARTIAL -> PARTIAL / PUBLISHABLE_WITH_LIMITS (NEVER COMPLETE!)
+        m01_partial_complete_rows = M01ScopeRoleFactsReadResult(
+            read_status=ArtifactStatus.PARTIAL,
+            trade_date=DAY,
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            stock_facts=(
+                _make_m01_stock("600001.SH", status=ArtifactStatus.COMPLETE, peak=5, peak_rule="RULE-PEAK-V1"),
+                _make_m01_stock("600519.SH", status=ArtifactStatus.COMPLETE, streak=3),
+            ),
+        )
+        out_part = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=InMemoryM01FactStore(stock_facts_result=m01_partial_complete_rows),
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_pa1),
+            m12_artifact_port=m03_art,
+        )
+        assert out_part.artifact is not None and out_part.artifact.channel_a_facts is not None
+        self.assertEqual(ArtifactStatus.PARTIAL, out_part.artifact.artifact_status)
+        self.assertEqual(PublishEligibility.PUBLISHABLE_WITH_LIMITS, out_part.artifact.digest_publish_eligibility)
+        ch_part = out_part.artifact.channel_a_facts
+        self.assertEqual(FactSectionState.PARTIAL, ch_part.anchor_t_day_performance_facts.leader_perf_state)
+        self.assertEqual(FactSectionState.PARTIAL, ch_part.anchor_t_day_performance_facts.zhongjun_evidence_partition.high_amount_members_perf_state)
+        self.assertEqual(FactSectionState.PARTIAL, ch_part.t_day_challenge_facts.height_surpass_facts.evaluation_state)
+        self.assertEqual(FactSectionState.PARTIAL, ch_part.t_day_challenge_facts.challenge_section_state)
+
+        # (d) PA2 (no anchors) + read_status=UNKNOWN / PARTIAL -> still UNKNOWN / PARTIAL (never COMPLETE)
+        out_pa2_unk = run_pre_cycle_role_facts(
+            _make_e1_request(m03_stock_bindings=()),
+            m01_port=InMemoryM01FactStore(stock_facts_result=m01_unk_complete_rows),
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_pa2),
+            m12_artifact_port=InMemoryM12ArtifactStore(),
+        )
+        assert out_pa2_unk.artifact is not None
+        self.assertEqual(ArtifactStatus.UNKNOWN, out_pa2_unk.artifact.artifact_status)
+
+        out_pa2_part = run_pre_cycle_role_facts(
+            _make_e1_request(m03_stock_bindings=()),
+            m01_port=InMemoryM01FactStore(stock_facts_result=m01_partial_complete_rows),
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_pa2),
+            m12_artifact_port=InMemoryM12ArtifactStore(),
+        )
+        assert out_pa2_part.artifact is not None
+        self.assertEqual(ArtifactStatus.PARTIAL, out_pa2_part.artifact.artifact_status)
+
+    def test_reg_03_role_snapshot_unknown_cannot_promote_present_or_legally_no_anchor(self) -> None:
+        m01_ok = InMemoryM01FactStore(
+            stock_facts_result=M01ScopeRoleFactsReadResult(
+                ArtifactStatus.COMPLETE, DAY, READ_SEMANTICS_PHASE1A,
+                (
+                    _make_m01_stock("600001.SH", peak=5, peak_rule="RULE-PEAK-V1"),
+                    _make_m01_stock("600519.SH", streak=3),
+                ),
+            )
+        )
+        art_ok = InMemoryM12ArtifactStore(
+            m03_map={
+                ("m12:m03:20261203:600001.SH:v1", "600001.SH"): _make_m03_view("600001.SH", "m12:m03:20261203:600001.SH:v1"),
+                ("m12:m03:20261203:600519.SH:v1", "600519.SH"): _make_m03_view("600519.SH", "m12:m03:20261203:600519.SH:v1"),
+            }
+        )
+
+        # (a) read_status=UNKNOWN carrying PRESENT leader + LEGALLY_NO_FORMAL_ANCHOR zhongjun
+        snap_unk_present = PinnedPriorRoleSnapshotReadResult(
+            read_status=ArtifactStatus.UNKNOWN,
+            role_snapshot_version=ROLE_VER,
+            mainline_id=ML_ID,
+            trade_date=DAY,
+            cutoff_at=CUTOFF_LIVE,
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            snapshot_as_of_basis=PRIOR_ANCHOR_BASIS_T_MINUS_1,
+            contains_same_day_t_cmd_changes=False,
+            leader_anchor_state=PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT,
+            prior_formal_leaders=(_make_formal_role("r-unverified", FormalRoleType.FORMAL_LEADER, "600001.SH"),),
+            zhongjun_anchor_state=PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR,
+            prior_formal_zhongjuns=(),
+            candidate_channel_status=CandidateChannelStatus.COMPLETE,
+            unconfirmed_candidates=(),
+        )
+        out_a = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=m01_ok,
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_unk_present),
+            m12_artifact_port=art_ok,
+        )
+        assert out_a.artifact is not None and out_a.artifact.channel_a_facts is not None
+        anchors_a = out_a.artifact.channel_a_facts.prior_formal_role_anchors
+        self.assertEqual(PriorRoleAnchorState.IDENTITY_UNKNOWN, anchors_a.leader_anchor_state)
+        self.assertIsNone(anchors_a.formal_leader)
+        self.assertEqual(PriorRoleAnchorState.IDENTITY_UNKNOWN, anchors_a.zhongjun_anchor_state)
+        self.assertEqual((), anchors_a.formal_zhongjuns)
+        self.assertEqual(PriorAnchorAggregateState.PA3_IDENTITY_UNKNOWN, anchors_a.anchor_aggregate_state)
+        self.assertEqual(FactSectionState.UNKNOWN, out_a.artifact.channel_a_facts.t_day_challenge_facts.height_surpass_facts.evaluation_state)
+        self.assertEqual(ArtifactStatus.UNKNOWN, out_a.artifact.artifact_status)
+        self.assertEqual(PublishEligibility.PUBLISHABLE_WITH_LIMITS, out_a.artifact.digest_publish_eligibility)
+        self.assertIn(M10_PRIOR_IDENTITY_UNKNOWN, {d.code for d in out_a.artifact.diagnostics})
+        self.assertEqual((), check_m10_invariants(out_a.artifact))
+
+        # (b) read_status=UNKNOWN carrying LEGALLY_NO_FORMAL_ANCHOR on both sides -> NEVER COMPLETE!
+        snap_unk_legally_none = replace(
+            snap_unk_present,
+            leader_anchor_state=PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR,
+            prior_formal_leaders=(),
+            zhongjun_anchor_state=PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR,
+        )
+        out_b = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=m01_ok,
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_unk_legally_none),
+            m12_artifact_port=art_ok,
+        )
+        assert out_b.artifact is not None and out_b.artifact.channel_a_facts is not None
+        self.assertEqual(ArtifactStatus.UNKNOWN, out_b.artifact.artifact_status)
+        self.assertEqual(PriorRoleAnchorState.IDENTITY_UNKNOWN, out_b.artifact.channel_a_facts.prior_formal_role_anchors.leader_anchor_state)
+        self.assertEqual(PriorRoleAnchorState.IDENTITY_UNKNOWN, out_b.artifact.channel_a_facts.prior_formal_role_anchors.zhongjun_anchor_state)
+
+        # (c) read_status=UNKNOWN + coexisting M03 NOT_EVALUABLE -> UNKNOWN / WITHHELD
+        art_ne = InMemoryM12ArtifactStore(
+            m03_map={
+                ("m12:m03:20261203:600001.SH:v1", "600001.SH"): _make_m03_view("600001.SH", "m12:m03:20261203:600001.SH:v1", status=ArtifactStatus.NOT_EVALUABLE),
+                ("m12:m03:20261203:600519.SH:v1", "600519.SH"): _make_m03_view("600519.SH", "m12:m03:20261203:600519.SH:v1", status=ArtifactStatus.COMPLETE),
+            }
+        )
+        out_c = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=m01_ok,
+            m12_history_port=InMemoryM12HistoryStore(prior_role_snapshot=snap_unk_present),
+            m12_artifact_port=art_ne,
+        )
+        assert out_c.artifact is not None
+        self.assertEqual(ArtifactStatus.UNKNOWN, out_c.artifact.artifact_status)
+        self.assertTrue(out_c.artifact.has_coexisting_not_evaluable)
+        self.assertEqual(PublishEligibility.WITHHELD, out_c.artifact.digest_publish_eligibility)
+
+    def test_reg_04_05_bridge_m03_audit_explicit_context_no_fallback_and_unsaved_pin_guard(self) -> None:
+        valid_audit = M03FrameworkAuditRecord(
+            analysis_date=DAY,
+            cutoff_at_raw=CUTOFF_E1.isoformat(),
+            object_id="000001.SZ",
+            object_type=M03ObjectType.EQUITY,
+            exchange="SZSE",
+            run_id="m03-audit-01",
+            contract_version="0.1.6",
+            composite_status=M03CompositeStatus.BLOCKED,
+            publish_eligibility=M03PublishEligibility.WITHHELD,
+            result_usage=M03ResultUsage.AUDIT_RECORD_ONLY,
+            failure_code="BLOCKED_SOURCE_PERMISSION",
+            diagnostics=(),
+        )
+        valid_out = M03ObjectRunOutput(
+            object_id="000001.SZ",
+            result=None,
+            audit_record=valid_audit,
+            save_status=SaveStatus.NOT_ATTEMPTED,
+            pinned_version_ref=None,
+        )
+        view = project_m03_output_to_m10_view(
+            valid_out,
+            pinned_version_ref=None,
+            save_status=SaveStatus.NOT_ATTEMPTED,
+            context_trade_date=DAY,
+            context_cutoff_at=datetime(2026, 12, 3, 8, 30, 0, tzinfo=timezone.utc),  # equivalent UTC
+        )
+        self.assertEqual("000001.SZ", view.stock_id)
+        self.assertEqual("SZSE", view.exchange)
+        self.assertEqual(SaveStatus.NOT_ATTEMPTED, view.save_status)
+        self.assertIsNone(view.pinned_version_ref)
+        self.assertTrue(view.blocked_source_permission)
+
+        # Fabricated pinned_version_ref when save_status=NOT_ATTEMPTED -> fail-closed ValueError
+        with self.assertRaises(ValueError):
+            project_m03_output_to_m10_view(
+                valid_out,
+                pinned_version_ref="m12:m03:fake:v1",
+                save_status=SaveStatus.NOT_ATTEMPTED,
+                context_trade_date=DAY,
+                context_cutoff_at=CUTOFF_E1,
+            )
+        # SAVED without pinned_version_ref -> fail-closed ValueError
+        with self.assertRaises(ValueError):
+            project_m03_output_to_m10_view(
+                valid_out,
+                pinned_version_ref=None,
+                save_status=SaveStatus.SAVED,
+                context_trade_date=DAY,
+                context_cutoff_at=CUTOFF_E1,
+            )
+        # Missing/mismatched/naive audit fields -> ZERO fallback substitution, fail-closed ValueError
+        for bad_audit in [
+            replace(valid_audit, analysis_date=None),
+            replace(valid_audit, analysis_date=PREV_DAY),
+            replace(valid_audit, cutoff_at_raw=None),
+            replace(valid_audit, cutoff_at_raw="2026-12-03T16:30:00"),  # naive
+            replace(valid_audit, cutoff_at_raw=CUTOFF_E2.isoformat()),  # mismatched UTC
+            replace(valid_audit, object_id=None),
+            replace(valid_audit, exchange=None),
+        ]:
+            bad_out = M03ObjectRunOutput(
+                object_id="000001.SZ",
+                result=None,
+                audit_record=bad_audit,
+                save_status=SaveStatus.NOT_ATTEMPTED,
+                pinned_version_ref=None,
+            )
+            with self.assertRaises(ValueError):
+                project_m03_output_to_m10_view(
+                    bad_out,
+                    pinned_version_ref=None,
+                    save_status=SaveStatus.NOT_ATTEMPTED,
+                    context_trade_date=DAY,
+                    context_cutoff_at=CUTOFF_E1,
+                )
+        # Naive context_cutoff_at -> fail-closed ValueError
+        with self.assertRaises(ValueError):
+            project_m03_output_to_m10_view(
+                valid_out,
+                pinned_version_ref=None,
+                save_status=SaveStatus.NOT_ATTEMPTED,
+                context_trade_date=DAY,
+                context_cutoff_at=datetime(2026, 12, 3, 16, 30, 0),
+            )
+
+    def test_reg_06_eligibility_combination_guards_and_rc08a_cross_check(self) -> None:
+        rc_ok = _produce_valid_rc08a()
+        rc_unk = _produce_valid_rc08a(leader_state=PriorRoleAnchorState.IDENTITY_UNKNOWN)
+        rc_ne = _produce_valid_rc08a(peak_rule=None)
+        rc_part = _produce_valid_rc08a(volume_ratio=None)
+        m01 = InMemoryM01FactStore()
+        hist = InMemoryM12HistoryStore()
+
+        # 1. RC-08a inner vs outer publish_eligibility mismatch -> BLOCKED (U3)
+        rc_inner_withheld = replace(rc_ok, publish_eligibility=PublishEligibility.WITHHELD)
+        rc_inner_not_pub = replace(rc_ok, publish_eligibility=PublishEligibility.NOT_PUBLISHED)
+        for bad_rc_read in [
+            # Outer PUBLISHABLE vs inner WITHHELD / NOT_PUBLISHED
+            PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc_inner_withheld),
+            PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc_inner_not_pub),
+            # Outer PUBLISHABLE_WITH_LIMITS vs inner COMPLETE+PUBLISHABLE
+            PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE_WITH_LIMITS, RC08A_REF, rc_ok),
+            # Contradictory combos: UNKNOWN+PUBLISHABLE, NOT_EVALUABLE+PUBLISHABLE, PARTIAL+PUBLISHABLE, None status
+            PinnedRC08aReadResult(
+                ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF,
+                replace(rc_unk, digest_publish_eligibility=PublishEligibility.PUBLISHABLE, publish_eligibility=PublishEligibility.PUBLISHABLE),
+            ),
+            PinnedRC08aReadResult(
+                ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF,
+                replace(rc_ne, digest_publish_eligibility=PublishEligibility.PUBLISHABLE, publish_eligibility=PublishEligibility.PUBLISHABLE),
+            ),
+            PinnedRC08aReadResult(
+                ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF,
+                replace(rc_part, digest_publish_eligibility=PublishEligibility.PUBLISHABLE, publish_eligibility=PublishEligibility.PUBLISHABLE),
+            ),
+            PinnedRC08aReadResult(
+                ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.WITHHELD, RC08A_REF,
+                replace(rc_ok, artifact_status=None),  # type: ignore[arg-type]
+            ),
+            PinnedRC08aReadResult(
+                ArtifactStatus.COMPLETE, SaveStatus.SAVED, None, RC08A_REF, rc_ok,  # type: ignore[arg-type]
+            ),
+        ]:
+            out = run_post_cycle_role_study(
+                _make_e2_request(),
+                m01_port=m01,
+                m12_history_port=hist,
+                m12_artifact_port=InMemoryM12ArtifactStore(
+                    rc08a_map={RC08A_REF: bad_rc_read},
+                    m09_map={M09_E1_REF: _make_m09_view()},
+                ),
+            )
+            assert out.artifact is not None
+            self.assertEqual(ArtifactStatus.BLOCKED, out.artifact.artifact_status)
+            self.assertIn(M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED, {d.code for d in out.artifact.diagnostics})
+
+        # 2. M09 E1 contradictory combos & None status (must NEVER silently fall into U5 NOT_EVALUABLE!)
+        for bad_m09 in [
+            _make_m09_view(status=ArtifactStatus.UNKNOWN, pub=PublishEligibility.PUBLISHABLE, has_coexisting_ne=False),
+            _make_m09_view(status=ArtifactStatus.UNKNOWN, pub=PublishEligibility.PUBLISHABLE_WITH_LIMITS, has_coexisting_ne=True),
+            _make_m09_view(status=ArtifactStatus.UNKNOWN, pub=PublishEligibility.WITHHELD, has_coexisting_ne=False),
+            _make_m09_view(status=ArtifactStatus.NOT_EVALUABLE, pub=PublishEligibility.PUBLISHABLE, has_coexisting_ne=True),
+            _make_m09_view(status=ArtifactStatus.NOT_EVALUABLE, pub=PublishEligibility.PUBLISHABLE_WITH_LIMITS, has_coexisting_ne=True),
+            _make_m09_view(status=ArtifactStatus.PARTIAL, pub=PublishEligibility.PUBLISHABLE, has_coexisting_ne=False),
+            _make_m09_view(status=ArtifactStatus.COMPLETE, pub=PublishEligibility.PUBLISHABLE_WITH_LIMITS, has_coexisting_ne=False),
+            _make_m09_view(status=None, pub=PublishEligibility.WITHHELD, has_coexisting_ne=False),  # type: ignore[arg-type]
+            _make_m09_view(status=ArtifactStatus.COMPLETE, pub=None, has_coexisting_ne=False),  # type: ignore[arg-type]
+        ]:
+            out = run_post_cycle_role_study(
+                _make_e2_request(),
+                m01_port=m01,
+                m12_history_port=hist,
+                m12_artifact_port=InMemoryM12ArtifactStore(
+                    rc08a_map={RC08A_REF: PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc_ok)},
+                    m09_map={M09_E1_REF: bad_m09},
+                ),
+            )
+            assert out.artifact is not None
+            self.assertEqual(ArtifactStatus.BLOCKED, out.artifact.artifact_status)
+            self.assertIn(M10_E2_UPSTREAM_BLOCKED_OR_DISALLOWED, {d.code for d in out.artifact.diagnostics})
+
+        # 3. Contradictory M03 status/eligibility rejected as BLOCKED (M10_M03_BINDING_OR_UNPINNED_BLOCKED)
+        bad_m03_unk_pub = PinnedM03ReadResult(
+            read_status=ArtifactStatus.COMPLETE,
+            result=replace(
+                _make_m03_view("600001.SH", "m12:m03:bad", status=ArtifactStatus.UNKNOWN).result,  # type: ignore[arg-type]
+                publish_eligibility=PublishEligibility.PUBLISHABLE,
+            ),
+        )
+        out_bad_m03 = run_post_cycle_role_study(
+            _make_e2_request(supplementary_m03_bindings=(M03StockBinding("600001.SH", "m12:m03:bad"),)),
+            m01_port=m01,
+            m12_history_port=hist,
+            m12_artifact_port=InMemoryM12ArtifactStore(
+                m03_map={("m12:m03:bad", "600001.SH"): bad_m03_unk_pub},
+                rc08a_map={RC08A_REF: PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc_ok)},
+                m09_map={M09_E1_REF: _make_m09_view()},
+            ),
+        )
+        assert out_bad_m03.artifact is not None
+        self.assertEqual(ArtifactStatus.BLOCKED, out_bad_m03.artifact.artifact_status)
+        self.assertIn(M10_M03_BINDING_OR_UNPINNED_BLOCKED, {d.code for d in out_bad_m03.artifact.diagnostics})
+
+        # 4. Invariants guard rejects contradictory artifact status/eligibility directly
+        for bad_inv_art in [
+            replace(rc_unk, digest_publish_eligibility=PublishEligibility.PUBLISHABLE),
+            replace(rc_ne, digest_publish_eligibility=PublishEligibility.PUBLISHABLE),
+            replace(rc_ok, digest_publish_eligibility=PublishEligibility.WITHHELD),
+            replace(rc_part, digest_publish_eligibility=PublishEligibility.PUBLISHABLE),
+            replace(rc_ok, artifact_status=None),  # type: ignore[arg-type]
+        ]:
+            self.assertTrue(len(check_m10_invariants(bad_inv_art)) >= 1)
+
+    def test_reg_07_e2_supp_m03_unknown_ne_partial_and_rule_slot_validation(self) -> None:
+        rc_ok = _produce_valid_rc08a()
+        l_ok = ExplicitLeaderRulePolicy(
+            status_by_anchor={PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT: ArtifactStatus.COMPLETE},
+            state_by_anchor={PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT: LeaderFourState.PRIOR_LEADER_STILL_VALID},
+        )
+        z_ok = ExplicitZhongjunRulePolicy(
+            status_by_anchor={PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR: ArtifactStatus.COMPLETE},
+            state_by_anchor={PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR: ZhongjunContinuityState.NO_PRIOR_ZHONGJUN_LEGALLY},
+        )
+
+        # (a) E2 supplementary M03 UNKNOWN / NOT_EVALUABLE / PARTIAL does NOT alter B3 final status
+        for supp_status, supp_pub in [
+            (ArtifactStatus.UNKNOWN, PublishEligibility.PUBLISHABLE_WITH_LIMITS),
+            (ArtifactStatus.UNKNOWN, PublishEligibility.WITHHELD),
+            (ArtifactStatus.NOT_EVALUABLE, PublishEligibility.WITHHELD),
+            (ArtifactStatus.PARTIAL, PublishEligibility.PUBLISHABLE_WITH_LIMITS),
+        ]:
+            supp_view = PinnedM03ReadResult(
+                read_status=ArtifactStatus.COMPLETE,
+                result=replace(
+                    _make_m03_view("600001.SH", "m12:m03:supp", status=supp_status).result,  # type: ignore[arg-type]
+                    publish_eligibility=supp_pub,
+                ),
+            )
+            art_store = InMemoryM12ArtifactStore(
+                m03_map={("m12:m03:supp", "600001.SH"): supp_view},
+                rc08a_map={RC08A_REF: PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc_ok)},
+                m09_map={M09_E1_REF: _make_m09_view()},
+            )
+            out_comp = run_post_cycle_role_study(
+                _make_e2_request(supplementary_m03_bindings=(M03StockBinding("600001.SH", "m12:m03:supp"),)),
+                m01_port=InMemoryM01FactStore(),
+                m12_history_port=InMemoryM12HistoryStore(),
+                m12_artifact_port=art_store,
+                leader_rule_slot=l_ok,
+                zhongjun_rule_slot=z_ok,
+            )
+            assert out_comp.artifact is not None and out_comp.artifact.factual_evidence_layer is not None
+            self.assertEqual(ArtifactStatus.COMPLETE, out_comp.artifact.artifact_status)
+            self.assertEqual(PublishEligibility.PUBLISHABLE, out_comp.artifact.digest_publish_eligibility)
+            self.assertEqual(("m12:m03:supp",), out_comp.artifact.factual_evidence_layer.supplementary_m03_refs)
+
+            # With default unfrozen rules -> remains NOT_EVALUABLE / WITHHELD
+            out_tbd = run_post_cycle_role_study(
+                _make_e2_request(supplementary_m03_bindings=(M03StockBinding("600001.SH", "m12:m03:supp"),)),
+                m01_port=InMemoryM01FactStore(),
+                m12_history_port=InMemoryM12HistoryStore(),
+                m12_artifact_port=art_store,
+            )
+            assert out_tbd.artifact is not None
+            self.assertEqual(ArtifactStatus.NOT_EVALUABLE, out_tbd.artifact.artifact_status)
+
+        # (b) Rule-slot output validation wired & fail-closed before proposal gating
+        base_art_store = InMemoryM12ArtifactStore(
+            rc08a_map={RC08A_REF: PinnedRC08aReadResult(ArtifactStatus.COMPLETE, SaveStatus.SAVED, PublishEligibility.PUBLISHABLE, RC08A_REF, rc_ok)},
+            m09_map={M09_E1_REF: _make_m09_view()},
+        )
+
+        class _BadShapeLeaderSlot:
+            def evaluate_leader_study(self, **_kwargs):
+                return ("not_a_study",)
+
+        class _CrashingLeaderSlot:
+            def evaluate_leader_study(self, **_kwargs):
+                raise RuntimeError("rule slot crash")
+
+        class _BadS4WithReplacementSlot:
+            def evaluate_leader_study(self, *, leader_anchor_state, factual_evidence, **_kwargs):
+                return (
+                    LeaderFourStateStudy(
+                        study_status=ArtifactStatus.UNKNOWN,
+                        single_role_anchor_state=leader_anchor_state,
+                        leader_four_state=LeaderFourState.INVALIDATED_REPLACEMENT_UNKNOWN_OR_CANDIDATE_ONLY,
+                        prior_leader_stock_id=factual_evidence.prior_formal_leader_stock_id,
+                        replacement_candidate_stock_ids=("600519.SH",),  # Forbidden on S4!
+                        bound_to_m09_sentiment_axis=False,
+                    ),
+                    (),
+                    (),
+                )
+
+        class _CrossMainlineProposalLeaderSlot:
+            def evaluate_leader_study(self, *, study_version, leader_anchor_state, factual_evidence, **_kwargs):
+                return (
+                    LeaderFourStateStudy(
+                        study_status=ArtifactStatus.COMPLETE,
+                        single_role_anchor_state=leader_anchor_state,
+                        leader_four_state=LeaderFourState.PRIOR_LEADER_STILL_VALID,
+                        prior_leader_stock_id=factual_evidence.prior_formal_leader_stock_id,
+                        bound_to_m09_sentiment_axis=False,
+                    ),
+                    (
+                        RoleCandidateProposal(
+                            proposal_id=build_proposal_id(
+                                study_version=study_version,
+                                proposal_kind=RoleCandidateProposalKind.POSITION_CHALLENGER_CANDIDATE,
+                                target_role_type=FormalRoleType.FORMAL_LEADER,
+                                stock_id="600519.SH",
+                            ),
+                            proposal_kind=RoleCandidateProposalKind.POSITION_CHALLENGER_CANDIDATE,
+                            mainline_id="ML-OTHER-999",  # Cross-mainline AP-R17b violation!
+                            stock_id="600519.SH",
+                            target_role_type=FormalRoleType.FORMAL_LEADER,
+                            evidence_refs=("ev:1",),
+                            rationale_code="CHALLENGER",
+                        ),
+                    ),
+                    (),
+                )
+
+        class _BadZhongjunStateSlot:
+            def evaluate_zhongjun_study(self, *, zhongjun_anchor_state, factual_evidence, **_kwargs):
+                return (
+                    ZhongjunContinuityStudy(
+                        study_status=ArtifactStatus.COMPLETE,
+                        single_role_anchor_state=zhongjun_anchor_state,
+                        # Contradicts LEGALLY_NO_FORMAL_ANCHOR!
+                        continuity_state=ZhongjunContinuityState.PRIOR_ZHONGJUN_STILL_VALID,
+                        prior_zhongjun_stock_ids=factual_evidence.prior_formal_zhongjun_stock_ids,
+                        dual_role_stock_ids=(),
+                        high_amount_members_not_zhongjun_verified=True,
+                    ),
+                    (),
+                    (),
+                )
+
+        # Bad shape, S4 fabricated replacement, cross-mainline proposal (even with zhongjun_rule_slot=None!)
+        for bad_l_slot, z_slot, expected_code in [
+            (_BadShapeLeaderSlot(), z_ok, M10_INVARIANT_VIOLATION),
+            (_CrashingLeaderSlot(), z_ok, M10_INTERNAL_ENGINE_FAILED),
+            (_BadS4WithReplacementSlot(), z_ok, M10_INVARIANT_VIOLATION),
+            (_CrossMainlineProposalLeaderSlot(), None, M10_INVARIANT_VIOLATION),
+            (l_ok, _BadZhongjunStateSlot(), M10_INVARIANT_VIOLATION),
+        ]:
+            out_bad = run_post_cycle_role_study(
+                _make_e2_request(),
+                m01_port=InMemoryM01FactStore(),
+                m12_history_port=InMemoryM12HistoryStore(),
+                m12_artifact_port=base_art_store,
+                leader_rule_slot=bad_l_slot,  # type: ignore[arg-type]
+                zhongjun_rule_slot=z_slot,  # type: ignore[arg-type]
+            )
+            assert out_bad.artifact is not None
+            self.assertEqual(ArtifactStatus.FAILED, out_bad.artifact.artifact_status)
+            self.assertEqual(PublishEligibility.WITHHELD, out_bad.artifact.digest_publish_eligibility)
+            self.assertIsNone(out_bad.artifact.research_judgment_layer)
+            self.assertIn(expected_code, {d.code for d in out_bad.artifact.diagnostics})
+
+    def test_reg_08_p2_combined_fault_literal_priority(self) -> None:
+        # Contract §3.1 P2 literal priority over P3:
+        # When calendar returns BLOCKED / UNKNOWN / is_open=False (P3a) AND live_snapshot read
+        # fails/raises (P2), P2 FAILED wins on both E1 and E2.
+        art = InMemoryM12ArtifactStore()
+        cal_p3_variants = [
+            CalendarDayView(ArtifactStatus.BLOCKED, "SSE", DAY, is_open=None),
+            CalendarDayView(ArtifactStatus.UNKNOWN, "SSE", DAY, is_open=None),
+            CalendarDayView(ArtifactStatus.COMPLETE, "SSE", DAY, is_open=False),
+        ]
+        live_p2_fail_stores = [
+            InMemoryM12HistoryStore(live_exc=RuntimeError("m12 live timeout")),
+            InMemoryM12HistoryStore(
+                live_snapshot=PinnedLiveSnapshotReadResult(
+                    ArtifactStatus.FAILED, LIVE_VER, DAY, CUTOFF_LIVE, READ_SEMANTICS_PHASE1A, ()
+                )
+            ),
+        ]
+        for cal_v in cal_p3_variants:
+            for hist_fail in live_p2_fail_stores:
+                out_e1 = run_pre_cycle_role_facts(
+                    _make_e1_request(),
+                    m01_port=InMemoryM01FactStore(calendar_view=cal_v),
+                    m12_history_port=hist_fail,
+                    m12_artifact_port=art,
+                )
+                self.assertIsNone(out_e1.artifact)
+                self.assertEqual(ArtifactStatus.FAILED, out_e1.job_status)
+                self.assertEqual(PublishEligibility.WITHHELD, out_e1.publish_eligibility)
+                self.assertIn(M10_LIVE_SNAPSHOT_READ_FAILED, {d.code for d in out_e1.handover_diagnostics})
+
+                out_e2 = run_post_cycle_role_study(
+                    _make_e2_request(),
+                    m01_port=InMemoryM01FactStore(calendar_view=cal_v),
+                    m12_history_port=hist_fail,
+                    m12_artifact_port=art,
+                )
+                self.assertIsNone(out_e2.artifact)
+                self.assertEqual(ArtifactStatus.FAILED, out_e2.job_status)
+                self.assertIn(M10_LIVE_SNAPSHOT_READ_FAILED, {d.code for d in out_e2.handover_diagnostics})
+
+        # Contrast: closed market (P3a) + live_snapshot BLOCKED (NOT FAILED) -> P3a M10_MARKET_CLOSED wins (P3b not entered!)
+        out_closed_live_blk = run_pre_cycle_role_facts(
+            _make_e1_request(),
+            m01_port=InMemoryM01FactStore(calendar_view=CalendarDayView(ArtifactStatus.COMPLETE, "SSE", DAY, is_open=False)),
+            m12_history_port=InMemoryM12HistoryStore(
+                live_snapshot=PinnedLiveSnapshotReadResult(
+                    ArtifactStatus.BLOCKED, LIVE_VER, DAY, None, READ_SEMANTICS_PHASE1A, ()
+                )
+            ),
+            m12_artifact_port=art,
+        )
+        assert out_closed_live_blk.artifact is not None
+        self.assertEqual(ArtifactStatus.NOT_EVALUABLE, out_closed_live_blk.artifact.artifact_status)
+        self.assertIn(M10_MARKET_CLOSED, {d.code for d in out_closed_live_blk.artifact.diagnostics})
 
 
 if __name__ == "__main__":
