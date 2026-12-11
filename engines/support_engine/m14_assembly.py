@@ -38,8 +38,10 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
    历史/写口与委派口构造注入，缺失不造假实现（历史口缺失=锚读故障
    FAILED，固定读口缺失=R1 FAILED，写口受 OPEN-05 硬门不调用）。
 3. 冻结 M12 AssetDescriptor 无 target_scope_key（scope_tag 是 CW 隔离
-   标签不等价）：复用绑定比对以 getattr 缺失=None 恒 RB2 fail-closed，
-   不冒充、不改 M12；故服务层 REUSED 正向不可达，纯分类器保留 R4-R7。
+   标签不等价）：复用绑定谓词合取结构性常量
+   M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN=False（无注入开关），服务层
+   恒 RB2 并返回完整 NodeCell（即使载体自带同名字段亦不放行、不崩溃），
+   不冒充、不改 M12；故服务层 REUSED 正向不可达，纯分类器保留 R4-R7.
 4. RS-05 截面 records 载体形状未冻结：Live 主线 id 只认记录的
    mainline_id 字段（Mapping 键或 DTO 属性，缺/重/非法即 ANCHOR_
    BLOCKED）；PER_SUBJECT 的 IMPLICATED_RS05_SNAPSHOT 路径对
@@ -60,6 +62,14 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
 8. CW 写口：OPEN-05 未注册前不发起真实 CW_SAVE（零正式库副作用
    优先，终态 WA1 与 A.3 一致）；真库测试另以真实 M12 写口实证
    UNFROZEN 拒识。只读模式 persist=True 在 MA2 拦截，WA2 仅分类器。
+9. §2.4.1 total_count 合同只言「声明总条数与实际数组长度矛盾」，
+   未定同层无数组/多数组时指哪一数组：fail-closed 一律拒识（无法
+   证明唯一同层数组一致），不放行。truncated/has_more/is_subset
+   字段或属性一旦出现只接受 exact False，next_page_token 只接受
+   None，顶层 is_verified_legal_empty 一旦出现须 exact bool 且与
+   提取 ID 空否双向一致；递归遍历 Mapping/list/tuple/冻结具名 DTO
+   （frozen dataclass 或 NamedTuple），循环引用拒识。集合字段结构
+   守卫按 DTO 声明 exact tuple+元素类型（list/str/None/错元素拒）。
 """
 
 from __future__ import annotations
@@ -69,7 +79,7 @@ import json
 import math
 import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as _dc_fields, is_dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -99,6 +109,10 @@ from core.contracts.m14 import (
     PostMarketReviewResultSet, RecipeApprovalStatus, RecipeKind,
     ResultSetDeliveryRef, SubjectUniverseCompletenessProofKind,
     SubjectUniverseSourceKind, SubjectUniverseSourceSpec,
+    A12ExecutableValueDomainSpec, ApprovedA12ParamRule,
+    ApprovedA12ParamWhitelistPolicy, CapabilityVersionSpec,
+    ExplicitInputBatchBinding, ExplicitReusedPinnedRefBinding,
+    SubjectUniverseFieldCompletenessSpec,
 )
 from engines.support_engine.m12_collaboration import classify_pa
 
@@ -117,6 +131,7 @@ OPEN_M14_04_DELEGATION_POLICY_FROZEN = False
 OPEN_M14_05_DIGEST_REGISTERED_M12 = False
 OPEN_M14_06_MULTI_VERSION_RULE_FROZEN = False
 A12_SCHEMA_VALIDATOR_REGISTRY_FROZEN = False
+M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN = False  # F2：冻结 M12 无此字段，复用绑定恒 RB2
 
 READONLY_MODES = frozenset({ExecutionMode.READONLY_REPLAY,
                             ExecutionMode.A04_FILE_VERIFICATION})
@@ -358,6 +373,23 @@ def classify_reused(r_read: str, *, r_bind: str | None = None,
                             artifact_status, True),
             "RA1": NodeCell("R7", ND.NODE_REUSED_PINNED_VALID,
                             artifact_status, True)}[r_art]
+
+
+def reused_binding_ok(*, producer_module: Any, artifact_kind: Any,
+                      target_scope_key: Any, trade_date: Any,
+                      artifact_status: Any, digest_publish_eligibility: Any,
+                      node: ApprovedRecipeNodeSpec, scope: str,
+                      expected_trade_date: date) -> bool:
+    """A.2-b2 复用绑定纯谓词（F2）：冻结 M12 AssetDescriptor 无
+    target_scope_key，合取结构性常量 False——正向结构性不可达，载体
+    自带同名字段/其余全对亦恒 False；无注入开关，不用 scope_tag 替代。"""
+    return M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN \
+        and producer_module == node.producer_module \
+        and artifact_kind == node.artifact_kind \
+        and target_scope_key == scope \
+        and trade_date == expected_trade_date \
+        and classify_pa(artifact_status, digest_publish_eligibility,
+                        has_internal_scope_conflict=False) != "PA4"
 
 
 def cap_violated(status: ArtifactStatus, eligibility: PublishEligibility, *,
@@ -749,26 +781,51 @@ def parse_attestation_path(path: Any) -> tuple[str, ...] | None:
     return tuple(parts) if parts and all(_FIELD_KEY.match(p) for p in parts) else None
 
 
+def _dto_fields(node: Any) -> dict[str, Any] | None:
+    """冻结具名 DTO 字段表：frozen dataclass 实例或 NamedTuple，其余 None。"""
+    if is_dataclass(node) and not isinstance(node, type) \
+            and node.__dataclass_params__.frozen:
+        return {f.name: getattr(node, f.name) for f in _dc_fields(node)}
+    if isinstance(node, tuple) and type(getattr(node, "_fields", None)) is tuple:
+        return dict(zip(node._fields, node))
+    return None
+
+
 def _field(node: Any, key: str) -> tuple[bool, Any]:
     if isinstance(node, Mapping):
         return (key in node, node.get(key))
-    return (hasattr(node, key), getattr(node, key, None)) \
-        if hasattr(node, "__dataclass_fields__") else (False, None)
+    dto = _dto_fields(node)
+    return (key in dto, dto.get(key)) if dto is not None else (False, None)
 
 
-def _truncation_signal(node: Any) -> bool:
-    if isinstance(node, Mapping):
-        if node.get("truncated") is True or node.get("has_more") is True \
-                or node.get("is_subset") is True \
-                or node.get("next_page_token") is not None:
+def _truncation_signal(node: Any, _seen: frozenset[int] = frozenset()) -> bool:
+    """§2.4.1(3) 截断/分页未尽 fail-closed（F1）：递归 Mapping/list/tuple/
+    冻结具名 DTO；truncated/has_more/is_subset 一旦出现只接受 exact
+    False，next_page_token 只接受 None，total_count 只接受 exact int
+    且同层恰一数组并与之等长（无/多数组无法证明一致，拒识）；循环拒。"""
+    dto = _dto_fields(node)
+    if isinstance(node, Mapping) or dto is not None:
+        if id(node) in _seen:
             return True
-        total = node.get("total_count")
-        return any(_truncation_signal(v) for v in node.values()) or \
-            (type(total) is int and any(isinstance(v, (list, tuple)) and len(v) != total
-                                        for k, v in node.items() if k != "total_count"
-                                        and isinstance(v, (list, tuple))))
+        seen = _seen | {id(node)}
+        f = dict(node) if dto is None else dto
+        if any(k in f and f[k] is not False
+               for k in ("truncated", "has_more", "is_subset")):
+            return True
+        if "next_page_token" in f and f["next_page_token"] is not None:
+            return True
+        if "total_count" in f:
+            total = f["total_count"]
+            arrays = [v for k, v in f.items() if k != "total_count"
+                      and isinstance(v, (list, tuple)) and _dto_fields(v) is None]
+            if type(total) is not int or len(arrays) != 1 or len(arrays[0]) != total:
+                return True
+        return any(_truncation_signal(v, seen) for v in f.values())
     if isinstance(node, (list, tuple)):
-        return any(_truncation_signal(v) for v in node)
+        if id(node) in _seen:
+            return True
+        seen = _seen | {id(node)}
+        return any(_truncation_signal(v, seen) for v in node)
     return False
 
 
@@ -802,6 +859,9 @@ def extract_subject_ids(payload: Any, path: str) -> tuple[str, ...] | None:
         out.append(v)
     if len(set(out)) != len(out):   # 重复规范化 ID 严禁静默去重
         return None
+    present, legal = _field(payload, "is_verified_legal_empty")
+    if present and (type(legal) is not bool or legal != (len(out) == 0)):
+        return None   # 顶层合法空集标志须 exact bool 且双向一致（F1）
     return tuple(sorted(out))
 
 
@@ -1176,6 +1236,49 @@ def _recursive_strings(v: Any) -> list[str]:
     return []
 
 
+def _tuple_of(v: Any, kind: type) -> bool:
+    return type(v) is tuple and all(type(x) is kind for x in v)
+
+
+def _request_collections_ok(req) -> bool:
+    """F3 MA1：请求集合字段 exact tuple+元素类型，畸形不抛异常。"""
+    return type(req.rs05_snapshot_versions) is tuple \
+        and all(type(e) is tuple and len(e) == 2
+                and type(e[0]) is SnapshotDomain and type(e[1]) is str
+                for e in req.rs05_snapshot_versions) \
+        and _tuple_of(req.explicit_input_batches, ExplicitInputBatchBinding) \
+        and _tuple_of(req.reused_pinned_refs, ExplicitReusedPinnedRefBinding) \
+        and _tuple_of(req.filter_rationale_refs, str) \
+        and _tuple_of(req.requested_forbidden_gates_or_strategies, str)
+
+
+def _declared_nodes_ok(recipe) -> bool:
+    return _tuple_of(recipe.declared_nodes, ApprovedRecipeNodeSpec) \
+        and all(_tuple_of(n.implicated_rs05_domains, SnapshotDomain)
+                and (n.subject_universe_source is None
+                     or (type(n.subject_universe_source) is SubjectUniverseSourceSpec
+                         and (n.subject_universe_source.field_completeness_proof is None
+                              or type(n.subject_universe_source.field_completeness_proof)
+                              is SubjectUniverseFieldCompletenessSpec)))
+                for n in recipe.declared_nodes)
+
+
+def _recipe_collections_code(recipe) -> M14DiagnosticCode | None:
+    """F3 MA3：方案/节点内集合字段结构守卫，回对应 BLOCKED 诊断码。"""
+    if not _declared_nodes_ok(recipe) \
+            or not _tuple_of(recipe.declared_capability_versions, CapabilityVersionSpec):
+        return DC.M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION
+    pol = recipe.a12_whitelist_policy
+    if type(pol) is not ApprovedA12ParamWhitelistPolicy \
+            or not _tuple_of(pol.allowed_params, ApprovedA12ParamRule) \
+            or any(type(r.value_domain) is not A12ExecutableValueDomainSpec
+                   or type(r.value_domain.allowed_enum_values) is not tuple
+                   or type(r.value_domain.allowed_bool_values) is not tuple
+                   for r in pol.allowed_params):
+        return DC.M14_INVALID_A12_PARAM_SPEC
+    return None
+
+
 class M14WorkshopAssemblyService:
     """M14.ASSEMBLE_* 唯一公开入口；绝不自动触发 M13。"""
 
@@ -1200,11 +1303,16 @@ class M14WorkshopAssemblyService:
             return DC.M14_INVALID_CUTOFF, None
         if req.read_semantics != READ_SEMANTICS_PHASE1A:
             return DC.M14_INVALID_READ_SEMANTICS, None
-        versions = dict(req.rs05_snapshot_versions or ())
-        if len(versions) != len(req.rs05_snapshot_versions or ()) \
+        if not _request_collections_ok(req):
+            return bad, None
+        versions = dict(req.rs05_snapshot_versions)
+        if len(versions) != len(req.rs05_snapshot_versions) \
                 or SnapshotDomain.REGISTRY_LIVE_IDENTITY not in versions:
             return bad, None
-        implicated = {d for n in recipe.declared_nodes for d in n.implicated_rs05_domains}
+        # 方案集合畸形不在 MA1 崩溃：涉案域暂空，由 MA3 对应诊断码拒识
+        implicated = {d for n in recipe.declared_nodes
+                      for d in n.implicated_rs05_domains} \
+            if _declared_nodes_ok(recipe) else set()
         refs = [req.result_set_version, *versions.values(),
                 *(b.batch_value for b in req.explicit_input_batches),
                 *(r.pinned_version_ref for r in req.reused_pinned_refs)]
@@ -1246,6 +1354,12 @@ class M14WorkshopAssemblyService:
         if p is None or p.m12_principal is None:
             return DC.M14_PERMISSION_DENIED
         m = p.m12_principal
+        if any(type(x) is not frozenset for x in (
+                p.allowed_recipe_kinds, p.allowed_plan_ids,
+                p.delegation_authorized_modules, m.allowed_write_ports,
+                m.allowed_producer_modules, m.allowed_plan_ids)) \
+                or not isinstance(m.allowed_artifact_kinds_by_module, Mapping):
+            return DC.M14_PERMISSION_DENIED
         if not set(m.allowed_write_ports) <= {WritePortKind.CW}:
             return DC.M14_PERMISSION_DENIED  # RW/WR/OP 越权；CMD 无写口枚举
         if req.declared_caller_id != m.principal_id \
@@ -1270,6 +1384,9 @@ class M14WorkshopAssemblyService:
             return DC.M14_RECIPE_UNAPPROVED_OR_UNKNOWN
         if recipe.scope_tag is not RECIPE_KIND_TO_SCOPE_TAG.get(recipe.recipe_kind):
             return DC.M14_SCOPE_TAG_RECIPE_MISMATCH
+        collections_code = _recipe_collections_code(recipe)
+        if collections_code is not None:
+            return collections_code
         nodes = recipe.declared_nodes
         vers = recipe.declared_capability_versions
         if not nodes or len({n.node_id for n in nodes}) != len(nodes) \
@@ -1404,16 +1521,17 @@ class M14WorkshopAssemblyService:
                 or r.pinned_version_ref != ref or not r.projection_id \
                 or r.publish_eligibility in (None, PE.NOT_PUBLISHED):
             return classify_reused("RR2"), DC.M14_REUSED_PINNED_REJECTED, None
-        bound = d.producer_module == node.producer_module \
-            and d.artifact_kind == node.artifact_kind \
-            and getattr(d, "target_scope_key", None) == scope \
-            and d.trade_date == req.trade_date \
-            and classify_pa(d.artifact_status, d.digest_publish_eligibility,
-                            has_internal_scope_conflict=False) != "PA4"
-        if not bound:
-            return classify_reused("RR1", r_bind="RB2"), \
-                DC.M14_REUSED_PINNED_REJECTED, None
-        return None, None, r   # 冻结 M12 下不可达（无 target_scope_key）
+        bound = reused_binding_ok(
+            producer_module=d.producer_module, artifact_kind=d.artifact_kind,
+            target_scope_key=getattr(d, "target_scope_key", None),
+            trade_date=d.trade_date, artifact_status=d.artifact_status,
+            digest_publish_eligibility=d.digest_publish_eligibility,
+            node=node, scope=scope, expected_trade_date=req.trade_date)
+        # F2：bound 结构性恒 False；即使未来常量翻转而正向未实现，
+        # 亦 fail-closed 恒 RB2 完整 NodeCell，绝不回 None 使调用方崩溃
+        _ = bound
+        return classify_reused("RR1", r_bind="RB2"), \
+            DC.M14_REUSED_PINNED_REJECTED, None
 
     def assemble_post_market_review(self, *, request: PostMarketAssemblyRequest,
                                     approved_recipe: ApprovedRecipeDescriptor

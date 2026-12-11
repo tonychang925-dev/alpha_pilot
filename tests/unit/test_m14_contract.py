@@ -15,7 +15,7 @@ import hashlib
 import itertools
 import json
 import unittest
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -660,6 +660,135 @@ class ServiceGates(unittest.TestCase):
         self.assertEqual(AS.COMPLETE, classify_assembly("FA1", "NC8", "NO1").assembly_status)
         self.assertEqual("NC1", core_axis((rec_record(
             AS.FAILED, DeclaredNodeRole.CRITICALITY_UNDECIDED_OPEN),), guards_ok=True))
+
+
+@dataclass(frozen=True)
+class _CandidateDto:
+    subject_id: str
+
+
+@dataclass(frozen=True)
+class _PayloadDto:
+    candidates: tuple
+    truncated: object = False
+    has_more: object = False
+    is_subset: object = False
+    next_page_token: object = None
+    total_count: object = 1
+
+
+class MiraPreReviewF1F2F3(unittest.TestCase):
+    """Mira 预审 F1-F3 机械反例（#15 7638887723）：真实函数/DTO，零替身。"""
+
+    def test_f1_truncation_and_legal_empty_fail_closed(self):
+        src = node("M05_CANDIDATE", "M05", "M05")
+        one = (_CandidateDto("600519.SH"),)
+        bad = [
+            # DTO 五类信号
+            _PayloadDto(one, truncated=True), _PayloadDto(one, has_more=True),
+            _PayloadDto(one, is_subset=True),
+            _PayloadDto(one, next_page_token="p2"), _PayloadDto(one, total_count=2),
+            _PayloadDto(one, total_count="1"), _PayloadDto(one, total_count=True),
+            {"wrap": [_PayloadDto(one, truncated=True)],
+             "candidates": [{"subject_id": "600519.SH"}]},
+            # Mapping 非 bool 真值/畸形（只接受 exact False/None/exact int）
+            {"candidates": [{"subject_id": "600519.SH"}], "is_subset": 1},
+            {"candidates": [{"subject_id": "600519.SH"}], "has_more": "true"},
+            {"candidates": [{"subject_id": "600519.SH"}], "truncated": 0},
+            {"candidates": [{"subject_id": "600519.SH"}], "truncated": None},
+            {"candidates": [{"subject_id": "600519.SH"}], "next_page_token": 0},
+            {"candidates": [{"subject_id": "600519.SH"}], "total_count": "1"},
+            {"candidates": [{"subject_id": "600519.SH"}], "total_count": True},
+            {"candidates": [{"subject_id": "600519.SH"}], "total_count": 2},
+            {"candidates": [{"subject_id": "600519.SH"}], "meta": {"total_count": 5}},
+            {"candidates": [{"subject_id": "600519.SH"}], "other": [], "total_count": 1},
+            # 合法空集双向矛盾/非 exact bool
+            {"candidates": [], "is_verified_legal_empty": False},
+            {"candidates": [{"subject_id": "600519.SH"}],
+             "is_verified_legal_empty": True},
+            {"candidates": [], "is_verified_legal_empty": 1},
+            {"candidates": [{"subject_id": "600519.SH"}],
+             "is_verified_legal_empty": 0},
+        ]
+        cyc = {"candidates": [{"subject_id": "600519.SH"}]}
+        cyc["self"] = cyc
+        bad.append(cyc)
+        for payload in bad:
+            out = admit_subject_universe(subject_spec(),
+                                         subject_facts(payload=payload), src)
+            self.assertEqual(("BLOCKED", (), True),
+                             (out.branch, out.universe, out.nc2_violation), payload)
+        # 正面：DTO 信号全合法、空/非空与标志一致
+        self.assertEqual(("600519.SH",), admit_subject_universe(
+            subject_spec(), subject_facts(payload=_PayloadDto(one)), src).universe)
+        self.assertEqual((), extract_subject_ids(
+            {"candidates": [], "is_verified_legal_empty": True},
+            "$.candidates[].subject_id"))
+        self.assertEqual(("600519.SH",), extract_subject_ids(
+            {"candidates": [{"subject_id": "600519.SH"}],
+             "is_verified_legal_empty": False, "truncated": False,
+             "next_page_token": None, "total_count": 1},
+            "$.candidates[].subject_id"))
+
+    def test_f2_reused_binding_structurally_rb2(self):
+        # 纯谓词：含 target_scope_key 且其余全对亦恒 False（不造假端口；
+        # 真实上游 RR1 服务级正向/绑定路径不可达，如实未覆盖）
+        n = node()
+        self.assertFalse(M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN)
+        self.assertFalse(reused_binding_ok(
+            producer_module=n.producer_module, artifact_kind=n.artifact_kind,
+            target_scope_key="MARKET_WIDE", trade_date=DAY,
+            artifact_status=AS.COMPLETE, digest_publish_eligibility=PE.PUBLISHABLE,
+            node=n, scope="MARKET_WIDE", expected_trade_date=DAY))
+        cell = classify_reused("RR1", r_bind="RB2")
+        self.assertEqual(("R3", ND.NODE_REUSED_PINNED_REJECTED, AS.BLOCKED, False),
+                         (cell.cell, cell.disposition, cell.node_status,
+                          cell.forward_consumable))
+        # 服务层真实 DTO+端口如实缺失：完整终态不崩溃
+        r = run(reused_pinned_refs=(ExplicitReusedPinnedRefBinding(
+            "M02_MARKET", "MARKET_WIDE", "rw:M02:v1"),))
+        self.assertEqual(ND.NODE_REUSED_PINNED_READ_FAILED,
+                         r.result_set.result_set_manifest[0].node_assembly_disposition)
+
+    def test_f3_malformed_collections_blocked_no_exception(self):
+        rec, req = recipe(), None
+        req = request(rec)
+        bad_req, manifest = DC.M14_INVALID_REQUEST_OR_CONTEXT, \
+            DC.M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION
+        cases = [(rec, replace(req, **kw), bad_req) for kw in (
+            dict(rs05_snapshot_versions="x"), dict(rs05_snapshot_versions=None),
+            dict(rs05_snapshot_versions=list(req.rs05_snapshot_versions)),
+            dict(rs05_snapshot_versions=((SnapshotDomain.REGISTRY_LIVE_IDENTITY,),)),
+            dict(rs05_snapshot_versions=(("REGISTRY_LIVE_IDENTITY", "v1"),)),
+            dict(reused_pinned_refs=None), dict(reused_pinned_refs="x"),
+            dict(reused_pinned_refs=("x",)),
+            dict(requested_forbidden_gates_or_strategies=None),
+            dict(requested_forbidden_gates_or_strategies=123),
+            dict(requested_forbidden_gates_or_strategies="x"),
+            dict(requested_forbidden_gates_or_strategies=(1,)),
+            dict(explicit_input_batches=None), dict(filter_rationale_refs=None),
+        )]
+        n0 = rec.declared_nodes[0]
+        cases += [(replace(rec, **kw), req, manifest) for kw in (
+            dict(declared_nodes=None), dict(declared_nodes="x"),
+            dict(declared_nodes=list(rec.declared_nodes)),
+            dict(declared_nodes=("x",)),
+            dict(declared_capability_versions=None),
+            dict(declared_capability_versions="x"),
+            dict(declared_nodes=(replace(n0, implicated_rs05_domains=None),)),
+            dict(declared_nodes=(replace(n0, implicated_rs05_domains="x"),)),
+            dict(declared_nodes=(replace(n0, implicated_rs05_domains=("x",)),)),
+            dict(declared_nodes=(replace(n0, subject_universe_source="x"),)),
+        )]
+        cases.append((replace(rec, a12_whitelist_policy=replace(
+            rec.a12_whitelist_policy, allowed_params=None)), req,
+            DC.M14_INVALID_A12_PARAM_SPEC))
+        for rcp, rq, code in cases:
+            r = run(rcp, rq)   # 畸形一律 BLOCKED，零异常/零上游/零 CW
+            self.assertEqual((AS.BLOCKED, PE.WITHHELD, SaveStatus.NOT_ATTEMPTED, None),
+                             (r.assembly_status, r.publish_eligibility,
+                              r.cw_save_status, r.result_set), (rcp, rq))
+            self.assertIn(code, r.error_codes)
 
 
 if __name__ == "__main__":
