@@ -66,6 +66,15 @@
     冲突、L866 清单含多类适用域字段，冻结的 M03/M05/M09/M10 载荷根本
     无此字段，故无此权威字段的非 M07 载荷按不适用处理，不冒充缺失回填
     亦不把 PA8 正例全数打成 PA4（冲突点见交付回执，待裁是否改合同）。
+14. T07/T10/T13/T14（复审第 2 轮）：正式记录与隔离候选 is_confirmed 必
+    exact bool（正式另须 True）；M09 E1 固定读必查嵌套
+    evidence_layer.m10_pre_pinned_version_ref 非空；正式记录
+    cmd_applied_at 必 aware（datetime 或带时区 ISO 字符串）、不晚于截面/
+    上下文 cutoff，T-1 域另须本地日期早于 trade_date；池域按
+    QualificationKey 四元键去重（全等重复去重、同键异内容阻断、缺键
+    阻断）；合法空只认持久化 is_verified_legal_empty=True，空而
+    False/缺失 = ST3（先验角色即 IDENTITY_UNKNOWN），非空而 True 冲突
+    阻断、缺失阻断；过滤后为空不升 ST2。
 """
 
 from __future__ import annotations
@@ -218,7 +227,7 @@ _SQL_PATTERN = re.compile(
     r"|\bgrant\b.+\bon\b"
     r"|\bunion\s+(?:all\s+)?select\b"
     r"|;\s*" + _SQL_KEYWORD + r"\b"
-    r"|(?:^|\s)--(?:\s|$)"
+    r"|--"  # SQL 注释含无空格形态 x--comment / x OR 1=1--
     r"|/\*.*\*/",
     re.IGNORECASE | re.DOTALL,
 )
@@ -1004,9 +1013,19 @@ def _missing_row_fields(row: dict) -> list[str]:
     if row.get("producer_module") == "M07" and (
             payload is None or not hasattr(payload, "has_internal_scope_conflict")):
         missing.append("has_internal_scope_conflict")
-    for name in ("has_coexisting_not_evaluable", "consumed_rc08a_pinned_version_ref"):
-        if payload is not None and hasattr(payload, name) and getattr(payload, name) is None:
-            missing.append(name)
+    if payload is not None and hasattr(payload, "has_coexisting_not_evaluable") \
+            and getattr(payload, "has_coexisting_not_evaluable") is None:
+        missing.append("has_coexisting_not_evaluable")
+    # T07: 适用载荷的 RC-08a 权威引用零默认。M09 E1 无顶层同名字段,
+    # 权威引用在嵌套 evidence_layer.m10_pre_pinned_version_ref, 普通
+    # 固定读口即查、缺失/None/空白阻断; 带顶层字段的载荷同查。
+    if _is_e1_row(row):
+        layer = getattr(payload, "evidence_layer", None)
+        if is_blank(getattr(layer, "m10_pre_pinned_version_ref", None)):
+            missing.append("consumed_rc08a_pinned_version_ref")
+    elif payload is not None and hasattr(payload, "consumed_rc08a_pinned_version_ref") \
+            and is_blank(getattr(payload, "consumed_rc08a_pinned_version_ref")):
+        missing.append("consumed_rc08a_pinned_version_ref")
     return missing
 
 
@@ -1090,6 +1109,21 @@ def project_pinned_read(req: PinnedAssetReadRequest, h_store: str, r_int: str,
 # ---------------------------------------------------------------------------
 
 
+def _aware_moment(value: Any) -> datetime | None:
+    """aware datetime 原样; 带时区 ISO 字符串 (JSONB 记录形状) 解析; 余 None。"""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if is_aware(value) else None
+
+
+POOL_DOMAINS = frozenset({SnapshotDomain.ACTIVE_POOL_T_MINUS_1,
+                          SnapshotDomain.OBSERVATION_POOL_T_MINUS_1})
+QUALIFICATION_KEY_FIELDS = ("stock_id", "domain_type", "domain_id", "path_id")
+
+
 def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
                              ) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
     def st5(code, message):
@@ -1121,33 +1155,85 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
         if contains is True:
             return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "T 日 CMD 污染 T-1 截面")
     records = tuple(row.get("records") or ())
+    # T07: 隔离候选 is_confirmed 同样零默认 (缺失/None/非 bool 阻断)
+    for candidate in tuple(row.get("isolated_unconfirmed_candidates") or ()):
+        if not isinstance(candidate, dict) \
+                or type(candidate.get("is_confirmed")) is not bool:
+            return st5(M12_MISSING_REQUIRED_AUTH_META,
+                       "isolated_unconfirmed_candidates 缺 is_confirmed")
     leaders: dict[Any, int] = {}
     for record in records:
         if not isinstance(record, dict) or record.get("record_source") is None \
                 or record.get("is_cmd_effective") is None:
             return st5(M12_MISSING_REQUIRED_AUTH_META,
                        "正式记录缺 record_source/is_cmd_effective")
+        if type(record.get("is_confirmed")) is not bool:
+            return st5(M12_MISSING_REQUIRED_AUTH_META, "正式记录缺 is_confirmed")
         if record["record_source"] in FORBIDDEN_FORMAL_RECORD_SOURCES:
             return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
                        f"非法来源 {record['record_source']} 冒充正式记录")
-        if record["is_cmd_effective"] is not True:
+        if record["is_cmd_effective"] is not True or record["is_confirmed"] is not True:
             return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "未 CMD 生效记录冒充正式状态")
+        # T10: is_cmd_effective=True 不豁免 cmd_applied_at 时点核验
+        applied = _aware_moment(record.get("cmd_applied_at"))
+        if applied is None:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                       "cmd_applied_at 缺失/None/naive/不可解析, 不得判正式生效")
+        bounds = [b for b in (row.get("cutoff_at"), req.context.cutoff_at)
+                  if is_aware(b)]
+        if any(applied > b for b in bounds) or (
+                req.snapshot_domain in T_MINUS_1_DOMAINS
+                and applied.date() >= req.trade_date):
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                       "cmd_applied_at 时点不合截面边界")
         if record.get("role_kind") == "FORMAL_LEADER":
             key = record.get("mainline_id")
             leaders[key] = leaders.get(key, 0) + 1
             if leaders[key] >= 2:
                 return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
                            "AP-R13 同主线 >=2 正式龙头")
+    if req.snapshot_domain in POOL_DOMAINS and records:
+        # T14: QualificationKey 复合键去重唯一
+        seen: dict[tuple, dict] = {}
+        unique = []
+        for record in records:
+            key = tuple(record.get(f) for f in QUALIFICATION_KEY_FIELDS)
+            if any(is_blank(v) for v in key):
+                return st5(M12_MISSING_REQUIRED_AUTH_META,
+                           f"池记录缺 QualificationKey 字段 {QUALIFICATION_KEY_FIELDS}")
+            if key in seen:
+                if seen[key] != record:
+                    return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                               f"QualificationKey {key} 重复冲突")
+                continue  # 全等重复去重
+            seen[key] = record
+            unique.append(record)
+        records = tuple(unique)
     if row["coverage_status"] == "UNKNOWN":
         return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
                 (_diag(M12_RS05_COVERAGE_UNKNOWN, "版本存在且合法，覆盖不可证"),))
+    # T13/ST2: 合法空只认持久化权威字段, 不由空记录自动推断
+    legal_empty = row.get("is_verified_legal_empty")
+    if not records:
+        if legal_empty is not True:
+            note = ("IDENTITY_UNKNOWN: 先验身份不可证"
+                    if req.snapshot_domain is SnapshotDomain.PRIOR_ROLE_T_MINUS_1
+                    else "空截面未经核验合法空")
+            return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
+                    (_diag(M12_RS05_COVERAGE_UNKNOWN,
+                           f"{note} (is_verified_legal_empty={legal_empty!r})"),))
+        return "ST2", None, (), ()
+    if legal_empty is True:
+        return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                   "非空截面 is_verified_legal_empty=True 冲突")
+    if type(legal_empty) is not bool:
+        return st5(M12_MISSING_REQUIRED_AUTH_META, "缺 is_verified_legal_empty")
     filtered = records
     for field, wanted in (("mainline_id", req.mainline_id_filter),
                           ("root_id", req.root_id_filter), ("domain", req.domain_filter)):
         if wanted is not None:
             filtered = tuple(r for r in filtered if r.get(field) == wanted)
-    return ("ST1" if filtered else "ST2"), None, filtered, ()
-
+    return "ST1", None, filtered, ()
 
 def project_snapshot(req: FormalHistorySnapshotRequest, h_store: str, s_truth: str,
                      row: dict | None = None, records: tuple = (),

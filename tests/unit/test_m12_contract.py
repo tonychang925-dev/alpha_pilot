@@ -120,6 +120,7 @@ from engines.theme_engine.m05_hotspot_discovery import (
 TZ = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
 CUTOFF = datetime(2026, 12, 3, 16, 0, tzinfo=TZ)
+CMD_AT = "2026-12-02T16:00:00+08:00"  # T-1 CMD 生效时点 (JSONB 记录形状)
 D_ORIG = "826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9"
 D_MOD = "aa243e1df77c707e47833f078bbdcd7e6b195143c59bc99fd9aaff2b35534368"
 D_M03 = "4dbde01ed94f8cc07614255875f6ff8d190895f00124a341943b31340645f399"
@@ -248,7 +249,8 @@ def snapshot_row(**over):
                trade_date=DAY, cutoff_at=CUTOFF, snapshot_as_of_basis="T_MINUS_1_PRIOR_ANCHOR",
                contains_same_day_t_cmd_changes=False, coverage_status="VERIFIED",
                is_verified_legal_empty=False, seed_provenance=None,
-               records=({"record_source": "CMD_ROLE", "is_cmd_effective": True,
+               records=({"record_source": "CMD_ROLE", "is_cmd_effective": True, "is_confirmed": True,
+                         "cmd_applied_at": CMD_AT,
                          "mainline_id": "ML-1", "stock_id": "A", "role_kind": "FORMAL_LEADER"},),
                isolated_unconfirmed_candidates=(), candidate_channel_status=None)
     return {**row, **over}
@@ -624,7 +626,8 @@ class TestGuardsAndCases(unittest.TestCase):
             self.assertTrue(any(field in (d.field or "") for d in diags))
         sreq = snapshot_request()
         self.assertEqual("ST1", determine_snapshot_truth(sreq, snapshot_row())[0])
-        self.assertEqual("ST2", determine_snapshot_truth(sreq, snapshot_row(records=()))[0])
+        self.assertEqual("ST2", determine_snapshot_truth(sreq, snapshot_row(
+            records=(), is_verified_legal_empty=True))[0])
         self.assertEqual("ST3", determine_snapshot_truth(
             sreq, snapshot_row(coverage_status="UNKNOWN"))[0])
         self.assertEqual(("ST4", "M12_SEED_UNVERIFIED_OR_UNAPPROVED"),
@@ -645,7 +648,8 @@ class TestGuardsAndCases(unittest.TestCase):
             self.assertEqual("ST5", determine_snapshot_truth(sreq, row)[0])
         filtered = determine_snapshot_truth(
             snapshot_request(mainline_id_filter="ML-OTHER"), snapshot_row())
-        self.assertEqual("ST2", filtered[0])
+        # H4: 过滤后为空不升 ST2 (持久化 False), 仍 ST1 空过滤集
+        self.assertEqual(("ST1", ()), (filtered[0], filtered[2]))
 
     def test_evidence_and_e1_class(self):
         registry = default_digest_verifiers()
@@ -860,7 +864,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
                     "UPDATE t SET x=1", "DELETE FROM t", "DROP TABLE t",
                     "ALTER TABLE t ADD c int", "CREATE TABLE t (x int)",
                     "TRUNCATE TABLE t", "x UNION SELECT y", "x; DROP TABLE t",
-                    "ref -- comment", "ref /*x*/ y", "GRANT SELECT ON t TO u"):
+                    "ref -- comment", "x--comment", "x OR 1=1--", "ref /*x*/ y", "GRANT SELECT ON t TO u"):
             with self.subTest(bad=bad):
                 self.assertTrue(contains_raw_sql(bad))
                 self.assertEqual("M12_RAW_SQL_FORBIDDEN", read_pinned_request_guard(
@@ -897,6 +901,61 @@ class TestAuditFixPureRegression(unittest.TestCase):
             with self.subTest(forged=forged["qualname"]):
                 with self.assertRaises(M12CorruptedRecord):
                     decode_typed_json(forged)
+
+    def test_r2_t07_t10_t13_t14_snapshot_gates(self):
+        sreq, leader = snapshot_request(), snapshot_row()["records"][0]
+        def truth(row, req=sreq):
+            return determine_snapshot_truth(req, row)
+        # H1 is_confirmed 缺失/None: 正式与隔离候选均阻断; 正例 ST1
+        self.assertEqual("ST1", truth(snapshot_row(isolated_unconfirmed_candidates=(
+            {"stock_id": "N", "is_confirmed": False},)))[0])
+        for bad in ({k: v for k, v in leader.items() if k != "is_confirmed"},
+                    {**leader, "is_confirmed": None}):
+            st, code, _, _ = truth(snapshot_row(records=(bad,)))
+            self.assertEqual(("ST5", "M12_MISSING_REQUIRED_AUTH_META"), (st, code))
+        for cand in ({"stock_id": "N"}, {"stock_id": "N", "is_confirmed": None}):
+            st, code, _, _ = truth(snapshot_row(
+                isolated_unconfirmed_candidates=(cand,)))
+            self.assertEqual(("ST5", "M12_MISSING_REQUIRED_AUTH_META"), (st, code))
+        # H2 cmd_applied_at None/naive/同日 T/晚于 cutoff 均不判生效
+        for bad_at in (None, "2026-12-02T16:00:00", "2026-12-03T09:00:00+08:00",
+                       "2026-12-04T16:00:00+08:00", "not-a-time"):
+            st, code, recs, _ = truth(snapshot_row(
+                records=({**leader, "cmd_applied_at": bad_at},)))
+            self.assertEqual(("ST5", "M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT", ()),
+                             (st, code, recs), bad_at)
+        # H4 合法空只认持久化 True
+        self.assertEqual("ST2", truth(snapshot_row(
+            records=(), is_verified_legal_empty=True))[0])
+        for bad in (False, None):
+            st, code, _, diags = truth(snapshot_row(
+                records=(), is_verified_legal_empty=bad))
+            self.assertEqual(("ST3", "M12_RS05_COVERAGE_UNKNOWN"), (st, code))
+            self.assertIn("IDENTITY_UNKNOWN", diags[0].message)
+        self.assertEqual("ST5", truth(snapshot_row(is_verified_legal_empty=True))[0])
+        self.assertEqual("ST5", truth(snapshot_row(is_verified_legal_empty=None))[0])
+        # H3 池复合键: 同股异路径并存 / 全等去重 / 同键异内容阻断 / 缺键阻断
+        pool_req = snapshot_request(
+            snapshot_domain=SnapshotDomain.ACTIVE_POOL_T_MINUS_1,
+            expected_as_of_basis="T_MINUS_1_POOL_BASELINE")
+        base = {"record_source": "CMD_POOL", "is_cmd_effective": True,
+                "is_confirmed": True, "cmd_applied_at": CMD_AT,
+                "stock_id": "A", "domain_type": "MAINLINE",
+                "domain_id": "ML-1", "path_id": "STRONG", "mainline_id": "ML-1"}
+        def pool_row(records):
+            return snapshot_row(snapshot_domain="ACTIVE_POOL_T_MINUS_1",
+                                snapshot_as_of_basis="T_MINUS_1_POOL_BASELINE",
+                                records=tuple(records))
+        st, _, recs, _ = truth(pool_row(
+            [base, {**base, "path_id": "TWO_BOARD"}, dict(base)]), pool_req)
+        self.assertEqual(("ST1", 2), (st, len(recs)))
+        st, code, recs, _ = truth(pool_row(
+            [base, {**base, "admitted_trade_date": "2026-12-01"}]), pool_req)
+        self.assertEqual(("ST5", "M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT", ()),
+                         (st, code, recs))
+        st, code, _, _ = truth(pool_row(
+            [{k: v for k, v in base.items() if k != "path_id"}]), pool_req)
+        self.assertEqual(("ST5", "M12_MISSING_REQUIRED_AUTH_META"), (st, code))
 
 
 if __name__ == "__main__":

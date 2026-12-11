@@ -130,6 +130,7 @@ from source_adapters.market.m12_postgres import (
     bootstrap_m12,
 )
 from tests.unit.test_m12_contract import (
+    CMD_AT,
     CUTOFF,
     DAY,
     D_MOD,
@@ -205,7 +206,7 @@ class M12RealDbAcceptance(unittest.TestCase):
             snapshot_as_of_basis="T_MINUS_1_PRIOR_ANCHOR",
             contains_same_day_t_cmd_changes=False, coverage_status="VERIFIED",
             is_verified_legal_empty=False, seed_provenance=None,
-            records=[{"record_source": "CMD_ROLE", "is_cmd_effective": True,
+            records=[{"record_source": "CMD_ROLE", "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
                       "mainline_id": "ML-1", "stock_id": "600001.SH",
                       "role_kind": "FORMAL_LEADER"}],
             isolated_unconfirmed_candidates=[], candidate_channel_status=None)
@@ -402,7 +403,7 @@ class M12RealDbAcceptance(unittest.TestCase):
         self._insert_snapshot("snap-st3-v1", coverage_status="UNKNOWN")
         self._insert_snapshot("snap-st4-v1", seed_provenance="R_A3_20261204_FROZEN_SEED")
         self._insert_snapshot("snap-st5-polluted-v1", records=[
-            {"record_source": "LEGACY_CSV", "is_cmd_effective": True,
+            {"record_source": "LEGACY_CSV", "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
              "mainline_id": "ML-1", "stock_id": "600001.SH",
              "role_kind": "FORMAL_LEADER"}])
         self._insert_snapshot("snap-st5-tcmd-v1", contains_same_day_t_cmd_changes=True)
@@ -799,7 +800,7 @@ class M12RealDbAcceptance(unittest.TestCase):
             self.assertIn(field, [d.field for d in got.diagnostics])
         corrupt = self.service.read_pinned_asset(read_request(pinned_version_ref="m12:corrupt"))
         self.assertEqual((_S.FAILED, None), (corrupt.read_status, corrupt.payload_view))
-        leader = {"record_source": "CMD_ROLE", "is_cmd_effective": True,
+        leader = {"record_source": "CMD_ROLE", "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
                   "mainline_id": "ML-1", "stock_id": "600001.SH",
                   "role_kind": "FORMAL_LEADER"}
         self._insert_snapshot("snap-no-contains", contains_same_day_t_cmd_changes=None)
@@ -981,7 +982,7 @@ class M12RealDbAcceptance(unittest.TestCase):
 
     # -- T12/T13/T14/T16 ------------------------------------------------------
     def test_t12_t13_t14_t16_snapshots_service(self):
-        leader = {"record_source": "CMD_ROLE", "is_cmd_effective": True,
+        leader = {"record_source": "CMD_ROLE", "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
                   "mainline_id": "ML-1", "stock_id": "600001.SH",
                   "role_kind": "FORMAL_LEADER"}
         self._insert_snapshot("live-1", snapshot_domain="LIVE_SCOPE",
@@ -1005,7 +1006,8 @@ class M12RealDbAcceptance(unittest.TestCase):
         self.assertEqual(_S.BLOCKED, absent.read_status)
         self.assertIn("M12_RS05_SNAPSHOT_NOT_FOUND", [d.code for d in absent.diagnostics])
         # T13 干净 A + 通道 B / 双龙头 / 未生效 / 种子恒阻断
-        nominated = {"record_source": "UNCONFIRMED_NOMINATED", "mainline_id": "ML-1",
+        nominated = {"record_source": "UNCONFIRMED_NOMINATED", "is_confirmed": False,
+                     "mainline_id": "ML-1",
                      "stock_id": "600002.SH", "role_kind": "NOMINATED"}
         self._insert_snapshot("prior-clean", isolated_unconfirmed_candidates=[nominated],
                               candidate_channel_status="COMPLETE")
@@ -1028,8 +1030,9 @@ class M12RealDbAcceptance(unittest.TestCase):
                 self.assertEqual((_S.BLOCKED, ()), (got.read_status, got.records))
                 self.assertIn(code, [d.code for d in got.diagnostics])
         # T14 同股分域 / 池污染 / 退潮冒充与合法
-        pool = {"record_source": "CMD_POOL", "is_cmd_effective": True,
-                "mainline_id": "ML-1", "stock_id": "600001.SH"}
+        pool = {"record_source": "CMD_POOL", "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
+                "mainline_id": "ML-1", "stock_id": "600001.SH",
+                "domain_type": "MAINLINE", "domain_id": "ML-1", "path_id": "STRONG"}
         for domain, version, extra in (
                 ("ACTIVE_POOL_T_MINUS_1", "pool-active", {"records": [{**pool, "domain": "MAINLINE"}]}),
                 ("OBSERVATION_POOL_T_MINUS_1", "pool-obs",
@@ -1052,12 +1055,12 @@ class M12RealDbAcceptance(unittest.TestCase):
         for i, source in enumerate(("M09_R1", "M09_R2", "CW_OPINION", "AI_OPINION")):
             self._insert_snapshot(f"fade-fake-{i}", snapshot_domain="FORMAL_FADE_CMD",
                                   snapshot_as_of_basis="CMD_EFFECTIVE",
-                                  records=[{"record_source": source, "is_cmd_effective": True,
+                                  records=[{"record_source": source, "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
                                             "mainline_id": "ML-1",
                                             "fade_status": "EXITED_FORMAL_FADE"}])
         self._insert_snapshot("fade-real", snapshot_domain="FORMAL_FADE_CMD",
                               snapshot_as_of_basis="CMD_EFFECTIVE",
-                              records=[{"record_source": "CMD_FADE", "is_cmd_effective": True,
+                              records=[{"record_source": "CMD_FADE", "is_cmd_effective": True, "is_confirmed": True, "cmd_applied_at": CMD_AT,
                                         "mainline_id": "ML-1",
                                         "fade_status": "EXITED_FORMAL_FADE"}])
         def fade(v):
@@ -1370,6 +1373,82 @@ class M12RealDbAcceptance(unittest.TestCase):
             pinned_version_ref=receipt.pinned_version_ref,
             expected_producer_module="M03", expected_artifact_kind="M03_OBJECT_RESULT"))
         self.assertEqual((_S.COMPLETE, payload), (got.read_status, got.payload_view))
+
+    def test_r2_snapshot_gates_and_m09_nested_ref(self):
+        leader = {"record_source": "CMD_ROLE", "is_cmd_effective": True,
+                  "is_confirmed": True, "cmd_applied_at": CMD_AT,
+                  "mainline_id": "ML-1", "stock_id": "600001.SH",
+                  "role_kind": "FORMAL_LEADER"}
+        self._insert_snapshot("r2-no-confirmed", records=[
+            {k: v for k, v in leader.items() if k != "is_confirmed"}])
+        self._insert_snapshot("r2-cand-no-confirmed",
+                              isolated_unconfirmed_candidates=[{"stock_id": "N"}])
+        self._insert_snapshot("r2-cmd-none",
+                              records=[{**leader, "cmd_applied_at": None}])
+        self._insert_snapshot("r2-cmd-sameday", records=[
+            {**leader, "cmd_applied_at": "2026-12-03T09:00:00+08:00"}])
+        self._insert_snapshot("r2-empty-false", records=[],
+                              is_verified_legal_empty=False)
+        self._insert_snapshot("r2-empty-none", records=[],
+                              is_verified_legal_empty=None)
+        pool = {"record_source": "CMD_POOL", "is_cmd_effective": True,
+                "is_confirmed": True, "cmd_applied_at": CMD_AT,
+                "stock_id": "600001.SH", "domain_type": "MAINLINE",
+                "domain_id": "ML-1", "path_id": "STRONG", "mainline_id": "ML-1"}
+        for version, records in (
+                ("r2-pool-dedup", [pool, dict(pool),
+                                   {**pool, "path_id": "TWO_BOARD"}]),
+                ("r2-pool-conflict", [pool, {**pool, "admitted_trade_date": "2026-12-01"}])):
+            self._insert_snapshot(
+                version, snapshot_domain="ACTIVE_POOL_T_MINUS_1",
+                snapshot_as_of_basis="T_MINUS_1_POOL_BASELINE", records=records)
+        def read(v, **over):
+            return self.service.read_formal_history_snapshot(
+                snapshot_request(snapshot_version=v, **over))
+        for v in ("r2-no-confirmed", "r2-cand-no-confirmed",
+                  "r2-cmd-none", "r2-cmd-sameday"):
+            self.assertEqual((_S.BLOCKED, ()), (read(v).read_status, read(v).records), v)
+        for v in ("r2-empty-false", "r2-empty-none"):
+            got = read(v)
+            self.assertEqual((_S.UNKNOWN, None, ()),
+                             (got.read_status, got.is_verified_legal_empty, got.records), v)
+        pool_over = dict(snapshot_domain=SnapshotDomain.ACTIVE_POOL_T_MINUS_1,
+                         expected_as_of_basis="T_MINUS_1_POOL_BASELINE")
+        self.assertEqual(2, len(read("r2-pool-dedup", **pool_over).records))
+        self.assertEqual(_S.BLOCKED, read("r2-pool-conflict", **pool_over).read_status)
+        # H1 真实 M09 E1: 嵌套引用在则普通固定读放行, 持久化置空则阻断
+        payload, receipt = self._save_e1(DAY, "m09-e1-20261203-ML-2026-001-v1")
+        self.assertTrue(payload.evidence_layer.m10_pre_pinned_version_ref)
+        ctx = context(cutoff_at=CUTOFF + timedelta(hours=1))
+        def read_e1(ref):
+            return self.service.read_pinned_asset(read_request(
+                ctx, pinned_version_ref=ref, expected_producer_module="M09",
+                expected_artifact_kind="E1_SINGLE_CYCLE"))
+        self.assertEqual(_S.COMPLETE, read_e1(receipt.pinned_version_ref).read_status)
+        cols = [x[0] for x in self._query(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema=%s AND table_name='m12_assets' "
+            "ORDER BY ordinal_position", (self.schema,))]
+        row = dict(zip(cols, self._query(
+            f'SELECT {", ".join(cols)} FROM "{self.schema}"."m12_assets" '
+            "WHERE pinned_version_ref=%s", (receipt.pinned_version_ref,))[0]))
+        def blank_ref(node):
+            if isinstance(node, dict):
+                return {k: (None if k == "m10_pre_pinned_version_ref"
+                            else blank_ref(v)) for k, v in node.items()}
+            return [blank_ref(v) for v in node] if isinstance(node, list) else node
+        row.update(pinned_version_ref="m12:e1-no-nested-ref",
+                   natural_version_key="m09-e1-no-nested",
+                   payload_json=blank_ref(row["payload_json"]))
+        self._query(
+            f'INSERT INTO "{self.schema}"."m12_assets" ({", ".join(cols)}) '
+            f'VALUES ({", ".join(["%s"] * len(cols))})',
+            [json.dumps(row[c], ensure_ascii=False)
+             if isinstance(row[c], (dict, list)) else row[c] for c in cols])
+        got = read_e1("m12:e1-no-nested-ref")
+        self.assertEqual((_S.BLOCKED, None), (got.read_status, got.payload_view))
+        self.assertIn("consumed_rc08a_pinned_version_ref",
+                      [d.field for d in got.diagnostics])
 
 
 if __name__ == "__main__":
