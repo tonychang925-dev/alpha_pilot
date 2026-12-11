@@ -140,6 +140,7 @@ from engines.theme_engine.m06_industry_logic import (
     serialize_digest_preimage,
     validate_triplet_48_cells,
 )
+from source_adapters.jyhf.m06_upstream_bridge import M06PinnedAssetReadBridge
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 TZ_UTC = timezone.utc
@@ -2688,6 +2689,59 @@ class M06ContractUnitTests(unittest.TestCase):
         self.assertEqual(10, len(M06_OPEN_ITEMS))
         self.assertEqual([f"OPEN-M06-{i:02d}" for i in range(1, 11)], [k for k, _ in M06_OPEN_ITEMS])
         self.assertFalse(LOGIC_TYPE_ENUM_FROZEN)
+
+    def test_bridge_pinned_not_found_diagnostics_in_contract_section4_closed_set(self) -> None:
+        # Frozen Contract v0.1 §4 closed diagnostic set (L1044-L1087, 44 codes).
+        section4 = frozenset({
+            "M06_INVALID_CUTOFF", "M06_INVALID_REQUEST_CONTEXT", "M06_STRICT_PIT_REJECTED",
+            "M06_FORBIDDEN_MARKET_FIELD", "M06_FORBIDDEN_RAW_DATA", "M06_INVALID_SCOPE_SOURCE",
+            "M06_SCOPE_INVARIANT_VIOLATION", "M06_M05_CANDIDATE_DISALLOWED",
+            "M06_LIVE_SCOPE_UNAVAILABLE", "M06_L1_VERIFICATION_INVALID",
+            "M06_INVALID_EVALUATION_WINDOW", "M06_MISSING_M04_PINNED_REF",
+            "M06_IMPLICIT_LATEST_FORBIDDEN", "M06_EMPTY_BATCH_TARGETS", "M06_M12_READ_FAILED",
+            "M06_READ_RESULT_CONTRACT_INVALID", "M06_M04_ALL_TRACKS_FAILED",
+            "M06_M04_ALL_TRACKS_BLOCKED", "M06_M04_ALL_TRACKS_UNKNOWN",
+            "M06_M04_ALL_TRACKS_NOT_EVALUABLE", "M06_M04_TRACK_GAP_PARTIAL",
+            "M06_SOURCE_TIME_PRECISION_UNKNOWN", "M06_CONFIRMED_EVIDENCE_EMPTY",
+            "M06_S_LEG_NOT_ENABLED", "M06_S_LEG_ASSEMBLY_UNTRUSTED",
+            "M06_S_LEG_AUTHORITY_UNVERIFIED", "M06_S_LEG_EXECUTION_FAILED",
+            "M06_S_LEG_BUDGET_EXCEEDED", "M06_EVIDENCE_INSUFFICIENT_OR_CONFLICT",
+            "M06_LINE_CLASSIFICATION_UNKNOWN", "M06_LOGIC_TYPE_UNFROZEN_UNKNOWN",
+            "M06_UNFROZEN_LOGIC_TYPE_VIOLATION", "M06_ILLEGAL_TRIPLET_VIOLATION",
+            "M06_WEAK_INVARIANT_VIOLATION", "M06_FALSE_COUNTER_EVIDENCE_INSUFFICIENT",
+            "M06_TRUE_SUPPORTING_EVIDENCE_MISSING", "M06_EVIDENCE_REF_CLOSURE_VIOLATION",
+            "M06_INTERNAL_ENGINE_FAILED", "M06_M12_CONTEXT_INVALID",
+            "M06_WORKSHOP_SAVE_POLICY_UNFROZEN", "M06_M12_SAVE_FAILED",
+            "M06_HANDOVER_BLANK_VERSION_REF", "M06_HANDOVER_DIGEST_MISMATCH",
+            "M06_EVALUATION_VERSION_CONFLICT",
+        })
+        self.assertEqual(44, len(section4))
+        # Real bridge with no provisioned pinned assets: both not-found paths.
+        bridge = M06PinnedAssetReadBridge()
+        for track in M04EvidenceTrack:
+            with self.subTest(track=track):
+                m04 = bridge.read_pinned_m04_track(
+                    track=track,
+                    trade_date=D_1203,
+                    pinned_version_ref="m04-pinned-absent",
+                    purpose=PURPOSE,
+                )
+                self.assertIs(PinnedReadStatus.BLOCKED, m04.read_status)
+                self.assertIsNone(m04.artifact)
+                self.assertIsNone(m04.pinned_version_ref)
+                self.assertIsNone(m04.save_status)
+                self.assertTrue({d.code for d in m04.diagnostics} <= section4)
+                self.assertEqual((), m04.diagnostics)
+        m05 = bridge.read_pinned_m05_candidate_set(
+            pinned_version_ref="m05-pinned-absent", purpose=PURPOSE
+        )
+        self.assertIs(PinnedReadStatus.BLOCKED, m05.read_status)
+        self.assertIsNone(m05.candidate_set)
+        self.assertIsNone(m05.pinned_version_ref)
+        self.assertIsNone(m05.save_status)
+        self.assertTrue({d.code for d in m05.diagnostics} <= section4)
+        # Contract §3.1 L863 / §4 L1051.
+        self.assertEqual(["M06_M05_CANDIDATE_DISALLOWED"], [d.code for d in m05.diagnostics])
 
 
 if __name__ == "__main__":

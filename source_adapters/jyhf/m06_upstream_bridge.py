@@ -110,14 +110,11 @@ class M06PinnedAssetReadBridge(M06UpstreamReadPort):
                 save_status=None,
                 pinned_version_ref=None,
                 artifact=None,
-                diagnostics=(
-                    Diagnostic(
-                        code="M06_M12_PINNED_M04_NOT_FOUND",
-                        field=track.value,
-                        key=(trade_date.isoformat(), pinned_version_ref),
-                        message=f"pinned M04 artifact {pinned_version_ref!r} not found in read-only store",
-                    ),
-                ),
+                # Contract §3.1 (L862): a BLOCKED pinned M04 track carries no
+                # M06 diagnostic of its own; the engine records s_k(d)=BLOCKED
+                # and emits the §4 aggregation code (e.g. L1061
+                # M06_M04_ALL_TRACKS_BLOCKED / L1064 M06_M04_TRACK_GAP_PARTIAL).
+                diagnostics=(),
             )
         return PinnedM04TrackReadResult(
             track=track,
@@ -147,7 +144,7 @@ class M06PinnedAssetReadBridge(M06UpstreamReadPort):
                 candidate_set=None,
                 diagnostics=(
                     Diagnostic(
-                        code="M06_M12_PINNED_M05_NOT_FOUND",
+                        code="M06_M05_CANDIDATE_DISALLOWED",
                         field="m05_pinned_version_ref",
                         key=(pinned_version_ref,),
                         message=f"pinned M05 FixedCandidateSet {pinned_version_ref!r} not found",
