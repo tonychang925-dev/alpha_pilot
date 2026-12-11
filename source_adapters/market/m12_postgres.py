@@ -1,0 +1,830 @@
+"""AlphaPilot M12 PostgreSQL repository (independent research database).
+
+Storage only: this adapter implements the repository duck protocol defined
+in ``engines.support_engine.m12_collaboration`` and contains no business
+judgment (no authorisation, digest, idempotency-comparison or state
+classification logic -- all of that lives in the service layer).
+
+Contract anchors (M12 Contract v0.1):
+- §4.2 red line 4: saved fixed versions are permanently read-only and
+  concurrent submissions of the same IdempotencyKey
+  ``(asset_category, producer_module, artifact_kind, natural_version_key)``
+  must be made unique by a storage-layer atomic unique constraint (no
+  cross-process global lock).  Here: a UNIQUE constraint on exactly that
+  tuple plus ``INSERT ... ON CONFLICT DO NOTHING RETURNING`` (no conflict
+  target: the pinned-ref UNIQUE constraint races the natural-key one for
+  the same row, and a targeted ON CONFLICT would let the other index raise
+  UniqueViolation -- measured on the real database, layer-2 concurrency);
+  the loser of a concurrent race then SELECTs the committed authoritative row
+  in the same transaction (READ COMMITTED, so the winner's commit that
+  unblocked the ON CONFLICT wait is visible).  Immutability is enforced in
+  the database itself by BEFORE UPDATE/DELETE triggers that raise.
+- §4.2 red line 3: zero silent defaults.  Authoritative columns other than
+  the natural key / pinned ref are nullable with no defaults, so a record
+  that is missing a required authoritative field reads back with ``None``
+  for the read port to reject -- this layer never backfills ``False`` /
+  ``SAVED`` / ``""`` / ``()``.
+- §4.1 / §4.2 red line 2: M12 never writes formal state.  The formal
+  history snapshot table is therefore read-only from this adapter
+  (``get_snapshot`` only; there is deliberately no snapshot insert/update
+  method, and no delete/drop method for any table).
+
+Credentials: only via the libpq password file named by the ``PGPASSFILE``
+environment variable (set from the ``pgpassfile`` constructor parameter,
+default ``/Users/admin/alphapilot-pg/credentials/pgpass``, when the
+environment does not already provide one).  No password value is ever read
+into code, a DSN, or a log line; a DSN carrying a password is rejected.
+
+JSON shapes:
+- ``payload_json`` / ``evidence_refs`` / audit ``record_json`` use the typed
+  codec below (dataclasses and enums only from ``core.contracts.*``), so a
+  frozen contract DTO round-trips exactly, including ``Decimal``, aware
+  ``datetime`` offsets, tuples, frozensets and ``Diagnostic.key`` tuples.
+- ``idempotency_meta`` (service-built comparable JSON), ``upstream_pinned_refs``
+  / ``limitations_and_open_disclosures`` (lists of strings) and snapshot
+  ``records`` / ``isolated_unconfirmed_candidates`` (lists of plain dicts,
+  written by the formal-state side, not by M12) are stored as plain JSONB
+  and returned as-is.
+
+psycopg2 is imported lazily at connection time (same pattern as
+``m01_postgres.py``); importing this module needs no driver and no database.
+Every operation uses one fresh connection, static SQL with bound values,
+and commits or rolls back before closing.  I/O failures raise
+``M12StoreError`` carrying the original exception type; undecodable stored
+records raise ``M12CorruptedRecord``.  Nothing is swallowed, retried, or
+replaced by a fallback.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import math
+import os
+import re
+import shutil
+from contextlib import contextmanager
+from dataclasses import fields, is_dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+
+from core.contracts.m12 import AuditAccessRecord
+from engines.support_engine.m12_collaboration import (
+    BudgetCheck,
+    M12CorruptedRecord,
+    M12StoreError,
+)
+
+__all__ = [
+    "PostgresM12Repository",
+    "M12PostgresRepository",
+    "encode_typed_json",
+    "decode_typed_json",
+    "DEFAULT_PGPASSFILE",
+    "DEFAULT_DATA_DIRECTORY",
+]
+
+DEFAULT_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass"
+DEFAULT_DATA_DIRECTORY = "/Users/admin/alphapilot-pg/data"
+
+_GIB = 1024 ** 3
+_DISK_STOP_BYTES = 15 * _GIB
+_DB_ALERT_BYTES = 5 * _GIB
+_DB_STOP_BYTES = 10 * _GIB
+
+_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CONTRACT_MODULE = re.compile(r"^core\.contracts\.[A-Za-z_][A-Za-z0-9_]*$")
+_DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@")
+
+_TYPE_MARKER = "__m12_type__"
+
+
+# ---------------------------------------------------------------------------
+# Typed JSON codec
+# ---------------------------------------------------------------------------
+#
+# Plain JSON scalars stay plain (None / bool / int / str).  Everything else
+# -- including dict, list and float -- is a tagged object, so (a) a user dict
+# can never collide with the marker, (b) non-string dict keys survive, and
+# (c) float/Decimal never pass through JSONB's numeric type, which would
+# lose the int/float distinction and decimal scale.
+
+
+def encode_typed_json(value: Any) -> Any:
+    """Encode a contract object graph into JSON-serialisable plain data.
+
+    Raises ``TypeError`` for anything outside the supported set (dataclasses
+    and enums from ``core.contracts.*`` only, date, aware datetime, tuple,
+    list, frozenset, dict/Mapping, Decimal, str/int/float/bool/None) and
+    ``ValueError`` for naive datetimes and non-finite numbers.  There is no
+    best-effort fallback encoding.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Enum):  # before int/str: contract enums are str Enums
+        _require_contract_class(type(value))
+        return {
+            _TYPE_MARKER: "enum",
+            "module": type(value).__module__,
+            "qualname": type(value).__qualname__,
+            "value": encode_typed_json(value.value),
+        }
+    if isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float is not storable: {value!r}")
+        return {_TYPE_MARKER: "float", "value": repr(value)}
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"non-finite Decimal is not storable: {value!r}")
+        return {_TYPE_MARKER: "decimal", "value": str(value)}
+    if isinstance(value, datetime):  # before date: datetime is a date
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(f"naive datetime is not storable: {value!r}")
+        return {_TYPE_MARKER: "datetime", "value": value.isoformat()}
+    if isinstance(value, date):
+        return {_TYPE_MARKER: "date", "value": value.isoformat()}
+    if is_dataclass(value) and not isinstance(value, type):
+        _require_contract_class(type(value))
+        return {
+            _TYPE_MARKER: "dataclass",
+            "module": type(value).__module__,
+            "qualname": type(value).__qualname__,
+            "fields": {
+                f.name: encode_typed_json(getattr(value, f.name))
+                for f in fields(value)
+                if f.init
+            },
+        }
+    if isinstance(value, tuple):
+        return {_TYPE_MARKER: "tuple",
+                "items": [encode_typed_json(v) for v in value]}
+    if isinstance(value, list):
+        return {_TYPE_MARKER: "list",
+                "items": [encode_typed_json(v) for v in value]}
+    if isinstance(value, frozenset):
+        items = [encode_typed_json(v) for v in value]
+        items.sort(key=lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False))
+        return {_TYPE_MARKER: "frozenset", "items": items}
+    if isinstance(value, Mapping):
+        return {
+            _TYPE_MARKER: "dict",
+            "entries": [
+                [encode_typed_json(k), encode_typed_json(v)]
+                for k, v in value.items()
+            ],
+        }
+    raise TypeError(
+        f"unsupported type for M12 typed JSON: {type(value).__module__}."
+        f"{type(value).__qualname__}"
+    )
+
+
+def _require_contract_class(cls: type) -> None:
+    if not _CONTRACT_MODULE.match(cls.__module__):
+        raise TypeError(
+            f"only core.contracts.* dataclasses/enums are storable, got "
+            f"{cls.__module__}.{cls.__qualname__}"
+        )
+
+
+def _corrupted(detail: str) -> M12CorruptedRecord:
+    return M12CorruptedRecord(f"corrupted M12 typed JSON record: {detail}")
+
+
+def _resolve_contract_class(module: Any, qualname: Any) -> type:
+    if not isinstance(module, str) or not _CONTRACT_MODULE.match(module):
+        raise _corrupted(f"module not in core.contracts.* whitelist: {module!r}")
+    if not isinstance(qualname, str) or not qualname:
+        raise _corrupted(f"missing qualname: {qualname!r}")
+    try:
+        obj: Any = importlib.import_module(module)
+        for part in qualname.split("."):
+            obj = getattr(obj, part)
+    except (ImportError, AttributeError) as exc:
+        raise _corrupted(f"unknown class {module}.{qualname}: {exc}") from exc
+    if not isinstance(obj, type) or obj.__module__ != module \
+            or obj.__qualname__ != qualname:
+        raise _corrupted(f"{module}.{qualname} is not that module's class")
+    return obj
+
+
+def decode_typed_json(data: Any) -> Any:
+    """Inverse of :func:`encode_typed_json`.
+
+    Any unknown tag, non-whitelisted or unknown class, field-set mismatch,
+    naive datetime, or value the contract DTO itself rejects raises
+    ``M12CorruptedRecord`` -- a damaged record is never partially decoded.
+    """
+    if data is None or isinstance(data, (bool, str, int)):
+        return data
+    if not isinstance(data, dict) or _TYPE_MARKER not in data:
+        raise _corrupted(f"untagged composite or scalar: {type(data).__name__}")
+    tag = data[_TYPE_MARKER]
+
+    if tag in ("tuple", "list", "frozenset"):
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise _corrupted(f"{tag} items is not a list")
+        decoded = [decode_typed_json(v) for v in items]
+        if tag == "tuple":
+            return tuple(decoded)
+        if tag == "list":
+            return decoded
+        try:
+            return frozenset(decoded)
+        except TypeError as exc:
+            raise _corrupted(f"unhashable frozenset item: {exc}") from exc
+    if tag == "dict":
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise _corrupted("dict entries is not a list")
+        result: dict[Any, Any] = {}
+        for entry in entries:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise _corrupted(f"dict entry is not a pair: {entry!r}")
+            key = decode_typed_json(entry[0])
+            try:
+                if key in result:
+                    raise _corrupted(f"duplicate dict key: {key!r}")
+                result[key] = decode_typed_json(entry[1])
+            except TypeError as exc:
+                raise _corrupted(f"unhashable dict key {key!r}: {exc}") from exc
+        return result
+    if tag == "float":
+        try:
+            number = float(data["value"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _corrupted(f"bad float {data.get('value')!r}: {exc}") from exc
+        if not math.isfinite(number):
+            raise _corrupted(f"non-finite float: {number!r}")
+        return number
+    if tag == "decimal":
+        try:
+            number_d = Decimal(data["value"])
+        except (KeyError, TypeError, InvalidOperation) as exc:
+            raise _corrupted(f"bad Decimal {data.get('value')!r}: {exc}") from exc
+        if not number_d.is_finite():
+            raise _corrupted(f"non-finite Decimal: {number_d!r}")
+        return number_d
+    if tag == "date":
+        try:
+            return date.fromisoformat(data["value"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _corrupted(f"bad date {data.get('value')!r}: {exc}") from exc
+    if tag == "datetime":
+        try:
+            moment = datetime.fromisoformat(data["value"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _corrupted(f"bad datetime {data.get('value')!r}: {exc}") from exc
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise _corrupted(f"stored datetime is naive: {moment!r}")
+        return moment
+    if tag == "enum":
+        cls = _resolve_contract_class(data.get("module"), data.get("qualname"))
+        if not issubclass(cls, Enum):
+            raise _corrupted(f"{cls.__module__}.{cls.__qualname__} is not an Enum")
+        if "value" not in data:
+            raise _corrupted("enum without value")
+        try:
+            return cls(decode_typed_json(data["value"]))
+        except ValueError as exc:
+            raise _corrupted(
+                f"unknown {cls.__qualname__} value {data['value']!r}") from exc
+    if tag == "dataclass":
+        cls = _resolve_contract_class(data.get("module"), data.get("qualname"))
+        if not is_dataclass(cls):
+            raise _corrupted(f"{cls.__module__}.{cls.__qualname__} is not a dataclass")
+        stored = data.get("fields")
+        if not isinstance(stored, dict):
+            raise _corrupted(f"{cls.__qualname__} fields is not an object")
+        expected = {f.name for f in fields(cls) if f.init}
+        if set(stored) != expected:
+            raise _corrupted(
+                f"{cls.__qualname__} field set mismatch: "
+                f"missing={sorted(expected - set(stored))} "
+                f"extra={sorted(set(stored) - expected)}"
+            )
+        kwargs = {name: decode_typed_json(v) for name, v in stored.items()}
+        try:
+            return cls(**kwargs)
+        except M12CorruptedRecord:
+            raise
+        except Exception as exc:  # DTO __post_init__ rejected its own record
+            raise _corrupted(
+                f"{cls.__qualname__} rejected stored fields: "
+                f"{type(exc).__name__}: {exc}") from exc
+    raise _corrupted(f"unknown type tag: {tag!r}")
+
+
+# ---------------------------------------------------------------------------
+# Repository
+# ---------------------------------------------------------------------------
+
+# Asset row keys (ARCH-BRIEF) that map 1:1 onto scalar columns.  Enum values
+# arrive already as their .value strings; dates/datetimes stay native.
+_ASSET_SCALAR_COLUMNS = (
+    "asset_category", "authority_class", "write_port", "producer_module",
+    "artifact_kind", "natural_version_key", "pinned_version_ref",
+    "subject_ref", "trade_date", "cutoff_at", "read_semantics",
+    "contract_version", "rule_version", "digest_schema_version",
+    "content_digest", "artifact_status", "digest_publish_eligibility",
+    "publish_eligibility", "save_status", "persisted_at", "scope_version",
+    "parent_version_ref", "plan_id", "plan_version", "scope_tag",
+)
+_ASSET_JSON_COLUMNS = (
+    "upstream_pinned_refs", "evidence_refs",
+    "limitations_and_open_disclosures", "payload_json", "idempotency_meta",
+)
+_ASSET_COLUMNS = _ASSET_SCALAR_COLUMNS + _ASSET_JSON_COLUMNS
+_NATURAL_KEY = ("asset_category", "producer_module", "artifact_kind",
+                "natural_version_key")
+
+_SNAPSHOT_COLUMNS = (
+    "snapshot_domain", "snapshot_version", "trade_date", "cutoff_at",
+    "snapshot_as_of_basis", "contains_same_day_t_cmd_changes",
+    "coverage_status", "is_verified_legal_empty", "seed_provenance",
+    "records", "isolated_unconfirmed_candidates", "candidate_channel_status",
+)
+
+
+class PostgresM12Repository:
+    """Writable M12 repository on the independent AlphaPilot PG instance.
+
+    ``dsn`` (without a password) or the individual connection parameters may
+    be injected, as may ``schema`` -- integration tests isolate themselves
+    in their own schema and clean up by dropping it, which is also the only
+    way rows ever leave these immutable tables.
+    """
+
+    def __init__(
+        self,
+        dsn: str | None = None,
+        *,
+        schema: str = "public",
+        host: str = "127.0.0.1",
+        port: int = 5434,
+        dbname: str = "alphapilot_m12",
+        user: str = "alphapilot",
+        pgpassfile: str | None = DEFAULT_PGPASSFILE,
+        data_directory: str = DEFAULT_DATA_DIRECTORY,
+    ) -> None:
+        if not _IDENTIFIER.match(schema) or len(schema) > 63:
+            raise ValueError(f"invalid schema identifier: {schema!r}")
+        if dsn is not None and _DSN_PASSWORD.search(dsn):
+            raise ValueError(
+                "DSN must not carry a password; credentials come only from "
+                "the PGPASSFILE password file"
+            )
+        self._dsn = dsn
+        self._schema = schema
+        self._connect_params = {"host": host, "port": port,
+                                "dbname": dbname, "user": user}
+        self._pgpassfile = pgpassfile
+        self._data_directory = data_directory
+
+    @property
+    def schema(self) -> str:
+        return self._schema
+
+    # -- connection plumbing ------------------------------------------------
+
+    def _table(self, name: str) -> str:
+        return f'"{self._schema}"."{name}"'
+
+    @contextmanager
+    def _connection(self) -> Iterator[Any]:
+        # Credentials only via PGPASSFILE: an environment already providing
+        # one wins over the default path; an explicitly passed different
+        # path wins over the environment.  The file itself is never read here.
+        if self._pgpassfile is not None and (
+            "PGPASSFILE" not in os.environ
+            or self._pgpassfile != DEFAULT_PGPASSFILE
+        ):
+            os.environ["PGPASSFILE"] = self._pgpassfile
+        connection = None
+        try:
+            import psycopg2  # type: ignore[import-not-found]
+
+            options = ("-c statement_timeout=30000 -c lock_timeout=10000 "
+                       "-c timezone=UTC")
+            if self._dsn is not None:
+                connection = psycopg2.connect(self._dsn, options=options)
+            else:
+                connection = psycopg2.connect(options=options,
+                                              **self._connect_params)
+            yield connection
+            connection.commit()
+        except (M12StoreError, M12CorruptedRecord):
+            if connection is not None:
+                connection.rollback()
+            raise
+        except Exception as exc:
+            if connection is not None:
+                connection.rollback()
+            raise M12StoreError(
+                f"M12 store I/O failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        finally:
+            if connection is not None:
+                connection.close()
+
+    @staticmethod
+    def _fetch_dicts(cursor: Any) -> list[dict[str, Any]]:
+        names = [column[0] for column in cursor.description]
+        return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+    # -- DDL ------------------------------------------------------------------
+
+    def ensure_schema(self) -> None:
+        """Create schema, tables and immutability triggers if absent.
+
+        Idempotent and additive only: it never drops or alters existing
+        tables, so running it against a populated database is safe.
+        """
+        assets = self._table("m12_assets")
+        audit = self._table("m12_audit_records")
+        snapshots = self._table("m12_formal_history_snapshots")
+        reject = self._table("m12_reject_mutation")
+        statements = [
+            f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"',
+            f"""
+            CREATE TABLE IF NOT EXISTS {assets} (
+                asset_category text NOT NULL,
+                authority_class text,
+                write_port text,
+                producer_module text NOT NULL,
+                artifact_kind text NOT NULL,
+                natural_version_key text NOT NULL,
+                pinned_version_ref text NOT NULL,
+                subject_ref text,
+                trade_date date,
+                cutoff_at timestamptz,
+                read_semantics text,
+                contract_version text,
+                rule_version text,
+                digest_schema_version text,
+                content_digest text,
+                artifact_status text,
+                digest_publish_eligibility text,
+                publish_eligibility text,
+                save_status text,
+                persisted_at timestamptz,
+                scope_version text,
+                parent_version_ref text,
+                plan_id text,
+                plan_version text,
+                scope_tag text,
+                upstream_pinned_refs jsonb,
+                evidence_refs jsonb,
+                limitations_and_open_disclosures jsonb,
+                payload_json jsonb,
+                idempotency_meta jsonb,
+                CONSTRAINT m12_assets_natural_key_unique UNIQUE
+                    (asset_category, producer_module, artifact_kind,
+                     natural_version_key),
+                CONSTRAINT m12_assets_pinned_ref_unique UNIQUE
+                    (pinned_version_ref)
+            )
+            """,
+            f"CREATE INDEX IF NOT EXISTS m12_assets_producer_date_idx "
+            f"ON {assets} (producer_module, trade_date)",
+            f"""
+            CREATE TABLE IF NOT EXISTS {audit} (
+                audit_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                audit_id text NOT NULL,
+                occurred_at timestamptz NOT NULL,
+                run_id text NOT NULL,
+                correlation_id text NOT NULL,
+                verified_caller_principal_id text,
+                declared_caller_id text NOT NULL,
+                declared_producer_module text,
+                execution_mode text NOT NULL,
+                operation_channel text NOT NULL,
+                target_asset_key text NOT NULL,
+                auth_decision text NOT NULL,
+                deny_reason_code text,
+                record_json jsonb NOT NULL
+            )
+            """,
+            f"CREATE INDEX IF NOT EXISTS m12_audit_records_audit_id_idx "
+            f"ON {audit} (audit_id)",
+            f"""
+            CREATE TABLE IF NOT EXISTS {snapshots} (
+                snapshot_domain text NOT NULL,
+                snapshot_version text NOT NULL,
+                trade_date date,
+                cutoff_at timestamptz,
+                snapshot_as_of_basis text,
+                contains_same_day_t_cmd_changes boolean,
+                coverage_status text,
+                is_verified_legal_empty boolean,
+                seed_provenance text,
+                records jsonb,
+                isolated_unconfirmed_candidates jsonb,
+                candidate_channel_status text,
+                CONSTRAINT m12_formal_history_snapshots_unique UNIQUE
+                    (snapshot_domain, snapshot_version)
+            )
+            """,
+            f"""
+            CREATE OR REPLACE FUNCTION {reject}() RETURNS trigger
+            LANGUAGE plpgsql AS $m12$
+            BEGIN
+                RAISE EXCEPTION
+                    'M12 immutable table %.%: % is forbidden (append-only; '
+                    'a revision is a new natural_version_key)',
+                    TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_OP
+                    USING ERRCODE = 'raise_exception';
+            END;
+            $m12$
+            """,
+        ]
+        for table, trigger in (
+            (assets, "m12_assets_immutable"),
+            (audit, "m12_audit_records_immutable"),
+            (snapshots, "m12_formal_history_snapshots_immutable"),
+        ):
+            statements.append(f"DROP TRIGGER IF EXISTS {trigger} ON {table}")
+            statements.append(
+                f"CREATE TRIGGER {trigger} BEFORE UPDATE OR DELETE ON {table} "
+                f"FOR EACH ROW EXECUTE FUNCTION {reject}()"
+            )
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                for statement in statements:
+                    cursor.execute(statement)
+
+    # -- budget gate ------------------------------------------------------------
+
+    def check_budget(self) -> BudgetCheck:
+        """Measure disk headroom and database size; never estimate.
+
+        STOP when the data volume has < 15 GiB free or the database is
+        > 10 GiB; ALERT when the database is > 5 GiB; otherwise OK.  A
+        measurement failure raises ``M12StoreError`` (the service treats a
+        failed check as fail-closed), it is never reported as OK.
+        """
+        path = self._data_directory if Path(self._data_directory).exists() else "/"
+        try:
+            disk_avail = shutil.disk_usage(path).free
+        except OSError as exc:
+            raise M12StoreError(
+                f"M12 budget disk measurement failed for {path}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_database_size(current_database())")
+                db_bytes = int(cursor.fetchone()[0])
+        if disk_avail < _DISK_STOP_BYTES or db_bytes > _DB_STOP_BYTES:
+            status = "STOP"
+        elif db_bytes > _DB_ALERT_BYTES:
+            status = "ALERT"
+        else:
+            status = "OK"
+        message = (
+            f"budget {status}: disk_avail_bytes={disk_avail} "
+            f"(stop < {_DISK_STOP_BYTES}, measured at {path}), "
+            f"db_bytes={db_bytes} (alert > {_DB_ALERT_BYTES}, "
+            f"stop > {_DB_STOP_BYTES})"
+        )
+        return BudgetCheck(status=status, disk_avail_bytes=disk_avail,
+                           db_bytes=db_bytes, message=message)
+
+    # -- assets -----------------------------------------------------------------
+
+    @staticmethod
+    def _jsonb(value: Any) -> str | None:
+        if value is None:
+            return None
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+    def _encode_asset(self, row: Mapping[str, Any]) -> list[Any]:
+        for key in _NATURAL_KEY + ("pinned_version_ref",):
+            if not isinstance(row.get(key), str) or not row[key]:
+                raise M12StoreError(
+                    f"asset row missing required key field {key!r}: "
+                    f"{row.get(key)!r}"
+                )
+        try:
+            evidence = row.get("evidence_refs")
+            payload = row.get("payload")
+            json_values = {
+                "upstream_pinned_refs": self._string_list(
+                    row.get("upstream_pinned_refs"), "upstream_pinned_refs"),
+                "evidence_refs": None if evidence is None
+                else encode_typed_json(tuple(evidence)),
+                "limitations_and_open_disclosures": self._string_list(
+                    row.get("limitations_and_open_disclosures"),
+                    "limitations_and_open_disclosures"),
+                "payload_json": None if payload is None
+                else encode_typed_json(payload),
+                "idempotency_meta": row.get("idempotency_meta"),
+            }
+            if json_values["idempotency_meta"] is not None and not isinstance(
+                json_values["idempotency_meta"], dict
+            ):
+                raise TypeError("idempotency_meta must be a dict or None")
+            encoded_json = {k: self._jsonb(v) for k, v in json_values.items()}
+        except (TypeError, ValueError) as exc:
+            raise M12StoreError(
+                f"asset row is not storable: {type(exc).__name__}: {exc}"
+            ) from exc
+        return [row.get(c) for c in _ASSET_SCALAR_COLUMNS] + [
+            encoded_json[c] for c in _ASSET_JSON_COLUMNS
+        ]
+
+    @staticmethod
+    def _string_list(value: Any, name: str) -> list[str] | None:
+        if value is None:
+            return None
+        items = list(value)
+        if not all(isinstance(v, str) for v in items):
+            raise TypeError(f"{name} must contain only strings")
+        return items
+
+    @staticmethod
+    def _decode_string_tuple(value: Any, name: str) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(
+            isinstance(v, str) for v in value
+        ):
+            raise _corrupted(f"{name} is not a JSON list of strings")
+        return tuple(value)
+
+    def _decode_asset(self, stored: Mapping[str, Any]) -> dict[str, Any]:
+        row = {c: stored[c] for c in _ASSET_SCALAR_COLUMNS}
+        row["upstream_pinned_refs"] = self._decode_string_tuple(
+            stored["upstream_pinned_refs"], "upstream_pinned_refs")
+        row["limitations_and_open_disclosures"] = self._decode_string_tuple(
+            stored["limitations_and_open_disclosures"],
+            "limitations_and_open_disclosures")
+        row["evidence_refs"] = (
+            None if stored["evidence_refs"] is None
+            else decode_typed_json(stored["evidence_refs"])
+        )
+        row["payload"] = (
+            None if stored["payload_json"] is None
+            else decode_typed_json(stored["payload_json"])
+        )
+        meta = stored["idempotency_meta"]
+        if meta is not None and not isinstance(meta, dict):
+            raise _corrupted("idempotency_meta is not a JSON object")
+        row["idempotency_meta"] = meta
+        return row
+
+    def insert_asset(self, row: dict) -> tuple[bool, dict]:
+        """Atomically append one asset, or return the committed existing row.
+
+        Returns ``(True, authoritative_row)`` for the unique winner and
+        ``(False, existing_row)`` on a natural-key conflict; comparing the
+        existing row's digest/attribution against the incoming request
+        (idempotent reuse vs version conflict) is the service layer's job.
+        A pinned-ref collision under a *different* natural key is not an
+        idempotency conflict and surfaces as ``M12StoreError``.
+        """
+        values = self._encode_asset(row)
+        columns = ", ".join(_ASSET_COLUMNS)
+        placeholders = ", ".join(
+            "%s::jsonb" if c in _ASSET_JSON_COLUMNS else "%s"
+            for c in _ASSET_COLUMNS
+        )
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"INSERT INTO {self._table('m12_assets')} ({columns}) "
+                    f"VALUES ({placeholders}) "
+                    # No conflict target: natural-key and pinned-ref UNIQUE
+                    # indexes race for the same row; targeting one lets the
+                    # other raise UniqueViolation under real concurrency.
+                    # The SELECT below re-establishes which key collided.
+                    f"ON CONFLICT DO NOTHING "
+                    f"RETURNING {columns}",
+                    values,
+                )
+                inserted = self._fetch_dicts(cursor)
+                if inserted:
+                    return True, self._decode_asset(inserted[0])
+                cursor.execute(
+                    f"SELECT {columns} FROM {self._table('m12_assets')} "
+                    f"WHERE " + " AND ".join(f"{c} = %s" for c in _NATURAL_KEY),
+                    [row[c] for c in _NATURAL_KEY],
+                )
+                existing = self._fetch_dicts(cursor)
+        if len(existing) != 1:
+            raise M12StoreError(
+                f"unique conflict but {len(existing)} natural-key rows for "
+                f"(a pinned-ref collision under a different natural key, or "
+                f"a vanished row) "
+                f"{tuple(row[c] for c in _NATURAL_KEY)!r}"
+            )
+        return False, self._decode_asset(existing[0])
+
+    def get_asset_by_ref(self, pinned_version_ref: str) -> dict | None:
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {', '.join(_ASSET_COLUMNS)} "
+                    f"FROM {self._table('m12_assets')} "
+                    f"WHERE pinned_version_ref = %s",
+                    (pinned_version_ref,),
+                )
+                rows = self._fetch_dicts(cursor)
+        return self._decode_asset(rows[0]) if rows else None
+
+    def list_assets(
+        self, *, producer_module: str, date_from: date, date_to: date
+    ) -> tuple[dict, ...]:
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {', '.join(_ASSET_COLUMNS)} "
+                    f"FROM {self._table('m12_assets')} "
+                    f"WHERE producer_module = %s "
+                    f"AND trade_date >= %s AND trade_date <= %s "
+                    f"ORDER BY trade_date, pinned_version_ref",
+                    (producer_module, date_from, date_to),
+                )
+                rows = self._fetch_dicts(cursor)
+        return tuple(self._decode_asset(r) for r in rows)
+
+    # -- formal history snapshots (read-only) -----------------------------------
+
+    @staticmethod
+    def _decode_record_tuple(
+        value: Any, name: str
+    ) -> tuple[dict, ...] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(
+            isinstance(v, dict) for v in value
+        ):
+            raise _corrupted(f"snapshot {name} is not a JSON list of objects")
+        return tuple(value)
+
+    def get_snapshot(
+        self, *, snapshot_domain: str, snapshot_version: str
+    ) -> dict | None:
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {', '.join(_SNAPSHOT_COLUMNS)} "
+                    f"FROM {self._table('m12_formal_history_snapshots')} "
+                    f"WHERE snapshot_domain = %s AND snapshot_version = %s",
+                    (snapshot_domain, snapshot_version),
+                )
+                rows = self._fetch_dicts(cursor)
+        if not rows:
+            return None
+        row = dict(rows[0])
+        row["records"] = self._decode_record_tuple(row["records"], "records")
+        row["isolated_unconfirmed_candidates"] = self._decode_record_tuple(
+            row["isolated_unconfirmed_candidates"],
+            "isolated_unconfirmed_candidates")
+        return row
+
+    # -- audit (append-only) ------------------------------------------------------
+
+    def append_audit(self, record: AuditAccessRecord) -> None:
+        def enum_value(value: Any) -> Any:
+            return value.value if isinstance(value, Enum) else value
+
+        try:
+            record_json = self._jsonb(encode_typed_json(record))
+        except (TypeError, ValueError) as exc:
+            raise M12StoreError(
+                f"audit record is not storable: {type(exc).__name__}: {exc}"
+            ) from exc
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"INSERT INTO {self._table('m12_audit_records')} "
+                    f"(audit_id, occurred_at, run_id, correlation_id, "
+                    f"verified_caller_principal_id, declared_caller_id, "
+                    f"declared_producer_module, execution_mode, "
+                    f"operation_channel, target_asset_key, auth_decision, "
+                    f"deny_reason_code, record_json) "
+                    f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                    f"%s, %s::jsonb)",
+                    (
+                        record.audit_id, record.occurred_at, record.run_id,
+                        record.correlation_id,
+                        record.verified_caller_principal_id,
+                        record.declared_caller_id,
+                        record.declared_producer_module,
+                        enum_value(record.execution_mode),
+                        enum_value(record.operation_channel),
+                        record.target_asset_key,
+                        enum_value(record.auth_decision),
+                        record.deny_reason_code, record_json,
+                    ),
+                )
+
+
+M12PostgresRepository = PostgresM12Repository

@@ -1,0 +1,2012 @@
+"""AlphaPilot Phase 1A M12 协作骨架引擎（C1-C6，Contract v0.1）。
+
+依据 contract.md §2.4/§3.2/§3.3/§4/§5.2/附表 A（138 态）与实现架构简报。
+纯逻辑（守卫 / 状态分类器 / 聚合）与 M12Service 同居一文件；服务层真正
+调用纯分类器，不维护第二套逻辑。存储经注入的 repository（鸭子协议，见
+架构简报），本文件零 SQL、零 mock/fallback/静默默认值。
+
+未定项处置（原文未给唯一定义处，fail-closed 并在此登记，报告同步）：
+1. 阶段内多项违约只报首命中码（顺序即本文件守卫顺序）；原始 SQL 检测 =
+   读/交接字符串过滤参数命中 SQL 关键字词边界或 ``;``/``--`` 模式。
+2. 正式台账标记集 = contains_formal_state_mutation_intent，或 artifact_kind
+   以 ``CMD_`` 开头或含 ``FORMAL_LEDGER``/``FORMAL_STATE``。
+3. pinned_version_ref = ``m12:{category}:{producer}:{kind}:{natural}``，各段
+   urllib quote(safe="")，无歧义且由幂等键确定。
+4. publish_eligibility 行字段 = 保存时 digest_publish_eligibility；PA3
+   （NOT_PUBLISHED）只在纯分类器层可达。必备权威字段 = 资产行封闭清单
+   REQUIRED_ASSET_ROW_FIELDS，加 payload 上实际存在的权威布尔字段非 None。
+5. RI 重叠优先序：不存在 > 可判定的类别/方案不匹配（零泄露）> 缺字段。
+   ST 重叠：不存在/错配 > 种子未授权 > 缺字段/污染 > 覆盖未知。ST5 回显
+   错配用 M12_RS05_SNAPSHOT_NOT_FOUND（§3.3 无 ECHO_MISMATCH 码）。非法来源
+   /未生效记录整截面 ST5（不剔除后照常返回）。合法空 = coverage VERIFIED
+   且过滤后为空。REGISTRY/LIVE_SCOPE/FORMAL_FADE_CMD 无固定 basis 值，只核
+   非空与请求期望（若给）。
+6. E1 识别 = producer M09 且 payload entry_kind=E1_SINGLE_CYCLE；窗口逐
+   自然日（交易日历未定），COMPLETE 每日一条切片；FAILED/BLOCKED/UNKNOWN/
+   NOT_EVALUABLE 或 WITHHELD/NOT_PUBLISHED = GAP_SAVED_NON_EFFECTIVE_AUDIT
+   （设计 D277），COMPLETE/PARTIAL 可发布 = ELIGIBLE_VALID_E1；
+   daily_strength_label/risk_observation_confirmed 恒 None（OPEN）。SI4 覆盖
+   不可证无存储标记，服务层不可达（纯分类器覆盖），SM2 多版 UNKNOWN 可达。
+7. PA 重叠：PA1/PA2/PA3（原文未写「无违约」）先于 PA4 优先守卫。H3/H7/H9
+   无对应规范码，reason_codes=()（诊断说明）；H1 透传存储码，H2 透传读口
+   原码+ECHO 码，H5 恰单元素未发布码。consumption_cap_reasons=reason_codes。
+   RE1/RE2 且状态缺失时 PA 占位 PA4（RE 已短路裁定）。
+8. 可选期望 None = 不校验；expected_trade_date 精确相等；downstream cutoff
+   = context.cutoff_at；member_root_ids 有序相等；causal 字段从 payload 同名
+   属性取，consumed_rc08a_pinned_version_ref 缺名时映射 M09 E1
+   evidence_layer.m10_pre_pinned_version_ref（存量无同名字段）。
+9. EO4 错配码集 = {绑定/因果, 类别/方案, 回显/保存}。EO5-PROPAGATE 打
+   FAILED caps 时 whole_node_required_verdict 保持必选归约值；ER5xEO3 caps
+   恒 None/None（PARTIAL 封顶归消费方）。
+10. 审计只落 Contract 明文拒识处（授权/越权/SQL/AP-R50/CMD/伪造）；审计
+    落库失败不吞，诊断附在返回里。projection/edge id = 实例 id + 进程内
+    单调计数；登记表同进程生命周期、不淘汰。前置拒识边照常签发登记
+    （bound_principal_id 可为 None，聚合时必被拒）。
+11. 摘要核验归属：只核 payload 实际存在的字段（异名表：M03 analysis_date/
+    composite_status/provenance.read_semantics 等），枚举比 .value；无规范
+    派生的 subject_ref/natural key 不自造口径（M05/M08 自然键、M09/M10
+    study_version 含于自然键、entry_kind 与 artifact_kind 一致时核）。
+    evidence_refs 可为空清单，非空时逐条核必备字段。预算门 ALERT 诊断码
+    BUDGET_ALERT（运维诊断，非 §3.3 错误码），STOP/故障 = 存储故障码。
+12. HS2 时 K_ver/R_int/S_truth/S_int 不可知，服务层传占位态进纯分类器
+    （故障优先，输出与占位无关）；损坏记录读口归 RI4/ST6，序列归 HS2。
+"""
+
+from __future__ import annotations
+
+import itertools
+import re
+import uuid
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable
+from urllib.parse import quote
+
+from core.contracts.m01 import Diagnostic
+from core.contracts.m12 import (
+    ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND,
+    FORBIDDEN_FORMAL_RECORD_SOURCES,
+    FORBIDDEN_IMPLICIT_VERSION_TOKENS,
+    ON_DEMAND_AP_R50_CALLER_KINDS,
+    POOL_BASELINE_BASIS_T_MINUS_1,
+    PRIOR_ANCHOR_BASIS_T_MINUS_1,
+    READONLY_EXECUTION_MODES,
+    SEED_PROVENANCE_R_A3_20261204,
+    ArtifactSaveRequest,
+    ArtifactStatus,
+    AssetCategory,
+    AssetDescriptor,
+    AuditAccessRecord,
+    AuthorityClass,
+    AuthorizationDecisionKind,
+    CallerKind,
+    DependencyHandoverVerdict,
+    ExecutionContext,
+    FormalHistorySnapshotEnvelope,
+    FormalHistorySnapshotRequest,
+    HandoverBindingExpectation,
+    HandoverEdgeKind,
+    HandoverEdgeRecord,
+    HistoricalE1DaySlice,
+    HistoricalE1SeriesEnvelope,
+    HistoricalE1SeriesReadRequest,
+    HistoryDayRecordClass,
+    HistorySeriesSelectMode,
+    OperationChannel,
+    OptionalEdgeFailPolicy,
+    PayloadIntegrityCheckResult,
+    PinnedAssetReadRequest,
+    PinnedAssetReadResult,
+    PinnedHandoverVerifyRequest,
+    PublishEligibility,
+    Rs05HandoverKind,
+    Rs05HandoverVerifyRequest,
+    Rs05SeriesExpectation,
+    Rs05SnapshotExpectation,
+    SaveHandoverReceipt,
+    SaveStatus,
+    SnapshotDomain,
+    WholeNodeAggregationRequest,
+    WholeNodeAggregationResult,
+    WritePortKind,
+    M12_ASSET_CLASS_OR_PLAN_MISMATCH,
+    M12_ASSET_NOT_FOUND,
+    M12_BYPASS_M01_FORBIDDEN,
+    M12_DIGEST_PAYLOAD_MISMATCH,
+    M12_DIGEST_VERIFIER_UNFROZEN,
+    M12_E1_SERIES_EXPLICIT_REF_INVALID,
+    M12_E1_SERIES_SAME_DAY_MULTI_VERSION_CONFLICT,
+    M12_FORMAL_CMD_BOUNDARY_VIOLATION,
+    M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,
+    M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP,
+    M12_HANDOVER_ECHO_OR_SAVE_INVALID,
+    M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY,
+    M12_IMPLICIT_LATEST_FORBIDDEN,
+    M12_INVALID_CUTOFF,
+    M12_INVALID_EXECUTION_CONTEXT,
+    M12_INVALID_READ_SEMANTICS,
+    M12_METADATA_PAYLOAD_MISMATCH,
+    M12_MISSING_REQUIRED_AUTH_META,
+    M12_ON_DEMAND_PORT_CLOSED,
+    M12_PERMISSION_DENIED,
+    M12_RAW_SQL_FORBIDDEN,
+    M12_READONLY_MODE_WRITE_DENIED,
+    M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+    M12_RS05_COVERAGE_UNKNOWN,
+    M12_RS05_SNAPSHOT_NOT_FOUND,
+    M12_SEED_UNVERIFIED_OR_UNAPPROVED,
+    M12_STORE_IO_OR_TX_FAILED,
+    M12_VERSION_CONFLICT,
+)
+
+# ---------------------------------------------------------------------------
+# Repository 接口（架构简报；postgres 侧 import 本节）
+# ---------------------------------------------------------------------------
+
+
+class M12StoreError(Exception):
+    """底层存储 I/O / 事务故障（HS2）。"""
+
+
+class M12CorruptedRecord(Exception):
+    """持久化记录损坏 / 反序列化异常（RI4 / ST6 / 序列 HS2）。"""
+
+
+@dataclass(frozen=True)
+class BudgetCheck:
+    status: str  # "OK" | "ALERT" | "STOP"
+    disk_avail_bytes: int
+    db_bytes: int
+    message: str
+
+
+# repository 鸭子协议：
+#   check_budget() -> BudgetCheck
+#   insert_asset(row: dict) -> tuple[bool, dict]
+#   get_asset_by_ref(pinned_version_ref: str) -> dict | None
+#   list_assets(*, producer_module, date_from, date_to) -> tuple[dict, ...]
+#   get_snapshot(*, snapshot_domain, snapshot_version) -> dict | None
+#   append_audit(record: AuditAccessRecord) -> None
+
+REQUIRED_ASSET_ROW_FIELDS = (
+    "asset_category", "authority_class", "write_port", "producer_module",
+    "artifact_kind", "natural_version_key", "pinned_version_ref",
+    "subject_ref", "trade_date", "cutoff_at", "read_semantics",
+    "contract_version", "rule_version", "digest_schema_version",
+    "content_digest", "artifact_status", "digest_publish_eligibility",
+    "publish_eligibility", "save_status", "persisted_at", "payload",
+)
+T_MINUS_1_DOMAINS = frozenset({
+    SnapshotDomain.PRIOR_ROLE_T_MINUS_1,
+    SnapshotDomain.ACTIVE_POOL_T_MINUS_1,
+    SnapshotDomain.OBSERVATION_POOL_T_MINUS_1,
+})
+EXPECTED_BASIS_BY_DOMAIN = {
+    SnapshotDomain.PRIOR_ROLE_T_MINUS_1: PRIOR_ANCHOR_BASIS_T_MINUS_1,
+    SnapshotDomain.ACTIVE_POOL_T_MINUS_1: POOL_BASELINE_BASIS_T_MINUS_1,
+    SnapshotDomain.OBSERVATION_POOL_T_MINUS_1: POOL_BASELINE_BASIS_T_MINUS_1,
+}
+_SQL_PATTERN = re.compile(
+    r"\b(select|insert|update|delete|drop|union|alter|truncate|grant)\b|;|--",
+    re.IGNORECASE,
+)
+
+
+def _diag(code: str, message: str, field: str | None = None) -> Diagnostic:
+    return Diagnostic(code=code, message=message, field=field)
+
+
+def is_aware(value: Any) -> bool:
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is not None
+        and value.utcoffset() is not None
+    )
+
+
+def is_blank(value: Any) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def is_implicit_ref(value: Any) -> bool:
+    return is_blank(value) or value.strip().lower() in FORBIDDEN_IMPLICIT_VERSION_TOKENS
+
+
+def contains_raw_sql(value: Any) -> bool:
+    return isinstance(value, str) and _SQL_PATTERN.search(value) is not None
+
+
+def _value(value: Any) -> Any:
+    return value.value if hasattr(value, "value") else value
+
+
+# ---------------------------------------------------------------------------
+# C1 REQUEST_GUARD / C2 AUTH_GUARD（纯函数）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GuardFailure:
+    code: str
+    message: str
+    field: str | None = None
+    audit: bool = False
+
+    @property
+    def diagnostic(self) -> Diagnostic:
+        return _diag(self.code, self.message, self.field)
+
+
+def _fail(code, message, field=None, audit=False) -> GuardFailure:
+    return GuardFailure(code, message, field, audit)
+
+
+def request_guard_common(
+    context: ExecutionContext,
+    channel: OperationChannel,
+    expected: frozenset[OperationChannel],
+) -> GuardFailure | None:
+    if channel not in expected:
+        return _fail(M12_INVALID_EXECUTION_CONTEXT,
+                     f"operation_channel {channel!r} 与入口不匹配", "operation_channel")
+    for name in ("run_id", "correlation_id", "purpose"):
+        if is_blank(getattr(context, name)):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, f"context.{name} 空/空白", name)
+    if not is_aware(context.cutoff_at):
+        return _fail(M12_INVALID_CUTOFF, "context.cutoff_at naive", "cutoff_at")
+    if context.read_semantics != "CURRENT_READ":
+        return _fail(M12_INVALID_READ_SEMANTICS,
+                     f"read_semantics={context.read_semantics!r} != CURRENT_READ",
+                     "read_semantics")
+    return None
+
+
+def _check_refs(pairs) -> GuardFailure | None:
+    for name, value in pairs:
+        if value is not None and is_implicit_ref(value):
+            return _fail(M12_IMPLICIT_LATEST_FORBIDDEN,
+                         f"{name} 为空/隐式版本通配", name)
+    return None
+
+
+def _check_sql(pairs) -> GuardFailure | None:
+    for name, value in pairs:
+        if contains_raw_sql(value):
+            return _fail(M12_RAW_SQL_FORBIDDEN, f"{name} 含原始 SQL 企图", name, audit=True)
+    return None
+
+
+def auth_guard_principal(context: ExecutionContext) -> GuardFailure | None:
+    """可信主体存在 + 反冒充 + principal 合法性不变量（全入口）。"""
+    p = context.verified_caller_principal
+    if p is None or is_blank(p.principal_id):
+        return _fail(M12_PERMISSION_DENIED, "缺 verified_caller_principal",
+                     "verified_caller_principal", audit=True)
+    if (context.caller_id != p.principal_id or context.caller_kind != p.caller_kind
+            or context.execution_mode != p.execution_mode_bound):
+        return _fail(M12_PERMISSION_DENIED, "自声明身份与可信主体不符（冒充）",
+                     "caller_id", audit=True)
+    upper = ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND[p.caller_kind]
+    if not frozenset(p.allowed_write_ports) <= upper:
+        return _fail(M12_PERMISSION_DENIED, "allowed_write_ports 越出 caller_kind 上限",
+                     "allowed_write_ports", audit=True)
+    if p.execution_mode_bound in READONLY_EXECUTION_MODES and p.allowed_write_ports:
+        return _fail(M12_PERMISSION_DENIED, "只读模式主体携带非空写口",
+                     "allowed_write_ports", audit=True)
+    return None
+
+
+def ap_r50_guard(context: ExecutionContext, is_on_demand: bool = False,
+                 *, read_port: bool = True) -> GuardFailure | None:
+    """AP-R50 不可降级：自填 False 不降级 AI/TEMP；核心旁路先于按需关闭。"""
+    p = context.verified_caller_principal
+    assert p is not None
+    if read_port and p.caller_kind is CallerKind.CORE_PRODUCER and is_on_demand is True:
+        return _fail(M12_BYPASS_M01_FORBIDDEN, "核心模块借 AP-R50 绕过 M01",
+                     "is_on_demand_external_or_ai_query", audit=True)
+    effective = (p.caller_kind in ON_DEMAND_AP_R50_CALLER_KINDS) or (
+        read_port and bool(is_on_demand))
+    if effective and p.on_demand_ap_r50_authorized is False:
+        return _fail(M12_ON_DEMAND_PORT_CLOSED, "AP-R50 按需查询未授权",
+                     "on_demand_ap_r50_authorized", audit=True)
+    return None
+
+
+def make_audit_record(context: ExecutionContext, channel: OperationChannel,
+                      target_asset_key: str, failure: GuardFailure,
+                      declared_producer_module: str | None = None) -> AuditAccessRecord:
+    p = context.verified_caller_principal
+    return AuditAccessRecord(
+        audit_id=f"m12-audit-{uuid.uuid4().hex}",
+        occurred_at=datetime.now(timezone.utc),
+        run_id=context.run_id, correlation_id=context.correlation_id,
+        verified_caller_principal_id=p.principal_id if p is not None else None,
+        declared_caller_id=context.caller_id,
+        declared_producer_module=declared_producer_module,
+        execution_mode=context.execution_mode, operation_channel=channel,
+        target_asset_key=str(target_asset_key),
+        auth_decision=AuthorizationDecisionKind.DENIED,
+        deny_reason_code=failure.code,
+    )
+
+
+_SAVE_CHANNELS = frozenset({OperationChannel.RW_SAVE, OperationChannel.CW_SAVE,
+                            OperationChannel.WR_SAVE, OperationChannel.OP_SAVE})
+_SAVE_BINDING = {
+    OperationChannel.RW_SAVE: (WritePortKind.RW, AssetCategory.CORE_AUTHORITATIVE,
+                               AuthorityClass.CORE_AUTHORITATIVE_RESEARCH),
+    OperationChannel.CW_SAVE: (WritePortKind.CW, AssetCategory.APPLICATION_WORKSHOP,
+                               AuthorityClass.WORKSHOP_APPLICATION_STUDY),
+    OperationChannel.WR_SAVE: (WritePortKind.WR, AssetCategory.REPORT,
+                               AuthorityClass.REPORT_DOCUMENT),
+    OperationChannel.OP_SAVE: (WritePortKind.OP, AssetCategory.CONTROLLED_OPINION,
+                               AuthorityClass.CONTROLLED_OPINION_NOTE),
+}
+FORMAL_LEDGER_MARKERS = ("FORMAL_LEDGER", "FORMAL_STATE")
+
+
+def save_request_guard(req: ArtifactSaveRequest) -> GuardFailure | None:
+    failure = request_guard_common(req.context, req.operation_channel, _SAVE_CHANNELS)
+    if failure:
+        return failure
+    if not is_aware(req.cutoff_at):
+        return _fail(M12_INVALID_CUTOFF, "request.cutoff_at naive", "cutoff_at")
+    if req.read_semantics != "CURRENT_READ":
+        return _fail(M12_INVALID_READ_SEMANTICS, "写请求 read_semantics 非 CURRENT_READ",
+                     "read_semantics")
+    for ref in req.evidence_refs:
+        for name in ("cutoff_at", "event_time", "visible_or_imported_at"):
+            value = getattr(ref, name)
+            if value is not None and not is_aware(value):
+                return _fail(M12_INVALID_CUTOFF, f"evidence_refs.{name} naive", name)
+    for name in ("producer_module", "artifact_kind", "subject_ref",
+                 "contract_version", "rule_version", "digest_schema_version",
+                 "content_digest"):
+        if is_blank(getattr(req, name)):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, f"{name} 空/空白", name)
+    pairs = [("natural_version_key", req.natural_version_key),
+             ("parent_version_ref", req.parent_version_ref)]
+    pairs += [("upstream_pinned_refs", v) for v in req.upstream_pinned_refs]
+    pairs += [("referenced_pinned_versions", v) for v in req.referenced_pinned_versions]
+    return _check_refs(pairs)
+
+
+def save_auth_guard(req: ArtifactSaveRequest) -> GuardFailure | None:
+    failure = auth_guard_principal(req.context)
+    if failure:
+        return failure
+    p = req.context.verified_caller_principal
+    assert p is not None
+    if req.context.execution_mode in READONLY_EXECUTION_MODES:
+        return _fail(M12_READONLY_MODE_WRITE_DENIED, "只读/文件验证模式零正式写权",
+                     "execution_mode", audit=True)
+    kind = req.artifact_kind
+    if (req.contains_formal_state_mutation_intent or kind.startswith("CMD_")
+            or any(m in kind for m in FORMAL_LEDGER_MARKERS)):
+        return _fail(M12_FORMAL_CMD_BOUNDARY_VIOLATION, "企图经 M12 直写正式状态",
+                     "artifact_kind", audit=True)
+    if (req.target_write_port, req.asset_category, req.authority_class) != \
+            _SAVE_BINDING[req.operation_channel]:
+        return _fail(M12_PERMISSION_DENIED, "通道/写口/类别/权威强绑定不符",
+                     "target_write_port", audit=True)
+    if req.operation_channel is OperationChannel.RW_SAVE:
+        if req.plan_id is not None or req.plan_version is not None:
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "RW plan_id/plan_version 恒 None",
+                         "plan_id", audit=True)
+    elif req.operation_channel is OperationChannel.CW_SAVE:
+        if is_blank(req.plan_id) or is_blank(req.plan_version):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "CW 缺 plan_id/plan_version",
+                         "plan_id", audit=True)
+        if req.plan_id not in p.allowed_plan_ids:
+            return _fail(M12_PERMISSION_DENIED, "plan_id 不在 allowed_plan_ids",
+                         "plan_id", audit=True)
+        if req.plan_id != req.context.plan_id or req.plan_version != req.context.plan_version:
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "CW 方案与 context 不一致",
+                         "plan_id", audit=True)
+    elif req.operation_channel is OperationChannel.WR_SAVE:
+        if is_blank(req.report_type) or is_blank(req.template_version):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "WR 缺 report_type/template_version",
+                         "report_type", audit=True)
+        if not req.referenced_pinned_versions:
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "WR referenced_pinned_versions 空",
+                         "referenced_pinned_versions", audit=True)
+        for v in req.referenced_pinned_versions:
+            u = v.strip().upper()
+            if u == "TMP" or u.startswith(("TMP:", "TMP/", "TMP_")):
+                return _fail(M12_PERMISSION_DENIED, "WR 引用未固化 TMP",
+                             "referenced_pinned_versions", audit=True)
+    if req.target_write_port not in p.allowed_write_ports:
+        return _fail(M12_PERMISSION_DENIED, "target_write_port 未获配给",
+                     "target_write_port", audit=True)
+    if req.producer_module not in p.allowed_producer_modules:
+        return _fail(M12_PERMISSION_DENIED, "producer_module 不在白名单（冒充）",
+                     "producer_module", audit=True)
+    kinds = p.allowed_artifact_kinds_by_module.get(req.producer_module, frozenset())
+    if req.artifact_kind not in kinds:
+        return _fail(M12_PERMISSION_DENIED, "artifact_kind 不在模块白名单",
+                     "artifact_kind", audit=True)
+    return None
+
+
+def _category_plan_guard(context, category, plan_id, plan_version) -> GuardFailure | None:
+    p = context.verified_caller_principal
+    assert p is not None
+    if category not in p.allowed_read_asset_categories:
+        return _fail(M12_PERMISSION_DENIED, "资产类别无读权限",
+                     "expected_asset_category", audit=True)
+    if category is AssetCategory.APPLICATION_WORKSHOP:
+        if is_blank(plan_id) or is_blank(plan_version):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "CW 缺期望方案版本",
+                         "expected_plan_id", audit=True)
+        if plan_id not in p.allowed_plan_ids:
+            return _fail(M12_PERMISSION_DENIED, "expected_plan_id 跨方案越权",
+                         "expected_plan_id", audit=True)
+    elif plan_id is not None or plan_version is not None:
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "非 CW 携带期望方案版本",
+                     "expected_plan_id", audit=True)
+    return None
+
+
+def read_pinned_request_guard(req: PinnedAssetReadRequest) -> GuardFailure | None:
+    return (request_guard_common(req.context, req.operation_channel,
+                                 frozenset({OperationChannel.READ_PINNED}))
+            or _check_refs([("pinned_version_ref", req.pinned_version_ref)])
+            or _check_sql([("pinned_version_ref", req.pinned_version_ref),
+                           ("expected_producer_module", req.expected_producer_module),
+                           ("expected_artifact_kind", req.expected_artifact_kind)]))
+
+
+def read_pinned_auth_guard(req: PinnedAssetReadRequest) -> GuardFailure | None:
+    return (auth_guard_principal(req.context)
+            or ap_r50_guard(req.context, req.is_on_demand_external_or_ai_query)
+            or _category_plan_guard(req.context, req.expected_asset_category,
+                                    req.expected_plan_id, req.expected_plan_version))
+
+
+def snapshot_request_guard(req: FormalHistorySnapshotRequest) -> GuardFailure | None:
+    failure = (request_guard_common(req.context, req.operation_channel,
+                                    frozenset({OperationChannel.READ_RS05_SNAPSHOT}))
+               or _check_refs([("snapshot_version", req.snapshot_version)]))
+    if failure:
+        return failure
+    for name in ("mainline_id_filter", "root_id_filter", "domain_filter",
+                 "expected_as_of_basis"):
+        value = getattr(req, name)
+        if value is not None and is_blank(value):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, f"{name} 空白", name)
+    expected = EXPECTED_BASIS_BY_DOMAIN.get(req.snapshot_domain)
+    if (expected is not None and req.expected_as_of_basis is not None
+            and req.expected_as_of_basis != expected):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT,
+                     "expected_as_of_basis 与域固定基线不符", "expected_as_of_basis")
+    return _check_sql([("snapshot_version", req.snapshot_version),
+                       ("mainline_id_filter", req.mainline_id_filter),
+                       ("root_id_filter", req.root_id_filter),
+                       ("domain_filter", req.domain_filter)])
+
+
+def snapshot_auth_guard(req: FormalHistorySnapshotRequest) -> GuardFailure | None:
+    failure = (auth_guard_principal(req.context)
+               or ap_r50_guard(req.context, req.is_on_demand_external_or_ai_query))
+    if failure:
+        return failure
+    p = req.context.verified_caller_principal
+    assert p is not None
+    if req.snapshot_domain not in p.allowed_formal_history_domains:
+        return _fail(M12_PERMISSION_DENIED, "snapshot_domain 无读权限",
+                     "snapshot_domain", audit=True)
+    return None
+
+
+def _series_list_guard(refs, start: date, end: date) -> GuardFailure | None:
+    seen: set[date] = set()
+    for d, ref in refs:
+        if d in seen or not (start <= d <= end):
+            return _fail(M12_E1_SERIES_EXPLICIT_REF_INVALID,
+                         "显式清单重复/越界日期", "pinned_e1_refs_by_date")
+        seen.add(d)
+        if is_implicit_ref(ref):
+            return _fail(M12_IMPLICIT_LATEST_FORBIDDEN, "显式清单 ref 空/隐式",
+                         "pinned_e1_refs_by_date")
+    return None
+
+
+def series_request_guard(req: HistoricalE1SeriesReadRequest) -> GuardFailure | None:
+    failure = request_guard_common(req.context, req.operation_channel,
+                                   frozenset({OperationChannel.READ_RS05_SERIES}))
+    if failure:
+        return failure
+    if is_blank(req.mainline_id):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "mainline_id 空/空白", "mainline_id")
+    if not (req.window_start_date <= req.window_end_date <= req.context.trade_date):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "窗口非法 start<=end<=trade_date",
+                     "window_start_date")
+    if req.pinned_e1_refs_by_date is not None:
+        if len(req.pinned_e1_refs_by_date) == 0:
+            return _fail(M12_E1_SERIES_EXPLICIT_REF_INVALID,
+                         "空元组清单 fail-closed，绝不退化 SM2", "pinned_e1_refs_by_date")
+        failure = _series_list_guard(req.pinned_e1_refs_by_date,
+                                     req.window_start_date, req.window_end_date)
+        if failure:
+            return failure
+    pairs = [("mainline_id", req.mainline_id)]
+    pairs += [("pinned_e1_refs_by_date", r) for _, r in (req.pinned_e1_refs_by_date or ())]
+    return _check_sql(pairs)
+
+
+def series_auth_guard(req: HistoricalE1SeriesReadRequest) -> GuardFailure | None:
+    failure = (auth_guard_principal(req.context)
+               or ap_r50_guard(req.context, req.is_on_demand_external_or_ai_query))
+    if failure:
+        return failure
+    p = req.context.verified_caller_principal
+    assert p is not None
+    if p.allowed_historical_e1_series is not True:
+        return _fail(M12_PERMISSION_DENIED, "无历史 E1 序列读权限",
+                     "allowed_historical_e1_series", audit=True)
+    return None
+
+
+def _edge_policy_guard(edge_kind, policy) -> GuardFailure | None:
+    if edge_kind is HandoverEdgeKind.REQUIRED and policy is not None:
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "REQUIRED 边 policy 恒 None",
+                     "opt_fail_policy")
+    if edge_kind is HandoverEdgeKind.OPTIONAL and policy is None:
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "OPTIONAL 边缺 policy", "opt_fail_policy")
+    return None
+
+
+def pinned_handover_request_guard(req: PinnedHandoverVerifyRequest) -> GuardFailure | None:
+    failure = request_guard_common(req.context, req.operation_channel,
+                                   frozenset({OperationChannel.VERIFY_HANDOVER}))
+    if failure:
+        return failure
+    if is_blank(req.consumer_node_id):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "consumer_node_id 空白", "consumer_node_id")
+    return (_check_refs([("requested_pinned_version_ref", req.requested_pinned_version_ref)]
+                        + [("causal_expectations", c.expected_pinned_ref)
+                           for c in req.binding.causal_expectations])
+            or _check_sql([("requested_pinned_version_ref", req.requested_pinned_version_ref),
+                           ("consumer_node_id", req.consumer_node_id)]))
+
+
+def pinned_handover_auth_guard(req: PinnedHandoverVerifyRequest) -> GuardFailure | None:
+    failure = (auth_guard_principal(req.context)
+               or ap_r50_guard(req.context, read_port=False)
+               or _category_plan_guard(req.context, req.binding.expected_asset_category,
+                                       req.binding.expected_plan_id,
+                                       req.binding.expected_plan_version))
+    if failure:
+        return failure
+    p = req.context.verified_caller_principal
+    assert p is not None
+    if (req.binding.consumer_allows_coexisting_ne_withheld_observe is True
+            and p.allowed_coexisting_ne_withheld_observe is False):
+        return _fail(M12_PERMISSION_DENIED, "H8 请求自填 True 而主体未获配给",
+                     "consumer_allows_coexisting_ne_withheld_observe", audit=True)
+    return _edge_policy_guard(req.edge_kind, req.opt_fail_policy)
+
+
+def rs05_handover_request_guard(req: Rs05HandoverVerifyRequest) -> GuardFailure | None:
+    failure = request_guard_common(req.context, req.operation_channel,
+                                   frozenset({OperationChannel.VERIFY_HANDOVER}))
+    if failure:
+        return failure
+    if is_blank(req.consumer_node_id):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "consumer_node_id 空白", "consumer_node_id")
+    if req.rs05_kind is Rs05HandoverKind.FORMAL_HISTORY_SNAPSHOT:
+        if (req.snapshot_expectation is None
+                or not isinstance(req.snapshot_envelope, FormalHistorySnapshotEnvelope)
+                or req.series_expectation is not None or req.series_envelope is not None):
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "截面判别式混填/缺失", "rs05_kind")
+        return _check_refs([("requested_snapshot_version",
+                             req.snapshot_expectation.requested_snapshot_version)])
+    if (req.series_expectation is None
+            or not isinstance(req.series_envelope, HistoricalE1SeriesEnvelope)
+            or req.snapshot_expectation is not None or req.snapshot_envelope is not None):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "序列判别式混填/缺失", "rs05_kind")
+    e = req.series_expectation
+    if is_blank(e.expected_mainline_id):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "expected_mainline_id 空白",
+                     "expected_mainline_id")
+    if not (e.expected_window_start_date <= e.expected_window_end_date
+            <= req.context.trade_date):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "期望窗口非法", "expected_window_start_date")
+    if e.expected_select_mode is HistorySeriesSelectMode.EXPLICIT_PINNED_MAP:
+        if not e.expected_pinned_e1_refs_by_date:
+            return _fail(M12_E1_SERIES_EXPLICIT_REF_INVALID, "SM1 期望清单空",
+                         "expected_pinned_e1_refs_by_date")
+        return _series_list_guard(e.expected_pinned_e1_refs_by_date,
+                                  e.expected_window_start_date, e.expected_window_end_date)
+    if e.expected_pinned_e1_refs_by_date is not None:
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "SM2 期望清单恒 None",
+                     "expected_pinned_e1_refs_by_date")
+    return None
+
+
+def rs05_handover_auth_guard(req: Rs05HandoverVerifyRequest) -> GuardFailure | None:
+    failure = auth_guard_principal(req.context) or ap_r50_guard(req.context, read_port=False)
+    if failure:
+        return failure
+    p = req.context.verified_caller_principal
+    assert p is not None
+    if req.rs05_kind is Rs05HandoverKind.FORMAL_HISTORY_SNAPSHOT:
+        assert req.snapshot_expectation is not None
+        if req.snapshot_expectation.snapshot_domain not in p.allowed_formal_history_domains:
+            return _fail(M12_PERMISSION_DENIED, "截面域无交接权限", "snapshot_domain",
+                         audit=True)
+    elif p.allowed_historical_e1_series is not True:
+        return _fail(M12_PERMISSION_DENIED, "无历史 E1 序列交接权限",
+                     "allowed_historical_e1_series", audit=True)
+    return _edge_policy_guard(req.edge_kind, req.opt_fail_policy)
+
+
+def aggregation_request_guard(req: WholeNodeAggregationRequest) -> GuardFailure | None:
+    failure = request_guard_common(req.context, req.operation_channel,
+                                   frozenset({OperationChannel.AGGREGATE_WHOLE_NODE}))
+    if failure:
+        return failure
+    if is_blank(req.consumer_node_id):
+        return _fail(M12_INVALID_EXECUTION_CONTEXT, "consumer_node_id 空白", "consumer_node_id")
+    for e in req.whole_node_prerequisite_edges:
+        if e.edge_kind is not HandoverEdgeKind.REQUIRED or e.opt_fail_policy is not None:
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "必选边混入 OPTIONAL/policy",
+                         "whole_node_prerequisite_edges")
+    for e in req.optional_edges:
+        if e.edge_kind is not HandoverEdgeKind.OPTIONAL or e.opt_fail_policy is None:
+            return _fail(M12_INVALID_EXECUTION_CONTEXT, "可选边混入 REQUIRED/缺 policy",
+                         "optional_edges")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# PAYLOAD_INTEGRITY：摘要核验注册表（只默认注册 §5.1 已冻结 M03/M05/M08/M09/M10）
+# ---------------------------------------------------------------------------
+
+
+def evidence_refs_integrity(req: ArtifactSaveRequest) -> PayloadIntegrityCheckResult | None:
+    required = ("evidence_id", "source_system", "source_original_id", "source_quality",
+                "adapter_or_rule_version", "license_and_retention_class")
+    for ref in req.evidence_refs:
+        bad = [n for n in required if is_blank(getattr(ref, n))]
+        if not is_aware(ref.cutoff_at):
+            bad.append("cutoff_at")
+        if is_blank(ref.snapshot_or_stable_ref) and is_blank(ref.verification_limit_note):
+            bad.append("verification_limit_note")
+        if bad:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_METADATA_PAYLOAD_MISMATCH,
+                (_diag(M12_METADATA_PAYLOAD_MISMATCH,
+                       f"evidence_ref 必备字段缺失 {bad}", "evidence_refs"),))
+    return None
+
+
+class DigestVerifierRegistry:
+    """按 (producer_module, digest_schema_version[, artifact_kind]) 分派。"""
+
+    def __init__(self) -> None:
+        self._verifiers: dict[tuple[str, str, str | None], Any] = {}
+
+    def register(self, producer_module: str, digest_schema_version: str, verifier: Any,
+                 artifact_kind: str | None = None) -> None:
+        self._verifiers[(producer_module, digest_schema_version, artifact_kind)] = verifier
+
+    def registered_routes(self) -> tuple[tuple[str, str, str | None], ...]:
+        return tuple(sorted(self._verifiers, key=lambda k: (k[0], k[1], k[2] or "")))
+
+    def verify(self, request: ArtifactSaveRequest) -> PayloadIntegrityCheckResult:
+        if request.digest_publish_eligibility is PublishEligibility.NOT_PUBLISHED:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_METADATA_PAYLOAD_MISMATCH,
+                (_diag(M12_METADATA_PAYLOAD_MISMATCH,
+                       "保存前 digest_publish_eligibility=NOT_PUBLISHED",
+                       "digest_publish_eligibility"),))
+        bad_evidence = evidence_refs_integrity(request)
+        if bad_evidence is not None:
+            return bad_evidence
+        verifier = (self._verifiers.get((request.producer_module,
+                                          request.digest_schema_version,
+                                          request.artifact_kind))
+                    or self._verifiers.get((request.producer_module,
+                                            request.digest_schema_version, None)))
+        if verifier is None:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_DIGEST_VERIFIER_UNFROZEN,
+                (_diag(M12_DIGEST_VERIFIER_UNFROZEN,
+                       f"{request.producer_module}/{request.digest_schema_version} "
+                       "核验器未冻结注册（OPEN-M12-05）", "digest_schema_version"),))
+        return verifier.verify_payload_and_metadata(request=request)
+
+
+class _FrozenModuleVerifier:
+    """真实 compute_content_digest + 精确类型 + 归属字段核对（枚举比 .value）。"""
+
+    def __init__(self, module: str, types: tuple[type, ...],
+                 compute: Callable[[Any], str]) -> None:
+        self._module, self._types, self._compute = module, types, compute
+
+    def verify_payload_and_metadata(self, *, request: ArtifactSaveRequest
+                                    ) -> PayloadIntegrityCheckResult:
+        payload = request.payload_envelope
+        if type(payload) not in self._types:
+            return self._bad(M12_METADATA_PAYLOAD_MISMATCH,
+                             f"payload 精确类型 {type(payload).__name__} 非 {self._module} 产物",
+                             "payload_envelope")
+        problems = self._attribution(request, payload)
+        if problems:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_METADATA_PAYLOAD_MISMATCH,
+                tuple(_diag(M12_METADATA_PAYLOAD_MISMATCH, m, f) for f, m in problems))
+        try:
+            verified = self._compute(payload)
+        except (TypeError, ValueError, AttributeError) as exc:
+            return self._bad(M12_DIGEST_PAYLOAD_MISMATCH,
+                             f"源模块摘要重算失败: {exc}", "content_digest")
+        if verified != request.content_digest:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_DIGEST_PAYLOAD_MISMATCH,
+                (_diag(M12_DIGEST_PAYLOAD_MISMATCH,
+                       f"重算摘要 {verified} != 声称 {request.content_digest}",
+                       "content_digest"),))
+        return PayloadIntegrityCheckResult(True, verified)
+
+    @staticmethod
+    def _bad(code, message, field) -> PayloadIntegrityCheckResult:
+        return PayloadIntegrityCheckResult(False, None, code, (_diag(code, message, field),))
+
+    def _attribution(self, req: ArtifactSaveRequest, p: Any) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+
+        def check(field, actual, expected):
+            if actual != expected:
+                out.append((field, f"{field}: payload={actual!r} != request={expected!r}"))
+
+        if req.producer_module != self._module:
+            out.append(("producer_module", "producer_module 与核验器模块不符"))
+        if req.asset_category is not AssetCategory.CORE_AUTHORITATIVE:
+            out.append(("asset_category", "核心模块产物类别非 CORE_AUTHORITATIVE"))
+        if req.authority_class is not AuthorityClass.CORE_AUTHORITATIVE_RESEARCH:
+            out.append(("authority_class", "权威性质非 CORE_AUTHORITATIVE_RESEARCH"))
+        check("trade_date", getattr(p, "trade_date", getattr(p, "analysis_date", None)),
+              req.trade_date)
+        cutoff = getattr(p, "cutoff_at", None)
+        if not is_aware(cutoff) or cutoff != req.cutoff_at:
+            out.append(("cutoff_at", "payload cutoff_at 与请求时点不符/naive"))
+        semantics = getattr(p, "read_semantics", None)
+        if semantics is None and hasattr(p, "provenance"):
+            semantics = getattr(p.provenance, "read_semantics", None)
+        check("read_semantics", semantics, req.read_semantics)
+        status = getattr(p, "artifact_status", getattr(p, "composite_status", None))
+        check("artifact_status", _value(status), req.artifact_status.value)
+        check("digest_publish_eligibility", _value(p.digest_publish_eligibility),
+              req.digest_publish_eligibility.value)
+        check("content_digest", p.content_digest, req.content_digest)
+        if hasattr(p, "digest_schema_version"):
+            check("digest_schema_version", p.digest_schema_version, req.digest_schema_version)
+        if hasattr(p, "rule_version"):
+            check("rule_version", p.rule_version, req.rule_version)
+        if hasattr(p, "contract_version"):
+            check("contract_version", p.contract_version, req.contract_version)
+        if req.parameter_version is not None and hasattr(p, "parameter_version"):
+            check("parameter_version", p.parameter_version, req.parameter_version)
+        if req.scope_version is not None and getattr(p, "scope_version", None) is not None:
+            check("scope_version", p.scope_version, req.scope_version)
+        if req.plan_id is not None or req.plan_version is not None:
+            out.append(("plan_id", "核心产物 plan 恒 None"))
+        # 模块异名归属（notes-upstream）
+        if self._module == "M05":
+            from core.contracts.m05 import M05_ARTIFACT_KIND
+            check("artifact_kind", M05_ARTIFACT_KIND, req.artifact_kind)
+            check("natural_version_key", p.candidate_set_version, req.natural_version_key)
+        elif self._module == "M08":
+            from core.contracts.m08 import M08_ARTIFACT_KIND
+            check("artifact_kind", M08_ARTIFACT_KIND, req.artifact_kind)
+            check("natural_version_key", p.adjudication_version, req.natural_version_key)
+            if req.upstream_pinned_refs and p.m05_pinned_version_ref not in req.upstream_pinned_refs:
+                out.append(("upstream_pinned_refs", "m05_pinned_version_ref 不在上游清单"))
+        elif self._module in ("M09", "M10"):
+            if p.study_version not in req.natural_version_key:
+                out.append(("natural_version_key", "study_version 不在自然键内"))
+            entry = _value(p.entry_kind)
+            if entry not in req.artifact_kind and req.artifact_kind not in (entry,):
+                out.append(("artifact_kind", f"entry_kind={entry} 与 artifact_kind 不一致"))
+        return out
+
+
+def default_digest_verifiers() -> DigestVerifierRegistry:
+    """只注册 Contract §5.1 已冻结：M03/M05/M08/M09/M10（真实摘要函数）。"""
+    from core.contracts.m03 import M03ObjectResult
+    from core.contracts.m05 import FixedCandidateSet
+    from core.contracts.m08 import MainlineAdjudicationBatchResult
+    from core.contracts.m09 import (CrossMainlineComparisonResult, FadeR1StructuralResult,
+                                    FadeR2SentimentResult, MainlinePersistenceResult,
+                                    SingleMainlineCycleResult)
+    from core.contracts.m10 import PostCycleRoleStudyResult, PreCycleRoleFactsResult
+    from engines.decision_engine.m08_mainline_adjudication import (
+        compute_content_digest as m08_digest)
+    from engines.market_state_engine.m03_kline_pattern import (
+        compute_content_digest as m03_digest)
+    from engines.theme_engine.m05_hotspot_discovery import (
+        compute_content_digest as m05_digest)
+    from engines.theme_engine.m09_mainline_cycle import compute_content_digest as m09_digest
+    from engines.theme_engine.m10_role_research import compute_content_digest as m10_digest
+
+    registry = DigestVerifierRegistry()
+    registry.register("M03", "M03-DIGEST-v1",
+                      _FrozenModuleVerifier("M03", (M03ObjectResult,), m03_digest))
+    registry.register("M05", "M05-DIGEST-v1",
+                      _FrozenModuleVerifier("M05", (FixedCandidateSet,), m05_digest))
+    registry.register("M08", "M08-DIGEST-v1", _FrozenModuleVerifier(
+        "M08", (MainlineAdjudicationBatchResult,), m08_digest))
+    registry.register("M09", "M09-DIGEST-v1", _FrozenModuleVerifier("M09", (
+        SingleMainlineCycleResult, CrossMainlineComparisonResult, FadeR1StructuralResult,
+        FadeR2SentimentResult, MainlinePersistenceResult), m09_digest))
+    registry.register("M10", "M10-DIGEST-v1", _FrozenModuleVerifier(
+        "M10", (PreCycleRoleFactsResult, PostCycleRoleStudyResult), m10_digest))
+    return registry
+
+
+# ---------------------------------------------------------------------------
+# 纯分类器：保存 15 态
+# ---------------------------------------------------------------------------
+
+
+def classify_save_precondition(attempted: bool, request_ok: bool | None = None,
+                               auth_ok: bool | None = None,
+                               integrity_ok: bool | None = None) -> str:
+    if not attempted:
+        return "SA0"
+    if request_ok is False:
+        return "SA1"
+    if auth_ok is False:
+        return "SA2"
+    if integrity_ok is False:
+        return "SA1"
+    return "SA3"
+
+
+def not_attempted_outer(artifact_status: ArtifactStatus,
+                        digest_publish_eligibility: PublishEligibility
+                        ) -> tuple[SaveHandoverReceipt, PublishEligibility, ArtifactStatus]:
+    """SA0 外层：WITHHELD 保持，其余 NOT_PUBLISHED；job=artifact_status。"""
+    pub = (PublishEligibility.WITHHELD
+           if digest_publish_eligibility is PublishEligibility.WITHHELD
+           else PublishEligibility.NOT_PUBLISHED)
+    return (SaveHandoverReceipt(SaveStatus.NOT_ATTEMPTED, None, None),
+            pub, artifact_status)
+
+
+def classify_receipt(receipt: SaveHandoverReceipt | None, verified_digest: str) -> str:
+    """RC1 三条件充要；RC2 数学完整补集（None/SAVE_FAILED/NOT_ATTEMPTED/空白/错配）。"""
+    if (receipt is not None and receipt.save_status is SaveStatus.SAVED
+            and not is_blank(receipt.pinned_version_ref)
+            and receipt.echoed_content_digest == verified_digest
+            and not is_blank(receipt.echoed_content_digest)):
+        return "RC1"
+    return "RC2"
+
+
+def apply_save_receipt_outer(receipt: SaveHandoverReceipt | None, verified_digest: str,
+                             artifact_status: ArtifactStatus,
+                             digest_publish_eligibility: PublishEligibility,
+                             error_code: str = M12_STORE_IO_OR_TX_FAILED
+                             ) -> tuple[SaveHandoverReceipt, PublishEligibility, ArtifactStatus]:
+    if classify_receipt(receipt, verified_digest) == "RC1":
+        assert receipt is not None
+        return receipt, digest_publish_eligibility, artifact_status
+    diagnostics = list(receipt.diagnostics) if receipt is not None else []
+    if receipt is not None and receipt.echoed_content_digest is not None:
+        diagnostics.append(_diag(error_code,
+                                 f"原始错配摘要 {receipt.echoed_content_digest}（取证）",
+                                 "echoed_content_digest"))
+    normalized = SaveHandoverReceipt(
+        SaveStatus.SAVE_FAILED, None, None, False,
+        (receipt.error_code if receipt is not None and receipt.error_code else error_code),
+        tuple(diagnostics))
+    return normalized, PublishEligibility.NOT_PUBLISHED, ArtifactStatus.FAILED
+
+
+def classify_save_store(h_store: str, k_ver: str, r_check: str, *,
+                        pinned_ref: str | None = None, verified_digest: str = "",
+                        diagnostics: tuple[Diagnostic, ...] = ()) -> SaveHandoverReceipt:
+    """S-B 12 格：HS2 全故障；KV3 冲突优先于回执；RC2 拒认且摘要恒 None。"""
+    if h_store == "HS2":
+        return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                    M12_STORE_IO_OR_TX_FAILED, diagnostics)
+    if k_ver == "KV3":
+        return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                    M12_VERSION_CONFLICT, diagnostics)
+    if r_check == "RC2":
+        return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                    M12_STORE_IO_OR_TX_FAILED, diagnostics)
+    return SaveHandoverReceipt(SaveStatus.SAVED, pinned_ref, verified_digest,
+                                k_ver == "KV2", None, diagnostics)
+
+
+def allocate_pinned_version_ref(asset_category: str, producer_module: str,
+                                artifact_kind: str, natural_version_key: str) -> str:
+    parts = [quote(str(x), safe="") for x in
+             (asset_category, producer_module, artifact_kind, natural_version_key)]
+    return "m12:" + ":".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 纯分类器：固定读 10 态
+# ---------------------------------------------------------------------------
+
+
+def _missing_row_fields(row: dict) -> list[str]:
+    missing = [f for f in REQUIRED_ASSET_ROW_FIELDS if row.get(f) is None]
+    if row.get("cutoff_at") is not None and not is_aware(row["cutoff_at"]):
+        missing.append("cutoff_at(naive)")
+    if row.get("persisted_at") is not None and not is_aware(row["persisted_at"]):
+        missing.append("persisted_at(naive)")
+    payload = row.get("payload")
+    for name in ("has_internal_scope_conflict", "has_coexisting_not_evaluable",
+                 "consumed_rc08a_pinned_version_ref"):
+        if payload is not None and hasattr(payload, name) and getattr(payload, name) is None:
+            missing.append(name)
+    return missing
+
+
+def determine_pinned_r_int(req: PinnedAssetReadRequest, row: dict | None
+                           ) -> tuple[str, str | None, tuple[Diagnostic, ...]]:
+    if row is None:
+        return "RI2", M12_ASSET_NOT_FOUND, (_diag(
+            M12_ASSET_NOT_FOUND, "pinned_version_ref 不存在，零退化 latest",
+            "pinned_version_ref"),)
+    expected = {
+        "asset_category": req.expected_asset_category.value,
+        "authority_class": req.expected_authority_class.value,
+        "producer_module": req.expected_producer_module,
+        "artifact_kind": req.expected_artifact_kind,
+        "plan_id": req.expected_plan_id, "plan_version": req.expected_plan_version,
+        "pinned_version_ref": req.pinned_version_ref,
+    }
+    mismatched = [k for k, v in expected.items()
+                  if row.get(k) is not None and row.get(k) != v]
+    if req.expected_asset_category is AssetCategory.APPLICATION_WORKSHOP:
+        mismatched += [k for k in ("plan_id", "plan_version")
+                       if row.get(k) is None and k not in mismatched]
+        # CW 方案缺失无法精确匹配，按不匹配拒识（零跨类别泄露）
+        if row.get("asset_category") != req.expected_asset_category.value:
+            mismatched = mismatched or ["asset_category"]
+    if mismatched:
+        return "RI2", M12_ASSET_CLASS_OR_PLAN_MISMATCH, (_diag(
+            M12_ASSET_CLASS_OR_PLAN_MISMATCH, f"类别/方案/归属不匹配 {mismatched}"),)
+    missing = _missing_row_fields(row)
+    if missing:
+        return "RI3", M12_MISSING_REQUIRED_AUTH_META, tuple(
+            _diag(M12_MISSING_REQUIRED_AUTH_META, f"缺必备权威字段 {f}", f) for f in missing)
+    return "RI1", None, ()
+
+
+def _descriptor_from_row(row: dict) -> AssetDescriptor:
+    return AssetDescriptor(
+        asset_category=AssetCategory(row["asset_category"]),
+        authority_class=AuthorityClass(row["authority_class"]),
+        write_port=WritePortKind(row["write_port"]),
+        producer_module=row["producer_module"], artifact_kind=row["artifact_kind"],
+        natural_version_key=row["natural_version_key"],
+        pinned_version_ref=row["pinned_version_ref"], subject_ref=row["subject_ref"],
+        trade_date=row["trade_date"], cutoff_at=row["cutoff_at"],
+        read_semantics=row["read_semantics"], contract_version=row["contract_version"],
+        rule_version=row["rule_version"], digest_schema_version=row["digest_schema_version"],
+        content_digest=row["content_digest"],
+        artifact_status=ArtifactStatus(row["artifact_status"]),
+        digest_publish_eligibility=PublishEligibility(row["digest_publish_eligibility"]),
+        persisted_at=row["persisted_at"], scope_version=row.get("scope_version"),
+        parent_version_ref=row.get("parent_version_ref"), plan_id=row.get("plan_id"),
+        plan_version=row.get("plan_version"), scope_tag=row.get("scope_tag"),
+        upstream_pinned_refs=tuple(row.get("upstream_pinned_refs") or ()),
+        evidence_refs=tuple(row.get("evidence_refs") or ()),
+        limitations_and_open_disclosures=tuple(
+            row.get("limitations_and_open_disclosures") or ()),
+    )
+
+
+def project_pinned_read(req: PinnedAssetReadRequest, h_store: str, r_int: str,
+                        row: dict | None = None, code: str | None = None,
+                        diagnostics: tuple[Diagnostic, ...] = ()) -> PinnedAssetReadResult:
+    if h_store == "HS2" or r_int == "RI4":
+        diags = diagnostics or (_diag(M12_STORE_IO_OR_TX_FAILED, "存储故障/记录损坏"),)
+        return PinnedAssetReadResult(ArtifactStatus.FAILED, None, None, None, None,
+                                     None, None, diags)
+    if r_int in ("RI2", "RI3"):
+        diags = diagnostics or (_diag(code or M12_ASSET_NOT_FOUND, r_int),)
+        return PinnedAssetReadResult(ArtifactStatus.BLOCKED, None, None, None, None,
+                                     None, None, diags)
+    assert row is not None
+    return PinnedAssetReadResult(
+        ArtifactStatus.COMPLETE, SaveStatus(row["save_status"]), row["pinned_version_ref"],
+        PublishEligibility(row["publish_eligibility"]),
+        ArtifactStatus(row["artifact_status"]), _descriptor_from_row(row),
+        row["payload"], diagnostics)
+
+
+# ---------------------------------------------------------------------------
+# 纯分类器：截面 14 态
+# ---------------------------------------------------------------------------
+
+
+def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None,
+                             seed_authorized: bool = False
+                             ) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
+    def st5(code, message):
+        return "ST5", code, (), (_diag(code, message),)
+
+    if row is None:
+        return st5(M12_RS05_SNAPSHOT_NOT_FOUND, "snapshot_version 不存在")
+    if (row.get("snapshot_version") != req.snapshot_version
+            or row.get("snapshot_domain") != req.snapshot_domain.value
+            or row.get("trade_date") != req.trade_date):
+        return st5(M12_RS05_SNAPSHOT_NOT_FOUND, "版本/域/日期回显错配")
+    if row.get("seed_provenance") == SEED_PROVENANCE_R_A3_20261204 and not seed_authorized:
+        return ("ST4", M12_SEED_UNVERIFIED_OR_UNAPPROVED, (),
+                (_diag(M12_SEED_UNVERIFIED_OR_UNAPPROVED, "R-a3 种子未核证/未授权"),))
+    basis = row.get("snapshot_as_of_basis")
+    if is_blank(basis) or row.get("coverage_status") not in ("VERIFIED", "UNKNOWN"):
+        return st5(M12_MISSING_REQUIRED_AUTH_META, "缺 snapshot_as_of_basis/coverage_status")
+    if row.get("cutoff_at") is not None and not is_aware(row["cutoff_at"]):
+        return st5(M12_MISSING_REQUIRED_AUTH_META, "cutoff_at naive")
+    fixed = EXPECTED_BASIS_BY_DOMAIN.get(req.snapshot_domain)
+    if (fixed is not None and basis != fixed) or (
+            req.expected_as_of_basis is not None and basis != req.expected_as_of_basis):
+        return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "as_of_basis 与域/期望不符")
+    if req.snapshot_domain in T_MINUS_1_DOMAINS:
+        contains = row.get("contains_same_day_t_cmd_changes")
+        if type(contains) is not bool:
+            return st5(M12_MISSING_REQUIRED_AUTH_META,
+                       "contains_same_day_t_cmd_changes 缺失/非 bool")
+        if contains is True:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "T 日 CMD 污染 T-1 截面")
+    records = tuple(row.get("records") or ())
+    leaders: dict[Any, int] = {}
+    for record in records:
+        if not isinstance(record, dict) or record.get("record_source") is None \
+                or record.get("is_cmd_effective") is None:
+            return st5(M12_MISSING_REQUIRED_AUTH_META,
+                       "正式记录缺 record_source/is_cmd_effective")
+        if record["record_source"] in FORBIDDEN_FORMAL_RECORD_SOURCES:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                       f"非法来源 {record['record_source']} 冒充正式记录")
+        if record["is_cmd_effective"] is not True:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "未 CMD 生效记录冒充正式状态")
+        if record.get("role_kind") == "FORMAL_LEADER":
+            key = record.get("mainline_id")
+            leaders[key] = leaders.get(key, 0) + 1
+            if leaders[key] >= 2:
+                return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                           "AP-R13 同主线 >=2 正式龙头")
+    if row["coverage_status"] == "UNKNOWN":
+        return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
+                (_diag(M12_RS05_COVERAGE_UNKNOWN, "版本存在且合法，覆盖不可证"),))
+    filtered = records
+    for field, wanted in (("mainline_id", req.mainline_id_filter),
+                          ("root_id", req.root_id_filter), ("domain", req.domain_filter)):
+        if wanted is not None:
+            filtered = tuple(r for r in filtered if r.get(field) == wanted)
+    return ("ST1" if filtered else "ST2"), None, filtered, ()
+
+
+def project_snapshot(req: FormalHistorySnapshotRequest, h_store: str, s_truth: str,
+                     row: dict | None = None, records: tuple = (),
+                     code: str | None = None,
+                     diagnostics: tuple[Diagnostic, ...] = ()
+                     ) -> FormalHistorySnapshotEnvelope:
+    base = dict(snapshot_domain=req.snapshot_domain, trade_date=req.trade_date,
+                read_semantics="CURRENT_READ")
+    if h_store == "HS2" or s_truth == "ST6":
+        return FormalHistorySnapshotEnvelope(
+            ArtifactStatus.FAILED, echoed_snapshot_version=None, cutoff_at=None,
+            snapshot_as_of_basis=None, contains_same_day_t_cmd_changes=None,
+            is_verified_legal_empty=None,
+            diagnostics=diagnostics or (_diag(M12_STORE_IO_OR_TX_FAILED, "存储故障/损坏"),),
+            **base)
+    if s_truth in ("ST4", "ST5"):
+        return FormalHistorySnapshotEnvelope(
+            ArtifactStatus.BLOCKED, echoed_snapshot_version=None, cutoff_at=None,
+            snapshot_as_of_basis=None, contains_same_day_t_cmd_changes=None,
+            is_verified_legal_empty=None,
+            diagnostics=diagnostics or (_diag(code or M12_RS05_SNAPSHOT_NOT_FOUND, s_truth),),
+            **base)
+    assert row is not None
+    common = dict(echoed_snapshot_version=row["snapshot_version"],
+                  cutoff_at=row.get("cutoff_at"),
+                  snapshot_as_of_basis=row.get("snapshot_as_of_basis"),
+                  contains_same_day_t_cmd_changes=row.get("contains_same_day_t_cmd_changes"),
+                  seed_provenance=row.get("seed_provenance"), diagnostics=diagnostics, **base)
+    if s_truth == "ST3":
+        return FormalHistorySnapshotEnvelope(ArtifactStatus.UNKNOWN,
+                                             is_verified_legal_empty=None, **common)
+    return FormalHistorySnapshotEnvelope(
+        ArtifactStatus.COMPLETE, is_verified_legal_empty=(s_truth == "ST2"),
+        records=tuple(records),
+        isolated_unconfirmed_candidates=tuple(row.get("isolated_unconfirmed_candidates") or ()),
+        candidate_channel_status=row.get("candidate_channel_status"), **common)
+
+
+# ---------------------------------------------------------------------------
+# 纯分类器：E1 序列 18 态
+# ---------------------------------------------------------------------------
+
+
+def classify_e1_record(artifact_status: str, publish_eligibility: str) -> HistoryDayRecordClass:
+    if (artifact_status in ("COMPLETE", "PARTIAL")
+            and publish_eligibility in ("PUBLISHABLE", "PUBLISHABLE_WITH_LIMITS")):
+        return HistoryDayRecordClass.ELIGIBLE_VALID_E1
+    return HistoryDayRecordClass.GAP_SAVED_NON_EFFECTIVE_AUDIT
+
+
+def e1_slice_from_row(row: dict, mainline_id: str) -> HistoricalE1DaySlice:
+    return HistoricalE1DaySlice(
+        trade_date=row["trade_date"],
+        record_class=classify_e1_record(row["artifact_status"], row["publish_eligibility"]),
+        mainline_id=mainline_id, read_semantics=row["read_semantics"],
+        pinned_version_ref=row["pinned_version_ref"],
+        save_status=SaveStatus(row["save_status"]),
+        artifact_status=ArtifactStatus(row["artifact_status"]),
+        publish_eligibility=PublishEligibility(row["publish_eligibility"]),
+        cutoff_at=row["cutoff_at"])
+
+
+def gap_slice(d: date) -> HistoricalE1DaySlice:
+    return HistoricalE1DaySlice(d, HistoryDayRecordClass.GAP_NO_RECORD,
+                                None, None, None, None, None, None, None)
+
+
+def project_e1_series(req: HistoricalE1SeriesReadRequest, h_store: str, mode: str,
+                      s_int: str, slices: tuple = (), conflict_dates: tuple = (),
+                      code: str | None = None,
+                      diagnostics: tuple[Diagnostic, ...] = ()) -> HistoricalE1SeriesEnvelope:
+    select = (HistorySeriesSelectMode.EXPLICIT_PINNED_MAP if mode == "SM1"
+              else HistorySeriesSelectMode.EFFECTIVE_VERSION_RULE)
+    base = dict(select_mode=select, mainline_id=req.mainline_id,
+                window_start_date=req.window_start_date, window_end_date=req.window_end_date,
+                read_semantics="CURRENT_READ")
+    if h_store == "HS2":
+        return HistoricalE1SeriesEnvelope(
+            ArtifactStatus.FAILED, diagnostics=diagnostics or
+            (_diag(M12_STORE_IO_OR_TX_FAILED, "存储故障（与历史 FAILED 审计物理分离）"),), **base)
+    if s_int == "SI1":
+        return HistoricalE1SeriesEnvelope(ArtifactStatus.COMPLETE, slices=tuple(slices),
+                                          diagnostics=diagnostics, **base)
+    if s_int == "SI2" and mode == "SM2":
+        return HistoricalE1SeriesEnvelope(
+            ArtifactStatus.UNKNOWN, slices=tuple(slices), effective_version_conflict=True,
+            effective_version_conflict_dates=tuple(conflict_dates),
+            diagnostics=diagnostics or (_diag(
+                M12_E1_SERIES_SAME_DAY_MULTI_VERSION_CONFLICT, "同日多版，OPEN-M12-06 未冻结"),),
+            **base)
+    if s_int == "SI4":
+        return HistoricalE1SeriesEnvelope(
+            ArtifactStatus.UNKNOWN, slices=tuple(slices),
+            diagnostics=diagnostics or (_diag(M12_RS05_COVERAGE_UNKNOWN, "窗口覆盖不可证"),),
+            **base)
+    return HistoricalE1SeriesEnvelope(
+        ArtifactStatus.BLOCKED,
+        diagnostics=diagnostics or (_diag(code or M12_E1_SERIES_EXPLICIT_REF_INVALID, s_int),),
+        **base)
+
+
+def _e1_mainline(row: dict) -> str | None:
+    payload = row.get("payload")
+    mainline = getattr(payload, "mainline_id", None)
+    if mainline:
+        return mainline
+    subject = row.get("subject_ref") or ""
+    return subject.split(":", 1)[1] if subject.startswith("mainline:") else subject or None
+
+
+def _is_e1_row(row: dict) -> bool:
+    return (row.get("producer_module") == "M09"
+            and _value(getattr(row.get("payload"), "entry_kind", None)) == "E1_SINGLE_CYCLE")
+
+
+# ---------------------------------------------------------------------------
+# 纯分类器：PA 24 格+守卫、48 格交接、RS05 8 格、聚合 25 格
+# ---------------------------------------------------------------------------
+
+_PA4_ILLEGAL = {
+    ("COMPLETE", "WITHHELD"), ("PARTIAL", "WITHHELD"), ("PARTIAL", "PUBLISHABLE"),
+    ("UNKNOWN", "PUBLISHABLE"), ("NOT_EVALUABLE", "PUBLISHABLE"),
+    ("NOT_EVALUABLE", "PUBLISHABLE_WITH_LIMITS"),
+}
+
+
+def classify_pa(artifact_status: ArtifactStatus, publish: PublishEligibility, *,
+                has_internal_scope_conflict: Any = False,
+                require_ne_flag: bool = False,
+                upstream_has_coexisting_not_evaluable: Any = None) -> str:
+    s, p = artifact_status.value, publish.value
+    if s == "FAILED":
+        return "PA1"
+    if s == "BLOCKED":
+        return "PA2"
+    if p == "NOT_PUBLISHED":
+        return "PA3"
+    if ((s, p) in _PA4_ILLEGAL or has_internal_scope_conflict is True
+            or (require_ne_flag and type(upstream_has_coexisting_not_evaluable) is not bool)
+            or ((s, p) == ("UNKNOWN", "PUBLISHABLE_WITH_LIMITS")
+                and upstream_has_coexisting_not_evaluable is True)):
+        return "PA4"
+    if (s, p) == ("NOT_EVALUABLE", "WITHHELD"):
+        return "PA5"
+    if (s, p) == ("UNKNOWN", "PUBLISHABLE_WITH_LIMITS"):
+        return "PA6"
+    if (s, p) == ("UNKNOWN", "WITHHELD"):
+        return "PA7"
+    return "PA8"  # COMPLETE x {PUB, PWL} / PARTIAL x PWL（余格已穷尽）
+
+
+def classify_r_echo(result: PinnedAssetReadResult, requested_ref: str) -> str:
+    if result.read_status is ArtifactStatus.FAILED:
+        return "RE1"
+    if (result.read_status is ArtifactStatus.COMPLETE and result.payload_view is not None
+            and result.save_status is SaveStatus.SAVED
+            and not is_blank(result.pinned_version_ref)
+            and result.pinned_version_ref == requested_ref):
+        return "RE3"
+    return "RE2"
+
+
+def _causal_value(payload: Any, field_name: str) -> Any:
+    if hasattr(payload, field_name):
+        return getattr(payload, field_name)
+    if field_name == "consumed_rc08a_pinned_version_ref":
+        layer = getattr(payload, "evidence_layer", None)
+        return getattr(layer, "m10_pre_pinned_version_ref", None)
+    return None
+
+
+def check_pinned_binding(result: PinnedAssetReadResult, binding: HandoverBindingExpectation,
+                         context: ExecutionContext
+                         ) -> tuple[str, tuple[str, ...], tuple[Diagnostic, ...]]:
+    d = result.descriptor
+    if d is None:
+        return "BB2", (M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,), (
+            _diag(M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH, "无 descriptor 可绑定"),)
+    class_bad, bind_bad = [], []
+    for name, actual, wanted in (
+            ("asset_category", d.asset_category, binding.expected_asset_category),
+            ("authority_class", d.authority_class, binding.expected_authority_class),
+            ("producer_module", d.producer_module, binding.expected_producer_module),
+            ("artifact_kind", d.artifact_kind, binding.expected_artifact_kind),
+            ("plan_id", d.plan_id, binding.expected_plan_id),
+            ("plan_version", d.plan_version, binding.expected_plan_version)):
+        if actual != wanted:
+            class_bad.append(name)
+    if d.read_semantics != "CURRENT_READ":
+        bind_bad.append("read_semantics")
+    if binding.expected_trade_date is not None and d.trade_date != binding.expected_trade_date:
+        bind_bad.append("trade_date")
+    if binding.expected_subject_ref is not None and d.subject_ref != binding.expected_subject_ref:
+        bind_bad.append("subject_ref")
+    if binding.expected_scope_version is not None and d.scope_version != binding.expected_scope_version:
+        bind_bad.append("scope_version")
+    if not is_aware(d.cutoff_at) or d.cutoff_at > context.cutoff_at:
+        bind_bad.append("cutoff_at")
+    payload = result.payload_view
+    if binding.expected_member_root_ids is not None:
+        actual = getattr(payload, "member_root_ids", None)
+        if actual is None or tuple(actual) != tuple(binding.expected_member_root_ids):
+            bind_bad.append("member_root_ids")
+    if binding.expected_entry_kind is not None and \
+            _value(getattr(payload, "entry_kind", None)) != binding.expected_entry_kind:
+        bind_bad.append("entry_kind")
+    for causal in binding.causal_expectations:
+        if _causal_value(payload, causal.field_name) != causal.expected_pinned_ref:
+            bind_bad.append(causal.field_name)
+    codes, diags = [], []
+    if class_bad:
+        codes.append(M12_ASSET_CLASS_OR_PLAN_MISMATCH)
+        diags.append(_diag(codes[-1], f"类别/方案错配 {class_bad}"))
+    if bind_bad:
+        codes.append(M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH)
+        diags.append(_diag(codes[-1], f"绑定/因果错配 {bind_bad}"))
+    return ("BB2" if codes else "BB1"), tuple(codes), tuple(diags)
+
+
+def adjudicate_pinned_handover(r_echo: str, b_bind: str, p_art: str, *,
+                               upstream_has_coexisting_not_evaluable: Any = None,
+                               principal_allows_ne_observe: bool = False,
+                               consumer_allows_ne_observe: bool = False,
+                               read_reason_codes: tuple[str, ...] = (),
+                               binding_reason_codes: tuple[str, ...] = ()
+                               ) -> tuple[DependencyHandoverVerdict, tuple[str, ...], bool]:
+    V = DependencyHandoverVerdict
+    if r_echo == "RE1":
+        return V.HANDOVER_PROPAGATE_FAILED, read_reason_codes or (M12_STORE_IO_OR_TX_FAILED,), False
+    if r_echo == "RE2":
+        codes = list(dict.fromkeys([*read_reason_codes, M12_HANDOVER_ECHO_OR_SAVE_INVALID]))
+        return V.HANDOVER_REJECT_BLOCKED, tuple(codes), False
+    if p_art == "PA1":  # H3 上游 FAILED 优先于绑定错配
+        return V.HANDOVER_PROPAGATE_FAILED, (), False
+    if b_bind == "BB2":
+        return (V.HANDOVER_REJECT_BLOCKED,
+                binding_reason_codes or (M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,), False)
+    if p_art in ("PA2", "PA3", "PA4"):
+        return V.HANDOVER_REJECT_BLOCKED, (M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY,), False
+    if p_art == "PA5":
+        return V.HANDOVER_PASS_NOT_EVALUABLE, (M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP,), True
+    if p_art == "PA6":
+        return V.HANDOVER_ALLOW_OBSERVE_UNKNOWN, (), False
+    if p_art == "PA7":  # H8 三条件（无冲突已由 PA7 保证）
+        if (type(upstream_has_coexisting_not_evaluable) is bool
+                and upstream_has_coexisting_not_evaluable is True
+                and principal_allows_ne_observe is True
+                and consumer_allows_ne_observe is True):
+            return (V.HANDOVER_ALLOW_OBSERVE_UNKNOWN_WITH_NE_CAP,
+                    (M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP,), True)
+        return V.HANDOVER_REJECT_BLOCKED, (M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY,), False
+    return V.HANDOVER_ALLOW_DEFINITIVE, (), False
+
+
+def check_snapshot_envelope(env: FormalHistorySnapshotEnvelope, e: Rs05SnapshotExpectation,
+                            context: ExecutionContext) -> str:
+    ok = (env.snapshot_domain is e.snapshot_domain
+          and env.read_semantics == "CURRENT_READ"
+          and not is_blank(env.echoed_snapshot_version)
+          and env.echoed_snapshot_version == e.requested_snapshot_version
+          and env.trade_date == e.expected_trade_date
+          and (env.cutoff_at is None or (is_aware(env.cutoff_at)
+                                         and env.cutoff_at <= context.cutoff_at))
+          and (e.expected_as_of_basis is None
+               or env.snapshot_as_of_basis == e.expected_as_of_basis)
+          and (e.snapshot_domain not in T_MINUS_1_DOMAINS
+               or (type(env.contains_same_day_t_cmd_changes) is bool
+                   and env.contains_same_day_t_cmd_changes is False)))
+    if ok and env.read_status is ArtifactStatus.COMPLETE:
+        ok = (type(env.is_verified_legal_empty) is bool
+              and env.is_verified_legal_empty == (len(env.records) == 0)
+              and (e.expected_mainline_id is None or all(
+                  isinstance(r, dict) and r.get("mainline_id") == e.expected_mainline_id
+                  for r in env.records)))
+    if ok and env.read_status is ArtifactStatus.UNKNOWN:
+        ok = env.records == () and env.is_verified_legal_empty is None
+    return "BE1" if ok else "BE2"
+
+
+def check_series_envelope(env: HistoricalE1SeriesEnvelope, e: Rs05SeriesExpectation,
+                          context: ExecutionContext) -> str:
+    if not (env.read_semantics == "CURRENT_READ" and env.select_mode is e.expected_select_mode
+            and env.mainline_id == e.expected_mainline_id
+            and env.window_start_date == e.expected_window_start_date
+            and env.window_end_date == e.expected_window_end_date):
+        return "BE2"
+    dates = [s.trade_date for s in env.slices]
+    if len(dates) != len(set(dates)) or any(
+            not (e.expected_window_start_date <= d <= e.expected_window_end_date) for d in dates):
+        return "BE2"
+    expected = dict(e.expected_pinned_e1_refs_by_date or ())
+    for s in env.slices:
+        if s.record_class is not HistoryDayRecordClass.GAP_NO_RECORD:
+            if not (s.mainline_id == e.expected_mainline_id
+                    and s.read_semantics == "CURRENT_READ"
+                    and s.save_status is SaveStatus.SAVED and is_aware(s.cutoff_at)
+                    and (s.trade_date != context.trade_date or s.cutoff_at <= context.cutoff_at)):
+                return "BE2"
+        if expected:  # SM1：已返回请求日必非 GAP 且 ref 精确，未请求日仅 GAP
+            if s.trade_date in expected:
+                if (s.record_class is HistoryDayRecordClass.GAP_NO_RECORD
+                        or s.pinned_version_ref != expected[s.trade_date]):
+                    return "BE2"
+            elif s.record_class is not HistoryDayRecordClass.GAP_NO_RECORD:
+                return "BE2"
+    conflict = env.effective_version_conflict_dates
+    if env.read_status is ArtifactStatus.COMPLETE:
+        if env.effective_version_conflict is not False or conflict != ():
+            return "BE2"
+        if expected and not set(expected) <= set(dates):
+            return "BE2"
+    elif env.read_status is ArtifactStatus.UNKNOWN:
+        if type(env.effective_version_conflict) is not bool:
+            return "BE2"
+        consistent = ((env.effective_version_conflict and bool(conflict)
+                       and len(conflict) == len(set(conflict)) and all(
+                           e.expected_window_start_date <= d <= e.expected_window_end_date
+                           for d in conflict))
+                      or (not env.effective_version_conflict and conflict == ()))
+        if not consistent:
+            return "BE2"
+    return "BE1"
+
+
+def adjudicate_rs05_handover(read_status: ArtifactStatus, b_env: str,
+                             envelope_reason_codes: tuple[str, ...] = ()
+                             ) -> tuple[DependencyHandoverVerdict, tuple[str, ...]]:
+    V = DependencyHandoverVerdict
+    if read_status is ArtifactStatus.FAILED:
+        return V.HANDOVER_PROPAGATE_FAILED, envelope_reason_codes or (M12_STORE_IO_OR_TX_FAILED,)
+    if read_status is ArtifactStatus.BLOCKED:
+        return V.HANDOVER_REJECT_BLOCKED, envelope_reason_codes
+    if b_env == "BE2":
+        return V.HANDOVER_REJECT_BLOCKED, (M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,)
+    if read_status is ArtifactStatus.UNKNOWN:
+        return V.HANDOVER_ALLOW_OBSERVE_UNKNOWN, envelope_reason_codes
+    return V.HANDOVER_ALLOW_DEFINITIVE, ()
+
+
+_ER_BY_VERDICT = {
+    DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED: "ER1",
+    DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED: "ER2",
+    DependencyHandoverVerdict.HANDOVER_ALLOW_OBSERVE_UNKNOWN: "ER3",
+    DependencyHandoverVerdict.HANDOVER_ALLOW_OBSERVE_UNKNOWN_WITH_NE_CAP: "ER3",
+    DependencyHandoverVerdict.HANDOVER_PASS_NOT_EVALUABLE: "ER4",
+    DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE: "ER5",
+}
+_EO4_MISMATCH_CODES = frozenset({M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,
+                                 M12_ASSET_CLASS_OR_PLAN_MISMATCH,
+                                 M12_HANDOVER_ECHO_OR_SAVE_INVALID})
+
+
+def classify_optional_edge(edge: HandoverEdgeRecord) -> tuple[str, str]:
+    V = DependencyHandoverVerdict
+    if edge.verdict is V.HANDOVER_ALLOW_DEFINITIVE:
+        return "EO1", "OPT_ALLOW_DEFINITIVE"
+    if edge.verdict is V.HANDOVER_PROPAGATE_FAILED:
+        return "EO5", ("OPT_PROPAGATE_READ_FAIL"
+                       if edge.opt_fail_policy is OptionalEdgeFailPolicy.PROPAGATE_READ_FAIL
+                       else "OPT_ISOLATED_READ_FAILED")
+    if edge.verdict in (V.HANDOVER_ALLOW_OBSERVE_UNKNOWN,
+                        V.HANDOVER_ALLOW_OBSERVE_UNKNOWN_WITH_NE_CAP,
+                        V.HANDOVER_PASS_NOT_EVALUABLE):
+        return "EO3", {V.HANDOVER_ALLOW_OBSERVE_UNKNOWN: "OPT_UNKNOWN",
+                       V.HANDOVER_ALLOW_OBSERVE_UNKNOWN_WITH_NE_CAP: "OPT_UNKNOWN_WITH_NE_CAP",
+                       V.HANDOVER_PASS_NOT_EVALUABLE: "OPT_NOT_EVALUABLE"}[edge.verdict]
+    codes = set(edge.reason_codes)
+    eo2a = M12_ASSET_NOT_FOUND in codes and codes <= {
+        M12_ASSET_NOT_FOUND, M12_HANDOVER_ECHO_OR_SAVE_INVALID}
+    eo2b = (edge.reason_codes == (M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY,)
+            and edge.upstream_artifact_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL,
+                                                  ArtifactStatus.UNKNOWN,
+                                                  ArtifactStatus.NOT_EVALUABLE)
+            and edge.upstream_publish_eligibility is PublishEligibility.NOT_PUBLISHED)
+    if eo2a or eo2b:
+        return "EO2", "NOT_PROVIDED_OR_UNPUBLISHED"
+    return "EO4", ("REF_REJECTED_BINDING_MISMATCH" if codes & _EO4_MISMATCH_CODES
+                   else "OPT_BLOCKED_ISOLATED")
+
+
+def aggregate_edges(consumer_node_id: str, required: tuple[HandoverEdgeRecord, ...],
+                    optional: tuple[HandoverEdgeRecord, ...]) -> WholeNodeAggregationResult:
+    """25 格：ER 全序归约 + NE 合取 + EO 多边归约（EO5 PROPAGATE 严格优先）。"""
+    V = DependencyHandoverVerdict
+    er = min((_ER_BY_VERDICT[e.verdict] for e in required), default="ER5")
+    ne = any(e.verdict in (V.HANDOVER_PASS_NOT_EVALUABLE,
+                           V.HANDOVER_ALLOW_OBSERVE_UNKNOWN_WITH_NE_CAP)
+             or e.coexisting_ne_present or e.upstream_has_coexisting_not_evaluable is True
+             for e in required)
+    verdict, caps = {
+        "ER1": (V.HANDOVER_PROPAGATE_FAILED, (ArtifactStatus.FAILED, PublishEligibility.WITHHELD)),
+        "ER2": (V.HANDOVER_REJECT_BLOCKED, (ArtifactStatus.BLOCKED, PublishEligibility.WITHHELD)),
+        "ER3": ((V.HANDOVER_ALLOW_OBSERVE_UNKNOWN_WITH_NE_CAP if ne
+                 else V.HANDOVER_ALLOW_OBSERVE_UNKNOWN),
+                (ArtifactStatus.UNKNOWN, PublishEligibility.WITHHELD if ne
+                 else PublishEligibility.PUBLISHABLE_WITH_LIMITS)),
+        "ER4": (V.HANDOVER_PASS_NOT_EVALUABLE,
+                (ArtifactStatus.NOT_EVALUABLE, PublishEligibility.WITHHELD)),
+        "ER5": (V.HANDOVER_ALLOW_DEFINITIVE, (None, None)),
+    }[er]
+    classified = [(e, *classify_optional_edge(e)) for e in optional]
+    eo = max((c[1] for c in classified), default="EO1")
+    if eo == "EO5" and any(c[1] == "EO5" and c[0].opt_fail_policy
+                           is OptionalEdgeFailPolicy.PROPAGATE_READ_FAIL for c in classified):
+        caps = (ArtifactStatus.FAILED, PublishEligibility.WITHHELD)
+    diagnostics = ((_diag(M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP,
+                          "必选边原子 NE 合取封顶 WITHHELD"),)
+                   if er == "ER3" and ne else ())
+    return WholeNodeAggregationResult(
+        consumer_node_id=consumer_node_id, whole_node_required_verdict=verdict,
+        aggregated_has_coexisting_not_evaluable=ne,
+        recommended_node_status_cap=caps[0], recommended_publish_cap=caps[1],
+        prerequisite_edge_records=tuple(required), optional_edge_records=tuple(optional),
+        optional_slot_outcomes=tuple((e.artifact_kind, outcome) for e, _, outcome in classified),
+        diagnostics=diagnostics)
+
+
+# ---------------------------------------------------------------------------
+# M12Service
+# ---------------------------------------------------------------------------
+
+
+def _evidence_meta(ref) -> dict:
+    return {name: (v.astimezone(timezone.utc).isoformat() if isinstance(v, datetime) else v)
+            for name, v in vars(ref).items()}
+
+
+def _idempotency_meta(req: ArtifactSaveRequest, verified: str) -> dict:
+    return {
+        "asset_category": req.asset_category.value, "authority_class": req.authority_class.value,
+        "write_port": req.target_write_port.value, "producer_module": req.producer_module,
+        "artifact_kind": req.artifact_kind, "natural_version_key": req.natural_version_key,
+        "subject_ref": req.subject_ref, "trade_date": req.trade_date.isoformat(),
+        "cutoff_at": req.cutoff_at.astimezone(timezone.utc).isoformat(),
+        "read_semantics": req.read_semantics, "contract_version": req.contract_version,
+        "rule_version": req.rule_version, "digest_schema_version": req.digest_schema_version,
+        "content_digest": verified, "artifact_status": req.artifact_status.value,
+        "digest_publish_eligibility": req.digest_publish_eligibility.value,
+        "scope_version": req.scope_version, "parent_version_ref": req.parent_version_ref,
+        "parameter_version": req.parameter_version, "plan_id": req.plan_id,
+        "plan_version": req.plan_version, "scope_tag": req.scope_tag,
+        "upstream_pinned_refs": list(req.upstream_pinned_refs),
+        "evidence_refs": [_evidence_meta(r) for r in req.evidence_refs],
+        "limitations_and_open_disclosures": list(req.limitations_and_open_disclosures),
+        "filter_rationale_refs": list(req.filter_rationale_refs),
+        "pool_change_refs": list(req.pool_change_refs), "report_type": req.report_type,
+        "template_version": req.template_version,
+        "referenced_pinned_versions": list(req.referenced_pinned_versions),
+        "approval_state": req.approval_state, "stale_flag": req.stale_flag,
+        "human_confirmation_refs": list(req.human_confirmation_refs),
+    }
+
+
+class M12Service:
+    def __init__(self, repository, *, digest_verifiers=None,
+                 read_port_id: str = "m12-read-port-1",
+                 coordinator_id: str = "m12-coordinator-1",
+                 seed_authorized: bool = False) -> None:
+        self._repo = repository
+        self._verifiers = digest_verifiers if digest_verifiers is not None \
+            else default_digest_verifiers()
+        self._read_port_id, self._coordinator_id = read_port_id, coordinator_id
+        self._seed_authorized = seed_authorized
+        self._projections: dict[str, tuple] = {}
+        self._edges: dict[str, HandoverEdgeRecord] = {}
+        self._counter = itertools.count(1)
+        self._audit_records: list[AuditAccessRecord] = []
+
+    @property
+    def read_port_id(self) -> str:
+        return self._read_port_id
+
+    @property
+    def coordinator_id(self) -> str:
+        return self._coordinator_id
+
+    @property
+    def audit_records(self) -> tuple[AuditAccessRecord, ...]:
+        return tuple(self._audit_records)
+
+    # -- 内部：审计 / 登记 -------------------------------------------------
+    def _audit(self, context, channel, target, failure, producer=None) -> tuple[Diagnostic, ...]:
+        if not failure.audit:
+            return ()
+        record = make_audit_record(context, channel, target, failure, producer)
+        try:
+            self._repo.append_audit(record)
+        except Exception as exc:  # 审计落库失败不吞：诊断附在返回里
+            return (_diag(M12_STORE_IO_OR_TX_FAILED, f"审计落库失败: {exc}", "audit"),)
+        self._audit_records.append(record)
+        return ()
+
+    def _register_projection(self, result, context, channel, params):
+        pid = f"{self._read_port_id}:proj-{next(self._counter)}"
+        issued = replace(result, projection_id=pid, issued_by_read_port_id=self._read_port_id)
+        p = context.verified_caller_principal
+        self._projections[pid] = (issued, p.principal_id, context.correlation_id, channel, params)
+        return issued
+
+    def _trusted_projection(self, projection, context, channel, params) -> bool:
+        entry = self._projections.get(projection.projection_id or "")
+        if entry is None:
+            return False
+        original, principal_id, correlation_id, bound_channel, bound_params = entry
+        p = context.verified_caller_principal
+        return (projection == original
+                and projection.issued_by_read_port_id == self._read_port_id
+                and principal_id == (p.principal_id if p else None)
+                and correlation_id == context.correlation_id
+                and bound_channel is channel and bound_params == params)
+
+    def _issue_edge(self, edge: HandoverEdgeRecord) -> HandoverEdgeRecord:
+        self._edges[edge.edge_id] = edge
+        return edge
+
+    def _new_edge_id(self) -> str:
+        return f"{self._coordinator_id}:edge-{next(self._counter)}"
+
+    # -- 保存 --------------------------------------------------------------
+    def save_artifact(self, request: ArtifactSaveRequest) -> SaveHandoverReceipt:
+        def denied(failure: GuardFailure) -> SaveHandoverReceipt:
+            extra = self._audit(request.context, request.operation_channel,
+                                request.natural_version_key, failure, request.producer_module)
+            return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                       failure.code, (failure.diagnostic, *extra))
+
+        failure = save_request_guard(request)
+        if failure:
+            assert classify_save_precondition(True, request_ok=False) == "SA1"
+            return denied(failure)
+        failure = save_auth_guard(request)
+        if failure:
+            assert classify_save_precondition(True, True, False) == "SA2"
+            return denied(failure)
+        integrity = self._verifiers.verify(request)
+        if not integrity.is_valid or integrity.verified_digest is None:
+            assert classify_save_precondition(True, True, True, False) == "SA1"
+            return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                       integrity.error_code, integrity.diagnostics)
+        assert classify_save_precondition(True, True, True, True) == "SA3"
+        verified = integrity.verified_digest
+        diagnostics: tuple[Diagnostic, ...] = ()
+        try:
+            budget = self._repo.check_budget()
+        except Exception as exc:
+            return classify_save_store("HS2", "KV1", "RC2", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"预算门检查故障 fail-closed: {exc}"),))
+        if budget.status == "STOP":
+            return classify_save_store("HS2", "KV1", "RC2", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED,
+                      f"预算门 STOP 停写: disk_avail={budget.disk_avail_bytes} "
+                      f"db={budget.db_bytes} {budget.message}"),))
+        if budget.status == "ALERT":
+            diagnostics = (_diag("BUDGET_ALERT",
+                                 f"预算门 ALERT: disk_avail={budget.disk_avail_bytes} "
+                                 f"db={budget.db_bytes} {budget.message}"),)
+        meta = _idempotency_meta(request, verified)
+        row = {
+            "asset_category": request.asset_category.value,
+            "authority_class": request.authority_class.value,
+            "write_port": request.target_write_port.value,
+            "producer_module": request.producer_module,
+            "artifact_kind": request.artifact_kind,
+            "natural_version_key": request.natural_version_key,
+            "pinned_version_ref": allocate_pinned_version_ref(
+                request.asset_category.value, request.producer_module,
+                request.artifact_kind, request.natural_version_key),
+            "subject_ref": request.subject_ref, "trade_date": request.trade_date,
+            "cutoff_at": request.cutoff_at, "read_semantics": request.read_semantics,
+            "contract_version": request.contract_version,
+            "rule_version": request.rule_version,
+            "digest_schema_version": request.digest_schema_version,
+            "content_digest": verified, "artifact_status": request.artifact_status.value,
+            "digest_publish_eligibility": request.digest_publish_eligibility.value,
+            "publish_eligibility": request.digest_publish_eligibility.value,
+            "save_status": SaveStatus.SAVED.value,
+            "persisted_at": datetime.now(timezone.utc),
+            "scope_version": request.scope_version,
+            "parent_version_ref": request.parent_version_ref,
+            "plan_id": request.plan_id, "plan_version": request.plan_version,
+            "scope_tag": request.scope_tag,
+            "upstream_pinned_refs": tuple(request.upstream_pinned_refs),
+            "evidence_refs": tuple(request.evidence_refs),
+            "limitations_and_open_disclosures": tuple(request.limitations_and_open_disclosures),
+            "payload": request.payload_envelope, "idempotency_meta": meta,
+        }
+        try:
+            inserted, authoritative = self._repo.insert_asset(row)
+        except (M12StoreError, M12CorruptedRecord) as exc:
+            return classify_save_store("HS2", "KV1", "RC2", diagnostics=(
+                *diagnostics, _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障: {exc}")))
+        if inserted:
+            k_ver = "KV1"
+        elif (authoritative.get("content_digest") == verified
+              and authoritative.get("idempotency_meta") == meta):
+            k_ver = "KV2"
+        else:
+            k_ver = "KV3"
+            diagnostics = (*diagnostics, _diag(
+                M12_VERSION_CONFLICT, "同幂等键异摘要或归属/证据/上游引用冲突，旧版零改动"))
+        candidate = SaveHandoverReceipt(
+            SaveStatus.SAVED if k_ver != "KV3" else SaveStatus.SAVE_FAILED,
+            authoritative.get("pinned_version_ref"), authoritative.get("content_digest"),
+            k_ver == "KV2")
+        receipt = classify_save_store(
+            "HS1", k_ver, classify_receipt(candidate, verified),
+            pinned_ref=authoritative.get("pinned_version_ref"),
+            verified_digest=verified, diagnostics=diagnostics)
+        # 回执三条件自检（成功态必 RC1，否则标准化失败、摘要恒 None）
+        if receipt.save_status is SaveStatus.SAVED and classify_receipt(receipt, verified) != "RC1":
+            receipt, _, _ = apply_save_receipt_outer(
+                receipt, verified, request.artifact_status, request.digest_publish_eligibility)
+        return receipt
+
+    # -- 三读口 ------------------------------------------------------------
+    def read_pinned_asset(self, request: PinnedAssetReadRequest) -> PinnedAssetReadResult:
+        failure = read_pinned_request_guard(request) or read_pinned_auth_guard(request)
+        if failure:
+            extra = self._audit(request.context, OperationChannel.READ_PINNED,
+                                request.pinned_version_ref, failure)
+            return PinnedAssetReadResult(ArtifactStatus.BLOCKED, None, None, None, None,
+                                         None, None, (failure.diagnostic, *extra))
+        try:
+            row = self._repo.get_asset_by_ref(request.pinned_version_ref)
+            r_int, code, diags = determine_pinned_r_int(request, row)
+            result = project_pinned_read(request, "HS1", r_int, row, code, diags)
+        except M12CorruptedRecord as exc:
+            result = project_pinned_read(request, "HS1", "RI4", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"记录损坏: {exc}"),))
+        except M12StoreError as exc:
+            result = project_pinned_read(request, "HS2", "RI1", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障: {exc}"),))
+        params = (request.pinned_version_ref, request.expected_asset_category,
+                  request.expected_authority_class, request.expected_producer_module,
+                  request.expected_artifact_kind, request.expected_plan_id,
+                  request.expected_plan_version)
+        return self._register_projection(result, request.context,
+                                         OperationChannel.READ_PINNED, params)
+
+    def read_formal_history_snapshot(self, request: FormalHistorySnapshotRequest
+                                     ) -> FormalHistorySnapshotEnvelope:
+        failure = snapshot_request_guard(request) or snapshot_auth_guard(request)
+        if failure:
+            extra = self._audit(request.context, OperationChannel.READ_RS05_SNAPSHOT,
+                                request.snapshot_version, failure)
+            return FormalHistorySnapshotEnvelope(
+                ArtifactStatus.BLOCKED, request.snapshot_domain, None, request.trade_date,
+                None, "CURRENT_READ", None, None, None,
+                diagnostics=(failure.diagnostic, *extra))
+        try:
+            row = self._repo.get_snapshot(snapshot_domain=request.snapshot_domain.value,
+                                          snapshot_version=request.snapshot_version)
+            truth, code, records, diags = determine_snapshot_truth(
+                request, row, self._seed_authorized)
+            result = project_snapshot(request, "HS1", truth, row, records, code, diags)
+        except M12CorruptedRecord as exc:
+            result = project_snapshot(request, "HS1", "ST6", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"记录损坏: {exc}"),))
+        except M12StoreError as exc:
+            result = project_snapshot(request, "HS2", "ST1", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障: {exc}"),))
+        params = (request.snapshot_domain, request.snapshot_version, request.trade_date,
+                  request.expected_as_of_basis, request.mainline_id_filter,
+                  request.root_id_filter, request.domain_filter)
+        return self._register_projection(result, request.context,
+                                         OperationChannel.READ_RS05_SNAPSHOT, params)
+
+    def read_historical_e1_series(self, request: HistoricalE1SeriesReadRequest
+                                  ) -> HistoricalE1SeriesEnvelope:
+        mode = "SM1" if request.pinned_e1_refs_by_date is not None else "SM2"
+        failure = series_request_guard(request) or series_auth_guard(request)
+        if failure:
+            extra = self._audit(request.context, OperationChannel.READ_RS05_SERIES,
+                                request.mainline_id, failure)
+            return HistoricalE1SeriesEnvelope(
+                ArtifactStatus.BLOCKED,
+                HistorySeriesSelectMode.EXPLICIT_PINNED_MAP if mode == "SM1"
+                else HistorySeriesSelectMode.EFFECTIVE_VERSION_RULE,
+                request.mainline_id, request.window_start_date, request.window_end_date,
+                "CURRENT_READ", diagnostics=(failure.diagnostic, *extra))
+        try:
+            result = self._series_sm1(request) if mode == "SM1" else self._series_sm2(request)
+        except (M12StoreError, M12CorruptedRecord) as exc:
+            result = project_e1_series(request, "HS2", mode, "SI1", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障/损坏: {exc}"),))
+        params = (request.mainline_id, request.window_start_date, request.window_end_date,
+                  result.select_mode, request.pinned_e1_refs_by_date)
+        return self._register_projection(result, request.context,
+                                         OperationChannel.READ_RS05_SERIES, params)
+
+    @staticmethod
+    def _window_days(req) -> list[date]:
+        days, d = [], req.window_start_date
+        while d <= req.window_end_date:
+            days.append(d)
+            d += timedelta(days=1)
+        return days
+
+    def _series_sm1(self, req: HistoricalE1SeriesReadRequest) -> HistoricalE1SeriesEnvelope:
+        assert req.pinned_e1_refs_by_date is not None
+        listed = self._repo.list_assets(producer_module="M09",
+                                        date_from=req.window_start_date,
+                                        date_to=req.window_end_date)
+        by_ref: dict[str, int] = {}
+        for row in listed:
+            by_ref[row.get("pinned_version_ref")] = by_ref.get(row.get("pinned_version_ref"), 0) + 1
+        slices: dict[date, HistoricalE1DaySlice] = {}
+        for d, ref in req.pinned_e1_refs_by_date:
+            if by_ref.get(ref, 0) > 1:
+                return project_e1_series(req, "HS1", "SM1", "SI2", diagnostics=(
+                    _diag(M12_E1_SERIES_EXPLICIT_REF_INVALID, f"{d} 存储同日重复记录"),))
+            row = self._repo.get_asset_by_ref(ref)
+            if row is None or not _is_e1_row(row) or row.get("trade_date") != d \
+                    or _e1_mainline(row) != req.mainline_id \
+                    or row.get("read_semantics") != "CURRENT_READ" \
+                    or row.get("save_status") != SaveStatus.SAVED.value \
+                    or row.get("pinned_version_ref") != ref:
+                return project_e1_series(req, "HS1", "SM1", "SI3", diagnostics=(
+                    _diag(M12_E1_SERIES_EXPLICIT_REF_INVALID,
+                          f"{d} {ref} 不存在/未保存/归属错配，绝不降格 GAP"),))
+            missing = _missing_row_fields(row)
+            if missing:
+                return project_e1_series(req, "HS1", "SM1", "SI3",
+                                         code=M12_MISSING_REQUIRED_AUTH_META, diagnostics=tuple(
+                                             _diag(M12_MISSING_REQUIRED_AUTH_META,
+                                                   f"缺必备权威字段 {f}", f) for f in missing))
+            slices[d] = e1_slice_from_row(row, req.mainline_id)
+        return project_e1_series(req, "HS1", "SM1", "SI1",
+                                 slices=tuple(slices.get(d) or gap_slice(d)
+                                              for d in self._window_days(req)))
+
+    def _series_sm2(self, req: HistoricalE1SeriesReadRequest) -> HistoricalE1SeriesEnvelope:
+        rows = [r for r in self._repo.list_assets(producer_module="M09",
+                                                  date_from=req.window_start_date,
+                                                  date_to=req.window_end_date)
+                if _is_e1_row(r) and _e1_mainline(r) == req.mainline_id]
+        by_day: dict[date, list[dict]] = {}
+        for row in rows:
+            if row.get("trade_date") is None or not (
+                    req.window_start_date <= row["trade_date"] <= req.window_end_date) \
+                    or row.get("save_status") != SaveStatus.SAVED.value \
+                    or row.get("read_semantics") != "CURRENT_READ":
+                return project_e1_series(req, "HS1", "SM2", "SI3", diagnostics=(
+                    _diag(M12_E1_SERIES_EXPLICIT_REF_INVALID, "未保存/越界/口径违约记录"),))
+            missing = _missing_row_fields(row)
+            if missing:
+                return project_e1_series(req, "HS1", "SM2", "SI3",
+                                         code=M12_MISSING_REQUIRED_AUTH_META, diagnostics=tuple(
+                                             _diag(M12_MISSING_REQUIRED_AUTH_META,
+                                                   f"缺必备权威字段 {f}", f) for f in missing))
+            by_day.setdefault(row["trade_date"], []).append(row)
+        conflicts = tuple(sorted(d for d, rs in by_day.items() if len(rs) >= 2))
+        slices = tuple(
+            e1_slice_from_row(by_day[d][0], req.mainline_id) if len(by_day.get(d, ())) == 1
+            else gap_slice(d)
+            for d in self._window_days(req) if d not in conflicts)
+        if conflicts:
+            return project_e1_series(req, "HS1", "SM2", "SI2", slices=slices,
+                                     conflict_dates=conflicts)
+        return project_e1_series(req, "HS1", "SM2", "SI1", slices=slices)
+
+    # -- 两交接 ------------------------------------------------------------
+    def _rejected_edge(self, context, consumer, edge_kind, policy, channel, category,
+                       authority, producer, kind, requested, failure, target
+                       ) -> HandoverEdgeRecord:
+        extra = self._audit(context, OperationChannel.VERIFY_HANDOVER, target, failure)
+        p = context.verified_caller_principal
+        return self._issue_edge(HandoverEdgeRecord(
+            edge_id=self._new_edge_id(), issued_by_coordinator_id=self._coordinator_id,
+            bound_consumer_node_id=consumer,
+            bound_principal_id=p.principal_id if p is not None else None,
+            bound_correlation_id=context.correlation_id, edge_kind=edge_kind,
+            opt_fail_policy=policy, source_channel=channel, asset_category=category,
+            authority_class=authority, producer_module=producer, artifact_kind=kind,
+            requested_ref=requested, echoed_ref=None, upstream_content_digest=None,
+            read_status=ArtifactStatus.BLOCKED, upstream_artifact_status=None,
+            upstream_publish_eligibility=None, upstream_has_coexisting_not_evaluable=None,
+            coexisting_ne_present=False, consumption_cap_reasons=(failure.code,),
+            verdict=DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+            reason_codes=(failure.code,), diagnostics=(failure.diagnostic, *extra)))
+
+    def verify_pinned_handover_edge(self, request: PinnedHandoverVerifyRequest
+                                    ) -> HandoverEdgeRecord:
+        b = request.binding
+        failure = pinned_handover_request_guard(request) or pinned_handover_auth_guard(request)
+        params = (request.requested_pinned_version_ref, b.expected_asset_category,
+                  b.expected_authority_class, b.expected_producer_module,
+                  b.expected_artifact_kind, b.expected_plan_id, b.expected_plan_version)
+        if failure is None and not self._trusted_projection(
+                request.read_result, request.context, OperationChannel.READ_PINNED, params):
+            failure = _fail(M12_PERMISSION_DENIED,
+                            "投影未命中可信登记/篡改/绑定不符", "read_result", audit=True)
+        if failure:
+            return self._rejected_edge(
+                request.context, request.consumer_node_id, request.edge_kind,
+                request.opt_fail_policy, "PINNED_ASSET", b.expected_asset_category,
+                b.expected_authority_class, b.expected_producer_module,
+                b.expected_artifact_kind, request.requested_pinned_version_ref, failure,
+                request.requested_pinned_version_ref)
+        result = request.read_result
+        p = request.context.verified_caller_principal
+        assert p is not None
+        payload = result.payload_view
+        ne_raw = getattr(payload, "has_coexisting_not_evaluable", None)
+        r_echo = classify_r_echo(result, request.requested_pinned_version_ref)
+        b_bind, binding_codes, binding_diags = check_pinned_binding(result, b, request.context)
+        p_art = (classify_pa(result.artifact_status, result.publish_eligibility,
+                             has_internal_scope_conflict=getattr(
+                                 payload, "has_internal_scope_conflict", False),
+                             require_ne_flag=b.require_authoritative_coexisting_ne_flag,
+                             upstream_has_coexisting_not_evaluable=ne_raw)
+                 if result.artifact_status is not None
+                 and result.publish_eligibility is not None else "PA4")
+        verdict, codes, ne_present = adjudicate_pinned_handover(
+            r_echo, b_bind, p_art, upstream_has_coexisting_not_evaluable=ne_raw,
+            principal_allows_ne_observe=p.allowed_coexisting_ne_withheld_observe,
+            consumer_allows_ne_observe=b.consumer_allows_coexisting_ne_withheld_observe,
+            read_reason_codes=tuple(dict.fromkeys(d.code for d in result.diagnostics)),
+            binding_reason_codes=binding_codes)
+        d = result.descriptor
+        return self._issue_edge(HandoverEdgeRecord(
+            edge_id=self._new_edge_id(), issued_by_coordinator_id=self._coordinator_id,
+            bound_consumer_node_id=request.consumer_node_id, bound_principal_id=p.principal_id,
+            bound_correlation_id=request.context.correlation_id, edge_kind=request.edge_kind,
+            opt_fail_policy=request.opt_fail_policy, source_channel="PINNED_ASSET",
+            asset_category=d.asset_category if d else b.expected_asset_category,
+            authority_class=d.authority_class if d else b.expected_authority_class,
+            producer_module=d.producer_module if d else b.expected_producer_module,
+            artifact_kind=d.artifact_kind if d else b.expected_artifact_kind,
+            requested_ref=request.requested_pinned_version_ref,
+            echoed_ref=result.pinned_version_ref,
+            upstream_content_digest=d.content_digest if d else None,
+            read_status=result.read_status, upstream_artifact_status=result.artifact_status,
+            upstream_publish_eligibility=result.publish_eligibility,
+            upstream_has_coexisting_not_evaluable=ne_raw if type(ne_raw) is bool else None,
+            coexisting_ne_present=ne_present, consumption_cap_reasons=codes,
+            verdict=verdict, reason_codes=codes,
+            diagnostics=(*result.diagnostics, *binding_diags)))
+
+    def verify_rs05_handover_edge(self, request: Rs05HandoverVerifyRequest) -> HandoverEdgeRecord:
+        snapshot = request.rs05_kind is Rs05HandoverKind.FORMAL_HISTORY_SNAPSHOT
+        kind = (request.snapshot_expectation.snapshot_domain.value
+                if snapshot and request.snapshot_expectation else "HISTORICAL_E1_SERIES")
+        requested = (request.snapshot_expectation.requested_snapshot_version
+                     if snapshot and request.snapshot_expectation else None)
+        failure = rs05_handover_request_guard(request) or rs05_handover_auth_guard(request)
+        env = request.snapshot_envelope if snapshot else request.series_envelope
+        if failure is None:
+            if snapshot:
+                e = request.snapshot_expectation
+                assert e is not None
+                params, channel = (e.snapshot_domain, e.requested_snapshot_version,
+                                   e.expected_trade_date, e.expected_as_of_basis,
+                                   e.expected_mainline_id, e.expected_root_id_filter,
+                                   e.expected_domain_filter), OperationChannel.READ_RS05_SNAPSHOT
+            else:
+                e = request.series_expectation
+                assert e is not None
+                params, channel = (e.expected_mainline_id, e.expected_window_start_date,
+                                   e.expected_window_end_date, e.expected_select_mode,
+                                   e.expected_pinned_e1_refs_by_date), \
+                    OperationChannel.READ_RS05_SERIES
+            if env is None or not self._trusted_projection(env, request.context, channel, params):
+                failure = _fail(M12_PERMISSION_DENIED, "信封未命中可信登记/篡改/绑定不符",
+                                "envelope", audit=True)
+        if failure:
+            return self._rejected_edge(
+                request.context, request.consumer_node_id, request.edge_kind,
+                request.opt_fail_policy, "RS05_SNAPSHOT" if snapshot else "RS05_SERIES",
+                None, None, "M12_RS05", kind, requested, failure, requested or kind)
+        assert env is not None
+        b_env = (check_snapshot_envelope(env, request.snapshot_expectation, request.context)
+                 if snapshot else
+                 check_series_envelope(env, request.series_expectation, request.context))
+        verdict, codes = adjudicate_rs05_handover(
+            env.read_status, b_env, tuple(dict.fromkeys(d.code for d in env.diagnostics)))
+        p = request.context.verified_caller_principal
+        assert p is not None
+        return self._issue_edge(HandoverEdgeRecord(
+            edge_id=self._new_edge_id(), issued_by_coordinator_id=self._coordinator_id,
+            bound_consumer_node_id=request.consumer_node_id, bound_principal_id=p.principal_id,
+            bound_correlation_id=request.context.correlation_id, edge_kind=request.edge_kind,
+            opt_fail_policy=request.opt_fail_policy,
+            source_channel="RS05_SNAPSHOT" if snapshot else "RS05_SERIES",
+            asset_category=None, authority_class=None, producer_module="M12_RS05",
+            artifact_kind=kind, requested_ref=requested,
+            echoed_ref=getattr(env, "echoed_snapshot_version", None),
+            upstream_content_digest=None, read_status=env.read_status,
+            upstream_artifact_status=None, upstream_publish_eligibility=None,
+            upstream_has_coexisting_not_evaluable=None, coexisting_ne_present=False,
+            consumption_cap_reasons=codes, verdict=verdict, reason_codes=codes,
+            diagnostics=env.diagnostics))
+
+    # -- 聚合 --------------------------------------------------------------
+    def aggregate_whole_node_edges(self, request: WholeNodeAggregationRequest
+                                   ) -> WholeNodeAggregationResult:
+        failure = aggregation_request_guard(request) or auth_guard_principal(request.context)
+        p = request.context.verified_caller_principal
+        if failure is None:
+            assert p is not None
+            for edge in (*request.whole_node_prerequisite_edges, *request.optional_edges):
+                if (self._edges.get(edge.edge_id) != edge
+                        or edge.issued_by_coordinator_id != self._coordinator_id
+                        or edge.bound_consumer_node_id != request.consumer_node_id
+                        or edge.bound_principal_id != p.principal_id
+                        or edge.bound_correlation_id != request.context.correlation_id):
+                    failure = _fail(M12_PERMISSION_DENIED,
+                                    "边非本协调器签发/篡改/来源绑定不符", "edges", audit=True)
+                    break
+        if failure:
+            extra = self._audit(request.context, OperationChannel.AGGREGATE_WHOLE_NODE,
+                                request.consumer_node_id, failure)
+            return WholeNodeAggregationResult(
+                consumer_node_id=request.consumer_node_id,
+                whole_node_required_verdict=DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+                aggregated_has_coexisting_not_evaluable=False,
+                recommended_node_status_cap=ArtifactStatus.BLOCKED,
+                recommended_publish_cap=PublishEligibility.WITHHELD,
+                prerequisite_edge_records=(), optional_edge_records=(),
+                optional_slot_outcomes=(), diagnostics=(failure.diagnostic, *extra))
+        return aggregate_edges(request.consumer_node_id,
+                               request.whole_node_prerequisite_edges, request.optional_edges)
