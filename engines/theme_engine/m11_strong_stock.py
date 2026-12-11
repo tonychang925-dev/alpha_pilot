@@ -2271,18 +2271,40 @@ class M11StrongStockServiceImpl:
         kind = M11EntryKind.E1_MAINLINE_POOL_ADMISSION  # noqa: F405
         def body():
             p, t = request.purpose, request.trade_date
+            # §3.1 staged short-circuit: read + validate each stage and return
+            # early, so a later port failure can never overwrite an earlier
+            # ruling.  Validators/early outputs are the pure engine's own.
             calendar = self._read("M11_CALENDAR_READ_FAILED", "calendar",
                                   lambda: self._m01.read_calendar(exchange=request.exchange, trade_date=t, purpose=p))
+            error = _validate_calendar(calendar, request)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             live = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "live", lambda: self._history.read_pinned_live_snapshot(
                 live_snapshot_version=request.live_snapshot_version, trade_date=t, purpose=p))
+            error = _validate_live_snapshot(live, request)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             pool = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "pool", lambda: self._history.read_pinned_pool_snapshot(
                 pool_snapshot_version=request.pool_snapshot_version, domain_filter=QualificationDomainType.MAINLINE, trade_date=t, purpose=p))  # noqa: F405
+            error = _validate_pool_snapshot(pool, expected_version=request.pool_snapshot_version, request=request, domain_filter=QualificationDomainType.MAINLINE)  # noqa: F405
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             role = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "role", lambda: self._history.read_pinned_role_snapshot(
                 role_snapshot_version=request.role_snapshot_version, trade_date=t, purpose=p))
+            error = _validate_role_snapshot(role, expected_version=request.role_snapshot_version, request=request, e1=True)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
+            role_entry = next((e for e in role.entries if e.mainline_id == request.target_mainline_id), None)
+            if role_entry is None or role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN:  # noqa: F405
+                return _early_run_output(kind, ArtifactStatus.UNKNOWN,
+                                         _diag("M11_ROLE_SNAPSHOT_UNKNOWN", "target role entry absent or IDENTITY_UNKNOWN (whole batch)"))
+            entry = next(e for e in live.live_entries if e.mainline_id == request.target_mainline_id)
             m09 = self._read("M11_M09_E1_READ_FAILED", "m09", lambda: self._upstream.read_pinned_m09_e1_result(
                 pinned_version_ref=request.m09_e1_pinned_version_ref, purpose=p))
-            entry = next((e for e in getattr(live, "live_entries", ()) if e.mainline_id == request.target_mainline_id), None)
-            members = entry.member_stock_ids if entry is not None and live.read_status is ArtifactStatus.COMPLETE else ()
+            m09_error = _validate_m09(m09, request, entry.scope_version or "")
+            if m09_error:
+                return _early_run_output(kind, m09_error[1], m09_error[0], m09_error[2])
+            members = entry.member_stock_ids
             batch = self._read("M11_M01_FACT_READ_FAILED", "m01", lambda: self._m01.read_stock_admission_facts(
                 trade_date=t, stock_ids=tuple(sorted(set(members))), purpose=p))
             output = evaluate_mainline_pool_admission(
@@ -2297,9 +2319,17 @@ class M11StrongStockServiceImpl:
             p, t = request.purpose, request.trade_date
             calendar = self._read("M11_CALENDAR_READ_FAILED", "calendar",
                                   lambda: self._m01.read_calendar(exchange=request.exchange, trade_date=t, purpose=p))
+            error = _validate_calendar(calendar, request)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
+            if not request.universe_stock_ids:
+                return _early_run_output(kind, ArtifactStatus.NOT_EVALUABLE, _diag("M11_EMPTY_UNIVERSE", "universe is explicitly empty"))
             pool = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "pool", lambda: self._history.read_pinned_pool_snapshot(
                 pool_snapshot_version=request.observation_pool_snapshot_version,
                 domain_filter=QualificationDomainType.INDEPENDENT_TWO_BOARD, trade_date=t, purpose=p))  # noqa: F405
+            error = _validate_pool_snapshot(pool, expected_version=request.observation_pool_snapshot_version, request=request, domain_filter=QualificationDomainType.INDEPENDENT_TWO_BOARD)  # noqa: F405
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             batch = self._read("M11_M01_FACT_READ_FAILED", "m01", lambda: self._m01.read_stock_admission_facts(
                 trade_date=t, stock_ids=request.universe_stock_ids, purpose=p))
             return finalize_handover(evaluate_independent_two_board_observation(
@@ -2312,12 +2342,26 @@ class M11StrongStockServiceImpl:
             p, t = request.purpose, request.trade_date
             calendar = self._read("M11_CALENDAR_READ_FAILED", "calendar",
                                   lambda: self._m01.read_calendar(exchange=request.exchange, trade_date=t, purpose=p))
+            error = _validate_calendar(calendar, request)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             pool = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "pool", lambda: self._history.read_pinned_pool_snapshot(
                 pool_snapshot_version=request.pool_snapshot_version, domain_filter=None, trade_date=t, purpose=p))
+            error = _validate_pool_snapshot(pool, expected_version=request.pool_snapshot_version, request=request, domain_filter=None)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
+            if not pool.active_records:
+                return _early_run_output(kind, ArtifactStatus.NOT_EVALUABLE, _diag("M11_EMPTY_ACTIVE_POOL", "active T-1 pool is empty"))
             role = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "role", lambda: self._history.read_pinned_role_snapshot(
                 role_snapshot_version=request.role_snapshot_version, trade_date=t, purpose=p))
+            error = _validate_role_snapshot(role, expected_version=request.role_snapshot_version, request=request, e1=False)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             fade = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "fade", lambda: self._history.read_pinned_formal_fade_snapshot(
                 formal_fade_snapshot_version=request.formal_fade_snapshot_version, trade_date=t, purpose=p))
+            error = _validate_fade_snapshot(fade, expected_version=request.formal_fade_snapshot_version, request=request)
+            if error:
+                return _early_run_output(kind, _early_status_for_code(error.code), error)
             return finalize_handover(evaluate_pool_lifecycle_study(
                 request, calendar=calendar, pool_snapshot=pool, role_snapshot=role, fade_snapshot=fade,
                 m03_reads=self._m03_reads(request.m03_stock_bindings, p)), request, self._handover)

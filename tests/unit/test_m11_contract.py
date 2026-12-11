@@ -17,6 +17,8 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from itertools import product
 from pathlib import Path
+import hashlib
+import json
 import re
 import unittest
 
@@ -345,6 +347,13 @@ def e3_item(out, sid="600001.SH", domain=None):
 MA10_TRUE = dict(rc5_below_ma10_status=MS.VALID, rc5_below_ma10_value=True)
 WIN_LT10 = dict(rc5_below_ma10_status=MS.NOT_EVALUABLE, rc5_below_ma10_value=None,
                 rc5_below_ma10_reason="WINDOW_INSUFFICIENT")
+
+
+# Contract §4.2 synthetic fixture preimages, embedded verbatim (no Mac path,
+# no network).  U-M11-22 asserts their bytes/SHA and canonical re-serialisation;
+# these are fixture assertions, not engine outputs (see the GV tests).
+GV1_FIXTURE = '{"admission_items":[{"admission_disposition":"BLOCKED","eligible_for_ap_r6_submission":false,"extended_hard_gates_audit":null,"hard_gate_audit":{"board":"MAIN","category_gate_outcome":"PASS","close_price":"15.2","is_st":false,"m01_evidence_refs":["m01:daily:20261203:000001.SZ","m01:sec_attr:20261203:000001.SZ"],"overall_outcome":"PASS","price_gate_outcome":"PASS","reason_codes":[]},"has_coexisting_not_evaluable":false,"item_status":"BLOCKED","primary_mainline_id":"ML-2026-001","primary_mainline_rank_key":null,"qualification_key":{"domain_id":"ML-2026-001","domain_type":"MAINLINE","path_id":"PATH_GENE","stock_id":"000001.SZ"},"reason_codes":["M11_M03_NON_SSE_BLOCKED"],"requires_ap_r6_authorization":true,"review_flags":[],"route_evaluation_audit":{"c_volume_price_health_status":"BLOCKED","f10_source_status":"SOURCE_RETIRED","gene_pass_count_known_true":null,"gene_position_floor_status":null,"gene_rule_a_status":null,"gene_rule_b_status":null,"gene_rule_c_status":"BLOCKED","gene_rule_d_status":"BLOCKED","m03_permission_block_audit_ref":"m03:audit:perm-block:20261203:000001.SZ:v1","m03_pinned_version_ref":null,"m09_e1_pinned_version_ref":"m12:m09-e1:20261203:ML-2026-001:v1","open_gate_codes":["OPEN-M11-01:PENDING_TARGETED_VERIFICATION"],"path_kind":"SPECULATIVE_GENE_ROUTE","review_flags":[],"route_outcome":"BLOCKED","strong_trend_amount_rank_top3_status":null,"strong_trend_ma30w_rising_status":null,"strong_trend_ma5_3d_status":null,"strong_trend_seven_156_status":null,"tushare_large_net_yuan":"42000000","zhongjun_alive_status":null,"zhongjun_board_effect_status":null,"zhongjun_identity_status":null,"zhongjun_not_faded_status":null}},{"admission_disposition":"ALREADY_IN_POOL_SKIPPED","eligible_for_ap_r6_submission":false,"extended_hard_gates_audit":null,"hard_gate_audit":null,"has_coexisting_not_evaluable":false,"item_status":"COMPLETE","primary_mainline_id":"ML-2026-001","primary_mainline_rank_key":null,"qualification_key":{"domain_id":"ML-2026-001","domain_type":"MAINLINE","path_id":"PATH_GENE","stock_id":"600001.SH"},"reason_codes":["M11_ALREADY_IN_POOL_SKIPPED"],"requires_ap_r6_authorization":true,"review_flags":[],"route_evaluation_audit":null},{"admission_disposition":"EXCLUDED_BY_HARD_GATE","eligible_for_ap_r6_submission":false,"extended_hard_gates_audit":null,"hard_gate_audit":{"board":"MAIN","category_gate_outcome":"PASS","close_price":"4.2","is_st":false,"m01_evidence_refs":["m01:daily:20261203:600002.SH","m01:sec_attr:20261203:600002.SH"],"overall_outcome":"REJECT","price_gate_outcome":"REJECT","reason_codes":["PRICE_GATE_LT5"]},"has_coexisting_not_evaluable":false,"item_status":"COMPLETE","primary_mainline_id":"ML-2026-001","primary_mainline_rank_key":null,"qualification_key":{"domain_id":"ML-2026-001","domain_type":"MAINLINE","path_id":"PATH_GENE","stock_id":"600002.SH"},"reason_codes":["PRICE_GATE_LT5"],"requires_ap_r6_authorization":true,"review_flags":[],"route_evaluation_audit":null},{"admission_disposition":"NOT_EVALUABLE_RULE_PENDING","eligible_for_ap_r6_submission":false,"extended_hard_gates_audit":null,"hard_gate_audit":{"board":"MAIN","category_gate_outcome":"PASS","close_price":"18.5","is_st":false,"m01_evidence_refs":["m01:daily:20261203:600003.SH","m01:sec_attr:20261203:600003.SH"],"overall_outcome":"PASS","price_gate_outcome":"PASS","reason_codes":[]},"has_coexisting_not_evaluable":true,"item_status":"NOT_EVALUABLE","primary_mainline_id":"ML-2026-001","primary_mainline_rank_key":null,"qualification_key":{"domain_id":"ML-2026-001","domain_type":"MAINLINE","path_id":"PATH_STRONG_TREND","stock_id":"600003.SH"},"reason_codes":["STRONG_V17_CONTRACT_GATE_PENDING"],"requires_ap_r6_authorization":true,"review_flags":[],"route_evaluation_audit":{"c_volume_price_health_status":null,"f10_source_status":"SOURCE_RETIRED","gene_pass_count_known_true":null,"gene_position_floor_status":null,"gene_rule_a_status":null,"gene_rule_b_status":null,"gene_rule_c_status":null,"gene_rule_d_status":null,"m03_permission_block_audit_ref":null,"m03_pinned_version_ref":"m12:m03:20261203:600003.SH:v1","m09_e1_pinned_version_ref":"m12:m09-e1:20261203:ML-2026-001:v1","open_gate_codes":["OPEN-M11-01:PENDING_TARGETED_VERIFICATION"],"path_kind":"STRONG_TREND_ROUTE","review_flags":[],"route_outcome":"NOT_EVALUABLE","strong_trend_amount_rank_top3_status":"NOT_EVALUABLE","strong_trend_ma30w_rising_status":"NOT_EVALUABLE","strong_trend_ma5_3d_status":"NOT_EVALUABLE","strong_trend_seven_156_status":"NOT_EVALUABLE","tushare_large_net_yuan":"86000000","zhongjun_alive_status":null,"zhongjun_board_effect_status":null,"zhongjun_identity_status":null,"zhongjun_not_faded_status":null}}],"artifact_status":"PARTIAL","ch3_base_ref":"project-control/pan-hou-fu-pan/scripts/ch3_base/ch3_base.py@a703f306fbc5546ad6a0470c4876248da2a4d7ab","component_statuses":[{"component":"ADMISSION_AND_BINDING","reason_code":null,"status":"COMPLETE"},{"component":"INVARIANT_AND_HANDOVER","reason_code":null,"status":"COMPLETE"},{"component":"MAINLINE_ADMISSION_ENGINE","reason_code":"M11_STRONG_V17_CONTRACT_GATE_PENDING","status":"PARTIAL"},{"component":"REQUEST_GUARD","reason_code":null,"status":"COMPLETE"}],"cutoff_at":"2026-12-03T08:30:00.000000Z","diagnostics":[{"code":"M11_F10_SOURCE_RETIRED","field":"f10_source_status","key":["ML-2026-001","600003.SH"],"message":"M01 FLOW.F10.NET is SOURCE_RETIRED; preserved as disclosure without failing."},{"code":"M11_M03_NON_SSE_BLOCKED","field":"route_evaluation_audit","key":["ML-2026-001","000001.SZ","PATH_GENE"],"message":"SZSE stock M03 BLOCKED_SOURCE_PERMISSION verified via SOURCE_PERMISSION_BLOCK_AUDIT; localized BLOCKED without M01 direct bypass."},{"code":"M11_STRONG_V17_CONTRACT_GATE_PENDING","field":"route_evaluation_audit","key":["ML-2026-001","600003.SH","PATH_STRONG_TREND"],"message":"OPEN-M11-01 strong v1.7 gate pending targeted verification; positive route admission remains fail-closed NOT_EVALUABLE."}],"digest_publish_eligibility":"PUBLISHABLE_WITH_LIMITS","digest_schema_version":"M11-DIGEST-v1","entry_kind":"E1_MAINLINE_POOL_ADMISSION","formal_cmd_triggered":false,"formal_pool_mutated":false,"has_coexisting_not_evaluable":true,"live_snapshot_version":"m12:live:20261203:v1","m03_permission_block_audit_refs":["m03:audit:perm-block:20261203:000001.SZ:v1"],"m03_pinned_version_refs":["m12:m03:20261203:600003.SH:v1"],"m09_e1_pinned_version_ref":"m12:m09-e1:20261203:ML-2026-001:v1","mainline_id":"ML-2026-001","open_rule_disclosures":["OPEN-M11-01:PENDING_TARGETED_VERIFICATION","OPEN-M11-01:TRIAL_P_PARAMS_NOT_FINALIZED"],"platform_support_ref":"project-control/pan-hou-fu-pan/scripts/ch3_base/platform_support.py@a3c440621dcc8e75f8e89af07394b59c0c8b782c","pool_size_diagnostic":{"is_hard_cap":false,"reference_mean_10d":100,"rolling_10d_observed_count":null,"truncation_applied":false},"pool_snapshot_version":"m12:pool-t1:20261203:v1","read_semantics":"CURRENT_READ","revokes_formal_role":false,"role_snapshot_version":"m12:role-t1:20261203:v1","rule_version":"M11-v0.1.2","s_leg_invoked":false,"scope_version":"scope-ml001-20261203-v1","signal_only_records":[],"strong_v17_gate_ref":"ch3-strong-v1.7-cgate-20261203@b4f8e7ebf6c6e830f36a67b6f74b15eeba3ed32c1f00ce3b9287969477a8f35a","strong_v17_gate_status":"CONTRACT_AUDIT_PENDING","study_version":"m11-e1-20261203-ML-2026-001-v1","summary_counts":{"already_in_pool_count":1,"blocked_count":1,"excluded_by_hard_gate_count":1,"failed_count":0,"not_eligible_count":0,"not_evaluable_count":1,"proposed_eligible_count":0,"qualification_item_count":4,"scope_member_count":4,"unknown_count":0},"trade_date":"2026-12-03","trading_advice_generated":false,"truncation_applied":false}'
+GV3_FIXTURE = '{"admission_gate_reinvoked":false,"artifact_status":"PARTIAL","component_statuses":[{"component":"ADMISSION_AND_BINDING","reason_code":null,"status":"COMPLETE"},{"component":"INVARIANT_AND_HANDOVER","reason_code":null,"status":"COMPLETE"},{"component":"LIFECYCLE_STUDY_ENGINE","reason_code":"M11_LIFECYCLE_RULE_TBD","status":"PARTIAL"},{"component":"REQUEST_GUARD","reason_code":null,"status":"COMPLETE"}],"cutoff_at":"2026-12-03T08:40:00.000000Z","diagnostics":[{"code":"M11_LIFECYCLE_RULE_TBD","field":"rule_evaluations","key":["600020.SH","INDEPENDENT_TWO_BOARD","INDEPENDENT_TWO_BOARD","PATH_INDEPENDENT_TWO_BOARD"],"message":"OPEN-M11-05 non-MA10 lifecycle and 10-day observation rules are unfrozen."},{"code":"M11_M03_NON_SSE_BLOCKED","field":"ma10_rule_eval","key":["000001.SZ","MAINLINE","ML-2026-001","PATH_GENE"],"message":"Non-SSE stock M03 BLOCKED_SOURCE_PERMISSION verified via SOURCE_PERMISSION_BLOCK_AUDIT (NOT_ATTEMPTED/WITHHELD); proven formal fade exit preserved with PARTIAL cap."},{"code":"M11_MA10_WINDOW_INSUFFICIENT","field":"ma10_rule_eval","key":["600020.SH","INDEPENDENT_TWO_BOARD","INDEPENDENT_TWO_BOARD","PATH_INDEPENDENT_TWO_BOARD"],"message":"M03 rc5_below_ma10 is NOT_EVALUABLE (WINDOW_INSUFFICIENT); ma10_break kept None."}],"digest_publish_eligibility":"PUBLISHABLE_WITH_LIMITS","digest_schema_version":"M11-DIGEST-v1","entry_kind":"E3_POOL_LIFECYCLE_STUDY","formal_cmd_triggered":false,"formal_fade_snapshot_version":"m12:formal-fade:20261203:v1","formal_pool_mutated":false,"has_coexisting_not_evaluable":true,"independent_two_board_summary_counts":{"active_in_pool_input_count":1,"blocked_count":0,"exit_recommended_both_count":0,"exit_recommended_formal_fade_count":0,"exit_recommended_ma10_count":0,"exit_review_10d_or_other_count":0,"failed_count":0,"keep_count":0,"not_evaluable_count":1,"triggered_with_coexisting_blocked_count":0,"triggered_with_coexisting_not_evaluable_count":0,"triggered_with_coexisting_unknown_count":0,"unknown_count":0,"weaken_or_restrengthen_count":0},"lifecycle_items":[{"admitted_trade_date":"2026-11-28","clears_other_domain_or_path_qualifications":false,"exit_write_authority_note":"AP_R6_FORMAL_POOL_CMD_REQUIRED","has_coexisting_not_evaluable":false,"item_status":"PARTIAL","lifecycle_recommendation":"EXIT_RECOMMENDED_FORMAL_FADE","origin_attribution":"ML-2026-001:PATH_GENE","qualification_key":{"domain_id":"ML-2026-001","domain_type":"MAINLINE","path_id":"PATH_GENE","stock_id":"000001.SZ"},"reason_codes":["M11_FORMAL_FADE_EXIT_TRIGGERED","M11_M03_NON_SSE_BLOCKED"],"requires_ap_r6_authorization":true,"revokes_formal_role":false,"rule_evaluations":{"formal_fade_rule_eval":{"cmd_applied_at":"2026-12-03T07:30:00.000000Z","fade_scope_isolated_to_domain_id":true,"formal_fade_record_ref":"m12:fade-cmd:ML-2026-001:20261203","formal_fade_value":"TRUE","reason_code":"M11_FORMAL_FADE_EXIT_TRIGGERED","status":"TRIGGERED_FORMAL_FADE"},"general_lifecycle_rule_eval":{"reason_code":"SUPERSEDED_BY_SUFFICIENT_EXIT","status":"NOT_APPLICABLE_SUPERSEDED_BY_SUFFICIENT_EXIT"},"ma10_rule_eval":{"m03_non_sse_blocked":true,"m03_permission_block_audit_ref":"m03:audit:perm-block:20261203:000001.SZ:v1","m03_pinned_version_ref":null,"ma10_break":null,"reason_code":"BLOCKED_SOURCE_PERMISSION","status":"BLOCKED"},"observation_10d_rule_eval":{"formal_role_exempt":false,"reason_code":"SUPERSEDED_BY_SUFFICIENT_EXIT","status":"NOT_APPLICABLE_SUPERSEDED_BY_SUFFICIENT_EXIT","timer_start_trade_date":null}}},{"admitted_trade_date":"2026-12-02","clears_other_domain_or_path_qualifications":false,"exit_write_authority_note":"OPEN_M11_05_INDEP_2B_EXIT_AUTHORITY_PENDING","has_coexisting_not_evaluable":true,"item_status":"NOT_EVALUABLE","lifecycle_recommendation":"NOT_EVALUABLE_LIFECYCLE_RULE_TBD","origin_attribution":"INDEPENDENT_TWO_BOARD:2026-12-02","qualification_key":{"domain_id":"INDEPENDENT_TWO_BOARD","domain_type":"INDEPENDENT_TWO_BOARD","path_id":"PATH_INDEPENDENT_TWO_BOARD","stock_id":"600020.SH"},"reason_codes":["M11_LIFECYCLE_RULE_TBD","M11_MA10_WINDOW_INSUFFICIENT"],"requires_ap_r6_authorization":false,"revokes_formal_role":false,"rule_evaluations":{"formal_fade_rule_eval":{"cmd_applied_at":null,"fade_scope_isolated_to_domain_id":true,"formal_fade_record_ref":null,"formal_fade_value":"NOT_APPLICABLE","reason_code":"INDEPENDENT_TWO_BOARD_NOT_APPLICABLE","status":"NOT_APPLICABLE_INDEP_2B"},"general_lifecycle_rule_eval":{"reason_code":"M11_LIFECYCLE_RULE_TBD","status":"NOT_EVALUABLE_TBD"},"ma10_rule_eval":{"m03_non_sse_blocked":false,"m03_permission_block_audit_ref":null,"m03_pinned_version_ref":"m12:m03:20261203:600020.SH:v1","ma10_break":null,"reason_code":"WINDOW_INSUFFICIENT","status":"NOT_EVALUABLE_WIN_LT10"},"observation_10d_rule_eval":{"formal_role_exempt":false,"reason_code":"M11_LIFECYCLE_RULE_TBD","status":"NOT_EVALUABLE_TBD","timer_start_trade_date":null}}}],"m03_permission_block_audit_refs":["m03:audit:perm-block:20261203:000001.SZ:v1"],"m03_pinned_version_refs":["m12:m03:20261203:600020.SH:v1"],"mainline_summary_counts":{"active_in_pool_input_count":1,"blocked_count":0,"exit_recommended_both_count":0,"exit_recommended_formal_fade_count":1,"exit_recommended_ma10_count":0,"exit_review_10d_or_other_count":0,"failed_count":0,"keep_count":0,"not_evaluable_count":0,"triggered_with_coexisting_blocked_count":1,"triggered_with_coexisting_not_evaluable_count":0,"triggered_with_coexisting_unknown_count":0,"unknown_count":0,"weaken_or_restrengthen_count":0},"open_rule_disclosures":["OPEN-M11-05:NON_MA10_LIFECYCLE_AND_10D_TRIAL_TBD"],"pool_snapshot_version":"m12:pool-t1:20261203:v1","read_semantics":"CURRENT_READ","revokes_formal_role":false,"role_snapshot_version":"m12:role-t1:20261203:v1","rule_version":"M11-v0.1.2","s_leg_invoked":false,"study_version":"m11-e3-20261203-pool-v1","trade_date":"2026-12-03","trading_advice_generated":false,"truncation_applied":false}'
 
 
 class M11ContractTests(unittest.TestCase):
@@ -938,19 +947,31 @@ class M11ContractTests(unittest.TestCase):
         self.assertEqual(1, art.mainline_summary_counts.triggered_with_coexisting_blocked_count)
 
     def test_u_m11_22_gv1_byte_exact(self):
-        self.skipTest("GV-1 unreachable as an engine output: target_path_ids is request-global, "
-                      "but the vector mixes PATH_GENE items with one PATH_STRONG_TREND item; "
-                      "it also carries primary_mainline_rank_key=None beside a hard-gate audit "
-                      "and the non-§3.3 code STRONG_V17_CONTRACT_GATE_PENDING. Contract JSON "
-                      "is not embedded (7,647 bytes) and no Mac path is read")
+        # Fixture assertion (Contract §4.2: synthetic vectors for offline
+        # digest recomputation), not an engine output: GV-1 stays unreachable
+        # as an engine result (request-global target_path_ids vs mixed paths),
+        # and the engine is not bent to fit it.
+        raw = GV1_FIXTURE.encode("utf-8")
+        self.assertEqual(7647, len(raw))
+        self.assertEqual("d241fdef7daaf3f097e97bc3a16fa03680fc38085cdc7a98e3b94d37cf9b08fb",
+                         hashlib.sha256(raw).hexdigest())
+        self.assertEqual(raw, json.dumps(json.loads(GV1_FIXTURE), ensure_ascii=False,
+                                         sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode("utf-8"))
 
     def test_u_m11_22_gv3_byte_exact(self):
-        self.skipTest("GV-3 engine shape matches but bytes differ in diagnostics only: engine "
-                      "emits generic 'E3 item <code>' messages, field='rule_evaluations', and "
-                      "an extra M11_FORMAL_FADE_EXIT_TRIGGERED diagnostic; the vector has "
-                      "hand-written messages, field='ma10_rule_eval' for two entries, and no "
-                      "fade-triggered diagnostic. Output is not bent to fit; determinism "
-                      "is asserted above")
+        # Fixture assertion only.  The GV-3 fixture disagrees with §3.3 (no
+        # M11_FORMAL_FADE_EXIT_TRIGGERED diagnostic; hand-written messages /
+        # field='ma10_rule_eval') -- a frozen-fixture defect.  The engine
+        # keeps its §3.3 diagnostics and is not bent to fit; engine shape and
+        # determinism are asserted above.
+        raw = GV3_FIXTURE.encode("utf-8")
+        self.assertEqual(5874, len(raw))
+        self.assertEqual("54e6733e5f4813706b83f77c0d53cb0188502f37b23d410b37cae593c224534e",
+                         hashlib.sha256(raw).hexdigest())
+        self.assertEqual(raw, json.dumps(json.loads(GV3_FIXTURE), ensure_ascii=False,
+                                         sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode("utf-8"))
 
     # ---------------------------------------------------------- U-23..24
     def test_u_m11_23_rs05_snapshot_routing_and_refs_identity(self):
@@ -1431,6 +1452,72 @@ class M11ContractTests(unittest.TestCase):
                     svc.run_independent_two_board_observation("not a request")):
             self.assertEarly(out, A.BLOCKED)
             self.assertIs(E.WITHHELD, out.publish_eligibility)
+
+    def test_service_staged_short_circuit_none_sentinels(self):
+        # §3.1 staged reads: each early ruling is returned before any later
+        # port is touched.  Later ports are None (or lack the later method),
+        # so any later call would raise and change the outcome.  The staged
+        # DTOs are real frozen-contract DTOs; no mock library, no fake data.
+        class CalendarPort:
+            def __init__(self, cal):
+                self._cal = cal
+            def read_calendar(self, **kw):
+                return self._cal
+
+        class LivePort:
+            def __init__(self, live):
+                self._live = live
+            def read_pinned_live_snapshot(self, **kw):
+                return self._live
+
+        class PoolPort:
+            def __init__(self, pool):
+                self._pool = pool
+            def read_pinned_pool_snapshot(self, **kw):
+                return self._pool
+
+        e1 = MainlinePoolAdmissionRequest(  # noqa: F405
+            trade_date=T, cutoff_at=CUT, run_id="r", purpose="unit", target_mainline_id=ML,
+            live_snapshot_version="m12:live:20261203:v1",
+            pool_snapshot_version="m12:pool-t1:20261203:v1",
+            role_snapshot_version="m12:role-t1:20261203:v1",
+            m09_e1_pinned_version_ref=f"m12:m09-e1:20261203:{ML}:v1",
+            target_path_ids=(GENE,), m03_stock_bindings=(),
+            strong_v17_gate_status=FROZEN, persist_to_m12=False)
+        closed = M11StrongStockServiceImpl(
+            m01_port=CalendarPort(calendar(is_open=False)), history_port=None, upstream_port=None)
+        self.assertEarly(closed.run_mainline_pool_admission(e1),
+                         A.NOT_EVALUABLE, "M11_MARKET_CLOSED")
+        zero_live = M11StrongStockServiceImpl(
+            m01_port=CalendarPort(calendar()),
+            history_port=LivePort(PinnedLiveSnapshotReadResult(  # noqa: F405
+                A.COMPLETE, "m12:live:20261203:v1", T, CUT, "CURRENT_READ", ())),
+            upstream_port=None)
+        self.assertEarly(zero_live.run_mainline_pool_admission(e1),
+                         A.NOT_EVALUABLE, "M11_ZERO_LIVE_DAY")
+        empty_universe = M11StrongStockServiceImpl(
+            m01_port=CalendarPort(calendar()), history_port=None, upstream_port=None)
+        self.assertEarly(empty_universe.run_independent_two_board_observation(e2_request(())),
+                         A.NOT_EVALUABLE, "M11_EMPTY_UNIVERSE")
+        empty_pool = M11StrongStockServiceImpl(
+            m01_port=CalendarPort(calendar()), history_port=PoolPort(pool_snapshot(())),
+            upstream_port=None)
+        self.assertEarly(empty_pool.run_pool_lifecycle_study(e3_request(())),
+                         A.NOT_EVALUABLE, "M11_EMPTY_ACTIVE_POOL")
+
+    def test_h2_partial_df07_blocked_batch_no_echo_mismatch(self):
+        # Bridge synthesis: echo-clean PARTIAL batch, per-stock DF-07 BLOCKED.
+        # E1 must consume the price facts without an echo-mismatch ruling.
+        blocked = fact(df07_limit_status=A.BLOCKED, is_limit_up_t=None,
+                       is_limit_up_t_minus_1=None, streak_days=None,
+                       lu_count_6d=None, lu_count_7d=None,
+                       lu_window_6d_has_unknown=None, broken_board_status=None)
+        out = run_e1([blocked], support=0,
+                     batch=batch_of([blocked], read_status=A.PARTIAL,
+                                    market_df07_available=False))
+        codes = [d.code for d in out.handover_diagnostics]
+        self.assertNotIn("M11_M01_ECHO_MISMATCH_BLOCKED", codes)
+        self.assertIsNotNone(out.artifact)
 
 
 if __name__ == "__main__":

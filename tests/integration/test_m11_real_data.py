@@ -37,6 +37,11 @@ class M11RealDataAcceptance(unittest.TestCase):
         batch = self.bridge.read_stock_admission_facts(
             trade_date=DAY, stock_ids=("600519.SH",), purpose=PURPOSE
         )
+        # H2: echo-clean batch is PARTIAL (DF-07 is a per-stock BLOCKED fact,
+        # not a batch BLOCKED echo failure); proven facts are retained.
+        self.assertEqual(ArtifactStatus.PARTIAL, batch.read_status)
+        self.assertIn("M11_M01_DF07_BLOCKED", [d.code for d in batch.diagnostics])
+        self.assertNotIn("M11_M01_ECHO_MISMATCH_BLOCKED", [d.code for d in batch.diagnostics])
         self.assertFalse(batch.market_df07_available)
         self.assertEqual(1, len(batch.stock_facts))
         fact = batch.stock_facts[0]

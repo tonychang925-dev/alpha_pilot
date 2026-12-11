@@ -355,8 +355,21 @@ class M11M01Bridge:
                 attr_evidence_ref=None,
                 diagnostics=tuple(fact_diagnostics),
             ))
+        # Batch synthesis (Contract §3.2(2) / §3.3): DF-07 not open is a
+        # per-stock df07_limit_status=BLOCKED fact, not a batch BLOCKED --
+        # a batch BLOCKED would trip the engine's echo guard
+        # (M11_M01_ECHO_MISMATCH_BLOCKED) and discard proven price facts.
+        # FAILED stays FAILED; an upstream daily/attrs BLOCKED stays BLOCKED;
+        # every other echo-clean batch is PARTIAL (never COMPLETE while the
+        # DF-07 / attribute-authority gaps stand, never BLOCKED).
+        if failed:
+            batch_status = ArtifactStatus.FAILED
+        elif ArtifactStatus.BLOCKED in {daily_status, attr_read_status}:
+            batch_status = ArtifactStatus.BLOCKED
+        else:
+            batch_status = ArtifactStatus.PARTIAL
         return M01StockBatchReadResult(
-            read_status=ArtifactStatus.FAILED if failed else ArtifactStatus.BLOCKED,
+            read_status=batch_status,
             trade_date=trade_date,
             read_semantics=READ_SEMANTICS_PHASE1A,
             market_df07_available=False,
