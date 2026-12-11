@@ -9,10 +9,21 @@ T01(a) 首次保存+重查、T02 幂等/冲突落库、T08(a) 并行分支、T08
 供应中断后已存资产可读、T19 CW 双方案持久化、T20(g)(h) 可信投影登记
 正反例、T21 真 PG 并发唯一约束、T22 GV-01 四步落库、预算门实测、
 审计落库。层 1 对应覆盖其纯分类器/守卫/回执面。
+
+M5 审计修复登记（2026-12-11）：服务级正反例补在层 2 真库文件（含
+T01-T22 逐条覆盖/不能测登记表，见其文件头）；本文件只补纯面回归
+（H1 注册表冻结、H2 种子恒阻断、H4、M1 SQL 结构、M2 预算码分离、
+L1 139 类白名单）。H4 冲突注记：Contract L866 把
+has_internal_scope_conflict 列入必备权威字段、L1101 定为 M07 S4 类
+冲突，而冻结 M03/M05/M09/M10 载荷无此字段；现行实现按「带字段或
+M07 缺失/None/非 bool 阻断，无字段非 M07 按不适用显式 False」，
+本测试按现行实现断言并在此注记冲突，待裁是否改合同——不冒充合同
+原文已一致。
 """
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import unittest
 from dataclasses import replace
@@ -388,7 +399,7 @@ class Test138States(unittest.TestCase):
         self.assertEqual(24, len(expected_pa))
         for (s, p), pa in expected_pa.items():
             with self.subTest(s=s, p=p):
-                self.assertEqual(pa, classify_pa(s, p))
+                self.assertEqual(pa, classify_pa(s, p, has_internal_scope_conflict=False))
         count = 0
         for re_, bb, pa in itertools.product(("RE1", "RE2", "RE3"), ("BB1", "BB2"),
                                              tuple(f"PA{i}" for i in range(1, 9))):
@@ -619,9 +630,9 @@ class TestGuardsAndCases(unittest.TestCase):
         self.assertEqual(("ST4", "M12_SEED_UNVERIFIED_OR_UNAPPROVED"),
                          determine_snapshot_truth(sreq, snapshot_row(
                              seed_provenance="R_A3_20261204_FROZEN_SEED"))[:2])
-        self.assertEqual("ST1", determine_snapshot_truth(
-            sreq, snapshot_row(seed_provenance="R_A3_20261204_FROZEN_SEED"),
-            seed_authorized=True)[0])
+        # H2：种子授权开关已删，同一行再判恒 ST4（无任何入参可放行）
+        self.assertEqual("ST4", determine_snapshot_truth(
+            sreq, snapshot_row(seed_provenance="R_A3_20261204_FROZEN_SEED"))[0])
         self.assertEqual("ST5", determine_snapshot_truth(sreq, None)[0])
         leader = snapshot_row()["records"][0]
         cases = [snapshot_row(contains_same_day_t_cmd_changes=True),
@@ -656,12 +667,16 @@ class TestGuardsAndCases(unittest.TestCase):
         self.assertEqual("PA4", classify_pa(S.COMPLETE, P.PUBLISHABLE,
                                             has_internal_scope_conflict=True))
         self.assertEqual("PA4", classify_pa(S.UNKNOWN, P.PUBLISHABLE_WITH_LIMITS,
+                                            has_internal_scope_conflict=False,
                                             upstream_has_coexisting_not_evaluable=True))
         self.assertEqual("PA4", classify_pa(S.COMPLETE, P.PUBLISHABLE, require_ne_flag=True,
+                                            has_internal_scope_conflict=False,
                                             upstream_has_coexisting_not_evaluable=None))
         self.assertEqual("PA4", classify_pa(S.COMPLETE, P.PUBLISHABLE, require_ne_flag=True,
+                                            has_internal_scope_conflict=False,
                                             upstream_has_coexisting_not_evaluable=1))
         self.assertEqual("PA6", classify_pa(S.UNKNOWN, P.PUBLISHABLE_WITH_LIMITS,
+                                            has_internal_scope_conflict=False,
                                             require_ne_flag=True,
                                             upstream_has_coexisting_not_evaluable=False))
         allowed = adjudicate_pinned_handover(
@@ -766,6 +781,122 @@ class TestGuardsAndCases(unittest.TestCase):
             context(), OperationChannel.AGGREGATE_WHOLE_NODE, "NODE",
             (edge(V.HANDOVER_ALLOW_DEFINITIVE, kind=opt, policy=iso),))
         self.assertIsNotNone(aggregation_request_guard(mixed_kind))
+
+
+class TestAuditFixPureRegression(unittest.TestCase):
+    """H1/H2/H4/M1/M2/L1 纯面回归（服务级真库回归在层 2）。"""
+
+    def test_h1_registry_frozen_and_service_rejects_injection(self):
+        from engines.support_engine.m12_collaboration import M12Service
+
+        registry = default_digest_verifiers()
+        self.assertTrue(registry.frozen)
+        self.assertFalse(hasattr(registry, "register"))  # 公开注册口不存在
+        with self.assertRaises(RuntimeError):  # 私有口冻结后亦拒（新路由与覆盖同拒）
+            registry._register("M02", "M02-DIGEST-v2", object())
+        with self.assertRaises(RuntimeError):
+            registry._register("M05", "M05-DIGEST-v1", object())
+        self.assertEqual({"M03", "M05", "M08", "M09", "M10"},
+                         {m for m, _, _ in registry.registered_routes()})
+        params = inspect.signature(M12Service.__init__).parameters
+        self.assertEqual({"self", "repository", "read_port_id", "coordinator_id",
+                          "registry_max_entries", "registry_ttl_seconds"}, set(params))
+        # H2：服务与截面真相函数均无种子授权入参
+        self.assertNotIn("seed_authorized", params)
+        self.assertEqual(["req", "row"],
+                         list(inspect.signature(determine_snapshot_truth).parameters))
+
+    def test_h4_conflict_required_exact_bool(self):
+        with self.assertRaises(TypeError):  # 必填、无默认
+            classify_pa(S.COMPLETE, P.PUBLISHABLE)
+        for bad in (None, 1, 0, "False", True):
+            with self.subTest(conflict=bad):
+                self.assertEqual("PA4", classify_pa(
+                    S.COMPLETE, P.PUBLISHABLE, has_internal_scope_conflict=bad))
+        self.assertEqual("PA8", classify_pa(
+            S.COMPLETE, P.PUBLISHABLE, has_internal_scope_conflict=False))
+        # PA1/PA2/PA3 优先序不因冲突标志改变（生产文件头 7/13）
+        self.assertEqual("PA1", classify_pa(S.FAILED, P.WITHHELD,
+                                            has_internal_scope_conflict=None))
+        self.assertEqual("PA3", classify_pa(S.COMPLETE, P.NOT_PUBLISHED,
+                                            has_internal_scope_conflict=None))
+        # M07 行载荷无该字段 -> RI3 精确字段；无字段非 M07（M05）不适用 -> RI1
+        # （Contract L866/L1101 冲突注记见文件头，按现行实现）
+        req = read_request(expected_producer_module="M07")
+        ri, code, diags = determine_pinned_r_int(req, asset_row(producer_module="M07"))
+        self.assertEqual(("RI3", "M12_MISSING_REQUIRED_AUTH_META"), (ri, code))
+        self.assertIn("has_internal_scope_conflict", [d.field for d in diags])
+        self.assertEqual("RI1", determine_pinned_r_int(read_request(), asset_row())[0])
+        # 带该权威字段的真实 DTO（M08 的 M07MarketResultView）为 None/非 bool -> RI3
+        from core.contracts.m08 import (EffectiveMarketState, M07MarketResultView,
+                                        ScopeCoverageState)
+        from core.contracts.m12 import SaveStatus as _SS
+        for bad in (None, 1):
+            view = M07MarketResultView(
+                pinned_version_ref=REF, save_status=_SS.SAVED,
+                publish_eligibility=P.PUBLISHABLE, artifact_status=S.COMPLETE,
+                trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+                scope_source_kind="M05_CANDIDATE", scope_version="m05-20261203-v1",
+                representative_root_id="1", member_root_ids=("1",),
+                scope_coverage_state=ScopeCoverageState.FULL_COVERED,
+                effective_market_state=EffectiveMarketState.STRONG,
+                has_internal_scope_conflict=bad)
+            with self.subTest(view_conflict=bad):
+                ri, _, diags = determine_pinned_r_int(read_request(),
+                                                      asset_row(payload=view))
+                self.assertEqual("RI3", ri)
+                self.assertIn("has_internal_scope_conflict", [d.field for d in diags])
+
+    def test_m1_raw_sql_structure_only(self):
+        from engines.support_engine.m12_collaboration import contains_raw_sql
+
+        for ok in ("select", "update-20261203", "order", "m12:select:order",
+                   "created-v1", "union", "delete", "drop"):
+            with self.subTest(ok=ok):
+                self.assertFalse(contains_raw_sql(ok))
+                self.assertIsNone(read_pinned_request_guard(
+                    read_request(pinned_version_ref=ok)))
+        for bad in ("SELECT * FROM assets", "INSERT INTO t VALUES (1)",
+                    "UPDATE t SET x=1", "DELETE FROM t", "DROP TABLE t",
+                    "ALTER TABLE t ADD c int", "CREATE TABLE t (x int)",
+                    "TRUNCATE TABLE t", "x UNION SELECT y", "x; DROP TABLE t",
+                    "ref -- comment", "ref /*x*/ y", "GRANT SELECT ON t TO u"):
+            with self.subTest(bad=bad):
+                self.assertTrue(contains_raw_sql(bad))
+                self.assertEqual("M12_RAW_SQL_FORBIDDEN", read_pinned_request_guard(
+                    read_request(pinned_version_ref=bad)).code)
+
+    def test_m2_budget_alert_not_normative_code(self):
+        from core.contracts.m12 import M12_ERROR_CODES
+        from engines.support_engine.m12_collaboration import (
+            BUDGET_ALERT_DIAGNOSTIC_CODE)
+
+        self.assertEqual("BUDGET_ALERT", BUDGET_ALERT_DIAGNOSTIC_CODE)
+        self.assertNotIn(BUDGET_ALERT_DIAGNOSTIC_CODE, M12_ERROR_CODES)
+
+    def test_l1_typed_json_139_class_whitelist(self):
+        from core.contracts.m12 import CallerKind as _CK
+        from engines.support_engine.m12_collaboration import M12CorruptedRecord
+        from source_adapters.market.m12_postgres import (
+            FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
+
+        self.assertEqual(139, len(FROZEN_TYPED_JSON_CLASSES))
+        payload = golden_m05()  # 白名单内真实载荷全等往返
+        self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
+        with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）
+            encode_typed_json(_CK.CORE_PRODUCER)
+        with self.assertRaises(TypeError):  # 白名单外 dataclass（请求 DTO 本身）
+            encode_typed_json(read_request())
+        for forged in (
+                {"__m12_type__": "dataclass", "module": "core.contracts.m05",
+                 "qualname": "Evil", "fields": {}},
+                {"__m12_type__": "enum", "module": "core.contracts.m12",
+                 "qualname": "CallerKind", "value": "CORE_PRODUCER"},
+                {"__m12_type__": "dataclass", "module": "os",
+                 "qualname": "system", "fields": {}}):
+            with self.subTest(forged=forged["qualname"]):
+                with self.assertRaises(M12CorruptedRecord):
+                    decode_typed_json(forged)
 
 
 if __name__ == "__main__":

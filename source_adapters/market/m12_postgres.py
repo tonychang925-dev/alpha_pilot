@@ -37,7 +37,8 @@ into code, a DSN, or a log line; a DSN carrying a password is rejected.
 
 JSON shapes:
 - ``payload_json`` / ``evidence_refs`` / audit ``record_json`` use the typed
-  codec below (dataclasses and enums only from ``core.contracts.*``), so a
+  codec below (dataclasses and enums only from the explicit frozen class
+  whitelist ``FROZEN_TYPED_JSON_CLASSES`` -- no module-prefix admission), so a
   frozen contract DTO round-trips exactly, including ``Decimal``, aware
   ``datetime`` offsets, tuples, frozensets and ``Diagnostic.key`` tuples.
 - ``idempotency_meta`` (service-built comparable JSON), ``upstream_pinned_refs``
@@ -81,8 +82,10 @@ from engines.support_engine.m12_collaboration import (
 __all__ = [
     "PostgresM12Repository",
     "M12PostgresRepository",
+    "bootstrap_m12",
     "encode_typed_json",
     "decode_typed_json",
+    "FROZEN_TYPED_JSON_CLASSES",
     "DEFAULT_PGPASSFILE",
     "DEFAULT_DATA_DIRECTORY",
 ]
@@ -90,14 +93,182 @@ __all__ = [
 DEFAULT_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass"
 DEFAULT_DATA_DIRECTORY = "/Users/admin/alphapilot-pg/data"
 
+# Operational storage budget gate (dispatch-mandated thresholds, kept as
+# ruled): these are operations limits, not Contract v0.1 §3.3 normative
+# error codes.  ``BudgetCheck.status`` (OK / ALERT / STOP) and the engine's
+# ``BUDGET_ALERT`` diagnostic derived from ALERT are operational
+# diagnostics only -- ``BUDGET_ALERT`` is deliberately not a member of
+# ``core.contracts.m12.M12_ERROR_CODES`` and must never be reported as a
+# normative ``M12_*`` error code; STOP / measurement failure map to the
+# normative store-failure code in the service layer.
 _GIB = 1024 ** 3
 _DISK_STOP_BYTES = 15 * _GIB
 _DB_ALERT_BYTES = 5 * _GIB
 _DB_STOP_BYTES = 10 * _GIB
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_CONTRACT_MODULE = re.compile(r"^core\.contracts\.[A-Za-z_][A-Za-z0-9_]*$")
 _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@")
+
+# Explicit frozen whitelist for the typed JSON codec: exact
+# ``(module, qualname)`` pairs, no module-prefix admission.  Derived by
+# transitive closure over the init-field type annotations of everything
+# that can actually reach the three typed-JSON columns today:
+# - ``payload_json``: only the payload types the frozen digest verifiers
+#   accept (``m12_collaboration.default_digest_verifiers`` -- an
+#   unregistered producer is rejected before insert): M03
+#   ``M03ObjectResult``; M05 ``FixedCandidateSet``; M08
+#   ``MainlineAdjudicationBatchResult``; M09 ``SingleMainlineCycleResult``
+#   / ``CrossMainlineComparisonResult`` / ``FadeR1StructuralResult`` /
+#   ``FadeR2SentimentResult`` / ``MainlinePersistenceResult``; M10
+#   ``PreCycleRoleFactsResult`` / ``PostCycleRoleStudyResult`` -- plus
+#   every nested dataclass/enum reachable from their fields (including
+#   ``core.contracts.m01.Diagnostic``; its ``key`` tuple carries plain
+#   scalars in the producers, and any enum put there must itself be
+#   whitelisted);
+# - ``evidence_refs``: ``core.contracts.m12.EvidenceRef``;
+# - audit ``record_json``: ``core.contracts.m12.AuditAccessRecord`` and
+#   its enums.
+# Registering a new frozen digest verifier (e.g. M04/M06/M07/M11, whose
+# payloads are rejected as unfrozen today) must extend this set in the
+# same change: until then such a payload fails closed at encode time
+# rather than being admitted by a prefix rule.
+FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
+    # core.contracts.m01 (1)
+    ("core.contracts.m01", "Diagnostic"),
+    # core.contracts.m03 (20)
+    ("core.contracts.m03", "CompletenessEvidence"),
+    ("core.contracts.m03", "CompositeStatus"),
+    ("core.contracts.m03", "DeferredGapRecord"), ("core.contracts.m03", "FieldStatus"),
+    ("core.contracts.m03", "GateCategory"), ("core.contracts.m03", "InputQuality"),
+    ("core.contracts.m03", "M03InputSourceProvenance"),
+    ("core.contracts.m03", "M03ObjectResult"),
+    ("core.contracts.m03", "M03ProvenanceRecord"), ("core.contracts.m03", "MetricValue"),
+    ("core.contracts.m03", "ObjectType"),
+    ("core.contracts.m03", "ObjectWindowCheck"),
+    ("core.contracts.m03", "PublishEligibility"),
+    ("core.contracts.m03", "RC031FactualMetrics"),
+    ("core.contracts.m03", "RC031MaTrendSubResult"),
+    ("core.contracts.m03", "RC032FactualMetrics"),
+    ("core.contracts.m03", "RC032VolumePriceSubResult"),
+    ("core.contracts.m03", "ResultUsage"), ("core.contracts.m03", "SemanticAssessment"),
+    ("core.contracts.m03", "SubResultStatus"),
+    # core.contracts.m05 (12)
+    ("core.contracts.m05", "AggregationEvidence"),
+    ("core.contracts.m05", "AppliedInclusionRecord"),
+    ("core.contracts.m05", "ArtifactStatus"),
+    ("core.contracts.m05", "CandidateCluster"),
+    ("core.contracts.m05", "DownstreamDispatchEligibility"),
+    ("core.contracts.m05", "FixedCandidateSet"),
+    ("core.contracts.m05", "IdentityClassification"),
+    ("core.contracts.m05", "LivePresenceStatus"),
+    ("core.contracts.m05", "MemberIdentityDiagnostic"),
+    ("core.contracts.m05", "PublishEligibility"),
+    ("core.contracts.m05", "RawHotspotRef"),
+    ("core.contracts.m05", "UnmappedHotspotRecord"),
+    # core.contracts.m08 (20)
+    ("core.contracts.m08", "AdjudicationDisposition"),
+    ("core.contracts.m08", "CandidateScopeSnapshot"),
+    ("core.contracts.m08", "CounterEvidenceSufficiency"),
+    ("core.contracts.m08", "DailyAdjudicationRowProjection"),
+    ("core.contracts.m08", "EffectiveMarketState"),
+    ("core.contracts.m08", "IsolatedDiagnosticsRef"),
+    ("core.contracts.m08", "LineClassification"),
+    ("core.contracts.m08", "LogicEvidenceRef"), ("core.contracts.m08", "LogicLevel"),
+    ("core.contracts.m08", "LogicState"),
+    ("core.contracts.m08", "MainlineAdjudicationBatchResult"),
+    ("core.contracts.m08", "MainlineDecision"),
+    ("core.contracts.m08", "MainlineEstablishmentDecision"),
+    ("core.contracts.m08", "MarketEvidenceRef"), ("core.contracts.m08", "MatrixRowId"),
+    ("core.contracts.m08", "OneDayTourDecision"),
+    ("core.contracts.m08", "RecommendationAction"),
+    ("core.contracts.m08", "ReviewQueueProposal"),
+    ("core.contracts.m08", "ScopeCoverageState"),
+    ("core.contracts.m08", "UnverifiedScopeEvidence"),
+    # core.contracts.m09 (49)
+    ("core.contracts.m09", "BeliefRefStatus"),
+    ("core.contracts.m09", "ComparisonDimensionEvidence"),
+    ("core.contracts.m09", "CrossMainlineComparisonResult"),
+    ("core.contracts.m09", "ExcludedOrMissingMainlineDisclosure"),
+    ("core.contracts.m09", "FadeR1StructuralResult"),
+    ("core.contracts.m09", "FadeR2SentimentResult"),
+    ("core.contracts.m09", "FormalZhongjunAnchorRef"),
+    ("core.contracts.m09", "GapDayAuditEntry"),
+    ("core.contracts.m09", "HistoryDayRecordClass"),
+    ("core.contracts.m09", "IsolatedUnconfirmedCandidatesRef"),
+    ("core.contracts.m09", "LeaderAnchorStatus"),
+    ("core.contracts.m09", "LeaderFourState"),
+    ("core.contracts.m09", "LiveAdmissionStatus"),
+    ("core.contracts.m09", "M09EntryKind"),
+    ("core.contracts.m09", "MainlinePersistenceResult"),
+    ("core.contracts.m09", "MarketEnvAxisView"),
+    ("core.contracts.m09", "OptionalTransitionComparisonView"),
+    ("core.contracts.m09", "OptionalTransitionStatus"),
+    ("core.contracts.m09", "ParticipatingMainlineRef"),
+    ("core.contracts.m09", "PersistenceMetricValue"),
+    ("core.contracts.m09", "PrimacyComparisonFacts"),
+    ("core.contracts.m09", "PrimacyComparisonRow"),
+    ("core.contracts.m09", "R1FormAEvidence"),
+    ("core.contracts.m09", "R1FormAStructuralState"),
+    ("core.contracts.m09", "R1FormBObservation"),
+    ("core.contracts.m09", "R1FormBObservationState"),
+    ("core.contracts.m09", "R1FormCPierceOnlyObservation"),
+    ("core.contracts.m09", "R1NextStepAuthority"),
+    ("core.contracts.m09", "R1SignalLayer"),
+    ("core.contracts.m09", "R2ConfirmationAuthority"),
+    ("core.contracts.m09", "R2CoverageAudit"),
+    ("core.contracts.m09", "R2CoverageState"), ("core.contracts.m09", "R2PathAResult"),
+    ("core.contracts.m09", "R2PathBResult"), ("core.contracts.m09", "R2PathBState"),
+    ("core.contracts.m09", "R2SignalLayer"), ("core.contracts.m09", "RiskAxisView"),
+    ("core.contracts.m09", "SectionStatusEntry"),
+    ("core.contracts.m09", "SentimentAxisView"),
+    ("core.contracts.m09", "SingleLineStyleAxisView"),
+    ("core.contracts.m09", "SingleMainlineBeliefLayer"),
+    ("core.contracts.m09", "SingleMainlineCycleResult"),
+    ("core.contracts.m09", "SingleMainlineEvidenceLayer"),
+    ("core.contracts.m09", "SingleMainlineMultiAxisState"),
+    ("core.contracts.m09", "StrengthPersistenceStats"),
+    ("core.contracts.m09", "StyleComparisonRow"),
+    ("core.contracts.m09", "TrendAxisView"),
+    ("core.contracts.m09", "ZhongjunAnchorSetStatus"),
+    ("core.contracts.m09", "ZhongjunThreeTierEvidence"),
+    # core.contracts.m10 (32)
+    ("core.contracts.m10", "AnchorTDayPerformanceFacts"),
+    ("core.contracts.m10", "CandidateChannelStatus"),
+    ("core.contracts.m10", "ChannelAFormalAndObjectiveFacts"),
+    ("core.contracts.m10", "ComponentStatusRecord"),
+    ("core.contracts.m10", "E2FactualEvidenceLayer"),
+    ("core.contracts.m10", "E2ResearchJudgmentLayer"),
+    ("core.contracts.m10", "FactSectionState"),
+    ("core.contracts.m10", "FormalAnchorIdentityRecord"),
+    ("core.contracts.m10", "FormalAuthorityLevel"),
+    ("core.contracts.m10", "FormalRoleType"),
+    ("core.contracts.m10", "HeightSurpassChallengerFact"),
+    ("core.contracts.m10", "HeightSurpassFacts"),
+    ("core.contracts.m10", "IsolatedCandidateItem"),
+    ("core.contracts.m10", "IsolatedUnconfirmedCandidatesChannel"),
+    ("core.contracts.m10", "LeaderFourState"),
+    ("core.contracts.m10", "LeaderFourStateStudy"),
+    ("core.contracts.m10", "M09CycleDependency"),
+    ("core.contracts.m10", "M10EntryKind"), ("core.contracts.m10", "M10StageId"),
+    ("core.contracts.m10", "MultiMainlineIsolationAudit"),
+    ("core.contracts.m10", "PostCycleRoleStudyResult"),
+    ("core.contracts.m10", "PreCycleRoleFactsResult"),
+    ("core.contracts.m10", "PriorAnchorAggregateState"),
+    ("core.contracts.m10", "PriorFormalRoleAnchors"),
+    ("core.contracts.m10", "PriorRoleAnchorState"),
+    ("core.contracts.m10", "RoleCandidateProposal"),
+    ("core.contracts.m10", "RoleCandidateProposalKind"),
+    ("core.contracts.m10", "StockObjectivePerfFact"),
+    ("core.contracts.m10", "TDayChallengeFacts"),
+    ("core.contracts.m10", "ZhongjunContinuityState"),
+    ("core.contracts.m10", "ZhongjunContinuityStudy"),
+    ("core.contracts.m10", "ZhongjunEvidencePartition"),
+    # core.contracts.m12 (5)
+    ("core.contracts.m12", "AuditAccessRecord"),
+    ("core.contracts.m12", "AuthorizationDecisionKind"),
+    ("core.contracts.m12", "EvidenceRef"), ("core.contracts.m12", "ExecutionMode"),
+    ("core.contracts.m12", "OperationChannel"),
+})
 
 _TYPE_MARKER = "__m12_type__"
 
@@ -117,7 +288,7 @@ def encode_typed_json(value: Any) -> Any:
     """Encode a contract object graph into JSON-serialisable plain data.
 
     Raises ``TypeError`` for anything outside the supported set (dataclasses
-    and enums from ``core.contracts.*`` only, date, aware datetime, tuple,
+    and enums in ``FROZEN_TYPED_JSON_CLASSES`` only, date, aware datetime, tuple,
     list, frozenset, dict/Mapping, Decimal, str/int/float/bool/None) and
     ``ValueError`` for naive datetimes and non-finite numbers.  There is no
     best-effort fallback encoding.
@@ -185,9 +356,9 @@ def encode_typed_json(value: Any) -> Any:
 
 
 def _require_contract_class(cls: type) -> None:
-    if not _CONTRACT_MODULE.match(cls.__module__):
+    if (cls.__module__, cls.__qualname__) not in FROZEN_TYPED_JSON_CLASSES:
         raise TypeError(
-            f"only core.contracts.* dataclasses/enums are storable, got "
+            f"class not in the frozen M12 typed-JSON whitelist, not storable: "
             f"{cls.__module__}.{cls.__qualname__}"
         )
 
@@ -197,10 +368,11 @@ def _corrupted(detail: str) -> M12CorruptedRecord:
 
 
 def _resolve_contract_class(module: Any, qualname: Any) -> type:
-    if not isinstance(module, str) or not _CONTRACT_MODULE.match(module):
-        raise _corrupted(f"module not in core.contracts.* whitelist: {module!r}")
-    if not isinstance(qualname, str) or not qualname:
-        raise _corrupted(f"missing qualname: {qualname!r}")
+    if not isinstance(module, str) or not isinstance(qualname, str) \
+            or (module, qualname) not in FROZEN_TYPED_JSON_CLASSES:
+        raise _corrupted(
+            f"class not in the frozen M12 typed-JSON whitelist: "
+            f"{module!r}.{qualname!r}")
     try:
         obj: Any = importlib.import_module(module)
         for part in qualname.split("."):
@@ -443,8 +615,14 @@ class PostgresM12Repository:
     def ensure_schema(self) -> None:
         """Create schema, tables and immutability triggers if absent.
 
-        Idempotent and additive only: it never drops or alters existing
-        tables, so running it against a populated database is safe.
+        Idempotent and additive only: it never drops tables or rows, so
+        running it against a populated database is safe.  The one
+        constraint it may add to a pre-existing table is the audit
+        ``audit_id`` UNIQUE (below); if legacy rows already carry a
+        duplicate ``audit_id`` that ALTER fails explicitly as
+        ``M12StoreError`` -- duplicates are never silently cleaned up.
+        Production assembly must reach this through :func:`bootstrap_m12`,
+        not by calling it ad hoc.
         """
         assets = self._table("m12_assets")
         audit = self._table("m12_audit_records")
@@ -508,11 +686,32 @@ class PostgresM12Repository:
                 target_asset_key text NOT NULL,
                 auth_decision text NOT NULL,
                 deny_reason_code text,
-                record_json jsonb NOT NULL
+                record_json jsonb NOT NULL,
+                CONSTRAINT m12_audit_records_audit_id_unique UNIQUE (audit_id)
             )
             """,
-            f"CREATE INDEX IF NOT EXISTS m12_audit_records_audit_id_idx "
-            f"ON {audit} (audit_id)",
+            # audit_id is the identity of a non-repudiation record
+            # (Contract RS-04, append-only): a second row under the same
+            # audit_id -- identical or not -- is rejected by the storage
+            # layer, never appended as an ambiguous twin and never
+            # silently deduplicated (append_audit raises M12StoreError,
+            # so the service layer can fail closed).  Tables created
+            # before this constraint existed (only a plain audit_id
+            # index) get it added here, idempotently.
+            f"""
+            DO $m12$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'm12_audit_records_audit_id_unique'
+                      AND conrelid = '{audit}'::regclass
+                ) THEN
+                    ALTER TABLE {audit} ADD CONSTRAINT
+                        m12_audit_records_audit_id_unique UNIQUE (audit_id);
+                END IF;
+            END;
+            $m12$
+            """,
             f"""
             CREATE TABLE IF NOT EXISTS {snapshots} (
                 snapshot_domain text NOT NULL,
@@ -550,9 +749,14 @@ class PostgresM12Repository:
             (snapshots, "m12_formal_history_snapshots_immutable"),
         ):
             statements.append(f"DROP TRIGGER IF EXISTS {trigger} ON {table}")
+            # Statement-level so TRUNCATE is covered too: a row-level
+            # UPDATE/DELETE trigger alone would leave TRUNCATE as a
+            # silent way to empty an "immutable" table.  (DROP remains
+            # an owner/DDL act outside trigger reach.)
             statements.append(
-                f"CREATE TRIGGER {trigger} BEFORE UPDATE OR DELETE ON {table} "
-                f"FOR EACH ROW EXECUTE FUNCTION {reject}()"
+                f"CREATE TRIGGER {trigger} "
+                f"BEFORE UPDATE OR DELETE OR TRUNCATE ON {table} "
+                f"FOR EACH STATEMENT EXECUTE FUNCTION {reject}()"
             )
         with self._connection() as connection:
             with connection.cursor() as cursor:
@@ -565,7 +769,11 @@ class PostgresM12Repository:
         """Measure disk headroom and database size; never estimate.
 
         STOP when the data volume has < 15 GiB free or the database is
-        > 10 GiB; ALERT when the database is > 5 GiB; otherwise OK.  A
+        > 10 GiB; ALERT when the database is > 5 GiB; otherwise OK
+        (dispatch-mandated operational thresholds; the status -- and the
+        engine's ``BUDGET_ALERT`` diagnostic for ALERT -- is an
+        operational diagnostic, not a Contract §3.3 normative error
+        code).  A
         measurement failure raises ``M12StoreError`` (the service treats a
         failed check as fail-closed), it is never reported as OK.
         """
@@ -792,6 +1000,16 @@ class PostgresM12Repository:
     # -- audit (append-only) ------------------------------------------------------
 
     def append_audit(self, record: AuditAccessRecord) -> None:
+        """Append one immutable audit record; every failure raises.
+
+        Immutability is enforced in the database (BEFORE UPDATE OR
+        DELETE OR TRUNCATE trigger), ``audit_id`` is UNIQUE (a duplicate
+        raises ``M12StoreError`` wrapping the UniqueViolation), and an
+        unstorable record or any I/O failure likewise raises
+        ``M12StoreError`` -- nothing is swallowed, retried, or
+        deduplicated here, so a caller that must fail closed on audit
+        failure can rely on the exception.
+        """
         def enum_value(value: Any) -> Any:
             return value.value if isinstance(value, Enum) else value
 
@@ -828,3 +1046,49 @@ class PostgresM12Repository:
 
 
 M12PostgresRepository = PostgresM12Repository
+
+
+def bootstrap_m12(
+    dsn: str | None = None,
+    *,
+    schema: str = "public",
+    host: str = "127.0.0.1",
+    port: int = 5434,
+    dbname: str = "alphapilot_m12",
+    user: str = "alphapilot",
+    pgpassfile: str | None = DEFAULT_PGPASSFILE,
+    data_directory: str = DEFAULT_DATA_DIRECTORY,
+) -> PostgresM12Repository:
+    """Controlled production assembly entry point for the M12 store.
+
+    This is the one supported way production code obtains a repository:
+    it constructs :class:`PostgresM12Repository` from explicit connection
+    parameters (never a hardcoded credential -- the password comes only
+    from the ``PGPASSFILE`` file, and a DSN carrying one is rejected by
+    the constructor) and runs the idempotent, additive
+    :meth:`PostgresM12Repository.ensure_schema` before returning it, so
+    schema, tables, the audit ``audit_id`` UNIQUE constraint and the
+    immutability triggers are guaranteed present before the first save,
+    read, or audit append.  Assembly is then, e.g.::
+
+        service = M12Service(bootstrap_m12())
+
+    Direct construction without ``ensure_schema`` remains available only
+    to tests that manage their own isolated schema.  Any failure --
+    invalid schema identifier, password-bearing DSN, unreachable
+    database, or a legacy duplicate ``audit_id`` blocking the UNIQUE
+    constraint -- raises explicitly (``ValueError`` / ``M12StoreError``);
+    there is no fallback repository and no partially-bootstrapped return.
+    """
+    repository = PostgresM12Repository(
+        dsn,
+        schema=schema,
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        pgpassfile=pgpassfile,
+        data_directory=data_directory,
+    )
+    repository.ensure_schema()
+    return repository

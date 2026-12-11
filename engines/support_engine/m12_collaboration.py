@@ -6,8 +6,10 @@
 架构简报），本文件零 SQL、零 mock/fallback/静默默认值。
 
 未定项处置（原文未给唯一定义处，fail-closed 并在此登记，报告同步）：
-1. 阶段内多项违约只报首命中码（顺序即本文件守卫顺序）；原始 SQL 检测 =
-   读/交接字符串过滤参数命中 SQL 关键字词边界或 ``;``/``--`` 模式。
+1. 阶段内多项违约只报首命中码（顺序即本文件守卫顺序）；原始 SQL 检测只拒
+   SQL 结构（SELECT..FROM/INSERT INTO/UPDATE..SET/DELETE FROM/DROP·ALTER·
+   CREATE·TRUNCATE 表对象/UNION SELECT/分号后关键字/SQL 注释），单个
+   select/update/order 等合法标识放行（Contract L476/L821）。
 2. 正式台账标记集 = contains_formal_state_mutation_intent，或 artifact_kind
    以 ``CMD_`` 开头或含 ``FORMAL_LEDGER``/``FORMAL_STATE``。
 3. pinned_version_ref = ``m12:{category}:{producer}:{kind}:{natural}``，各段
@@ -38,25 +40,41 @@
 9. EO4 错配码集 = {绑定/因果, 类别/方案, 回显/保存}。EO5-PROPAGATE 打
    FAILED caps 时 whole_node_required_verdict 保持必选归约值；ER5xEO3 caps
    恒 None/None（PARTIAL 封顶归消费方）。
-10. 审计只落 Contract 明文拒识处（授权/越权/SQL/AP-R50/CMD/伪造）；审计
-    落库失败不吞，诊断附在返回里。projection/edge id = 实例 id + 进程内
-    单调计数；登记表同进程生命周期、不淘汰。前置拒识边照常签发登记
-    （bound_principal_id 可为 None，聚合时必被拒）。
+10. 每次公开读写/交接/聚合恰落一条不可变审计（设计 L265/L382、Contract
+    L38/L771-784）：可用结果 ALLOWED+deny_reason_code=None，拒识/失败
+    DENIED+首个规范码（无规范码的纯状态拒识为 None）。审计落库失败
+    fail-closed：不返回成功/可信投影/可信边，记录留 failed_audit_records；
+    save 已写库时回执 SAVE_FAILED 且诊断明示资产已存在、不得当未写。
+    projection/edge 登记各有界（默认上限 1024 条、TTL 3600 秒，构造参数
+    只许调小），真实单调时钟过期与 FIFO 淘汰后一律不可信。前置拒识边
+    审计成功时照常签发登记（bound_principal_id 可为 None，聚合时必被拒）。
+    摘要核验注册表冻结且服务不接受注入（仅 M03/M05/M08/M09/M10）；
+    R-a3 种子无构造开关、OPEN-M12-02 关闭前恒 ST4。
 11. 摘要核验归属：只核 payload 实际存在的字段（异名表：M03 analysis_date/
     composite_status/provenance.read_semantics 等），枚举比 .value；无规范
     派生的 subject_ref/natural key 不自造口径（M05/M08 自然键、M09/M10
     study_version 含于自然键、entry_kind 与 artifact_kind 一致时核）。
-    evidence_refs 可为空清单，非空时逐条核必备字段。预算门 ALERT 诊断码
-    BUDGET_ALERT（运维诊断，非 §3.3 错误码），STOP/故障 = 存储故障码。
+    evidence_refs 可为空清单，非空时逐条核必备字段。预算门阈值保留；
+    BUDGET_ALERT 只是运维诊断类型（BUDGET_ALERT_DIAGNOSTIC_CODE），与
+    §3.3 规范错误码分离，永不进 error_code/deny_reason_code；STOP/故障
+    = 存储故障码。
 12. HS2 时 K_ver/R_int/S_truth/S_int 不可知，服务层传占位态进纯分类器
     （故障优先，输出与占位无关）；损坏记录读口归 RI4/ST6，序列归 HS2。
+13. has_internal_scope_conflict 无默认：classify_pa 必传，None/非 exact
+    bool/True 均 PA4（PA1/2/3 优先序不变）；带该权威字段的载荷及 M07
+    载荷缺失/None/非 bool 一律阻断。Contract L1101 把它定为 M07 S4 类
+    冲突、L866 清单含多类适用域字段，冻结的 M03/M05/M09/M10 载荷根本
+    无此字段，故无此权威字段的非 M07 载荷按不适用处理，不冒充缺失回填
+    亦不把 PA8 正例全数打成 PA4（冲突点见交付回执，待裁是否改合同）。
 """
 
 from __future__ import annotations
 
 import itertools
 import re
+import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
@@ -186,9 +204,23 @@ EXPECTED_BASIS_BY_DOMAIN = {
     SnapshotDomain.ACTIVE_POOL_T_MINUS_1: POOL_BASELINE_BASIS_T_MINUS_1,
     SnapshotDomain.OBSERVATION_POOL_T_MINUS_1: POOL_BASELINE_BASIS_T_MINUS_1,
 }
+# 运维诊断类型，非 Contract §3.3 规范错误码（不得进 error_code/审计拒绝码）
+BUDGET_ALERT_DIAGNOSTIC_CODE = "BUDGET_ALERT"
+REGISTRY_MAX_ENTRIES = 1024
+REGISTRY_TTL_SECONDS = 3600.0
+_SQL_KEYWORD = r"(?:select|insert|update|delete|drop|alter|create|truncate|grant|union)"
 _SQL_PATTERN = re.compile(
-    r"\b(select|insert|update|delete|drop|union|alter|truncate|grant)\b|;|--",
-    re.IGNORECASE,
+    r"\bselect\b.+\bfrom\b"
+    r"|\binsert\s+into\b"
+    r"|\bupdate\s+\S+\s+set\b"
+    r"|\bdelete\s+from\b"
+    r"|\b(?:drop|alter|create|truncate)\s+(?:table|database|schema|index|view)\b"
+    r"|\bgrant\b.+\bon\b"
+    r"|\bunion\s+(?:all\s+)?select\b"
+    r"|;\s*" + _SQL_KEYWORD + r"\b"
+    r"|(?:^|\s)--(?:\s|$)"
+    r"|/\*.*\*/",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -313,8 +345,17 @@ def ap_r50_guard(context: ExecutionContext, is_on_demand: bool = False,
 
 
 def make_audit_record(context: ExecutionContext, channel: OperationChannel,
-                      target_asset_key: str, failure: GuardFailure,
-                      declared_producer_module: str | None = None) -> AuditAccessRecord:
+                      target_asset_key: str, failure: GuardFailure | None = None,
+                      declared_producer_module: str | None = None, *,
+                      auth_decision: AuthorizationDecisionKind | None = None,
+                      deny_reason_code: str | None = None) -> AuditAccessRecord:
+    """Contract L771-784：成功 ALLOWED+None；拒识/失败 DENIED+规范码（可无码）。"""
+    if failure is not None:
+        auth_decision, deny_reason_code = AuthorizationDecisionKind.DENIED, failure.code
+    if auth_decision is None:
+        raise ValueError("审计记录必须显式给出 failure 或 auth_decision，零默认")
+    if auth_decision is AuthorizationDecisionKind.ALLOWED:
+        deny_reason_code = None
     p = context.verified_caller_principal
     return AuditAccessRecord(
         audit_id=f"m12-audit-{uuid.uuid4().hex}",
@@ -325,8 +366,8 @@ def make_audit_record(context: ExecutionContext, channel: OperationChannel,
         declared_producer_module=declared_producer_module,
         execution_mode=context.execution_mode, operation_channel=channel,
         target_asset_key=str(target_asset_key),
-        auth_decision=AuthorizationDecisionKind.DENIED,
-        deny_reason_code=failure.code,
+        auth_decision=auth_decision,
+        deny_reason_code=deny_reason_code,
     )
 
 
@@ -686,10 +727,25 @@ class DigestVerifierRegistry:
 
     def __init__(self) -> None:
         self._verifiers: dict[tuple[str, str, str | None], Any] = {}
+        self._frozen = False
 
-    def register(self, producer_module: str, digest_schema_version: str, verifier: Any,
-                 artifact_kind: str | None = None) -> None:
-        self._verifiers[(producer_module, digest_schema_version, artifact_kind)] = verifier
+    @property
+    def frozen(self) -> bool:
+        return self._frozen
+
+    def _register(self, producer_module: str, digest_schema_version: str, verifier: Any,
+                  artifact_kind: str | None = None) -> None:
+        # 私有且仅建表期可用：冻结后不可注册/覆盖，同路由亦不可覆盖
+        if self._frozen:
+            raise RuntimeError("摘要核验注册表已冻结，禁止注册/覆盖（OPEN-M12-05）")
+        route = (producer_module, digest_schema_version, artifact_kind)
+        if route in self._verifiers:
+            raise RuntimeError(f"摘要核验路由已注册，禁止覆盖: {route}")
+        self._verifiers[route] = verifier
+
+    def _freeze(self) -> "DigestVerifierRegistry":
+        self._frozen = True
+        return self
 
     def registered_routes(self) -> tuple[tuple[str, str, str | None], ...]:
         return tuple(sorted(self._verifiers, key=lambda k: (k[0], k[1], k[2] or "")))
@@ -832,18 +888,18 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
     from engines.theme_engine.m10_role_research import compute_content_digest as m10_digest
 
     registry = DigestVerifierRegistry()
-    registry.register("M03", "M03-DIGEST-v1",
+    registry._register("M03", "M03-DIGEST-v1",
                       _FrozenModuleVerifier("M03", (M03ObjectResult,), m03_digest))
-    registry.register("M05", "M05-DIGEST-v1",
+    registry._register("M05", "M05-DIGEST-v1",
                       _FrozenModuleVerifier("M05", (FixedCandidateSet,), m05_digest))
-    registry.register("M08", "M08-DIGEST-v1", _FrozenModuleVerifier(
+    registry._register("M08", "M08-DIGEST-v1", _FrozenModuleVerifier(
         "M08", (MainlineAdjudicationBatchResult,), m08_digest))
-    registry.register("M09", "M09-DIGEST-v1", _FrozenModuleVerifier("M09", (
+    registry._register("M09", "M09-DIGEST-v1", _FrozenModuleVerifier("M09", (
         SingleMainlineCycleResult, CrossMainlineComparisonResult, FadeR1StructuralResult,
         FadeR2SentimentResult, MainlinePersistenceResult), m09_digest))
-    registry.register("M10", "M10-DIGEST-v1", _FrozenModuleVerifier(
+    registry._register("M10", "M10-DIGEST-v1", _FrozenModuleVerifier(
         "M10", (PreCycleRoleFactsResult, PostCycleRoleStudyResult), m10_digest))
-    return registry
+    return registry._freeze()
 
 
 # ---------------------------------------------------------------------------
@@ -942,8 +998,13 @@ def _missing_row_fields(row: dict) -> list[str]:
     if row.get("persisted_at") is not None and not is_aware(row["persisted_at"]):
         missing.append("persisted_at(naive)")
     payload = row.get("payload")
-    for name in ("has_internal_scope_conflict", "has_coexisting_not_evaluable",
-                 "consumed_rc08a_pinned_version_ref"):
+    if payload is not None and hasattr(payload, "has_internal_scope_conflict") \
+            and type(getattr(payload, "has_internal_scope_conflict")) is not bool:
+        missing.append("has_internal_scope_conflict")
+    if row.get("producer_module") == "M07" and (
+            payload is None or not hasattr(payload, "has_internal_scope_conflict")):
+        missing.append("has_internal_scope_conflict")
+    for name in ("has_coexisting_not_evaluable", "consumed_rc08a_pinned_version_ref"):
         if payload is not None and hasattr(payload, name) and getattr(payload, name) is None:
             missing.append(name)
     return missing
@@ -1029,8 +1090,7 @@ def project_pinned_read(req: PinnedAssetReadRequest, h_store: str, r_int: str,
 # ---------------------------------------------------------------------------
 
 
-def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None,
-                             seed_authorized: bool = False
+def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
                              ) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
     def st5(code, message):
         return "ST5", code, (), (_diag(code, message),)
@@ -1041,7 +1101,7 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
             or row.get("snapshot_domain") != req.snapshot_domain.value
             or row.get("trade_date") != req.trade_date):
         return st5(M12_RS05_SNAPSHOT_NOT_FOUND, "版本/域/日期回显错配")
-    if row.get("seed_provenance") == SEED_PROVENANCE_R_A3_20261204 and not seed_authorized:
+    if row.get("seed_provenance") == SEED_PROVENANCE_R_A3_20261204:  # OPEN-M12-02 关闭前恒阻断，无开关
         return ("ST4", M12_SEED_UNVERIFIED_OR_UNAPPROVED, (),
                 (_diag(M12_SEED_UNVERIFIED_OR_UNAPPROVED, "R-a3 种子未核证/未授权"),))
     basis = row.get("snapshot_as_of_basis")
@@ -1215,7 +1275,7 @@ _PA4_ILLEGAL = {
 
 
 def classify_pa(artifact_status: ArtifactStatus, publish: PublishEligibility, *,
-                has_internal_scope_conflict: Any = False,
+                has_internal_scope_conflict: Any,
                 require_ne_flag: bool = False,
                 upstream_has_coexisting_not_evaluable: Any = None) -> str:
     s, p = artifact_status.value, publish.value
@@ -1225,7 +1285,8 @@ def classify_pa(artifact_status: ArtifactStatus, publish: PublishEligibility, *,
         return "PA2"
     if p == "NOT_PUBLISHED":
         return "PA3"
-    if ((s, p) in _PA4_ILLEGAL or has_internal_scope_conflict is True
+    if ((s, p) in _PA4_ILLEGAL or type(has_internal_scope_conflict) is not bool
+            or has_internal_scope_conflict is True
             or (require_ne_flag and type(upstream_has_coexisting_not_evaluable) is not bool)
             or ((s, p) == ("UNKNOWN", "PUBLISHABLE_WITH_LIMITS")
                 and upstream_has_coexisting_not_evaluable is True)):
@@ -1542,19 +1603,26 @@ def _idempotency_meta(req: ArtifactSaveRequest, verified: str) -> dict:
 
 
 class M12Service:
-    def __init__(self, repository, *, digest_verifiers=None,
+    def __init__(self, repository, *,
                  read_port_id: str = "m12-read-port-1",
                  coordinator_id: str = "m12-coordinator-1",
-                 seed_authorized: bool = False) -> None:
+                 registry_max_entries: int = REGISTRY_MAX_ENTRIES,
+                 registry_ttl_seconds: float = REGISTRY_TTL_SECONDS) -> None:
+        # 摘要核验器/种子授权均不接受注入；登记容量与 TTL 只许调小（不可放宽）
+        if type(registry_max_entries) is not int or not 1 <= registry_max_entries <= REGISTRY_MAX_ENTRIES:
+            raise ValueError(f"registry_max_entries 须为 1..{REGISTRY_MAX_ENTRIES} 的 int")
+        if type(registry_ttl_seconds) not in (int, float) or not 0 < registry_ttl_seconds <= REGISTRY_TTL_SECONDS:
+            raise ValueError(f"registry_ttl_seconds 须为 (0, {REGISTRY_TTL_SECONDS}]")
         self._repo = repository
-        self._verifiers = digest_verifiers if digest_verifiers is not None \
-            else default_digest_verifiers()
+        self._verifiers = default_digest_verifiers()
         self._read_port_id, self._coordinator_id = read_port_id, coordinator_id
-        self._seed_authorized = seed_authorized
-        self._projections: dict[str, tuple] = {}
-        self._edges: dict[str, HandoverEdgeRecord] = {}
+        self._registry_max_entries = registry_max_entries
+        self._registry_ttl_seconds = float(registry_ttl_seconds)
+        self._projections: OrderedDict[str, tuple] = OrderedDict()
+        self._edges: OrderedDict[str, tuple] = OrderedDict()
         self._counter = itertools.count(1)
         self._audit_records: list[AuditAccessRecord] = []
+        self._failed_audit_records: list[AuditAccessRecord] = []
 
     @property
     def read_port_id(self) -> str:
@@ -1568,27 +1636,62 @@ class M12Service:
     def audit_records(self) -> tuple[AuditAccessRecord, ...]:
         return tuple(self._audit_records)
 
+    @property
+    def failed_audit_records(self) -> tuple[AuditAccessRecord, ...]:
+        """审计落库失败时进程内保留的原记录（操作已 fail-closed）。"""
+        return tuple(self._failed_audit_records)
+
     # -- 内部：审计 / 登记 -------------------------------------------------
-    def _audit(self, context, channel, target, failure, producer=None) -> tuple[Diagnostic, ...]:
-        if not failure.audit:
-            return ()
-        record = make_audit_record(context, channel, target, failure, producer)
+    def _audit(self, context, channel, target, decision, code=None,
+               producer=None) -> Diagnostic | None:
+        record = make_audit_record(context, channel, target, None, producer,
+                                   auth_decision=decision, deny_reason_code=code)
         try:
             self._repo.append_audit(record)
-        except Exception as exc:  # 审计落库失败不吞：诊断附在返回里
-            return (_diag(M12_STORE_IO_OR_TX_FAILED, f"审计落库失败: {exc}", "audit"),)
+        except Exception as exc:
+            self._failed_audit_records.append(record)
+            return _diag(M12_STORE_IO_OR_TX_FAILED,
+                         f"审计落库失败 fail-closed（记录留 failed_audit_records，"
+                         f"audit_id={record.audit_id}）: {exc}", "audit")
         self._audit_records.append(record)
-        return ()
+        return None
+
+    @staticmethod
+    def _normative_code(codes=(), diagnostics=()) -> str | None:
+        for code in (*codes, *(d.code for d in diagnostics)):
+            if code and code != BUDGET_ALERT_DIAGNOSTIC_CODE:
+                return code
+        return None
+
+    def _prune(self, registry: OrderedDict) -> None:
+        now = time.monotonic()
+        for key in [k for k, (issued_at, _) in registry.items()
+                    if now - issued_at >= self._registry_ttl_seconds]:
+            del registry[key]
+        while len(registry) >= self._registry_max_entries:
+            registry.popitem(last=False)
+
+    def _live(self, registry: OrderedDict, key: str):
+        entry = registry.get(key)
+        if entry is None:
+            return None
+        issued_at, value = entry
+        if time.monotonic() - issued_at >= self._registry_ttl_seconds:
+            del registry[key]
+            return None
+        return value
 
     def _register_projection(self, result, context, channel, params):
+        self._prune(self._projections)
         pid = f"{self._read_port_id}:proj-{next(self._counter)}"
         issued = replace(result, projection_id=pid, issued_by_read_port_id=self._read_port_id)
         p = context.verified_caller_principal
-        self._projections[pid] = (issued, p.principal_id, context.correlation_id, channel, params)
+        self._projections[pid] = (time.monotonic(),
+                                  (issued, p.principal_id, context.correlation_id, channel, params))
         return issued
 
     def _trusted_projection(self, projection, context, channel, params) -> bool:
-        entry = self._projections.get(projection.projection_id or "")
+        entry = self._live(self._projections, projection.projection_id or "")
         if entry is None:
             return False
         original, principal_id, correlation_id, bound_channel, bound_params = entry
@@ -1600,19 +1703,79 @@ class M12Service:
                 and bound_channel is channel and bound_params == params)
 
     def _issue_edge(self, edge: HandoverEdgeRecord) -> HandoverEdgeRecord:
-        self._edges[edge.edge_id] = edge
+        self._prune(self._edges)
+        self._edges[edge.edge_id] = (time.monotonic(), edge)
         return edge
+
+    def _audited_edge(self, edge, context, target) -> HandoverEdgeRecord:
+        """交接审计成功才登记为可信边；失败返未登记的 fail-closed 边。"""
+        bad = edge.verdict in (DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+                               DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED)
+        diag = self._audit(
+            context, OperationChannel.VERIFY_HANDOVER, target,
+            AuthorizationDecisionKind.DENIED if bad else AuthorizationDecisionKind.ALLOWED,
+            self._normative_code(edge.reason_codes, edge.diagnostics) if bad else None)
+        if diag is None:
+            return self._issue_edge(edge)
+        codes = tuple(dict.fromkeys((*edge.reason_codes, M12_STORE_IO_OR_TX_FAILED)))
+        return replace(
+            edge, coexisting_ne_present=False, consumption_cap_reasons=codes,
+            verdict=(edge.verdict if edge.verdict
+                     is DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED
+                     else DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED),
+            reason_codes=codes, diagnostics=(*edge.diagnostics, diag))
+
+    def _audited_projection(self, result, context, channel, target, params, strip):
+        """读审计成功才登记可信投影；失败时可用结果降 FAILED 且剥净载荷。"""
+        usable = result.read_status in (ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN)
+        diag = self._audit(
+            context, channel, target,
+            AuthorizationDecisionKind.ALLOWED if usable
+            else AuthorizationDecisionKind.DENIED,
+            None if usable else self._normative_code((), result.diagnostics))
+        if diag is None:
+            return self._register_projection(result, context, channel, params)
+        if usable:
+            return strip((*result.diagnostics, diag))
+        return replace(result, diagnostics=(*result.diagnostics, diag),
+                       projection_id=None, issued_by_read_port_id=None)
+
+    def _guard_audit(self, context, channel, target, failure) -> tuple[Diagnostic, ...]:
+        diag = self._audit(context, channel, target,
+                           AuthorizationDecisionKind.DENIED, failure.code)
+        return (failure.diagnostic,) if diag is None else (failure.diagnostic, diag)
 
     def _new_edge_id(self) -> str:
         return f"{self._coordinator_id}:edge-{next(self._counter)}"
 
     # -- 保存 --------------------------------------------------------------
     def save_artifact(self, request: ArtifactSaveRequest) -> SaveHandoverReceipt:
+        def finish(receipt: SaveHandoverReceipt,
+                   written_ref: str | None = None) -> SaveHandoverReceipt:
+            saved = receipt.save_status is SaveStatus.SAVED
+            diag = self._audit(
+                request.context, request.operation_channel, request.natural_version_key,
+                AuthorizationDecisionKind.ALLOWED if saved
+                else AuthorizationDecisionKind.DENIED,
+                None if saved else self._normative_code(
+                    (receipt.error_code,), receipt.diagnostics),
+                request.producer_module)
+            if diag is None:
+                return receipt
+            if not saved:
+                return replace(receipt, diagnostics=(*receipt.diagnostics, diag))
+            # 已写库/幂等确认后审计失败：回执失败，但绝不假装没写
+            return SaveHandoverReceipt(
+                SaveStatus.SAVE_FAILED, None, None, False, M12_STORE_IO_OR_TX_FAILED,
+                (*receipt.diagnostics, diag, _diag(
+                    M12_STORE_IO_OR_TX_FAILED,
+                    f"资产已由存储确认存在（pinned_version_ref={written_ref}，"
+                    "新插入或同键幂等既有版），仅审计落库失败；不得当未写，"
+                    "同键重试应走幂等", "audit")))
+
         def denied(failure: GuardFailure) -> SaveHandoverReceipt:
-            extra = self._audit(request.context, request.operation_channel,
-                                request.natural_version_key, failure, request.producer_module)
-            return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
-                                       failure.code, (failure.diagnostic, *extra))
+            return finish(SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                              failure.code, (failure.diagnostic,)))
 
         failure = save_request_guard(request)
         if failure:
@@ -1625,24 +1788,25 @@ class M12Service:
         integrity = self._verifiers.verify(request)
         if not integrity.is_valid or integrity.verified_digest is None:
             assert classify_save_precondition(True, True, True, False) == "SA1"
-            return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
-                                       integrity.error_code, integrity.diagnostics)
+            return finish(SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
+                                              integrity.error_code, integrity.diagnostics))
         assert classify_save_precondition(True, True, True, True) == "SA3"
         verified = integrity.verified_digest
         diagnostics: tuple[Diagnostic, ...] = ()
         try:
             budget = self._repo.check_budget()
         except Exception as exc:
-            return classify_save_store("HS2", "KV1", "RC2", diagnostics=(
-                _diag(M12_STORE_IO_OR_TX_FAILED, f"预算门检查故障 fail-closed: {exc}"),))
+            return finish(classify_save_store("HS2", "KV1", "RC2", diagnostics=(
+                _diag(M12_STORE_IO_OR_TX_FAILED, f"预算门检查故障 fail-closed: {exc}"),)))
         if budget.status == "STOP":
-            return classify_save_store("HS2", "KV1", "RC2", diagnostics=(
+            return finish(classify_save_store("HS2", "KV1", "RC2", diagnostics=(
                 _diag(M12_STORE_IO_OR_TX_FAILED,
                       f"预算门 STOP 停写: disk_avail={budget.disk_avail_bytes} "
-                      f"db={budget.db_bytes} {budget.message}"),))
+                      f"db={budget.db_bytes} {budget.message}"),)))
         if budget.status == "ALERT":
-            diagnostics = (_diag("BUDGET_ALERT",
-                                 f"预算门 ALERT: disk_avail={budget.disk_avail_bytes} "
+            diagnostics = (_diag(BUDGET_ALERT_DIAGNOSTIC_CODE,
+                                 "[运维诊断，非 §3.3 规范错误码] 预算门 ALERT: "
+                                 f"disk_avail={budget.disk_avail_bytes} "
                                  f"db={budget.db_bytes} {budget.message}"),)
         meta = _idempotency_meta(request, verified)
         row = {
@@ -1677,8 +1841,8 @@ class M12Service:
         try:
             inserted, authoritative = self._repo.insert_asset(row)
         except (M12StoreError, M12CorruptedRecord) as exc:
-            return classify_save_store("HS2", "KV1", "RC2", diagnostics=(
-                *diagnostics, _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障: {exc}")))
+            return finish(classify_save_store("HS2", "KV1", "RC2", diagnostics=(
+                *diagnostics, _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障: {exc}"))))
         if inserted:
             k_ver = "KV1"
         elif (authoritative.get("content_digest") == verified
@@ -1700,16 +1864,16 @@ class M12Service:
         if receipt.save_status is SaveStatus.SAVED and classify_receipt(receipt, verified) != "RC1":
             receipt, _, _ = apply_save_receipt_outer(
                 receipt, verified, request.artifact_status, request.digest_publish_eligibility)
-        return receipt
+        return finish(receipt, authoritative.get("pinned_version_ref"))
 
     # -- 三读口 ------------------------------------------------------------
     def read_pinned_asset(self, request: PinnedAssetReadRequest) -> PinnedAssetReadResult:
         failure = read_pinned_request_guard(request) or read_pinned_auth_guard(request)
         if failure:
-            extra = self._audit(request.context, OperationChannel.READ_PINNED,
-                                request.pinned_version_ref, failure)
-            return PinnedAssetReadResult(ArtifactStatus.BLOCKED, None, None, None, None,
-                                         None, None, (failure.diagnostic, *extra))
+            return PinnedAssetReadResult(
+                ArtifactStatus.BLOCKED, None, None, None, None, None, None,
+                self._guard_audit(request.context, OperationChannel.READ_PINNED,
+                                  request.pinned_version_ref, failure))
         try:
             row = self._repo.get_asset_by_ref(request.pinned_version_ref)
             r_int, code, diags = determine_pinned_r_int(request, row)
@@ -1724,24 +1888,26 @@ class M12Service:
                   request.expected_authority_class, request.expected_producer_module,
                   request.expected_artifact_kind, request.expected_plan_id,
                   request.expected_plan_version)
-        return self._register_projection(result, request.context,
-                                         OperationChannel.READ_PINNED, params)
+        return self._audited_projection(
+            result, request.context, OperationChannel.READ_PINNED,
+            request.pinned_version_ref, params,
+            lambda diags: PinnedAssetReadResult(
+                ArtifactStatus.FAILED, None, None, None, None, None, None, diags))
 
     def read_formal_history_snapshot(self, request: FormalHistorySnapshotRequest
                                      ) -> FormalHistorySnapshotEnvelope:
         failure = snapshot_request_guard(request) or snapshot_auth_guard(request)
         if failure:
-            extra = self._audit(request.context, OperationChannel.READ_RS05_SNAPSHOT,
-                                request.snapshot_version, failure)
             return FormalHistorySnapshotEnvelope(
                 ArtifactStatus.BLOCKED, request.snapshot_domain, None, request.trade_date,
                 None, "CURRENT_READ", None, None, None,
-                diagnostics=(failure.diagnostic, *extra))
+                diagnostics=self._guard_audit(
+                    request.context, OperationChannel.READ_RS05_SNAPSHOT,
+                    request.snapshot_version, failure))
         try:
             row = self._repo.get_snapshot(snapshot_domain=request.snapshot_domain.value,
                                           snapshot_version=request.snapshot_version)
-            truth, code, records, diags = determine_snapshot_truth(
-                request, row, self._seed_authorized)
+            truth, code, records, diags = determine_snapshot_truth(request, row)
             result = project_snapshot(request, "HS1", truth, row, records, code, diags)
         except M12CorruptedRecord as exc:
             result = project_snapshot(request, "HS1", "ST6", diagnostics=(
@@ -1752,22 +1918,26 @@ class M12Service:
         params = (request.snapshot_domain, request.snapshot_version, request.trade_date,
                   request.expected_as_of_basis, request.mainline_id_filter,
                   request.root_id_filter, request.domain_filter)
-        return self._register_projection(result, request.context,
-                                         OperationChannel.READ_RS05_SNAPSHOT, params)
+        return self._audited_projection(
+            result, request.context, OperationChannel.READ_RS05_SNAPSHOT,
+            request.snapshot_version, params,
+            lambda diags: FormalHistorySnapshotEnvelope(
+                ArtifactStatus.FAILED, request.snapshot_domain, None, request.trade_date,
+                None, "CURRENT_READ", None, None, None, diagnostics=diags))
 
     def read_historical_e1_series(self, request: HistoricalE1SeriesReadRequest
                                   ) -> HistoricalE1SeriesEnvelope:
         mode = "SM1" if request.pinned_e1_refs_by_date is not None else "SM2"
         failure = series_request_guard(request) or series_auth_guard(request)
         if failure:
-            extra = self._audit(request.context, OperationChannel.READ_RS05_SERIES,
-                                request.mainline_id, failure)
             return HistoricalE1SeriesEnvelope(
                 ArtifactStatus.BLOCKED,
                 HistorySeriesSelectMode.EXPLICIT_PINNED_MAP if mode == "SM1"
                 else HistorySeriesSelectMode.EFFECTIVE_VERSION_RULE,
                 request.mainline_id, request.window_start_date, request.window_end_date,
-                "CURRENT_READ", diagnostics=(failure.diagnostic, *extra))
+                "CURRENT_READ", diagnostics=self._guard_audit(
+                    request.context, OperationChannel.READ_RS05_SERIES,
+                    request.mainline_id, failure))
         try:
             result = self._series_sm1(request) if mode == "SM1" else self._series_sm2(request)
         except (M12StoreError, M12CorruptedRecord) as exc:
@@ -1775,8 +1945,13 @@ class M12Service:
                 _diag(M12_STORE_IO_OR_TX_FAILED, f"存储故障/损坏: {exc}"),))
         params = (request.mainline_id, request.window_start_date, request.window_end_date,
                   result.select_mode, request.pinned_e1_refs_by_date)
-        return self._register_projection(result, request.context,
-                                         OperationChannel.READ_RS05_SERIES, params)
+        return self._audited_projection(
+            result, request.context, OperationChannel.READ_RS05_SERIES,
+            request.mainline_id, params,
+            lambda diags: HistoricalE1SeriesEnvelope(
+                ArtifactStatus.FAILED, result.select_mode, request.mainline_id,
+                request.window_start_date, request.window_end_date, "CURRENT_READ",
+                diagnostics=diags))
 
     @staticmethod
     def _window_days(req) -> list[date]:
@@ -1853,9 +2028,8 @@ class M12Service:
     def _rejected_edge(self, context, consumer, edge_kind, policy, channel, category,
                        authority, producer, kind, requested, failure, target
                        ) -> HandoverEdgeRecord:
-        extra = self._audit(context, OperationChannel.VERIFY_HANDOVER, target, failure)
         p = context.verified_caller_principal
-        return self._issue_edge(HandoverEdgeRecord(
+        return self._audited_edge(HandoverEdgeRecord(
             edge_id=self._new_edge_id(), issued_by_coordinator_id=self._coordinator_id,
             bound_consumer_node_id=consumer,
             bound_principal_id=p.principal_id if p is not None else None,
@@ -1867,7 +2041,8 @@ class M12Service:
             upstream_publish_eligibility=None, upstream_has_coexisting_not_evaluable=None,
             coexisting_ne_present=False, consumption_cap_reasons=(failure.code,),
             verdict=DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
-            reason_codes=(failure.code,), diagnostics=(failure.diagnostic, *extra)))
+            reason_codes=(failure.code,), diagnostics=(failure.diagnostic,)),
+            context, target)
 
     def verify_pinned_handover_edge(self, request: PinnedHandoverVerifyRequest
                                     ) -> HandoverEdgeRecord:
@@ -1894,9 +2069,18 @@ class M12Service:
         ne_raw = getattr(payload, "has_coexisting_not_evaluable", None)
         r_echo = classify_r_echo(result, request.requested_pinned_version_ref)
         b_bind, binding_codes, binding_diags = check_pinned_binding(result, b, request.context)
+        # 带权威字段或 M07：缺失/None/非 bool -> PA4；无此字段的非 M07
+        # 冻结载荷不适用（见文件头 13，Contract L866/L1101 冲突点）
+        if hasattr(payload, "has_internal_scope_conflict"):
+            conflict = getattr(payload, "has_internal_scope_conflict")
+        elif b.expected_producer_module == "M07" or (
+                result.descriptor is not None
+                and result.descriptor.producer_module == "M07"):
+            conflict = None
+        else:
+            conflict = False
         p_art = (classify_pa(result.artifact_status, result.publish_eligibility,
-                             has_internal_scope_conflict=getattr(
-                                 payload, "has_internal_scope_conflict", False),
+                             has_internal_scope_conflict=conflict,
                              require_ne_flag=b.require_authoritative_coexisting_ne_flag,
                              upstream_has_coexisting_not_evaluable=ne_raw)
                  if result.artifact_status is not None
@@ -1908,7 +2092,7 @@ class M12Service:
             read_reason_codes=tuple(dict.fromkeys(d.code for d in result.diagnostics)),
             binding_reason_codes=binding_codes)
         d = result.descriptor
-        return self._issue_edge(HandoverEdgeRecord(
+        return self._audited_edge(HandoverEdgeRecord(
             edge_id=self._new_edge_id(), issued_by_coordinator_id=self._coordinator_id,
             bound_consumer_node_id=request.consumer_node_id, bound_principal_id=p.principal_id,
             bound_correlation_id=request.context.correlation_id, edge_kind=request.edge_kind,
@@ -1925,7 +2109,8 @@ class M12Service:
             upstream_has_coexisting_not_evaluable=ne_raw if type(ne_raw) is bool else None,
             coexisting_ne_present=ne_present, consumption_cap_reasons=codes,
             verdict=verdict, reason_codes=codes,
-            diagnostics=(*result.diagnostics, *binding_diags)))
+            diagnostics=(*result.diagnostics, *binding_diags)),
+            request.context, request.requested_pinned_version_ref)
 
     def verify_rs05_handover_edge(self, request: Rs05HandoverVerifyRequest) -> HandoverEdgeRecord:
         snapshot = request.rs05_kind is Rs05HandoverKind.FORMAL_HISTORY_SNAPSHOT
@@ -1966,7 +2151,7 @@ class M12Service:
             env.read_status, b_env, tuple(dict.fromkeys(d.code for d in env.diagnostics)))
         p = request.context.verified_caller_principal
         assert p is not None
-        return self._issue_edge(HandoverEdgeRecord(
+        return self._audited_edge(HandoverEdgeRecord(
             edge_id=self._new_edge_id(), issued_by_coordinator_id=self._coordinator_id,
             bound_consumer_node_id=request.consumer_node_id, bound_principal_id=p.principal_id,
             bound_correlation_id=request.context.correlation_id, edge_kind=request.edge_kind,
@@ -1979,7 +2164,7 @@ class M12Service:
             upstream_artifact_status=None, upstream_publish_eligibility=None,
             upstream_has_coexisting_not_evaluable=None, coexisting_ne_present=False,
             consumption_cap_reasons=codes, verdict=verdict, reason_codes=codes,
-            diagnostics=env.diagnostics))
+            diagnostics=env.diagnostics), request.context, requested or kind)
 
     # -- 聚合 --------------------------------------------------------------
     def aggregate_whole_node_edges(self, request: WholeNodeAggregationRequest
@@ -1989,7 +2174,7 @@ class M12Service:
         if failure is None:
             assert p is not None
             for edge in (*request.whole_node_prerequisite_edges, *request.optional_edges):
-                if (self._edges.get(edge.edge_id) != edge
+                if (self._live(self._edges, edge.edge_id) != edge
                         or edge.issued_by_coordinator_id != self._coordinator_id
                         or edge.bound_consumer_node_id != request.consumer_node_id
                         or edge.bound_principal_id != p.principal_id
@@ -1997,9 +2182,7 @@ class M12Service:
                     failure = _fail(M12_PERMISSION_DENIED,
                                     "边非本协调器签发/篡改/来源绑定不符", "edges", audit=True)
                     break
-        if failure:
-            extra = self._audit(request.context, OperationChannel.AGGREGATE_WHOLE_NODE,
-                                request.consumer_node_id, failure)
+        def blocked(diagnostics):
             return WholeNodeAggregationResult(
                 consumer_node_id=request.consumer_node_id,
                 whole_node_required_verdict=DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
@@ -2007,6 +2190,25 @@ class M12Service:
                 recommended_node_status_cap=ArtifactStatus.BLOCKED,
                 recommended_publish_cap=PublishEligibility.WITHHELD,
                 prerequisite_edge_records=(), optional_edge_records=(),
-                optional_slot_outcomes=(), diagnostics=(failure.diagnostic, *extra))
-        return aggregate_edges(request.consumer_node_id,
-                               request.whole_node_prerequisite_edges, request.optional_edges)
+                optional_slot_outcomes=(), diagnostics=diagnostics)
+        if failure:
+            return blocked(self._guard_audit(
+                request.context, OperationChannel.AGGREGATE_WHOLE_NODE,
+                request.consumer_node_id, failure))
+        result = aggregate_edges(request.consumer_node_id,
+                                 request.whole_node_prerequisite_edges,
+                                 request.optional_edges)
+        bad = result.whole_node_required_verdict in (
+            DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+            DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED)
+        edge_codes = tuple(code for edge in (*result.prerequisite_edge_records,
+                                             *result.optional_edge_records)
+                           for code in edge.reason_codes)
+        diag = self._audit(
+            request.context, OperationChannel.AGGREGATE_WHOLE_NODE,
+            request.consumer_node_id,
+            AuthorizationDecisionKind.DENIED if bad else AuthorizationDecisionKind.ALLOWED,
+            self._normative_code(edge_codes, result.diagnostics) if bad else None)
+        if diag is not None:
+            return blocked((*result.diagnostics, diag))
+        return result
