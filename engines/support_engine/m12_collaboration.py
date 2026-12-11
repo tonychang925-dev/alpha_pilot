@@ -23,7 +23,8 @@
    /未生效记录整截面 ST5（不剔除后照常返回）。合法空 = coverage VERIFIED
    且过滤后为空。REGISTRY/LIVE_SCOPE/FORMAL_FADE_CMD 无固定 basis 值，只核
    非空与请求期望（若给）。
-6. E1 识别 = producer M09 且 payload entry_kind=E1_SINGLE_CYCLE；窗口逐
+6. E1 识别 = 行权威 producer M09 且 artifact_kind 含 E1_SINGLE_CYCLE
+   （三审 H1，载荷缺失/篡改不改适用域）；窗口逐
    自然日（交易日历未定），COMPLETE 每日一条切片；FAILED/BLOCKED/UNKNOWN/
    NOT_EVALUABLE 或 WITHHELD/NOT_PUBLISHED = GAP_SAVED_NON_EFFECTIVE_AUDIT
    （设计 D277），COMPLETE/PARTIAL 可发布 = ELIGIBLE_VALID_E1；
@@ -75,6 +76,17 @@
     阻断）；合法空只认持久化 is_verified_legal_empty=True，空而
     False/缺失 = ST3（先验角色即 IDENTITY_UNKNOWN），非空而 True 冲突
     阻断、缺失阻断；过滤后为空不升 ST2。
+15. 三审（2026-12-11，Mira #15 7619439899）：E1 行适用域以行权威定，
+    载荷 entry_kind 须一致、嵌套与顶层同名权威引用各自同查（非互斥）；
+    cmd_applied_at 先归一化 UTC+8 业务时区再取日期，cutoff 仍 aware
+    瞬时比较；非空截面合法空冲突/缺失先于 coverage UNKNOWN，空而
+    False/缺失 ST3、True 且覆盖合法才 ST2；``--`` 只在 SQL 上下文判
+    注释（Mira 裁定撤销上轮 x--comment 反例，纯标识 ABC--DEF /
+    600001.SH--v2 / m05--revision-1 放行）。3 项合同冲突只登记不修
+    不伪造：ST1 过滤后为空信封（COMPLETE/False/空记录与信封全绑定
+    ``legal_empty == (records 为空)`` 不一致）、T15f 期望错配先落可信
+    登记 PERMISSION_DENIED 而非合同 BINDING 码、has_internal_scope_
+    conflict 适用域（见 13）。
 """
 
 from __future__ import annotations
@@ -227,10 +239,19 @@ _SQL_PATTERN = re.compile(
     r"|\bgrant\b.+\bon\b"
     r"|\bunion\s+(?:all\s+)?select\b"
     r"|;\s*" + _SQL_KEYWORD + r"\b"
-    r"|--"  # SQL 注释含无空格形态 x--comment / x OR 1=1--
+    # -- 只在 SQL 上下文判注释 (Mira 三审裁定: 纯标识 ABC--DEF /
+    # 600001.SH--v2 / m05--revision-1 / x--comment 放行): 行首、空白
+    # 分隔、关键字/运算符/引号表达式后
+    r"|(?m:^\s*--)"
+    r"|\s--"
+    r"|--\s"
+    r"|\b(?:or|and|not|where|having|like|in|is|null|select|from|union|"
+    r"insert|update|delete|drop|alter|create|truncate|grant)\b[^\n]*--"
+    r"|(?:=|<>|!=|>=|<=|<|>|\(|,|;|'|\")\s*\S*--"
     r"|/\*.*\*/",
     re.IGNORECASE | re.DOTALL,
 )
+TRADE_DATE_TZ = timezone(timedelta(hours=8))  # 交易日业务时区 UTC+8
 
 
 def _diag(code: str, message: str, field: str | None = None) -> Diagnostic:
@@ -1020,12 +1041,19 @@ def _missing_row_fields(row: dict) -> list[str]:
     # 权威引用在嵌套 evidence_layer.m10_pre_pinned_version_ref, 普通
     # 固定读口即查、缺失/None/空白阻断; 带顶层字段的载荷同查。
     if _is_e1_row(row):
+        # 行权威定适用域后, 载荷 entry_kind 须一致 (缺失/篡改即阻断)
+        if _value(getattr(payload, "entry_kind", None)) != "E1_SINGLE_CYCLE":
+            missing.append("entry_kind")
         layer = getattr(payload, "evidence_layer", None)
         if is_blank(getattr(layer, "m10_pre_pinned_version_ref", None)):
             missing.append("consumed_rc08a_pinned_version_ref")
-    elif payload is not None and hasattr(payload, "consumed_rc08a_pinned_version_ref") \
-            and is_blank(getattr(payload, "consumed_rc08a_pinned_version_ref")):
-        missing.append("consumed_rc08a_pinned_version_ref")
+    # 顶层同名字段若存在也同查, 不与嵌套检查互斥
+    for field_name in ("consumed_rc08a_pinned_version_ref",
+                       "m10_pre_pinned_version_ref"):
+        if payload is not None and hasattr(payload, field_name) \
+                and is_blank(getattr(payload, field_name)) \
+                and field_name not in missing:
+            missing.append(field_name)
     return missing
 
 
@@ -1183,7 +1211,7 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
                   if is_aware(b)]
         if any(applied > b for b in bounds) or (
                 req.snapshot_domain in T_MINUS_1_DOMAINS
-                and applied.date() >= req.trade_date):
+                and applied.astimezone(TRADE_DATE_TZ).date() >= req.trade_date):
             return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
                        "cmd_applied_at 时点不合截面边界")
         if record.get("role_kind") == "FORMAL_LEADER":
@@ -1209,12 +1237,20 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
             seen[key] = record
             unique.append(record)
         records = tuple(unique)
-    if row["coverage_status"] == "UNKNOWN":
-        return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
-                (_diag(M12_RS05_COVERAGE_UNKNOWN, "版本存在且合法，覆盖不可证"),))
-    # T13/ST2: 合法空只认持久化权威字段, 不由空记录自动推断
+    # T13/ST2 (三审 H3): 合法空只认持久化权威字段; 非空冲突/缺失先于
+    # coverage UNKNOWN, 不被提前返回遮蔽
     legal_empty = row.get("is_verified_legal_empty")
-    if not records:
+    if records:
+        if legal_empty is True:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                       "非空截面 is_verified_legal_empty=True 冲突")
+        if type(legal_empty) is not bool:
+            return st5(M12_MISSING_REQUIRED_AUTH_META,
+                       "缺 is_verified_legal_empty/非 bool")
+        if row["coverage_status"] == "UNKNOWN":
+            return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
+                    (_diag(M12_RS05_COVERAGE_UNKNOWN, "版本存在且合法，覆盖不可证"),))
+    else:
         if legal_empty is not True:
             note = ("IDENTITY_UNKNOWN: 先验身份不可证"
                     if req.snapshot_domain is SnapshotDomain.PRIOR_ROLE_T_MINUS_1
@@ -1222,12 +1258,11 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
             return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
                     (_diag(M12_RS05_COVERAGE_UNKNOWN,
                            f"{note} (is_verified_legal_empty={legal_empty!r})"),))
+        if row["coverage_status"] == "UNKNOWN":
+            return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
+                    (_diag(M12_RS05_COVERAGE_UNKNOWN,
+                           "合法空 True 但覆盖不可证, 不升 ST2"),))
         return "ST2", None, (), ()
-    if legal_empty is True:
-        return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
-                   "非空截面 is_verified_legal_empty=True 冲突")
-    if type(legal_empty) is not bool:
-        return st5(M12_MISSING_REQUIRED_AUTH_META, "缺 is_verified_legal_empty")
     filtered = records
     for field, wanted in (("mainline_id", req.mainline_id_filter),
                           ("root_id", req.root_id_filter), ("domain", req.domain_filter)):
@@ -1345,8 +1380,10 @@ def _e1_mainline(row: dict) -> str | None:
 
 
 def _is_e1_row(row: dict) -> bool:
+    # 三审 H1: 适用域只认行权威, 载荷 entry_kind 缺失/篡改不得绕过
+    kind = row.get("artifact_kind")
     return (row.get("producer_module") == "M09"
-            and _value(getattr(row.get("payload"), "entry_kind", None)) == "E1_SINGLE_CYCLE")
+            and isinstance(kind, str) and "E1_SINGLE_CYCLE" in kind)
 
 
 # ---------------------------------------------------------------------------

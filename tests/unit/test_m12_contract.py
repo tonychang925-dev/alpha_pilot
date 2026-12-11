@@ -854,8 +854,14 @@ class TestAuditFixPureRegression(unittest.TestCase):
     def test_m1_raw_sql_structure_only(self):
         from engines.support_engine.m12_collaboration import contains_raw_sql
 
+        # 三审 M1 Mira 裁定: x--comment 与 ABC--DEF 同为纯标识, 上轮该例
+        # 要求撤销; -- 只在 SQL 上下文判注释
         for ok in ("select", "update-20261203", "order", "m12:select:order",
-                   "created-v1", "union", "delete", "drop"):
+                   "created-v1", "union", "delete", "drop", "ABC--DEF",
+                   "600001.SH--v2", "m05--revision-1", "x--comment",
+                   allocate_pinned_version_ref("CORE_AUTHORITATIVE", "M05",
+                                               "FIXED_CANDIDATE_SET",
+                                               "m05--revision-1")):
             with self.subTest(ok=ok):
                 self.assertFalse(contains_raw_sql(ok))
                 self.assertIsNone(read_pinned_request_guard(
@@ -864,7 +870,9 @@ class TestAuditFixPureRegression(unittest.TestCase):
                     "UPDATE t SET x=1", "DELETE FROM t", "DROP TABLE t",
                     "ALTER TABLE t ADD c int", "CREATE TABLE t (x int)",
                     "TRUNCATE TABLE t", "x UNION SELECT y", "x; DROP TABLE t",
-                    "ref -- comment", "x--comment", "x OR 1=1--", "ref /*x*/ y", "GRANT SELECT ON t TO u"):
+                    "ref -- comment", "x OR 1=1--", "ref /*x*/ y", "GRANT SELECT ON t TO u",
+                    "-- comment", "x --comment", "1=1--", "'--", "x\n-- tail",
+                    "ref-- comment"):
             with self.subTest(bad=bad):
                 self.assertTrue(contains_raw_sql(bad))
                 self.assertEqual("M12_RAW_SQL_FORBIDDEN", read_pinned_request_guard(
@@ -956,6 +964,79 @@ class TestAuditFixPureRegression(unittest.TestCase):
         st, code, _, _ = truth(pool_row(
             [{k: v for k, v in base.items() if k != "path_id"}]), pool_req)
         self.assertEqual(("ST5", "M12_MISSING_REQUIRED_AUTH_META"), (st, code))
+
+
+    def test_r3_h1_h2_h3_row_authority_tz_coverage(self):
+        # H1 行权威: M09+E1 行载荷无 entry_kind (真实 M05 载荷) 不得绕过
+        for kind in ("E1_SINGLE_CYCLE", "M09_E1_SINGLE_CYCLE_V1"):
+            req = read_request(expected_producer_module="M09",
+                               expected_artifact_kind=kind)
+            ri, code, diags = determine_pinned_r_int(
+                req, asset_row(producer_module="M09", artifact_kind=kind))
+            self.assertEqual(("RI3", "M12_MISSING_REQUIRED_AUTH_META"), (ri, code))
+            self.assertTrue({"entry_kind", "consumed_rc08a_pinned_version_ref"}
+                            <= {d.field for d in diags})
+        # 适用域外正例: M09 非 E1 行不套 E1 检查
+        req = read_request(expected_producer_module="M09",
+                           expected_artifact_kind="E2_CROSS_COMPARISON")
+        self.assertEqual("RI1", determine_pinned_r_int(
+            req, asset_row(producer_module="M09",
+                           artifact_kind="E2_CROSS_COMPARISON"))[0])
+        # 篡改 entry_kind / 顶层同名引用空白 (真实 M09SingleCycleView) 均 RI3,
+        # 顶层与嵌套非互斥
+        from core.contracts.m10 import M09SingleCycleView
+        def view(entry="E1_SINGLE_CYCLE", consumed="m12:rc08a-v1"):
+            return M09SingleCycleView(
+                pinned_version_ref=REF, save_status=SaveStatus.SAVED,
+                publish_eligibility=P.PUBLISHABLE, artifact_status=S.COMPLETE,
+                entry_kind=entry, mainline_id="ML-1", scope_version="s1",
+                trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+                consumed_rc08a_pinned_version_ref=consumed,
+                has_coexisting_not_evaluable=False)
+        req = read_request(expected_producer_module="M09",
+                           expected_artifact_kind="E1_SINGLE_CYCLE")
+        for payload, field in ((view(entry="E2_CROSS_COMPARISON"), "entry_kind"),
+                               (view(consumed=None),
+                                "consumed_rc08a_pinned_version_ref"),
+                               (view(consumed="  "),
+                                "consumed_rc08a_pinned_version_ref")):
+            ri, code, diags = determine_pinned_r_int(req, asset_row(
+                producer_module="M09", artifact_kind="E1_SINGLE_CYCLE",
+                payload=payload))
+            self.assertEqual(("RI3", "M12_MISSING_REQUIRED_AUTH_META"), (ri, code))
+            self.assertIn(field, [d.field for d in diags])
+        # H2 UTC+8 归一: 反例同一瞬时三种表示全 ST5, T-1 瞬时三种表示全 ST1
+        leader = snapshot_row()["records"][0]
+        def truth(row):
+            return determine_snapshot_truth(snapshot_request(), row)
+        for at in ("2026-12-02T23:30:00-05:00", "2026-12-03T12:30:00+08:00",
+                   "2026-12-03T04:30:00+00:00"):
+            st, code, recs, _ = truth(snapshot_row(
+                records=({**leader, "cmd_applied_at": at},)))
+            self.assertEqual(("ST5", "M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT", ()),
+                             (st, code, recs), at)
+        for at in ("2026-12-02T16:00:00+08:00", "2026-12-02T08:00:00+00:00",
+                   "2026-12-02T03:00:00-05:00", "2026-12-03T00:30:00+14:00"):
+            self.assertEqual("ST1", truth(snapshot_row(
+                records=({**leader, "cmd_applied_at": at},)))[0], at)
+        # H3 coverage UNKNOWN 不遮蔽非空冲突/缺失; 空截面分态
+        st, code, _, _ = truth(snapshot_row(coverage_status="UNKNOWN",
+                                            is_verified_legal_empty=True))
+        self.assertEqual(("ST5", "M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT"), (st, code))
+        for bad in (None, 1, "yes"):
+            st, code, _, _ = truth(snapshot_row(coverage_status="UNKNOWN",
+                                                is_verified_legal_empty=bad))
+            self.assertEqual(("ST5", "M12_MISSING_REQUIRED_AUTH_META"), (st, code), bad)
+        self.assertEqual("ST3", truth(snapshot_row(coverage_status="UNKNOWN"))[0])
+        for bad in (False, None):
+            self.assertEqual("ST3", truth(snapshot_row(
+                records=(), coverage_status="UNKNOWN",
+                is_verified_legal_empty=bad))[0])
+        self.assertEqual("ST3", truth(snapshot_row(
+            records=(), coverage_status="UNKNOWN",
+            is_verified_legal_empty=True))[0])  # True 但覆盖不可证不升 ST2
+        self.assertEqual("ST2", truth(snapshot_row(
+            records=(), is_verified_legal_empty=True))[0])
 
 
 if __name__ == "__main__":

@@ -1451,5 +1451,69 @@ class M12RealDbAcceptance(unittest.TestCase):
                       [d.field for d in got.diagnostics])
 
 
+    def test_r3_row_authority_tz_coverage_real_db(self):
+        # H2/H3 真库截面: UTC+8 归一反例/等价正例, UNKNOWN 不遮蔽冲突
+        leader = {"record_source": "CMD_ROLE", "is_cmd_effective": True,
+                  "is_confirmed": True, "cmd_applied_at": CMD_AT,
+                  "mainline_id": "ML-1", "stock_id": "600001.SH",
+                  "role_kind": "FORMAL_LEADER"}
+        self._insert_snapshot("r3-cmd-tz-bad", records=[
+            {**leader, "cmd_applied_at": "2026-12-02T23:30:00-05:00"}])
+        self._insert_snapshot("r3-cmd-tz-ok", records=[
+            {**leader, "cmd_applied_at": "2026-12-02T08:00:00+00:00"}])
+        self._insert_snapshot("r3-unknown-conflict", coverage_status="UNKNOWN",
+                              is_verified_legal_empty=True)
+        self._insert_snapshot("r3-unknown-missing", coverage_status="UNKNOWN",
+                              is_verified_legal_empty=None)
+        self._insert_snapshot("r3-unknown-legal-empty", records=[],
+                              coverage_status="UNKNOWN",
+                              is_verified_legal_empty=True)
+        def read(v):
+            return self.service.read_formal_history_snapshot(
+                snapshot_request(snapshot_version=v))
+        self.assertEqual((_S.BLOCKED, ()), (read("r3-cmd-tz-bad").read_status,
+                                            read("r3-cmd-tz-bad").records))
+        self.assertEqual((_S.COMPLETE, 1), (read("r3-cmd-tz-ok").read_status,
+                                            len(read("r3-cmd-tz-ok").records)))
+        for v in ("r3-unknown-conflict", "r3-unknown-missing"):
+            self.assertEqual(_S.BLOCKED, read(v).read_status, v)
+        self.assertEqual(_S.UNKNOWN, read("r3-unknown-legal-empty").read_status)
+        # H1 真实 M09 E1 正例 + 持久化篡改 entry_kind 仍被行权威阻断
+        payload, receipt = self._save_e1(DAY, "m09-e1-20261203-ML-2026-001-v1")
+        ctx = context(cutoff_at=CUTOFF + timedelta(hours=1))
+        def read_e1(ref):
+            return self.service.read_pinned_asset(read_request(
+                ctx, pinned_version_ref=ref, expected_producer_module="M09",
+                expected_artifact_kind="E1_SINGLE_CYCLE"))
+        self.assertEqual(_S.COMPLETE, read_e1(receipt.pinned_version_ref).read_status)
+        cols = [x[0] for x in self._query(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema=%s AND table_name='m12_assets' "
+            "ORDER BY ordinal_position", (self.schema,))]
+        row = dict(zip(cols, self._query(
+            f'SELECT {", ".join(cols)} FROM "{self.schema}"."m12_assets" '
+            "WHERE pinned_version_ref=%s", (receipt.pinned_version_ref,))[0]))
+        def tamper(node):
+            if isinstance(node, dict):
+                return {k: ("E2_CROSS_COMPARISON"
+                            if k == "value" and v == "E1_SINGLE_CYCLE"
+                            else tamper(v)) for k, v in node.items()}
+            return [tamper(v) for v in node] if isinstance(node, list) else node
+        tampered = tamper(row["payload_json"])
+        self.assertNotEqual(row["payload_json"], tampered)
+        row.update(pinned_version_ref="m12:e1-tampered-entry",
+                   natural_version_key="m09-e1-tampered", payload_json=tampered)
+        self._query(
+            f'INSERT INTO "{self.schema}"."m12_assets" ({", ".join(cols)}) '
+            f'VALUES ({", ".join(["%s"] * len(cols))})',
+            [json.dumps(row[c], ensure_ascii=False)
+             if isinstance(row[c], (dict, list)) else row[c] for c in cols])
+        got = read_e1("m12:e1-tampered-entry")
+        self.assertEqual((_S.BLOCKED, None), (got.read_status, got.payload_view))
+        self.assertIn("M12_MISSING_REQUIRED_AUTH_META",
+                      [d.code for d in got.diagnostics])
+        self.assertIn("entry_kind", [d.field for d in got.diagnostics])
+
+
 if __name__ == "__main__":
     unittest.main()
