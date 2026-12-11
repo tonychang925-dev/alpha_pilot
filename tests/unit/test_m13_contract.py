@@ -62,6 +62,7 @@ T20 层 1 全能测：GV-01..03 前镜像逐字节重算对合同原文哈希/�
 from __future__ import annotations
 
 import hashlib
+import inspect
 import itertools
 import unittest
 from collections import Counter
@@ -97,8 +98,10 @@ from core.contracts.m13 import (
     M13OperationKind,
     M13RequestContext,
     M13VerifiedCallerPrincipal,
+    ObjectHistoryQueryProjection,
     PinnedRefDigestAnchor,
     PublishActionOutcome,
+    PublishAuthorizationRecord,
     PublishAuthorizationRequest,
     PublishAuthorizationSavePayload,
     PublishState,
@@ -130,6 +133,7 @@ from core.contracts.m13 import (
     ZeroLiveVerificationStatus,
 )
 from engines.support_engine.m13_report import (
+    AP_R26_PAYLOAD_SHAPE_FROZEN,
     A_SRC_STATES,
     D_REND_STATES,
     M13DigestError,
@@ -158,6 +162,8 @@ from engines.support_engine.m13_report import (
     compute_content_digest,
     compute_full_model_digest,
     compute_pm_digest,
+    declared_slot_scope,
+    declared_t3_probes,
     digest_of,
     draft_preimage,
     evidence_allowlist,
@@ -167,11 +173,16 @@ from engines.support_engine.m13_report import (
     is_illegal_withheld,
     normalize_payload,
     project_audience,
+    publish_history_state,
+    publish_snapshot_binding_ok,
     projected_model_preimage,
     publish_preimage,
     render_report,
+    root_handover_outcome,
     slot_criticality_for,
+    slot_scope_binding_ok,
     stale_axis,
+    target_digest_ok,
     verify_snapshot_order,
     verify_stale_projection,
 )
@@ -746,7 +757,7 @@ class TestDigestAndRender(unittest.TestCase):
 
     def test_projection_redaction_render_determinism(self):
         model = gv_model()
-        probes = T3LeakProbes(symbol_probes=("600519.SH", "000001.SZ"))
+        probes = T3LeakProbes(symbol_probes=("600519.SH", "000001.SZ"), marker_probes=())
         r1, r2 = render_report(model, template(), probes), render_report(model, template(), probes)
         self.assertEqual("D1", r1.d_rend, r1.message)  # 同码仅证据槽位合法豁免
         self.assertEqual(r1.artifact.html_bytes, r2.artifact.html_bytes)  # 确定性
@@ -911,6 +922,152 @@ class TestServiceEntryRejection(unittest.TestCase):
             "pub-v1", actual_deliverable_html_bytes=H_V1.encode(), **common))
         self.assertEqual((PublishActionOutcome.PUBLISH_DENIED, SaveStatus.NOT_ATTEMPTED),
                          (p.outcome, p.wr_save_status))
+
+
+class TestAuditFixesB1B3H1H4M1(unittest.TestCase):
+    """Codex 审计八项反例（纯面真实执行，零替身）。
+
+    服务级不可达如实登记、不造假端口：B1 硬门到达点须真实 M14 根+
+    交接放行（无），B3 生成侧检查在 B1 解冻后才可达，H1 history
+    R2/R3 与 H4 读回须真实 WR 快照/发布记录+最小元数据口
+    （OPEN-M13-10③ 缺），B2 服务级须真实 AP-R26 子槽位。上述校验
+    逻辑均抽纯函数供服务与本件共用，无测试专用旁路；服务落点以
+    源码顺序断言+纯函数反例覆盖，层 2 仍 NOT_RUN。"""
+
+    def _approval(self):
+        chart = (EmbeddedChartEntry("chart-market-breadth", "INLINE_SVG",
+                                    hashlib.sha256(SVG.encode()).hexdigest()),)
+        return ApprovedSnapshotSavePayload(
+            WrRecordNamespace.APPROVAL_SNAPSHOT, "pmr-20261203-appr-v1",
+            "wr:M13:M13_REPORT_DRAFT:pmr-20261203-client-v1", ReportType.POST_MARKET_REVIEW,
+            AudienceView.CLIENT_FACING, DAY, ReportGateStatus.PARTIAL_WITH_DISCLOSURE,
+            "TPL_PMR_CLIENT_HTML", "1.0.0", "M13-SCHEMA-v0.1", (ROOT, M03_REF, M05_REF),
+            AssetDeliveryMode.INLINE_ONLY, True, chart, html_integrity_hash(H_V1.encode()),
+            H_V1.encode(), "principal-approver-stub", CUTOFF, StaleStatus.FRESH)
+
+    def _publish(self, snap="wr:M13:M13_APPROVAL_SNAPSHOT:pmr-20261203-appr-v1"):
+        return PublishAuthorizationSavePayload(
+            WrRecordNamespace.PUBLISH_AUTHORIZATION, "pmr-20261203-pub-v1", snap,
+            ReportType.POST_MARKET_REVIEW, AudienceView.CLIENT_FACING, DAY,
+            AssetDeliveryMode.INLINE_ONLY, True, html_integrity_hash(H_V1.encode()),
+            "principal-publisher-stub", CUTOFF)
+
+    def test_b1_hard_gate_constant_not_injectable(self):
+        self.assertIs(False, AP_R26_PAYLOAD_SHAPE_FROZEN)
+        params = set(inspect.signature(M13ReportService.__init__).parameters)
+        self.assertFalse(any("frozen" in p or "shape" in p for p in params), params)
+        import engines.support_engine.m13_report as m
+        src = inspect.getsource(m)
+        self.assertNotIn("getenv", src)
+        self.assertNotIn("environ", src)
+        gen = inspect.getsource(M13ReportService.generate_report)
+        # 根交接核验后、解释自定载荷字段的 _generate_c2_c6 前阻断
+        self.assertLess(gen.index("_verify_edge"), gen.index("AP_R26_PAYLOAD_SHAPE_FROZEN"))
+        self.assertLess(gen.index("AP_R26_PAYLOAD_SHAPE_FROZEN"), gen.index("_generate_c2_c6("))
+        self.assertEqual(1, src.count("AP_R26_PAYLOAD_SHAPE_FROZEN = False"))
+
+    def test_b2_slot_scope_binding(self):
+        e = {"subject_ref": "ML-01", "target_scope_key": "ML-01", "scope_version": "v1"}
+        self.assertEqual(("ML-01", "ML-01", "v1"), declared_slot_scope(e))
+        for bad in ({k: v for k, v in e.items() if k != "subject_ref"},
+                    {**e, "scope_version": "  "}, {**e, "target_scope_key": None}, None):
+            self.assertIsNone(declared_slot_scope(bad), bad)  # 缺失 -> 服务 R3
+        d = declared_slot_scope(e)
+        self.assertTrue(slot_scope_binding_ok(d, ("ML-01", "ML-01", "v1")))
+        for wrong in (("ML-02", "ML-01", "v1"), ("ML-01", "MARKET_WIDE", "v1"),
+                      ("ML-01", "ML-01", "v2"), ("ML-01", None, "v1")):
+            self.assertFalse(slot_scope_binding_ok(d, wrong), wrong)  # 错配/缺字段 -> R4
+        self.assertFalse(slot_scope_binding_ok(None, ("ML-01", "ML-01", "v1")))
+
+    def test_b3_probes_must_be_declared(self):
+        self.assertIs(inspect.Parameter.empty,
+                      inspect.signature(render_report).parameters["probes"].default)
+        with self.assertRaises(TypeError):
+            render_report(gv_model(TEXT_V1 + "000001.SZ"), template())  # 未声明不得 D1
+        with self.assertRaises(TypeError):
+            T3LeakProbes()
+        for bad in ({}, {"raw_t3_symbol_probes": ("000001.SZ",)},
+                    {"raw_t3_symbol_probes": None, "raw_t3_marker_probes": ()},
+                    {"raw_t3_symbol_probes": "000001.SZ", "raw_t3_marker_probes": ()},
+                    {"raw_t3_symbol_probes": ("",), "raw_t3_marker_probes": ()}, None):
+            self.assertIsNone(declared_t3_probes(bad), bad)
+        empty = declared_t3_probes({"raw_t3_symbol_probes": (),
+                                    "raw_t3_marker_probes": ()})
+        self.assertEqual(T3LeakProbes((), ()), empty)  # 显式空才算已声明
+        declared = declared_t3_probes({"raw_t3_symbol_probes": ("000001.SZ",),
+                                       "raw_t3_marker_probes": ()})
+        r = render_report(gv_model(TEXT_V1 + "000001.SZ"), template(), declared)
+        self.assertEqual(("D3", DC.CLIENT_REDACTION_LEAK_DETECTED), (r.d_rend, r.code))
+
+    def test_h1_publish_history_state(self):
+        snap = "wr:M13:M13_APPROVAL_SNAPSHOT:pmr-20261203-appr-v1"
+        rec = PublishAuthorizationRecord(
+            WrRecordNamespace.PUBLISH_AUTHORIZATION, "wr:M13:pub-1", "pub-v1", snap,
+            f"{snap}#rendered_html", ReportType.POST_MARKET_REVIEW,
+            AudienceView.CLIENT_FACING, DAY, AssetDeliveryMode.INLINE_ONLY, True,
+            html_integrity_hash(H_V1.encode()), "principal-publisher-stub", CUTOFF)
+        def hist(records=(), empty=True, **over):
+            base = dict(read_status=ArtifactStatus.COMPLETE, queried_target_ref=snap,
+                        queried_namespace=WrRecordNamespace.PUBLISH_AUTHORIZATION,
+                        complete_history_verified=True,
+                        is_verified_empty_history=empty, records=records)
+            return ObjectHistoryQueryProjection(**{**base, **over})
+        self.assertEqual("HP1", publish_history_state(hist(), snap))
+        self.assertEqual("HP2", publish_history_state(hist((rec,), False), snap))
+        wrong = replace(rec, approved_snapshot_pinned_ref="wr:M13:other")
+        for bad in (hist((wrong,), False), hist((gv_draft(),), False),
+                    hist((rec, wrong), False), hist(empty=False),
+                    hist((rec,), True), hist(complete_history_verified=False),
+                    hist(read_status=ArtifactStatus.BLOCKED),
+                    hist(queried_target_ref="wr:M13:other"), None):
+            self.assertIsNone(publish_history_state(bad, snap), bad)
+
+    def test_h2_target_digest_three_namespaces(self):
+        for p in (gv_draft(), self._approval(), self._publish()):
+            self.assertTrue(target_digest_ok(compute_content_digest(p), p), type(p))
+            self.assertFalse(target_digest_ok("0" * 64, p), type(p))  # 失配 -> R4
+            self.assertFalse(target_digest_ok(None, p))
+        tampered = replace(self._publish(), publish_version="pub-v2")
+        self.assertFalse(target_digest_ok(compute_content_digest(self._publish()), tampered))
+        self.assertFalse(target_digest_ok("0" * 64,
+                                          replace(self._publish(), trade_date="2026")))
+        self.assertFalse(target_digest_ok("0" * 64, gv_model()))  # 摘要异常
+
+    def test_h3_belief_numeric_semantic_gate(self):
+        probes = T3LeakProbes(("600519.SH",), ())
+        model = gv_model()
+        def with_payload(i, payload):
+            secs = list(model.sections)
+            secs[i] = replace(secs[i], structured_payload=payload)
+            return render_report(replace(model, sections=tuple(secs)), template(), probes)
+        # 反例原文：信念区 belief_confidence_percent=88 不得 D1
+        self.assertEqual("D2", with_payload(3, {"belief_confidence_percent": 88}).d_rend)
+        # 任一区块（证据区池汇总）、嵌套、归一化、中文、Decimal
+        self.assertEqual("D2", with_payload(2, {"x": [{"Belief-Confidence %": 1.5}]}).d_rend)
+        self.assertEqual("D2", with_payload(2, {"置信度": Decimal("0.8")}).d_rend)
+        self.assertEqual("D2", with_payload(2, {"conviction_level": 3}).d_rend)
+        self.assertEqual("D2", with_payload(3, {"belief_score": "高"}).d_rend)  # 精确键集保留
+        self.assertEqual("D1", with_payload(2, {"confidence_flag": True}).d_rend)  # bool 非数值
+        self.assertEqual("D1", with_payload(2, {"belief_note": "定性"}).d_rend)
+
+    def test_h4_publish_snapshot_binding_and_m1_root_handover(self):
+        pub, snap = self._publish(), self._approval()
+        self.assertTrue(publish_snapshot_binding_ok(pub, snap))
+        for bad_snap in (replace(snap, html_integrity_hash="0" * 64),
+                         replace(snap, approved_html_bytes=b"<html>tampered</html>"),
+                         replace(snap, all_visible_content_inline_verified=False),
+                         replace(snap, audience_view=AudienceView.INTERNAL_PREVIEW),
+                         replace(snap, trade_date=date(2026, 12, 4)), gv_draft()):
+            self.assertFalse(publish_snapshot_binding_ok(pub, bad_snap))
+        V = DependencyHandoverVerdict
+        self.assertEqual((ReportGateStatus.REPORT_FAILED, DC.M13_CORE_SLOT_UPSTREAM_FAILED),
+                         root_handover_outcome(V.HANDOVER_PROPAGATE_FAILED))
+        self.assertEqual((ReportGateStatus.BLOCKED_OR_INCOMPLETE,
+                          DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH),
+                         root_handover_outcome(V.HANDOVER_REJECT_BLOCKED))
+        for ok in (V.HANDOVER_ALLOW_DEFINITIVE, V.HANDOVER_ALLOW_OBSERVE_UNKNOWN,
+                   V.HANDOVER_PASS_NOT_EVALUABLE):
+            self.assertIsNone(root_handover_outcome(ok))
 
 
 if __name__ == "__main__":

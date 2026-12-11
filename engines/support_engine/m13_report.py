@@ -42,19 +42,25 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    §2.2 绑定（REPORT_GENERATOR/仅 WR/M13 三 kind/三读类别/RS-05 域）
    及请求 execution_mode 一致，否则技术故障拒识；allowed_plan_ids
    §2.2 未列但 M12 CW 读口要求，须由受控入口配给，本文件不自授。
-3. M14 AP-R26 载荷形状未冻结（OPEN-M13-10）：只接受 Mapping 且含
-   pinned_module_refs（逐条 Mapping：slot_id/target_scope_key/
-   pinned_version_ref 或 not_provided=True/expected_content_digest/
-   producer_module/artifact_kind，可选 subject_ref/scope_version）、
-   live_snapshot（source_kind + snapshot_version，或固定投影字段）、
-   report_sections（ReportSectionBlock 元组）、disclosures
-   （DisclosureItem 元组）、可选 t3_suppression_manifest/
-   internal_only_audit_sections/raw_t3_symbol_probes/
-   raw_t3_marker_probes/has_independent_effective_content。形状不符
-   R3/D3 fail-closed；M14 未就绪时正向生成如实不可达，不造假回执。
-   报告区块只透传上游已固化结构（零重算），本文件不发明业务数值。
+3. M14 AP-R26 载荷形状未冻结（OPEN-M13-10，B1 硬门）：
+   AP_R26_PAYLOAD_SHAPE_FROZEN=False 为结构性常量，无构造器/载荷/
+   运行环境注入开关；生成链在根绑定+交接核验后、解释
+   pinned_module_refs/report_sections/探针/0 Live 固定投影前恒
+   BLOCKED_OR_INCOMPLETE。解冻只能 Owner 冻结形状后改代码常量。
+   下述形状仅登记解冻后的待核口径、未冻结前绝不被解释消费：
+   pinned_module_refs（逐条 slot_id/target_scope_key/subject_ref/
+   scope_version/pinned_version_ref 或 not_provided=True/
+   expected_content_digest/producer_module/artifact_kind；已钉死
+   槽位三项范围必填非空且与 descriptor 精确全等，B2）、
+   live_snapshot、report_sections、disclosures、必填声明的
+   raw_t3_symbol_probes/raw_t3_marker_probes（显式空元组才算全量
+   为空，B3）等。注：冻结 M12 AssetDescriptor 无 target_scope_key
+   字段（Contract L639 与 M12 形状冲突），比对以 getattr 缺失=None
+   fail-closed，待 OPEN-M13-10 收口字段后才可全等。纯分类器/摘要/
+   渲染保留；报告区块只透传上游已固化结构，不发明业务数值。
 4. 0 Live 固定投影（AP_R26_FIXED_PROJECTION）范围证明字段未冻结：
-   要求显式 full_market_unfiltered_scope_verified=True 且三过滤均
+   同受 B1 硬门阻断、未冻结前不解释；解冻后待核口径为显式
+   full_market_unfiltered_scope_verified=True 且三过滤均
    None、身份/日期/口径/cutoff/版本齐全，缺一 R3/R4。M12 截面路径
    走 read_formal_history_snapshot + verify_rs05_handover_edge（三
    过滤 None），交接 REJECT 归 R4、PROPAGATE_FAILED 归 R2。
@@ -62,9 +68,11 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    方案/回显/因果集（SOURCE_REJECTION_REASON_CODES）归 R4；其余按
    槽位状态入 C3（非法 WITHHELD 以 M12 码含 ILLEGAL 或状态×资格
    非法组合判定，见 is_illegal_withheld；S4 范围冲突认交接码含
-   SCOPE_CONFLICT）。根 AP-R26 交接非 ALLOW_DEFINITIVE/OBSERVE/
-   NE 一律 R4（PROPAGATE_FAILED 归 R2 技术先行不适用——根自身
-   FAILED 归 A_FAIL 无槽位可挂，故 R4 阻断，登记待裁）。
+   SCOPE_CONFLICT）。根 AP-R26 交接（M1）：
+   HANDOVER_PROPAGATE_FAILED 归 REPORT_FAILED
+   （M13_CORE_SLOT_UPSTREAM_FAILED，Contract L642 核心 FAILED
+   P1 口径）；HANDOVER_REJECT_BLOCKED 及余非 ALLOW_DEFINITIVE/
+   OBSERVE/NE 一律 R4 阻断。
 6. A_src 细节：无核心槽位（清单为空/全非核心）A_BLK；VERIFIED_ZERO_
    LIVE 与 LIVE_SNAPSHOT_UNKNOWN 恒最高 A_PART；核心 UNKNOWN 未触
    WITHHELD 按 R-c7 入 A_PART；状态/裁定形状不可判 A_BLK。P3 的
@@ -75,7 +83,9 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    内嵌图表只认载荷 inline_charts=[{chart_id, inline_format, svg}]
    且 svg 零外部引用；无图表不伪造图表。模板
    required_disclosure_anchors 未被模型披露码覆盖归 D2。信念数值
-   键集 = FORBIDDEN_BELIEF_SCORE_KEYS（精确键名，不猜语义）。
+   门（H3）= FORBIDDEN_BELIEF_SCORE_KEYS 精确键集保留，另加任一
+   区块递归键名归一化含 belief/confidence/conviction/信念/置信
+   且值为数值（非 bool）即 D2。
    第二道脱敏按渲染分段扫描：证据锚区块内仅豁免该槽位白名单代码，
    其余分段（含标题/披露/自由文字）零豁免；结构禁入标记见
    STRUCTURAL_T3_MARKERS。探针为空不等于跳过——结构检出恒执行。
@@ -235,6 +245,10 @@ from core.contracts.m13 import (
 )
 
 DC = M13DiagnosticCode
+# B1（OPEN-M13-10）：AP-R26 载荷形状/report_sections/探针/0 Live 固定
+# 投影字段未冻结。结构性硬门常量，无构造器/载荷/运行环境注入开关；
+# 只能 Owner 冻结形状后改本行代码解冻，绝不运行时置位。
+AP_R26_PAYLOAD_SHAPE_FROZEN = False
 READONLY_MODES = frozenset({ExecutionMode.READONLY_REPLAY,
                             ExecutionMode.A04_FILE_VERIFICATION})
 VALID_GATES = frozenset({ReportGateStatus.GENERATED,
@@ -1110,9 +1124,32 @@ def compute_content_digest(payload: Any) -> str:
 
 @dataclass(frozen=True)
 class T3LeakProbes:
-    """仅内存态全量探针（绝不落盘/入模/入摘要）。"""
-    symbol_probes: tuple[str, ...] = ()
-    marker_probes: tuple[str, ...] = ()
+    """仅内存态全量探针（绝不落盘/入模/入摘要）。
+
+    B3：两项均无默认空——调用方必须显式声明，显式空元组才算
+    已声明全量为空；缺失/未声明绝不冒充空探针。"""
+    symbol_probes: tuple[str, ...]
+    marker_probes: tuple[str, ...]
+
+
+T3_PROBE_KEYS = ("raw_t3_symbol_probes", "raw_t3_marker_probes")
+
+
+def declared_t3_probes(payload: Any) -> T3LeakProbes | None:
+    """B3 纯校验：载荷须为 Mapping 且两探针键齐全声明。
+
+    每键须为 list/tuple 且元素全为非空字符串；显式空元组/空列表
+    算已声明全量为空。键缺失、None、字符串或形状非法一律回 None
+    （调用方 fail-closed），绝不默认空。"""
+    if not isinstance(payload, Mapping) or any(k not in payload for k in T3_PROBE_KEYS):
+        return None
+    values = []
+    for key in T3_PROBE_KEYS:
+        v = payload[key]
+        if not isinstance(v, (list, tuple)) or any(is_blank(x) for x in v):
+            return None
+        values.append(tuple(v))
+    return T3LeakProbes(values[0], values[1])
 
 
 @dataclass(frozen=True)
@@ -1154,10 +1191,25 @@ def project_audience(model: ReportDocumentModel) -> ReportDocumentModel:
                        if d.tier is not DisclosureTier.T3_INTERNAL_ONLY))
 
 
+_BELIEF_NUMERIC_TOKENS = ("belief", "confidence", "conviction", "信念", "置信")
+
+
 def _belief_score_key(v: Any) -> bool:
+    """H3：精确键集保留（不论值）；另递归查键名归一化（小写、去非
+    字母数字）含 belief/confidence/conviction/信念/置信 且值为数值
+    （int/float/Decimal，非 bool）——如 belief_confidence_percent=88。"""
     if isinstance(v, Mapping):
-        return any(k in FORBIDDEN_BELIEF_SCORE_KEYS or _belief_score_key(x)
-                   for k, x in v.items())
+        for k, x in v.items():
+            if k in FORBIDDEN_BELIEF_SCORE_KEYS:
+                return True
+            if isinstance(k, str) and isinstance(x, (int, float, Decimal)) \
+                    and not isinstance(x, bool):
+                normalized = "".join(c for c in k.lower() if c.isalnum())
+                if any(t in normalized for t in _BELIEF_NUMERIC_TOKENS):
+                    return True
+            if _belief_score_key(x):
+                return True
+        return False
     if isinstance(v, (list, tuple)):
         return any(_belief_score_key(x) for x in v)
     return False
@@ -1215,7 +1267,7 @@ def _render_segments(model: ReportDocumentModel):
 
 
 def render_report(model: ReportDocumentModel, template: ApprovedTemplateDescriptor,
-                  probes: T3LeakProbes = T3LeakProbes()) -> RenderResult:
+                  probes: T3LeakProbes) -> RenderResult:
     """C5：D3（异常/非内嵌/泄露）> D2（披露遗漏/信念数值）> D1。"""
     try:
         _validate_model(model)
@@ -1242,8 +1294,8 @@ def render_report(model: ReportDocumentModel, template: ApprovedTemplateDescript
                                     "探针代码越出证据槽位")
     codes = {d.disclosure_code for d in model.deferred_and_open_disclosures}
     if (not set(template.required_disclosure_anchors) <= codes
-            or any(b.epistemic_layer is EpistemicLayer.BELIEF_LAYER
-                   and _belief_score_key(dict(b.structured_payload)) for b in model.sections)):
+            or any(_belief_score_key(dict(b.structured_payload))
+                   for b in model.sections + model.internal_only_audit_sections)):
         return RenderResult("D2", DC.REQUIRED_DISCLOSURE_OMITTED, None,
                             "必披露遗漏或信念数值违约")
     data = body.encode("utf-8")
@@ -1257,6 +1309,90 @@ def inline_html_ok(data: Any, expected_hash: str) -> bool:
     return (isinstance(data, (bytes, bytearray)) and bool(data)
             and html_integrity_hash(bytes(data)) == expected_hash
             and not _has_external_ref(bytes(data).decode("utf-8", "replace")))
+
+
+SLOT_SCOPE_FIELDS = ("subject_ref", "target_scope_key", "scope_version")
+
+
+def declared_slot_scope(entry: Any) -> tuple[str, str, str] | None:
+    """B2 纯校验：已钉死子槽位 subject_ref/target_scope_key/
+    scope_version 三项必填非空，缺一回 None（调用方归 R3）。"""
+    if not isinstance(entry, Mapping) or any(is_blank(entry.get(k))
+                                              for k in SLOT_SCOPE_FIELDS):
+        return None
+    return tuple(entry[k] for k in SLOT_SCOPE_FIELDS)  # type: ignore[return-value]
+
+
+def slot_scope_binding_ok(declared: tuple[str, str, str] | None,
+                          descriptor_scope: tuple[Any, Any, Any]) -> bool:
+    """B2 纯校验：声明三项与 descriptor 三项精确全等才放行。
+
+    descriptor 缺字段（如冻结 M12 无 target_scope_key，调用方传
+    None）或任一错配恒 False（调用方归 R4）。"""
+    return declared is not None and tuple(descriptor_scope) == declared
+
+
+def target_digest_ok(descriptor_digest: Any, payload: Any) -> bool:
+    """H2 纯校验：descriptor.content_digest 须等于载荷现场重算
+    compute_content_digest（M13-DIGEST-v1 三命名空间统一）；失配或
+    摘要异常恒 False（调用方归 R4）。"""
+    try:
+        return isinstance(descriptor_digest, str) \
+            and descriptor_digest == compute_content_digest(payload)
+    except (M13DigestError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def publish_history_state(history: Any, target_ref: str) -> str | None:
+    """H1 纯校验：发布历史投影 -> HP1/HP2/None（None=不可采信）。
+
+    HP1 仅 COMPLETE+完整性+合法空证明三齐；HP2 仅 records 逐项
+    均为 PublishAuthorizationRecord 且 approved_snapshot_pinned_ref
+    与目标精确一致。目标/命名空间错配、证明不自洽、混入异型或
+    异目标记录一律 None。"""
+    if not isinstance(history, ObjectHistoryQueryProjection) \
+            or history.read_status is not ArtifactStatus.COMPLETE \
+            or history.queried_target_ref != target_ref \
+            or history.queried_namespace is not WrRecordNamespace.PUBLISH_AUTHORIZATION \
+            or history.complete_history_verified is not True \
+            or type(history.is_verified_empty_history) is not bool \
+            or history.is_verified_empty_history != (len(history.records) == 0):
+        return None
+    if any(not isinstance(r, PublishAuthorizationRecord)
+           or r.approved_snapshot_pinned_ref != target_ref for r in history.records):
+        return None
+    return "HP1" if history.is_verified_empty_history else "HP2"
+
+
+def publish_snapshot_binding_ok(publish: Any, snapshot: Any) -> bool:
+    """H4 纯校验：发布载荷与读回批准快照的哈希/内嵌/受众/日期绑定。"""
+    return (isinstance(publish, PublishAuthorizationSavePayload)
+            and isinstance(snapshot, ApprovedSnapshotSavePayload)
+            and snapshot.html_integrity_hash == publish.html_integrity_hash
+            and inline_html_ok(snapshot.approved_html_bytes,
+                               snapshot.html_integrity_hash)
+            and snapshot.all_visible_content_inline_verified is True
+            and publish.all_visible_content_inline_verified is True
+            and snapshot.asset_delivery_mode is AssetDeliveryMode.INLINE_ONLY
+            and publish.asset_delivery_mode is AssetDeliveryMode.INLINE_ONLY
+            and (snapshot.report_type, snapshot.audience_view, snapshot.trade_date)
+            == (publish.report_type, publish.audience_view, publish.trade_date))
+
+
+def root_handover_outcome(verdict: DependencyHandoverVerdict):
+    """M1 纯分流：回 (ReportGateStatus, DC) 或 None（放行）。
+
+    HANDOVER_PROPAGATE_FAILED -> REPORT_FAILED/
+    M13_CORE_SLOT_UPSTREAM_FAILED；HANDOVER_REJECT_BLOCKED 及余
+    非放行裁定 -> R4 阻断。"""
+    if verdict is DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED:
+        return ReportGateStatus.REPORT_FAILED, DC.M13_CORE_SLOT_UPSTREAM_FAILED
+    if verdict in (DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE,
+                   DependencyHandoverVerdict.HANDOVER_ALLOW_OBSERVE_UNKNOWN,
+                   DependencyHandoverVerdict.HANDOVER_PASS_NOT_EVALUABLE):
+        return None
+    return (ReportGateStatus.BLOCKED_OR_INCOMPLETE,
+            DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH)
 
 
 def unknown_stale(target_ref: str, refs: tuple[str, ...], message: str) -> StaleCheckProjection:
@@ -1550,11 +1686,16 @@ class M13ReportService:
         if edge is None:
             return diagnostic(ReportGateStatus.REPORT_FAILED,
                               _Failure(DC.M13_M12_READ_TECHNICAL_FAILED, "根交接核验故障"))
-        if edge.verdict not in (DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE,
-                                DependencyHandoverVerdict.HANDOVER_ALLOW_OBSERVE_UNKNOWN,
-                                DependencyHandoverVerdict.HANDOVER_PASS_NOT_EVALUABLE):
-            return diagnostic(blocked, _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                "根交接被拒"))
+        outcome = root_handover_outcome(edge.verdict)
+        if outcome is not None:
+            return diagnostic(outcome[0], _Failure(outcome[1], "根交接被拒/上游失败"))
+        if not AP_R26_PAYLOAD_SHAPE_FROZEN:
+            # B1 硬门：根绑定+交接已核验，但 AP-R26 载荷形状/
+            # report_sections/探针/0 Live 固定投影字段为实现自定、
+            # OPEN-M13-10 未冻结——解释任一自定字段前结构性阻断。
+            return diagnostic(blocked, _Failure(
+                DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE,
+                "AP-R26 载荷形状未冻结（OPEN-M13-10）"))
         return self._generate_c2_c6(request, template, m12, root, diagnostic)
 
     def _live_verification(self, ctx, m12, payload: Mapping):
@@ -1693,7 +1834,9 @@ class M13ReportService:
             ref, producer = e.get("pinned_version_ref"), \
                 (entry.producer_module if entry else e.get("producer_module"))
             kind = entry.artifact_kind if entry else e.get("artifact_kind")
+            scope_declared = declared_slot_scope(e)
             if is_implicit_ref(ref) or is_blank(producer) or is_blank(kind) \
+                    or scope_declared is None \
                     or not is_sha256(e.get("expected_content_digest")):
                 errors.setdefault("R3", _Failure(
                     DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE, f"槽位 {slot} 声明非法"))
@@ -1715,9 +1858,10 @@ class M13ReportService:
                     or d.trade_date != ctx.trade_date
                     or d.read_semantics != READ_SEMANTICS_PHASE1A
                     or not is_aware(d.cutoff_at) or d.cutoff_at > ctx.cutoff_at
-                    or (e.get("subject_ref") is not None and d.subject_ref != e["subject_ref"])
-                    or (e.get("scope_version") is not None
-                        and d.scope_version != e["scope_version"])):
+                    or not slot_scope_binding_ok(
+                        scope_declared,
+                        (d.subject_ref, getattr(d, "target_scope_key", None),
+                         d.scope_version))):
                 errors.setdefault("R4", _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
                                                  f"槽位 {slot} ref+digest+范围"))
                 continue
@@ -1725,7 +1869,7 @@ class M13ReportService:
                 m12, ref, result, AssetCategory.CORE_AUTHORITATIVE,
                 AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, producer, kind,
                 required=crit is not SlotCriticality.NON_CORE_OPTIONAL,
-                subject=e.get("subject_ref"), scope_version=e.get("scope_version"),
+                subject=e["subject_ref"], scope_version=e["scope_version"],
                 trade_date=ctx.trade_date)
             if edge is None:
                 errors.setdefault("R2", _Failure(DC.M13_M12_READ_TECHNICAL_FAILED,
@@ -1786,6 +1930,12 @@ class M13ReportService:
                     for r in records):
                 code = DC.M13_CRITICALITY_UNVERIFIED_OR_UNDECIDED
             return diagnostic(cell.outcome, _Failure(code, f"C3 {a_src}"))
+        probes = declared_t3_probes(payload)
+        if probes is None:
+            # B3：探针两键缺失/未声明绝不默认空跳过脱敏（B1 硬门
+            # 解冻后生效；显式空元组才算已声明全量为空）。
+            return diagnostic(failed, _Failure(DC.CLIENT_REDACTION_LEAK_DETECTED,
+                                               "raw T3 探针未声明"))
         sections, disclosures = payload.get("report_sections"), payload.get("disclosures")
         if not isinstance(sections, (list, tuple)) or not sections or any(
                 not isinstance(b, ReportSectionBlock) for b in sections) \
@@ -1809,9 +1959,7 @@ class M13ReportService:
             tuple(payload.get("t3_suppression_manifest") or ()),
             tuple(payload.get("internal_only_audit_sections") or ()),
             GenerationMode.DETERMINISTIC_TEMPLATE, None, None, tuple(disclosures)))
-        rendered = render_report(model, template, T3LeakProbes(
-            tuple(payload.get("raw_t3_symbol_probes") or ()),
-            tuple(payload.get("raw_t3_marker_probes") or ())))
+        rendered = render_report(model, template, probes)
         cell = classify_generation("R1", a_src, rendered.d_rend)
         if rendered.artifact is None:
             return diagnostic(cell.outcome, _Failure(rendered.code or cell.code,
@@ -2008,6 +2156,8 @@ class M13ReportService:
                 or p.audience_view is not meta.audience_view or p.trade_date != meta.trade_date
                 or result.publish_eligibility is not meta.authoritative_read_eligibility):
             return None, "R4"
+        if not target_digest_ok(d.content_digest, p):
+            return None, "R4"  # H2：三命名空间统一摘要复核，失配/异常 R4
         return result, None
 
     @staticmethod
@@ -2120,20 +2270,45 @@ class M13ReportService:
                 rendered_html_bytes=p.final_html_bytes,
                 projected_document_model=p.projected_document_model)
         if isinstance(p, PublishAuthorizationSavePayload):
+            # H4：沿批准快照引用经最小元数据+统一目标读读回快照，
+            # 核哈希/内嵌/受众/日期后才返回真实 HTML 字节与引用；
+            # 读故障 REPORT_FAILED，缺失/错配 BLOCKED，绝不空交付。
+            snap_ref = p.approved_snapshot_pinned_ref
+            if is_implicit_ref(snap_ref):
+                return bad(ReadViewOutcome.BLOCKED_OR_INCOMPLETE,
+                           DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH)
+            snap_meta, serr = self._minimal(
+                m12, WrRecordNamespace.APPROVAL_SNAPSHOT, snap_ref)
+            if serr == "R2":
+                return bad(ReadViewOutcome.REPORT_FAILED,
+                           DC.M13_M12_READ_TECHNICAL_FAILED)
+            if serr:
+                return bad(ReadViewOutcome.BLOCKED_OR_INCOMPLETE,
+                           DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE)
+            snap_result, serr = self._read_target(
+                m12, WrRecordNamespace.APPROVAL_SNAPSHOT, snap_ref, snap_meta)
+            if serr == "R2":
+                return bad(ReadViewOutcome.REPORT_FAILED,
+                           DC.M13_M12_READ_TECHNICAL_FAILED)
+            if serr or not publish_snapshot_binding_ok(p, snap_result.payload_view):
+                return bad(ReadViewOutcome.BLOCKED_OR_INCOMPLETE,
+                           DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH)
+            snap = snap_result.payload_view
             record = PublishAuthorizationRecord(
                 p.wr_record_namespace, ref, p.publish_version,
-                p.approved_snapshot_pinned_ref, f"{ref}#delivered_html", p.report_type,
+                snap_ref, f"{snap_ref}#rendered_html", p.report_type,
                 p.audience_view, p.trade_date, p.asset_delivery_mode,
                 p.all_visible_content_inline_verified, p.html_integrity_hash,
                 p.published_by, p.published_at, p.publish_state, p.stale_status_at_publish)
-            stale = self._stale_for(ctx, p.approved_snapshot_pinned_ref,
-                                    (p.approved_snapshot_pinned_ref,))
+            stale = self._stale_for(ctx, snap_ref, (snap_ref,))
             cell = classify_publish("SN1b", "HP2", "RP0", stale_axis(stale.stale_status),
                                     superseded=False)
             return ReportViewReadResponse(
                 ReadViewOutcome(cell.outcome.value), ApprovalState.APPROVED_SNAPSHOT,
                 PublishState.PUBLISHED, stale, False,
-                SupersededAdvisoryCode.SUPERSEDE_ORDER_UNVERIFIABLE, publish_record=record)
+                SupersededAdvisoryCode.SUPERSEDE_ORDER_UNVERIFIABLE, publish_record=record,
+                rendered_html_payload_ref=f"{snap_ref}#rendered_html",
+                rendered_html_bytes=snap.approved_html_bytes)
         if not inline_html_ok(p.approved_html_bytes, p.html_integrity_hash) \
                 or p.all_visible_content_inline_verified is not True:
             return bad(ReadViewOutcome.BLOCKED_OR_INCOMPLETE, DC.SNAPSHOT_BINDING_MISMATCH)
@@ -2141,8 +2316,16 @@ class M13ReportService:
             m12, WrRecordNamespace.PUBLISH_AUTHORIZATION, ref,
             lambda: self._guard.query_snapshot_publish_history(
                 m12_context=m12, approved_snapshot_pinned_ref=ref))
+        if herr == "R2":
+            return bad(ReadViewOutcome.REPORT_FAILED, DC.M13_M12_READ_TECHNICAL_FAILED)
+        if herr:
+            return bad(ReadViewOutcome.BLOCKED_OR_INCOMPLETE,
+                       DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE)
+        h_pub = publish_history_state(history, ref)
+        if h_pub is None:
+            return bad(ReadViewOutcome.BLOCKED_OR_INCOMPLETE,
+                       DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH)
         order, proj = self._order(ctx, m12, p, ref)
-        h_pub = "HP2" if history is not None and history.records else "HP1"
         stale = self._stale_for(ctx, ref, p.referenced_pinned_versions)
         cell = classify_publish(order[:4], h_pub, "RP0", stale_axis(stale.stale_status),
                                 superseded=order == "SN1b_SUPERSEDED")
@@ -2167,8 +2350,7 @@ class M13ReportService:
             ReadViewOutcome(cell.outcome.value), ApprovalState.APPROVED_SNAPSHOT,
             PublishState.PUBLISHED if h_pub == "HP2" else PublishState.NOT_PUBLISHED,
             stale, False, advisory, approved_snapshot=snapshot,
-            publish_record=history.records[0] if history is not None and history.records
-            and isinstance(history.records[0], PublishAuthorizationRecord) else None,
+            publish_record=history.records[0] if history.records else None,
             rendered_html_payload_ref=f"{ref}#rendered_html",
             rendered_html_bytes=p.approved_html_bytes)
 
@@ -2226,9 +2408,9 @@ class M13ReportService:
                 or len({x.target_slot_id for x in request.patches}) != len(request.patches):
             return bad(EditActionOutcome.IMMUTABLE_DOMAIN_FACT_EDIT_DENIED,
                        DC.IMMUTABLE_DOMAIN_FACT_EDIT_DENIED)
-        probes = T3LeakProbes()
+        probes = T3LeakProbes((), ())  # 内部视图显式声明；客户视图下重建覆盖
         if source.audience_view is AudienceView.CLIENT_FACING:
-            symbols, markers = [], []
+            symbols, markers, root_declared = [], [], False
             for anchor in source.referenced_pinned_version_digests:
                 category = (AssetCategory.APPLICATION_WORKSHOP
                             if anchor.pinned_version_ref == source.ap_r26_execution_ref
@@ -2254,9 +2436,21 @@ class M13ReportService:
                         or up.pinned_version_ref != anchor.pinned_version_ref:
                     return bad(EditActionOutcome.BLOCKED_OR_INCOMPLETE,
                                DC.REDACTION_PROBE_SOURCE_UNAVAILABLE)
-                if isinstance(up.payload_view, Mapping):
-                    symbols += list(up.payload_view.get("raw_t3_symbol_probes") or ())
-                    markers += list(up.payload_view.get("raw_t3_marker_probes") or ())
+                is_root = category is AssetCategory.APPLICATION_WORKSHOP
+                if is_root or (isinstance(up.payload_view, Mapping)
+                               and any(k in up.payload_view for k in T3_PROBE_KEYS)):
+                    # B3：根载荷两探针键必须齐全声明（显式空才算
+                    # 全量为空）；子槽位声明了就必须形状合法。
+                    declared = declared_t3_probes(up.payload_view)
+                    if declared is None:
+                        return bad(EditActionOutcome.BLOCKED_OR_INCOMPLETE,
+                                   DC.REDACTION_PROBE_SOURCE_UNAVAILABLE)
+                    root_declared = root_declared or is_root
+                    symbols += list(declared.symbol_probes)
+                    markers += list(declared.marker_probes)
+            if not root_declared:
+                return bad(EditActionOutcome.BLOCKED_OR_INCOMPLETE,
+                           DC.REDACTION_PROBE_SOURCE_UNAVAILABLE)
             probes = T3LeakProbes(tuple(symbols), tuple(markers))
         patches = {x.target_slot_id: x for x in request.patches}
         new_model = replace(model, sections=tuple(
