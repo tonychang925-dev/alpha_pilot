@@ -265,7 +265,7 @@ class M12RealDbAcceptance(unittest.TestCase):
                          result.publish_eligibility)
         self.assertEqual(golden_m05(), result.payload_view)  # payload 全等往返
         d = result.descriptor
-        self.assertEqual(("M05", "FIXED_CANDIDATE_SET", "m05-20261203-v1", D_ORIG, DAY),
+        self.assertEqual(("M05", "FIXED_CANDIDATE_SET", golden_m05().candidate_set_version, D_ORIG, DAY),
                          (d.producer_module, d.artifact_kind, d.natural_version_key,
                           d.content_digest, d.trade_date))
         self.assertEqual(CUTOFF, d.cutoff_at)

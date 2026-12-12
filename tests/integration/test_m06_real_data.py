@@ -183,7 +183,7 @@ class M06RealDataAcceptance(unittest.TestCase):
             pinned_m04_tracks=self.pinned_m04,
             live_mainline_scopes=self.live_scopes,
             m04_m01_port_for_rc01=self.m04_bridge,
-            rc01_directory_view=cls.view,
+            rc01_directory_view=self.view,
         )
         req = self._make_live_request(run_id="m06-real-t01")
         out = evaluate_industry_logic(req, upstream_port=bridge)

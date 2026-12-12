@@ -3631,9 +3631,10 @@ def run_m04_evidence(
                 logic_leg_exc = f"{type(exc).__name__}: {exc}"
 
     bundle = M04PureInputBundle(
-        catalog_snapshot=inputs.catalog_snapshot,
-        taxonomy_snapshot=inputs.taxonomy_snapshot,
-        snapshot_exception=inputs.snapshot_exception,
+        directory_result=dir_result,
+        directory_exception=dir_exc,
+        catalog_snapshot=catalog_snapshot,
+        taxonomy_snapshot=taxonomy_snapshot,
         members_result=mem_result,
         members_exception=mem_exc,
         jyhf_events_result=jyhf_result,
