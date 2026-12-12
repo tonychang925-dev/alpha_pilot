@@ -70,6 +70,13 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
    提取 ID 空否双向一致；递归遍历 Mapping/list/tuple/冻结具名 DTO
    （frozen dataclass 或 NamedTuple），循环引用拒识。集合字段结构
    守卫按 DTO 声明 exact tuple+元素类型（list/str/None/错元素拒）。
+10. H1（Codex 第1轮，Mira #15 7639708416）：§2.4.1 载荷完整性扫描
+   改规范类型白名单、未知即拒——只认 exact str 键的 dict/OrderedDict/
+   MappingProxyType、exact list/tuple、冻结 dataclass/NamedTuple、
+   frozenset（元素递归）、exact 标量与无信号属性 Enum；set/非冻结/
+   自定义/未知容器/非 str 键/子类/附加或类级信号属性/信号名二元组
+   （不限 frozenset）/非标准 tzinfo/深度>100/循环一律 fail-closed。
+   字段外类级数据属性（含 ClassVar）同拒，方法/property 除外。
 """
 
 from __future__ import annotations
@@ -79,12 +86,15 @@ import json
 import math
 import re
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, fields as _dc_fields, is_dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType, MemberDescriptorType
 from typing import Any, Mapping
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from core.contracts.m01 import Diagnostic
 from core.contracts.m05 import ArtifactStatus, PublishEligibility, SaveStatus
@@ -781,53 +791,144 @@ def parse_attestation_path(path: Any) -> tuple[str, ...] | None:
     return tuple(parts) if parts and all(_FIELD_KEY.match(p) for p in parts) else None
 
 
+_SIGNAL_NAMES = frozenset({"truncated", "has_more", "is_subset",
+                           "next_page_token", "total_count"})
+_MAPPING_TYPES = frozenset({dict, OrderedDict, MappingProxyType})
+_SCALAR_TYPES = frozenset({type(None), bool, int, float, str, bytes, Decimal,
+                           date, datetime, time, UUID})
+_NT_INTERNALS = frozenset({"_fields", "_field_defaults", "_make", "_replace",
+                           "_asdict"})
+
+
+def _dto_class_clean(cls: type, field_names: frozenset) -> bool:
+    """冻结 DTO 类面：信号属性/字段外数据属性（含 ClassVar/额外 slot）/
+    动态属性钩子一律不洁；只许字段、dunder、NamedTuple 内部与方法。"""
+    for klass in cls.__mro__:
+        if klass in (object, tuple):
+            continue
+        for name, attr in vars(klass).items():
+            if name in ("__getattr__", "__getattribute__"):
+                return False
+            if name in field_names or name in _NT_INTERNALS \
+                    or (name.startswith("__") and name.endswith("__")):
+                continue
+            if name in _SIGNAL_NAMES:
+                return False
+            if type(attr) not in (FunctionType, classmethod, staticmethod,
+                                  property):
+                return False
+    return True
+
+
+def _instance_dict(node: Any) -> dict | None:
+    try:
+        d = object.__getattribute__(node, "__dict__")
+    except AttributeError:
+        return None
+    return d if type(d) is dict else {"\x00": 1}   # 非 dict 即不洁
+
+
 def _dto_fields(node: Any) -> dict[str, Any] | None:
-    """冻结具名 DTO 字段表：frozen dataclass 实例或 NamedTuple，其余 None。"""
+    """干净冻结具名 DTO 字段表（frozen dataclass 或 NamedTuple），其余 None：
+    字段外实例附加属性、类级信号/数据属性、缺字段均不认（H1 白名单）。"""
     if is_dataclass(node) and not isinstance(node, type) \
             and node.__dataclass_params__.frozen:
-        return {f.name: getattr(node, f.name) for f in _dc_fields(node)}
-    if isinstance(node, tuple) and type(getattr(node, "_fields", None)) is tuple:
-        return dict(zip(node._fields, node))
+        names = tuple(f.name for f in _dc_fields(node))
+        d = _instance_dict(node) or {}
+        if len(set(names)) != len(names) or not set(d) <= set(names) \
+                or not _dto_class_clean(type(node), frozenset(names)):
+            return None
+        out = {}
+        for name in names:   # 只读实例 dict/slot 本身，不取类默认值冒充
+            if name in d:
+                out[name] = d[name]
+                continue
+            slot = next((vars(k)[name] for k in type(node).__mro__
+                         if type(vars(k).get(name)) is MemberDescriptorType), None)
+            if slot is None:
+                return None
+            try:
+                out[name] = slot.__get__(node)
+            except AttributeError:
+                return None
+        return out
+    if isinstance(node, tuple) and type(node) is not tuple:
+        names = vars(type(node)).get("_fields") or next(
+            (vars(k)["_fields"] for k in type(node).__mro__[1:]
+             if "_fields" in vars(k)), None)
+        if type(names) is tuple and len(names) == len(node) \
+                and all(type(n) is str for n in names) \
+                and len(set(names)) == len(names) \
+                and not (_instance_dict(node) or {}) \
+                and _dto_class_clean(type(node), frozenset(names)):
+            return dict(zip(names, node))
     return None
 
 
 def _field(node: Any, key: str) -> tuple[bool, Any]:
-    if isinstance(node, Mapping):
+    if type(node) in _MAPPING_TYPES:
         return (key in node, node.get(key))
-    dto = _dto_fields(node)
+    try:
+        dto = _dto_fields(node)
+    except Exception:
+        return (False, None)   # 畸形 DTO 面无法证明，拒识
     return (key in dto, dto.get(key)) if dto is not None else (False, None)
 
 
-def _truncation_signal(node: Any, _seen: frozenset[int] = frozenset()) -> bool:
-    """§2.4.1(3) 截断/分页未尽 fail-closed（F1）：递归 Mapping/list/tuple/
-    冻结具名 DTO；truncated/has_more/is_subset 一旦出现只接受 exact
-    False，next_page_token 只接受 None，total_count 只接受 exact int
-    且同层恰一数组并与之等长（无/多数组无法证明一致，拒识）；循环拒。"""
-    dto = _dto_fields(node)
-    if isinstance(node, Mapping) or dto is not None:
-        if id(node) in _seen:
+def _named_violation(f: dict, seen: frozenset, depth: int) -> bool:
+    """具名层五类信号 exact 规则（F1 不变）+ 值递归白名单。"""
+    if any(k in f and f[k] is not False
+           for k in ("truncated", "has_more", "is_subset")):
+        return True
+    if "next_page_token" in f and f["next_page_token"] is not None:
+        return True
+    if "total_count" in f:
+        total = f["total_count"]
+        arrays = [v for k, v in f.items() if k != "total_count"
+                  and type(v) in (list, tuple)]
+        if type(total) is not int or len(arrays) != 1 or len(arrays[0]) != total:
             return True
-        seen = _seen | {id(node)}
-        f = dict(node) if dto is None else dto
-        if any(k in f and f[k] is not False
-               for k in ("truncated", "has_more", "is_subset")):
-            return True
-        if "next_page_token" in f and f["next_page_token"] is not None:
-            return True
-        if "total_count" in f:
-            total = f["total_count"]
-            arrays = [v for k, v in f.items() if k != "total_count"
-                      and isinstance(v, (list, tuple)) and _dto_fields(v) is None]
-            if type(total) is not int or len(arrays) != 1 or len(arrays[0]) != total:
-                return True
-        return any(_truncation_signal(v, seen) for v in f.values())
-    if isinstance(node, (list, tuple)):
-        if id(node) in _seen:
-            return True
-        seen = _seen | {id(node)}
-        return any(_truncation_signal(v, seen) for v in node)
-    return False
+    return any(_scan(v, seen, depth + 1) for v in f.values())
 
+
+def _scan(node: Any, seen: frozenset, depth: int) -> bool:
+    if depth > 100 or id(node) in seen:   # 过深/循环无法证明完整，拒识
+        return True
+    t = type(node)
+    if t in _SCALAR_TYPES:   # exact 标量；子类（含附加属性）不在白名单
+        return t in (datetime, time) and node.tzinfo is not None \
+            and type(node.tzinfo) not in (timezone, ZoneInfo)
+    seen = seen | {id(node)}
+    if isinstance(node, Enum):
+        d = _instance_dict(node) or {}
+        return d.get("_name_") in _SIGNAL_NAMES or "_value_" not in d \
+            or not set(d) <= {"_value_", "_name_", "__objclass__", "_sort_order_"} \
+            or any(n in _SIGNAL_NAMES for k in t.__mro__ for n in vars(k)) \
+            or _scan(d["_value_"], seen, depth + 1)
+    if t in _MAPPING_TYPES:   # exact dict/OrderedDict/MappingProxyType
+        if _instance_dict(node) or any(type(k) is not str for k in node):
+            return True   # 附加属性/非 str 键（含信号 tuple 键）
+        return _named_violation(dict(node), seen, depth)
+    if t in (list, tuple):   # exact；信号名二元组不论载体一律拒识
+        if len(node) == 2 and type(node[0]) is str and node[0] in _SIGNAL_NAMES:
+            return True
+        return any(_scan(v, seen, depth + 1) for v in node)
+    if t is frozenset:   # 元素递归核验；set 不在白名单
+        return any(_scan(v, seen, depth + 1) for v in node)
+    dto = _dto_fields(node)
+    if dto is not None:
+        return _named_violation(dto, seen, depth)
+    return True   # 未知结构（set/非冻结/自定义/未知容器/子类）即拒
+
+
+def _truncation_signal(node: Any) -> bool:
+    """§2.4.1(1)(3) 载荷完整性（F1+H1）：规范类型白名单递归扫描，
+    截断/子集/分页未尽信号或完整性无法证明（未知结构/循环/异常）
+    一律 True=fail-closed，不只补字面反例。"""
+    try:
+        return _scan(node, frozenset(), 0)
+    except Exception:   # 扫描本身异常=无法证明完整，拒识不放行
+        return True
 
 def extract_subject_ids(payload: Any, path: str) -> tuple[str, ...] | None:
     """确定性解析全量 fail-closed：缺失/null/类型错/重复/截断恒 None。"""
@@ -839,7 +940,7 @@ def extract_subject_ids(payload: Any, path: str) -> tuple[str, ...] | None:
         nxt = []
         for n in nodes:
             if seg == "[]":
-                if not isinstance(n, (list, tuple)):
+                if type(n) not in (list, tuple):
                     return None
                 nxt.extend(n)
             else:

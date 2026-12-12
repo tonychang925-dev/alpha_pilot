@@ -15,9 +15,14 @@ import hashlib
 import itertools
 import json
 import unittest
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
+from enum import Enum
+from types import MappingProxyType
+from typing import ClassVar, NamedTuple
+from uuid import UUID
 
 from core.contracts.m05 import ArtifactStatus as AS, PublishEligibility as PE, SaveStatus
 from core.contracts.m12 import (
@@ -729,6 +734,130 @@ class MiraPreReviewF1F2F3(unittest.TestCase):
              "is_verified_legal_empty": False, "truncated": False,
              "next_page_token": None, "total_count": 1},
             "$.candidates[].subject_id"))
+
+    def test_h1_payload_whitelist_unknown_rejected(self):
+        # Codex 第1轮 H1（#15 7639708416）：规范白名单、未知即拒，零替身
+        src, c = node("M05_CANDIDATE", "M05", "M05"), [{"subject_id": "600519.SH"}]
+
+        @dataclass
+        class _NonFrozen:
+            truncated: object = True
+
+        @dataclass(frozen=True)
+        class _ClassSignal:
+            x: int = 1
+            truncated: ClassVar[bool] = True
+
+        @dataclass(frozen=True)
+        class _ClassData:
+            x: int = 1
+            meta: ClassVar[object] = {"truncated": True}
+
+        @dataclass(frozen=True)
+        class _PropSignal:
+            x: int = 1
+
+            @property
+            def has_more(self):
+                return True
+
+        class _Obj:
+            has_more = True
+
+        class _Dict(dict):
+            pass
+
+        class _List(list):
+            pass
+
+        class _Str(str):
+            pass
+
+        class _Int(int):
+            pass
+
+        class _Tuple(tuple):
+            pass
+
+        class _EnumSignal(Enum):
+            A = "a"
+
+            @property
+            def truncated(self):
+                return True
+
+        class _Tz(tzinfo):
+            truncated = True
+
+            def utcoffset(self, dt):
+                return timedelta(0)
+
+            def tzname(self, dt):
+                return "X"
+
+            def dst(self, dt):
+                return timedelta(0)
+
+        subs = []
+        for v, sig in ((_Dict(), "truncated"), (_List(), "has_more"),
+                       (_Str("a"), "truncated"), (_Int(1), "has_more"),
+                       (_Tuple(), "is_subset")):
+            setattr(v, sig, True); subs.append(v)
+        extra = _CandidateDto("600519.SH")
+        object.__setattr__(extra, "truncated", True)
+        od = OrderedDict(a=1); od.truncated = True
+        enum_extra = Enum("_E", {"A": "a"}).A; enum_extra.truncated = True
+        bad_metas = [
+            {("truncated", True)}, {"a"}, frozenset({("has_more", True)}),
+            frozenset({("truncated", False)}), frozenset({("total_count", 1)}),
+            frozenset({("next_page_token", "x")}), [("is_subset", True)],
+            [{"x": {("is_subset", True)}}], _NonFrozen(), _Obj(), _ClassSignal(),
+            _ClassData(), _PropSignal(), extra, od, _EnumSignal.A, enum_extra,
+            Counter(a=1), defaultdict(int), deque([1]), bytearray(b"a"),
+            (x for x in ()), datetime(2026, 12, 3, tzinfo=_Tz()), *subs,
+        ]
+        bad = [{"candidates": c, "meta": m} for m in bad_metas] + [
+            {"candidates": c, ("truncated", True): 1}, {"candidates": c, 1: "x"},
+            {"candidates": c, b"meta": 1}, {"candidates": c, "meta": {1: "x"}},
+            {"candidates": {("subject_id", "600519.SH")}},
+        ]
+        deep = cur = {}
+        for _ in range(120):
+            cur["n"] = cur = {}
+        bad.append({"candidates": c, "meta": deep})
+        for payload in bad:
+            out = admit_subject_universe(subject_spec(),
+                                         subject_facts(payload=payload), src)
+            self.assertEqual(("BLOCKED", (), True),
+                             (out.branch, out.universe, out.nc2_violation),
+                             type(payload.get("meta")).__name__)
+
+        class _Nt(NamedTuple):
+            candidates: tuple
+            meta: object = None
+
+        meta = MappingProxyType({
+            "n": None, "b": True, "i": 1, "f": 1.5, "s": "x", "raw": b"x",
+            "dec": Decimal("1.20"), "d": DAY, "dt": CUTOFF, "t": time(15, 0),
+            "u": UUID(int=1), "e": AS.COMPLETE,
+            "fs": frozenset({"a", 2, Decimal("3"), b"z", DAY}),
+            "pair": ("note", 1), "od": OrderedDict(k=(1, 2))})
+        benign = [
+            {"candidates": c, "meta": meta},
+            OrderedDict(candidates=tuple(c), meta=meta),
+            MappingProxyType({"candidates": c, "meta": meta}),
+            _PayloadDto((_CandidateDto("600519.SH"),)),
+            _Nt((_CandidateDto("600519.SH"),), meta),
+            {"candidates": c, "truncated": False, "has_more": False,
+             "is_subset": False, "next_page_token": None, "total_count": 1,
+             "is_verified_legal_empty": False},
+        ]
+        for payload in benign:   # 良性白名单不得误杀
+            out = admit_subject_universe(subject_spec(),
+                                         subject_facts(payload=payload), src)
+            self.assertEqual(("NONEMPTY", ("600519.SH",), False),
+                             (out.branch, out.universe, out.nc2_violation),
+                             type(payload).__name__)
 
     def test_f2_reused_binding_structurally_rb2(self):
         # 纯谓词：含 target_scope_key 且其余全对亦恒 False（不造假端口；
