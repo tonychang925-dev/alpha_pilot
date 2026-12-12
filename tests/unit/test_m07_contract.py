@@ -14,6 +14,7 @@ from decimal import Decimal
 import unittest
 
 from core.contracts.m01 import Diagnostic, ReadResult, Scope
+from tests.unit.snapshot_fixtures import snapshot_view
 from core.contracts.m05 import (
     AggregationEvidence,
     CandidateCluster,
@@ -427,6 +428,7 @@ def _make_m05_candidate_set_view(
                             batch_id="b1",
                             verified_l1_root_id="1",
                             root_mapping_path=("1",),
+                            mapping_paths=(("1",),),
                         ),
                     )
                 ),
@@ -444,7 +446,7 @@ def _make_m05_candidate_set_view(
         candidate_set_version=version,
         parent_candidate_set_version=None,
         hotspot_batch_id="b1",
-        directory_view=("jyhf", "", "20260331164916"),
+        directory_view=snapshot_view(),
         read_semantics=READ_SEMANTICS_PHASE1A,
         artifact_status=ArtifactStatus.PARTIAL,
         digest_publish_eligibility=(

@@ -11,7 +11,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Sequence
 
-from core.contracts.m01 import Diagnostic, ReadResult, Scope, indicator_availability
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView, ReadResult, Scope, indicator_availability
 from core.contracts.m04 import M04EvidenceRunRequest
 from core.contracts.m07 import (
     READ_SEMANTICS_PHASE1A,
@@ -244,15 +244,16 @@ def project_real_m04_official_scope_for_m07(
     m01_adapter: PostgresM01Adapter,
     trade_date: date,
     cutoff_at: datetime,
-    directory_view: tuple[str, str, str],
+    directory_view: DirectorySnapshotView,
     pinned_version_ref: str,
     purpose: str,
     run_id: str,
 ) -> PinnedM04OfficialScopeView:
     """Execute real read-only M04 OfficialRootFundingScope against Postgres and project to M07 view.
 
-    Used in SELECT-only real-DB integration acceptance (T-M07-02) to verify authentic
-    M04 L1=0 UNKNOWN behavior without substituting Layer-1 Manifest.
+    Stage 2 (registered): signature synced to the dual-snapshot view, but
+    snapshot injection/wiring is stage-2 work; without injected snapshots
+    M04 fails closed rather than consuming an old triple.
     """
 
     m04_bridge = M01PostgresM04Bridge(m01_adapter)

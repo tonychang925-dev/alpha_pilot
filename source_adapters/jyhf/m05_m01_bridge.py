@@ -10,8 +10,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Sequence
 
-from core.contracts.m01 import Diagnostic, indicator_availability
-from core.contracts.m04 import M04M01ReadPort
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView, OfficialL1CatalogSnapshot, TaxonomyEdgesSnapshot
 from core.contracts.m05 import (
     READ_SEMANTICS_PHASE1A,
     ArtifactStatus,
@@ -28,44 +27,14 @@ from source_adapters.market.m01_postgres import PostgresM01Adapter
 
 
 class M01PostgresM05HotspotBridge(M01HotspotReadPort):
-    """Fail-closed M01 -> M05 official hotspot read port bridge.
-
-    Because M01 main does not yet expose an authorized standardized official hotspot
-    public read port (OPEN-M05-01; EVENT.JYHF=UNKNOWN_OFFICIAL_HOTSPOT_ENTRYPOINT),
-    this bridge strictly fails closed with BLOCKED + M05_HOTSPOT_PORT_BLOCKED,
-    never directly querying subject_rank_daily and never substituting read_jyhf_raw.
-    """
+    """Delegates to the M01 snapshot_agg credential-gated hotspot port
+    (integration v0.1 §3/§4); zero SQL here, no raw-capture substitution."""
 
     def __init__(self, m01_adapter: PostgresM01Adapter) -> None:
         self._m01 = m01_adapter
 
-    def read_official_hotspots(
-        self,
-        *,
-        trade_date: date,
-        batch_id: str | None,
-        purpose: str,
-    ) -> HotspotBatchReadResult:
-        availability = indicator_availability("EVENT.JYHF")
-        return HotspotBatchReadResult(
-            status=ArtifactStatus.BLOCKED,
-            batch_id=None,
-            source="M01_OFFICIAL_HOTSPOTS",
-            records=(),
-            read_semantics=READ_SEMANTICS_PHASE1A,
-            diagnostics=(
-                Diagnostic(
-                    code="M05_HOTSPOT_PORT_BLOCKED",
-                    field="m01_hotspot_port",
-                    key=(trade_date.isoformat(), purpose),
-                    message=(
-                        "M01 does not expose an authorized official hotspot public read port "
-                        f"(OPEN-M05-01; EVENT.JYHF={availability.status.value}/{availability.reason}); "
-                        "direct subject_rank_daily query and read_jyhf_raw substitution are forbidden"
-                    ),
-                ),
-            ),
-        )
+    def read_official_hotspots(self, *, trade_date: date, batch_id: str | None, purpose: str) -> HotspotBatchReadResult:
+        return self._m01.read_official_hotspots(trade_date=trade_date, batch_id=batch_id, purpose=purpose)
 
 
 class M04ToM05RootMapBridge(M04RootMapPort):
@@ -73,17 +42,22 @@ class M04ToM05RootMapBridge(M04RootMapPort):
 
     def __init__(
         self,
-        m04_m01_port: M04M01ReadPort,
         *,
-        cutoff_at: datetime | None = None,
+        catalog_snapshot: OfficialL1CatalogSnapshot,
+        taxonomy_snapshot: TaxonomyEdgesSnapshot,
+        cutoff_at: datetime,
     ) -> None:
-        self._m04_adapter = M04RootMapPortAdapter(m04_m01_port, cutoff_at=cutoff_at)
+        self._m04_adapter = M04RootMapPortAdapter(
+            catalog_snapshot=catalog_snapshot,
+            taxonomy_snapshot=taxonomy_snapshot,
+            cutoff_at=cutoff_at,
+        )
 
     def resolve_deterministic_roots(
         self,
         *,
         subject_keys: Sequence[str],
-        directory_view: tuple[str, str, str] | None,
+        directory_view: DirectorySnapshotView | None,
         purpose: str,
     ) -> tuple[M04RootMapEntry, ...]:
         raw_entries = self._m04_adapter.resolve_deterministic_roots(
@@ -98,6 +72,7 @@ class M04ToM05RootMapBridge(M04RootMapPort):
                 verified_l1_root_id=e.verified_l1_root_id,
                 root_mapping_path=tuple(e.root_mapping_path),
                 diagnostics=tuple(e.diagnostics),
+                mapping_paths=tuple(tuple(x) for x in e.mapping_paths),
             )
             for e in raw_entries
         )

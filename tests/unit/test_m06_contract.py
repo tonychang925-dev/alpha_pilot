@@ -141,6 +141,7 @@ from engines.theme_engine.m06_industry_logic import (
     validate_triplet_48_cells,
 )
 from source_adapters.jyhf.m06_upstream_bridge import M06PinnedAssetReadBridge
+from tests.unit.snapshot_fixtures import snapshot_view
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 TZ_UTC = timezone.utc
@@ -155,7 +156,10 @@ VALID_FROM = datetime(2026, 12, 1, 0, 0, 0, tzinfo=TZ_UTC)
 VALID_UNTIL = datetime(2026, 12, 31, 23, 59, 59, tzinfo=TZ_UTC)
 
 PURPOSE = "M06_INDUSTRY_LOGIC_EVAL"
-DIR_VIEW = ("jyhf", "v20261203", "batch-20261203-01")
+DIR_VIEW = snapshot_view()
+# M06 Workshop proof still carries the stage-2 old triple; do not pretend it
+# consumes the new dual-snapshot M04 product (bridge fail-closed).
+M06_WORKSHOP_VIEW_OLD = ("jyhf", "v20261203", "batch-20261203-01")
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +632,7 @@ def _make_m05_candidate_set(
                     batch_id="b-1",
                     verified_l1_root_id=representative_root_id,
                     root_mapping_path=(representative_root_id,),
+                    mapping_paths=((representative_root_id,),),
                 ),
             )
         ),
@@ -771,6 +776,7 @@ def _build_gv01_scenario(
         raw_subject_key="1",
         verified_l1_root_id="1",
         root_mapping_path=("1",),
+        mapping_paths=(("1",),),
         source="JYHF_OFFICIAL",
         timestamps=TripartiteTimestamps(
             source_visible_at=TimeFieldValue(
@@ -986,6 +992,7 @@ def _build_gv02_scenario(
         raw_subject_key="129",
         verified_l1_root_id="129",
         root_mapping_path=("129",),
+        mapping_paths=(("129",),),
         source="JYHF_OFFICIAL",
         timestamps=TripartiteTimestamps(
             source_visible_at=TimeFieldValue(
@@ -1151,13 +1158,14 @@ class M06ContractUnitTests(unittest.TestCase):
             m04_results=up_gv2._m04,
             workshop_result=WorkshopL1ProofReadResult(
                 read_status=ArtifactStatus.COMPLETE,
-                directory_view=DIR_VIEW,
+                directory_view=M06_WORKSHOP_VIEW_OLD,
                 entries=(
                     RootMapEntry(
                         raw_subject_key="129",
                         status=M04ArtifactStatus.COMPLETE,
                         verified_l1_root_id="129",
                         root_mapping_path=("129",),
+                        mapping_paths=(("129",),),
                     ),
                 ),
             ),
@@ -1236,7 +1244,7 @@ class M06ContractUnitTests(unittest.TestCase):
             m04_results=up_base._m04,
             workshop_result=WorkshopL1ProofReadResult(
                 read_status=ArtifactStatus.UNKNOWN,
-                directory_view=DIR_VIEW,
+                directory_view=M06_WORKSHOP_VIEW_OLD,
                 entries=(
                     RootMapEntry(
                         raw_subject_key="1",
@@ -1359,7 +1367,7 @@ class M06ContractUnitTests(unittest.TestCase):
         jyhf_unconf = JyhfEventEvidenceRecord(
             event_id="EV-UNCONF",
             raw_subject_key="129",
-            verified_l1_root_id="129",
+            verified_l1_root_id=None,
             root_mapping_path=(),
             source="JYHF_OFFICIAL",
             timestamps=TripartiteTimestamps(
@@ -1744,6 +1752,7 @@ class M06ContractUnitTests(unittest.TestCase):
             raw_subject_key="1",
             verified_l1_root_id="1",
             root_mapping_path=("1",),
+            mapping_paths=(("1",),),
             source="JYHF_OFFICIAL",
             timestamps=TripartiteTimestamps(
                 TimeFieldValue(datetime(2026, 12, 1, 2, 0, tzinfo=TZ_UTC), FieldStatus.VALID),
@@ -2420,8 +2429,8 @@ class M06ContractUnitTests(unittest.TestCase):
             m04_results=up_gv2._m04,
             workshop_result=WorkshopL1ProofReadResult(
                 ArtifactStatus.COMPLETE,
-                DIR_VIEW,
-                (RootMapEntry("129", M04ArtifactStatus.COMPLETE, "129", ("129",)),),
+                M06_WORKSHOP_VIEW_OLD,
+                (RootMapEntry("129", M04ArtifactStatus.COMPLETE, "129", ("129",), (), (("129",),)),),
             ),
         )
         ev_ws, _, _ = _setup_trusted_evaluator(

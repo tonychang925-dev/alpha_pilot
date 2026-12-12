@@ -9,18 +9,68 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from dataclasses import asdict
+from datetime import date, datetime, time, timedelta, timezone
+import json
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from core.contracts.m01 import (
+    RUN_BOUND_SNAPSHOT_NOT_PUBLICATION,
     AvailabilityStatus,
     Diagnostic,
+    HotspotBatchCredential,
+    OfficialL1CatalogRow,
+    OfficialL1CatalogSnapshot,
     ProviderCapability,
     ReadResult,
     Scope,
     ScopeKind,
+    SnapshotContentIdentity,
+    TaxonomyEdgeRow,
+    TaxonomyEdgesSnapshot,
 )
+from core.contracts.m05 import ArtifactStatus, HotspotBatchReadResult, RawHotspotRecord
+from core.contracts.u01_snapshot_contract import SNAPSHOT_HASH_SPECS, hash_row_stream
+
+
+# SQL transplanted verbatim from ai_theme_app main
+# 77f34fe042ec615d9f2fa387e2aaf58c5be73065,
+# database_service/managers/postgres_manager.py U01_OFFICIAL_L1_CATALOG_SQL
+# (L238-250), U01_TAXONOMY_EDGES_SQL (L358-367) and
+# U01_DATABASE_IDENTITY_SQL (L132-136).  Single mechanical adaptation:
+# asyncpg $1 -> psycopg2 %s placeholder.
+U01_OFFICIAL_L1_CATALOG_SQL = """
+SELECT subject_key::text AS subject_key,
+       subject_name::text AS subject_name,
+       parent_subject_key::text AS parent_subject_key,
+       node_level,
+       source_type::text AS source_type,
+       ingest_batch_id::text AS ingest_batch_id
+FROM subject_node_staging
+WHERE ingest_batch_id = %s
+  AND source_type = 'jyhf_full_theme_list'
+  AND node_level = 1
+ORDER BY subject_key ASC NULLS FIRST
+"""
+
+U01_TAXONOMY_EDGES_SQL = """
+SELECT id,
+       parent_subject_key::text AS parent_subject_key,
+       child_subject_key::text AS child_subject_key,
+       relation_type::text AS relation_type,
+       source_file::text AS source_file
+FROM jyhf_subject_taxonomy_relation
+ORDER BY parent_subject_key ASC NULLS FIRST,
+         child_subject_key ASC NULLS FIRST,
+         relation_type ASC NULLS FIRST
+"""
+
+U01_DATABASE_IDENTITY_SQL = """
+SELECT host(inet_server_addr()) AS host,
+       inet_server_port() AS port,
+       current_database() AS database_name
+"""
 
 
 ConnectionFactory = Callable[[], Any]
@@ -258,11 +308,14 @@ class PostgresM01Adapter:
             ProviderCapability("read_adjustment_factor", "stock_adj_factor_daily:tushare", ("factor",), (("factor", "dimensionless"),), available, "ATA daily-bar job @77f34fe"),
             ProviderCapability("read_security_attributes", "stock_listing+stock_name_change", ("list_date", "name"), (), available, "Contract-v0.3 §1.1"),
             ProviderCapability("read_theme_members", "subject_stock_daily_snapshot", ("subject_source_id", "stock_source_id", "source_batch"), (), available, "Contract-v0.3 §1.1"),
-            ProviderCapability("read_theme_directory", "jyhf_subject_node_staging", ("raw_subject_id", "name", "level", "parent_source_id"), (), available, "Contract-v0.3 §1.1; L1 completeness unverified"),
+            ProviderCapability("read_theme_directory", "jyhf_subject_node_staging", ("raw_subject_id", "name", "level", "parent_source_id"), (), available, "Contract-v0.3 §1.1; L2/L3 node identity only (integration v0.1 §5.1 erratum)"),
             ProviderCapability("read_moneyflow", "stock_fund_flow_daily:tushare/moneyflow/order_size_flow", ("buy_elg_yuan", "buy_lg_yuan", "sell_elg_yuan", "sell_lg_yuan"), (("amounts", "CNY-already-converted"),), available, "ATA collection_task_runners @77f34fe"),
             ProviderCapability("read_raw_news", "news_raw", ("title", "content", "publish_date", "publish_time_raw"), (("publish_time", "TZ_UNVERIFIED"),), available, "Contract-v0.3 §1.1"),
             ProviderCapability("read_jiuyan_batch", "jiuyan_attribution_raw", ("groups", "members", "source_sha256"), (), available, "Contract-v0.3 §1.1"),
-            ProviderCapability("read_jyhf_raw", "jyhf_market_raw_capture", ("endpoint_key", "response_hash", "raw_payload"), (), available, "raw capture only; official hotspot UNKNOWN"),
+            ProviderCapability("read_official_l1_catalog", "subject_node_staging:jyhf_full_theme_list", ("subject_key", "subject_name", "node_level"), (), available, "integration v0.1 §5.1; explicit verified batch, signed hash gate"),
+            ProviderCapability("read_taxonomy_edges", "jyhf_subject_taxonomy_relation", ("parent_subject_key", "child_subject_key", "relation_type"), (), available, "integration v0.1 §5.1-5.2; RUN_BOUND content-addressed snapshot"),
+            ProviderCapability("read_official_hotspots", "subject_rank_daily:snapshot_agg", ("subject_key", "heat"), (), available, "integration v0.1 §3/§4; single-source build-run credential gate"),
+            ProviderCapability("read_jyhf_raw", "jyhf_market_raw_capture", ("endpoint_key", "response_hash", "raw_payload"), (), available, "raw capture only; official hotspots via read_official_hotspots"),
         )
 
     @staticmethod
@@ -920,8 +973,126 @@ class PostgresM01Adapter:
             return self._failed(source, scope, error)
         unique, conflicts = self._unique_rows(rows, ("subject_key", "source_system", "source_version", "ingest_batch_id"))
         typed = tuple(ThemeDirectoryRow(r["subject_key"], r["name"], r["level"], r["parent_subject_key"], r["ancestors"], r["source_system"], r["source_version"], r["ingest_batch_id"]) for r in unique)
-        diagnostics = conflicts + (Diagnostic("UNKNOWN_L1_COMPLETENESS", "observed directory is not an evidenced complete official L1 hierarchy"),)
+        diagnostics = conflicts  # L2/L3 identity port; official L1 is read_official_l1_catalog (§5.1 erratum)
         return ReadResult(typed, "PARTIAL", source, scope, diagnostics=diagnostics)
+
+    def _database_identity(self) -> str:
+        rows = self._query(U01_DATABASE_IDENTITY_SQL, ())
+        if len(rows) != 1 or not rows[0]["host"] or not rows[0]["port"]:
+            raise RuntimeError("database identity unavailable")
+        r = rows[0]
+        return f"{r['host']}:{r['port']}/{r['database_name']}"
+
+    @staticmethod
+    def _purpose_diag(purpose: str) -> Diagnostic | None:
+        # Snapshot/hotspot ports take no Scope; registered shape: a
+        # non-empty purpose is required, scope permission is not re-invented.
+        if not isinstance(purpose, str) or not purpose.strip():
+            return Diagnostic("PURPOSE_REQUIRED", "a non-empty purpose is required")
+        return None
+
+    def read_official_l1_catalog(self, *, verified_batch_id: str, purpose: str, expected_content_hash: str) -> OfficialL1CatalogSnapshot:
+        """§5.1/§5.2: explicit batch, hash recomputed in-port; the signed
+        expected hash is injected by the assembly (never hardcoded here)
+        and a mismatch blocks the whole chain.  Empty / hash mismatch /
+        read failure are distinct."""
+        read_at = datetime.now(timezone.utc)
+        bad = self._purpose_diag(purpose)
+        if bad or not verified_batch_id.strip() or not expected_content_hash.strip():
+            return OfficialL1CatalogSnapshot("BLOCKED", (), None, read_at, (bad or Diagnostic("M01_OFFICIAL_CATALOG_BLOCKED", "verified_batch_id and expected_content_hash are required"),))
+        try:
+            identity = self._database_identity()
+            raw = self._query(U01_OFFICIAL_L1_CATALOG_SQL, (verified_batch_id,))
+        except Exception as error:
+            return OfficialL1CatalogSnapshot("FAILED", (), None, read_at, (Diagnostic("FAILED_SOURCE", f"official catalog read failed: {type(error).__name__}"),))
+        if not raw:
+            return OfficialL1CatalogSnapshot("BLOCKED", (), None, read_at, (Diagnostic("M01_OFFICIAL_CATALOG_EMPTY", f"no official L1 rows for batch {verified_batch_id!r}; empty catalog is a contract error"),))
+        rows = tuple(OfficialL1CatalogRow(r["subject_key"], r["subject_name"], r["parent_subject_key"], r["node_level"], r["source_type"], r["ingest_batch_id"]) for r in raw)
+        content_hash = hash_row_stream([asdict(r) for r in rows], SNAPSHOT_HASH_SPECS["official_root_catalog_v1"])
+        content = SnapshotContentIdentity("official_root_catalog_v1", verified_batch_id, "official_root_catalog_v1", len(rows), content_hash, identity)
+        if content_hash != expected_content_hash:
+            return OfficialL1CatalogSnapshot("BLOCKED", (), content, read_at, (Diagnostic("M01_OFFICIAL_CATALOG_HASH_MISMATCH", f"signed catalog hash mismatch: expected={expected_content_hash}, actual={content_hash}, rows={len(rows)}"),))
+        return OfficialL1CatalogSnapshot("COMPLETE", rows, content, read_at)
+
+    def read_taxonomy_edges(self, *, purpose: str, signed_row_count: int | None = None, signed_content_hash: str | None = None) -> TaxonomyEdgesSnapshot:
+        """§5.1/§5.2: full edge table projected to taxonomy_v1 (id dropped,
+        nothing else trimmed), RUN_BOUND content-addressed snapshot; the
+        signed anchors are injected for the difference diagnostic only."""
+        read_at = datetime.now(timezone.utc)
+        bad = self._purpose_diag(purpose)
+        if bad:
+            return TaxonomyEdgesSnapshot("BLOCKED", (), None, read_at, (bad,))
+        try:
+            identity = self._database_identity()
+            raw = self._query(U01_TAXONOMY_EDGES_SQL, ())
+        except Exception as error:
+            return TaxonomyEdgesSnapshot("FAILED", (), None, read_at, (Diagnostic("FAILED_SOURCE", f"taxonomy edges read failed: {type(error).__name__}"),))
+        if not raw:
+            return TaxonomyEdgesSnapshot("BLOCKED", (), None, read_at, (Diagnostic("M01_TAXONOMY_EDGES_EMPTY", "taxonomy edge table is empty; empty edge set is a contract error"),))
+        rows = tuple(TaxonomyEdgeRow(r["parent_subject_key"], r["child_subject_key"], r["relation_type"], r["source_file"]) for r in raw)
+        content_hash = hash_row_stream([asdict(r) for r in rows], SNAPSHOT_HASH_SPECS["taxonomy_v1"])
+        detail = f"{RUN_BOUND_SNAPSHOT_NOT_PUBLICATION}: rows={len(rows)}, content_hash={content_hash}"
+        if signed_row_count is not None or signed_content_hash is not None:
+            detail += f"; signed_rows={signed_row_count}, row_delta={len(rows) - signed_row_count if signed_row_count is not None else None}, signed_content_hash={signed_content_hash}"
+        content = SnapshotContentIdentity(
+            "taxonomy_v1", f"taxonomy_v1:{content_hash}", "taxonomy_v1", len(rows),
+            content_hash, identity, binding_annotation=RUN_BOUND_SNAPSHOT_NOT_PUBLICATION,
+            diagnostics=(Diagnostic(RUN_BOUND_SNAPSHOT_NOT_PUBLICATION, detail),),
+        )
+        return TaxonomyEdgesSnapshot("COMPLETE", rows, content, read_at)
+
+    def read_official_hotspots(self, *, trade_date: date, batch_id: str | None, purpose: str) -> HotspotBatchReadResult:
+        """§3/§4 snapshot_agg single-source credential gate, completed inside
+        M01 (mixed day/source, multiple runs, non-ok or count mismatch all
+        block the whole batch).  B-3: rank=None (no rank column exists),
+        heat_score=str(heat); the structured credential rides the result."""
+        def blocked(code: str, message: str) -> HotspotBatchReadResult:
+            return HotspotBatchReadResult(ArtifactStatus.BLOCKED, None, "snapshot_agg", (), diagnostics=(Diagnostic(code, message, key=(trade_date.isoformat(),)),))
+        bad = self._purpose_diag(purpose)
+        if bad:
+            return HotspotBatchReadResult(ArtifactStatus.BLOCKED, None, "snapshot_agg", (), diagnostics=(bad,))
+        try:
+            runs = self._query(
+                """SELECT id, trade_date, provider::text AS provider, status::text AS status,
+                          affected_rows, warnings_json, finished_at
+                   FROM subject_rank_daily_build_run WHERE trade_date = %s
+                   ORDER BY finished_at ASC NULLS LAST, id ASC""", (trade_date,))
+            raw = self._query(
+                """SELECT subject_key::text AS subject_key, rank_date, heat,
+                          source_system::text AS source_system
+                   FROM subject_rank_daily WHERE rank_date = %s
+                   ORDER BY heat DESC NULLS LAST, subject_key ASC NULLS FIRST""", (trade_date,))
+        except Exception as error:
+            return HotspotBatchReadResult(ArtifactStatus.FAILED, None, "snapshot_agg", (), diagnostics=(Diagnostic("FAILED_SOURCE", f"hotspot read failed: {type(error).__name__}"),))
+        if len(runs) != 1:
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"expected exactly one build run, got {len(runs)}")
+        run = runs[0]
+        if run["provider"] != "snapshot_agg" or run["status"] != "ok":
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"build run provider/status is {run['provider']!r}/{run['status']!r}")
+        if run["affected_rows"] != len(raw):
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"affected_rows={run['affected_rows']} != row_count={len(raw)}")
+        if any(r["source_system"] != "snapshot_agg" for r in raw):
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", "hotspot rows are not single-source snapshot_agg")
+        if any(r["rank_date"] != trade_date for r in raw):
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", "hotspot rows mix trade dates")
+        synthesized = f"snapshot_agg:{trade_date.isoformat()}:{run['id']}"
+        if batch_id is not None and batch_id != synthesized:
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"requested batch_id {batch_id!r} != credential batch {synthesized!r}")
+        warnings_raw = run["warnings_json"]
+        if isinstance(warnings_raw, str):
+            warnings_raw = json.loads(warnings_raw)
+        credential = HotspotBatchCredential(
+            provider=run["provider"], run_id=run["id"], status=run["status"],
+            affected_rows=run["affected_rows"], row_count=len(raw),
+            warnings=tuple(str(w) for w in (warnings_raw or ())),
+            finished_at=run["finished_at"],
+        )
+        records = tuple(
+            RawHotspotRecord(r["subject_key"], "snapshot_agg", synthesized, trade_date,
+                             rank=None, heat_score=None if r["heat"] is None else str(r["heat"]))
+            for r in raw
+        )
+        return HotspotBatchReadResult(ArtifactStatus.COMPLETE, synthesized, "snapshot_agg", records, credential=credential)
 
     def read_moneyflow(self, *, start_date: date, end_date: date, scope: Scope, purpose: str) -> ReadResult[MoneyflowRow]:
         source = "stock_fund_flow_daily:tushare/moneyflow/order_size_flow"

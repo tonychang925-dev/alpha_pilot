@@ -920,7 +920,7 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
     registry = DigestVerifierRegistry()
     registry._register("M03", "M03-DIGEST-v1",
                       _FrozenModuleVerifier("M03", (M03ObjectResult,), m03_digest))
-    registry._register("M05", "M05-DIGEST-v1",
+    registry._register("M05", "M05-DIGEST-v2",  # minimal stage-1 sync
                       _FrozenModuleVerifier("M05", (FixedCandidateSet,), m05_digest))
     registry._register("M08", "M08-DIGEST-v1", _FrozenModuleVerifier(
         "M08", (MainlineAdjudicationBatchResult,), m08_digest))

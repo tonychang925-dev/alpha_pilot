@@ -12,6 +12,7 @@ import itertools
 import unittest
 
 from core.contracts.m01 import Diagnostic
+from tests.unit.snapshot_fixtures import snapshot_view
 from core.contracts.m05 import (
     AggregationEvidence,
     ArtifactStatus,
@@ -122,6 +123,7 @@ def _make_cluster(
                     batch_id="hot-20261203-01",
                     verified_l1_root_id=rep,
                     root_mapping_path=(rep,),
+                    mapping_paths=((rep,),),
                 ),
             ),
         ),
@@ -184,7 +186,7 @@ def _make_m05_set(
         candidate_set_version=candidate_set_version,
         parent_candidate_set_version=None,
         hotspot_batch_id="hot-20261203-01",
-        directory_view=("jyhf", "", "20260331164916"),
+        directory_view=snapshot_view(),
         read_semantics=READ_SEMANTICS_PHASE1A,
         artifact_status=artifact_status,
         digest_publish_eligibility=digest_publish,

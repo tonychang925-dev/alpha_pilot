@@ -45,27 +45,32 @@ from engines.theme_engine.m05_hotspot_discovery import (
     canonical_digest_preimage,
     classify_identity_24_cell,
     compute_content_digest,
+    derive_content_candidate_set_version,
     evaluate_candidate_discovery_from_inputs,
     evaluate_cluster_identity,
     verify_m05_digest,
 )
 
 
+from tests.unit.snapshot_fixtures import snapshot_view, taxonomy_snapshot
+
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
 CUTOFF_SH = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_UTC = datetime(2026, 12, 3, 8, 0, 0, tzinfo=timezone.utc)
-DIR_VIEW = ("jyhf_official", "v20261203", "batch-20261203-01")
+DIR_VIEW = snapshot_view()
 SNAP_V1 = "m12-snap-20261203-v1"
 SNAP_V2 = "m12-snap-20261203-v2"
 BATCH_ID = "hot-20261203-01"
 SOURCE_OK = "official_hotspot_rank"
 PURPOSE = "M05_HOTSPOT_DISCOVERY"
 
-GOLDEN_BYTES = 1919
-GOLDEN_SHA256 = "826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9"
+# v1 archive only: bytes=1919 sha256=826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9
+GOLDEN_VERSION = "m05-20261203-v1-70c297a6ab943dd8"
+GOLDEN_BYTES = 2923
+GOLDEN_SHA256 = "232c46e824282cafd502c51252d4f7fcfe9ca9b9df5d64efd165f47475a6fa3b"
 M12_GV01_TAMPERED_SHA256 = (
-    "aa243e1df77c707e47833f078bbdcd7e6b195143c59bc99fd9aaff2b35534368"
+    "6389b63a8543f2e069e262a10063f179726b705fe5150e4311a1c8de2188159f"
 )
 
 
@@ -125,6 +130,7 @@ def _m04_ok(key: str, root: str | None = None) -> M04RootMapEntry:
         status=ArtifactStatus.COMPLETE,
         verified_l1_root_id=r,
         root_mapping_path=path,
+        mapping_paths=(path,),
     )
 
 
@@ -559,123 +565,27 @@ class M05ContractPureFunctionTests(unittest.TestCase):
     # U-M05-05: Candidate-level BLOCKED isolation & full-isolation stratification
     # ------------------------------------------------------------------
     def test_u_m05_05_candidate_level_blocked_and_full_isolation(self) -> None:
-        # (a1) Multi-parent non-unique inclusion (C subset A, C subset B) + healthy Y -> PARTIAL
-        batch_mix = HotspotBatchReadResult(
-            status=ArtifactStatus.COMPLETE,
-            batch_id=BATCH_ID,
-            source=SOURCE_OK,
-            records=(_raw_rec("A"), _raw_rec("B"), _raw_rec("C"), _raw_rec("Y")),
-        )
-        multi_rules = (
-            InclusionRule("INC-CA", "C", "A", "v1"),
-            InclusionRule("INC-CB", "C", "B", "v1"),
-        )
-        out_multi = evaluate_candidate_discovery_from_inputs(
-            _make_req(inclusion_rules=multi_rules),
-            M05PureInputBundle(
-                hotspot_batch_result=batch_mix,
-                m04_entries=(
-                    _m04_ok("A"),
-                    _m04_ok("B"),
-                    _m04_ok("C"),
-                    _m04_ok("Y"),
-                ),
-                history_by_root=(("Y", _hist_first_time("Y")),),
-            ),
-        )
-        assert out_multi.candidate_set is not None
-        self.assertEqual(
-            ArtifactStatus.PARTIAL, out_multi.candidate_set.artifact_status
-        )
-        self.assertEqual(
-            PublishEligibility.PUBLISHABLE_WITH_LIMITS,
-            out_multi.candidate_set.digest_publish_eligibility,
-        )
-        by_rep = {c.representative_root_id: c for c in out_multi.candidate_set.candidates}
-        self.assertEqual(
-            IdentityClassification.FIRST_TIME, by_rep["Y"].identity_classification
-        )
-        for r in ("A", "B", "C"):
-            self.assertEqual(
-                IdentityClassification.BLOCKED, by_rep[r].identity_classification
-            )
-            self.assertEqual(
-                DownstreamDispatchEligibility.STOPPED_BLOCKED,
-                by_rep[r].downstream_dispatch_eligibility,
-            )
-        self.assertIn(
-            "M05_AGGREGATION_CONFLICT_BLOCKED",
-            {d.code for d in out_multi.candidate_set.diagnostics},
-        )
-
-        # (a2) Cyclic inclusion (A subset B, B subset A) + healthy Y -> PARTIAL
-        cycle_rules = (
-            InclusionRule("INC-AB", "A", "B", "v1"),
-            InclusionRule("INC-BA", "B", "A", "v1"),
-        )
-        batch_cycle_mix = HotspotBatchReadResult(
-            status=ArtifactStatus.COMPLETE,
-            batch_id=BATCH_ID,
-            source=SOURCE_OK,
-            records=(_raw_rec("A"), _raw_rec("B"), _raw_rec("Y")),
-        )
-        out_cycle_mix = evaluate_candidate_discovery_from_inputs(
-            _make_req(inclusion_rules=cycle_rules),
-            M05PureInputBundle(
-                hotspot_batch_result=batch_cycle_mix,
-                m04_entries=(_m04_ok("A"), _m04_ok("B"), _m04_ok("Y")),
-                history_by_root=(("Y", _hist_first_time("Y")),),
-            ),
-        )
-        assert out_cycle_mix.candidate_set is not None
-        self.assertEqual(
-            ArtifactStatus.PARTIAL, out_cycle_mix.candidate_set.artifact_status
-        )
-
-        # (b) All candidates isolated by cycle or multi-inclusion -> BLOCKED / WITHHELD
-        batch_all_cycle = HotspotBatchReadResult(
-            status=ArtifactStatus.COMPLETE,
-            batch_id=BATCH_ID,
-            source=SOURCE_OK,
-            records=(_raw_rec("A"), _raw_rec("B")),
-        )
-        out_all_cycle = evaluate_candidate_discovery_from_inputs(
-            _make_req(inclusion_rules=cycle_rules),
-            M05PureInputBundle(
-                hotspot_batch_result=batch_all_cycle,
-                m04_entries=(_m04_ok("A"), _m04_ok("B")),
-            ),
-        )
-        assert out_all_cycle.candidate_set is not None
-        self.assertEqual(
-            ArtifactStatus.BLOCKED, out_all_cycle.candidate_set.artifact_status
-        )
-        self.assertEqual(
-            PublishEligibility.WITHHELD,
-            out_all_cycle.candidate_set.digest_publish_eligibility,
-        )
-
-        batch_all_multi = HotspotBatchReadResult(
-            status=ArtifactStatus.COMPLETE,
-            batch_id=BATCH_ID,
-            source=SOURCE_OK,
-            records=(_raw_rec("A"), _raw_rec("B"), _raw_rec("C")),
-        )
-        out_all_multi = evaluate_candidate_discovery_from_inputs(
-            _make_req(inclusion_rules=multi_rules),
-            M05PureInputBundle(
-                hotspot_batch_result=batch_all_multi,
-                m04_entries=(_m04_ok("A"), _m04_ok("B"), _m04_ok("C")),
-            ),
-        )
-        assert out_all_multi.candidate_set is not None
-        self.assertEqual(
-            ArtifactStatus.BLOCKED, out_all_multi.candidate_set.artifact_status
-        )
-        self.assertEqual(
-            PublishEligibility.WITHHELD,
-            out_all_multi.candidate_set.digest_publish_eligibility,
-        )
+        # A4 / frozen U02: multi-cover and cycles keep independent with
+        # diagnostics, never candidate-level BLOCKED; no rules = no merge.
+        def run(keys, rules):
+            return evaluate_candidate_discovery_from_inputs(
+                _make_req(inclusion_rules=rules),
+                M05PureInputBundle(
+                    hotspot_batch_result=HotspotBatchReadResult(ArtifactStatus.COMPLETE, BATCH_ID, SOURCE_OK, tuple(_raw_rec(k) for k in keys)),
+                    m04_entries=tuple(_m04_ok(k) for k in keys),
+                    history_by_root=tuple((k, _hist_first_time(k)) for k in keys),
+                ))
+        multi = run(("A", "B", "C", "Y"), (InclusionRule("INC-CA", "C", "A", "v1"), InclusionRule("INC-CB", "C", "B", "v1")))
+        cs = multi.candidate_set; assert cs is not None
+        self.assertEqual(["A", "B", "C", "Y"], [c.representative_root_id for c in cs.candidates])
+        self.assertTrue(all(c.identity_classification is IdentityClassification.FIRST_TIME for c in cs.candidates))
+        self.assertIn("M05_AGGREGATION_KEPT_INDEPENDENT", {d.code for d in cs.diagnostics})
+        cyc = run(("A", "B"), (InclusionRule("INC-AB", "A", "B", "v1"), InclusionRule("INC-BA", "B", "A", "v1")))
+        self.assertEqual(["A", "B"], [c.representative_root_id for c in cyc.candidate_set.candidates])
+        self.assertIn("M05_AGGREGATION_KEPT_INDEPENDENT", {d.code for d in cyc.candidate_set.diagnostics})
+        none = run(("A", "B"), ())
+        self.assertEqual(["A", "B"], [c.representative_root_id for c in none.candidate_set.candidates])
+        self.assertTrue(all(c.member_root_ids == (c.representative_root_id,) for c in none.candidate_set.candidates))
 
     # ------------------------------------------------------------------
     # U-M05-06: 24-cell exhaustive matrix, registry_status split & snapshot binding
@@ -995,8 +905,8 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         # (a) Member Root loses official L1 qualification (P1(a)) -> candidate BLOCKED
         ev = AggregationEvidence(
             raw_hotspot_refs=(
-                RawHotspotRef("1", SOURCE_OK, BATCH_ID, "1", ("1",)),
-                RawHotspotRef("2", SOURCE_OK, BATCH_ID, "2", ("2",)),
+                RawHotspotRef("1", SOURCE_OK, BATCH_ID, "1", ("1",), (("1",),)),
+                RawHotspotRef("2", SOURCE_OK, BATCH_ID, "2", ("2",), (("2",),)),
             ),
             inclusion_rules_applied=(AppliedInclusionRecord("INC-1", "2", "1"),),
         )
@@ -1138,7 +1048,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         )
         assert out_v2.candidate_set is not None
         v2 = out_v2.candidate_set
-        self.assertEqual("v2", v2.candidate_set_version)
+        self.assertRegex(v2.candidate_set_version, r"^m05-20261203-v2-[0-9a-f]{16}$")
         self.assertEqual("v1", v2.parent_candidate_set_version)
         self.assertEqual(ArtifactStatus.COMPLETE, v2.artifact_status)
         self.assertEqual(2, len(v2.candidates))
@@ -1322,7 +1232,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # U-M05-10: M05-DIGEST-v1 Golden Vector & deterministic rerun
+    # U-M05-10: M05-DIGEST-v2 Golden Vector & deterministic rerun
     # ------------------------------------------------------------------
     def test_u_m05_10_golden_vector_and_deterministic_rerun(self) -> None:
         cand_1 = CandidateCluster(
@@ -1330,8 +1240,8 @@ class M05ContractPureFunctionTests(unittest.TestCase):
             member_root_ids=("1", "2"),
             aggregation_evidence=AggregationEvidence(
                 raw_hotspot_refs=(
-                    RawHotspotRef("1", SOURCE_OK, BATCH_ID, "1", ("1",)),
-                    RawHotspotRef("2", SOURCE_OK, BATCH_ID, "2", ("2",)),
+                    RawHotspotRef("1", SOURCE_OK, BATCH_ID, "1", ("1",), (("1",),)),
+                    RawHotspotRef("2", SOURCE_OK, BATCH_ID, "2", ("2",), (("2",),)),
                 ),
                 inclusion_rules_applied=(AppliedInclusionRecord("INC-001", "2", "1"),),
                 analyst_merge_ref=None,
@@ -1346,7 +1256,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
             member_root_ids=("129",),
             aggregation_evidence=AggregationEvidence(
                 raw_hotspot_refs=(
-                    RawHotspotRef("129", SOURCE_OK, BATCH_ID, "129", ("129",)),
+                    RawHotspotRef("129", SOURCE_OK, BATCH_ID, "129", ("129",), (("129",),)),
                 ),
                 inclusion_rules_applied=(),
                 analyst_merge_ref=None,
@@ -1370,7 +1280,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
             cutoff_at=CUTOFF_SH,
             run_id="run-1",
             rule_version=RULE_VERSION_DEFAULT,
-            candidate_set_version="m05-20261203-v1",
+            candidate_set_version=GOLDEN_VERSION,
             parent_candidate_set_version=None,
             hotspot_batch_id=BATCH_ID,
             directory_view=DIR_VIEW,
@@ -1413,6 +1323,21 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual(GOLDEN_BYTES, len(canonical_digest_preimage(tampered_set)))
         self.assertEqual(M12_GV01_TAMPERED_SHA256, compute_content_digest(tampered_set))
         self.assertFalse(verify_m05_digest(tampered_set, GOLDEN_SHA256))
+        # §5.3: only the second path changes -> digest and B-2 version both
+        # change; identical content reruns to the identical version.
+        def _with_paths(paths, view=DIR_VIEW):
+            ref = RawHotspotRef("10", SOURCE_OK, BATCH_ID, "1", paths[0], paths)
+            cand = replace(cand_1, aggregation_evidence=AggregationEvidence((ref,), (), None))
+            draft = replace(golden_set, candidates=(cand,), directory_view=view, candidate_set_version="")
+            v = derive_content_candidate_set_version(draft)
+            return v, compute_content_digest(replace(draft, candidate_set_version=v))
+        v1, d1 = _with_paths((("1", "4", "10"), ("1", "5", "10")))
+        v2, d2 = _with_paths((("1", "4", "10"), ("1", "6", "10")))
+        self.assertNotEqual((v1, d1), (v2, d2)); self.assertNotEqual(v1, v2); self.assertNotEqual(d1, d2)
+        self.assertEqual((v1, d1), _with_paths((("1", "4", "10"), ("1", "5", "10"))))
+        self.assertRegex(v1, r"^m05-20261203-v1-[0-9a-f]{16}$")
+        _, d3 = _with_paths((("1", "4", "10"), ("1", "5", "10")), snapshot_view(taxonomy=taxonomy_snapshot((("1001", "10"), ("1002", "21")))))
+        self.assertNotEqual(d1, d3)
 
     # ------------------------------------------------------------------
     # DTO Invariants & OPEN #1-#5 Preservation Check
@@ -1425,7 +1350,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         )
 
         ev = AggregationEvidence(
-            raw_hotspot_refs=(RawHotspotRef("1", SOURCE_OK, BATCH_ID, "1", ("1",)),)
+            raw_hotspot_refs=(RawHotspotRef("1", SOURCE_OK, BATCH_ID, "1", ("1",), (("1",),)),)
         )
         # FIRST_TIME cannot carry mainline_id
         with self.assertRaises(ValueError):

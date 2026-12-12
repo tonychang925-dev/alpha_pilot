@@ -133,8 +133,10 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # same change: until then such a payload fails closed at encode time
 # rather than being admitted by a prefix rule.
 FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
-    # core.contracts.m01 (1)
+    # core.contracts.m01 (3; dual-snapshot view added stage 1)
     ("core.contracts.m01", "Diagnostic"),
+    ("core.contracts.m01", "DirectorySnapshotView"),
+    ("core.contracts.m01", "SnapshotContentIdentity"),
     # core.contracts.m03 (20)
     ("core.contracts.m03", "CompletenessEvidence"),
     ("core.contracts.m03", "CompositeStatus"),

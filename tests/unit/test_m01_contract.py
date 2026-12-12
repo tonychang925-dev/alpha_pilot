@@ -34,7 +34,7 @@ class M01ContractTests(unittest.TestCase):
 
     def test_df01_capabilities_declare_units_and_evidence(self):
         capabilities = {item.capability_id: item for item in PostgresM01Adapter.capabilities()}
-        self.assertEqual(12, len(capabilities))
+        self.assertEqual(15, len(capabilities))
         self.assertIn(("amount_yuan", "CNY"), capabilities["read_equity_daily"].units)
         self.assertIn(
             ("amounts", "CNY-already-converted"),

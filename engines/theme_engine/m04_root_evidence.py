@@ -15,7 +15,25 @@ import hashlib
 import json
 from typing import Any, Mapping, Sequence
 
-from core.contracts.m01 import Diagnostic, ReadResult, Scope
+from core.contracts.m01 import (
+    Diagnostic,
+    DirectorySnapshotView,
+    OfficialL1CatalogSnapshot,
+    ReadResult,
+    Scope,
+    TaxonomyEdgesSnapshot,
+    directory_view_digest_json,
+)
+from core.contracts.u01_snapshot_contract import (
+    SNAPSHOT_HASH_SPECS,
+    ContractError,
+    PITStatus,
+    SnapshotRef,
+)
+from engines.theme_engine.official_root_resolver import (
+    OfficialRootResolver,
+    RootResolutionStatus,
+)
 from core.contracts.m04 import (
     ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND,
     CANONICAL_ARTIFACT_ORDER,
@@ -432,970 +450,119 @@ def validate_claim_span(
 # ---------------------------------------------------------------------------
 
 
-def _row_view_tuple(row: ThemeDirectoryRow) -> tuple[str, str, str]:
-    return (row.source, row.source_version or "", row.source_batch or "")
-
-
-def _parse_ancestors_raw(ancestors_raw: str | None) -> tuple[str, ...] | None:
-    """Parse comma-separated ancestors_raw stripping leading virtual root '0'.
-
-    Returns None when ancestors_raw is absent/blank, or a tuple of segments
-    (empty tuple if only '0'). Raises ValueError on malformed empty segment.
-    """
-
-    if ancestors_raw is None or ancestors_raw.strip() == "":
-        return None
-    parts = [part.strip() for part in ancestors_raw.split(",")]
-    if parts and parts[0] == "0":
-        parts = parts[1:]
-    if any(part == "" for part in parts):
-        raise ValueError("malformed empty segment in ancestors_raw")
-    return tuple(parts)
-
-
-def _is_valid_l1_entity(
-    node: ThemeDirectoryRow,
-    expected_id: str,
-    conflicting_keys: frozenset[str],
-) -> bool:
-    """Rule R5: 5-conjunct validity predicate for an official L1 directory entity."""
-
-    return (
-        node.raw_subject_id == expected_id
-        and node.level == 1
-        and node.name is not None
-        and node.name.strip() != ""
-        and node.parent_source_id in (None, "0")
-        and expected_id not in conflicting_keys
+def _snapshot_ref(identity) -> SnapshotRef:
+    # CURRENT_READ: PIT_UNVERIFIED + empty refs (registered; no PIT claim).
+    return SnapshotRef(
+        snapshot_kind=identity.snapshot_kind,
+        snapshot_id=identity.snapshot_id,
+        database_identity=identity.database_identity,
+        content_hash=identity.content_hash,
+        hash_spec=SNAPSHOT_HASH_SPECS[identity.hash_spec_name],
+        pit_status=PITStatus.PIT_UNVERIFIED,
+        pit_evidence_refs=(),
     )
 
 
-def _prepare_directory_view(
-    rows: Sequence[ThemeDirectoryRow],
-    requested_view: tuple[str, str, str] | None,
-) -> tuple[
-    tuple[str, str, str] | None,
-    dict[str, ThemeDirectoryRow],
-    frozenset[str],
-    Diagnostic | None,
-]:
-    """Rule R1(a) & R1(b): select unique directory view and detect conflicting duplicate keys."""
-
-    if requested_view is not None:
-        filtered = [r for r in rows if _row_view_tuple(r) == requested_view]
-        if not filtered:
-            return (
-                requested_view,
-                {},
-                frozenset(),
-                Diagnostic(
-                    code="M04_DIRECTORY_VIEW_EMPTY",
-                    message=f"explicit directory_view {requested_view!r} matched 0 directory rows",
-                    field="directory_view",
-                ),
-            )
-        effective_view: tuple[str, str, str] | None = requested_view
-    else:
-        distinct_views = sorted({_row_view_tuple(r) for r in rows})
-        if len(distinct_views) == 0:
-            return (
-                None,
-                {},
-                frozenset(),
-                Diagnostic(
-                    code="M04_DIRECTORY_VIEW_EMPTY",
-                    message="directory returned 0 rows; no effective directory view",
-                    field="directory_view",
-                ),
-            )
-        if len(distinct_views) >= 2:
-            return (
-                None,
-                {},
-                frozenset(),
-                Diagnostic(
-                    code="M04_DIRECTORY_VIEW_AMBIGUOUS",
-                    message=(
-                        f"directory contains {len(distinct_views)} distinct (source, source_version, source_batch) views "
-                        "and directory_view was not explicitly specified"
-                    ),
-                    field="directory_view",
-                ),
-            )
-        effective_view = distinct_views[0]
-        filtered = list(rows)
-
-    grouped: dict[str, list[ThemeDirectoryRow]] = {}
-    for row in filtered:
-        grouped.setdefault(row.raw_subject_id, []).append(row)
-
-    nodes_by_id: dict[str, ThemeDirectoryRow] = {}
-    conflicting: set[str] = set()
-    for key, group in grouped.items():
-        signatures = {
-            (r.raw_subject_id, r.name, r.level, r.parent_source_id, r.ancestors_raw)
-            for r in group
-        }
-        if len(signatures) > 1:
-            conflicting.add(key)
-        else:
-            nodes_by_id[key] = group[0]
-
-    return effective_view, nodes_by_id, frozenset(conflicting), None
-
-
-def _ancestors_clue_diagnostic(
-    raw_subject_key: str, ancestors_raw: str | None
-) -> tuple[Diagnostic, ...]:
-    if ancestors_raw is None or ancestors_raw.strip() == "":
-        return ()
-    return (
-        Diagnostic(
-            code="M04_ANCESTORS_RAW_CLUE",
-            message=f"unverified ancestors_raw clue: {ancestors_raw}",
-            field="ancestors_raw",
-            key=(raw_subject_key,),
-        ),
-    )
-
-
-def _resolve_single_key(
-    key: str,
-    nodes_by_id: Mapping[str, ThemeDirectoryRow],
-    conflicting_keys: frozenset[str],
-    upstream_l1_diags: tuple[Diagnostic, ...],
-) -> RootMapEntry:
-    """Execute deterministic Rules R1(b)–R5 for a single subject_key."""
-
-    if key in conflicting_keys:
-        return RootMapEntry(
-            raw_subject_key=key,
-            status=ArtifactStatus.UNKNOWN,
-            verified_l1_root_id=None,
-            root_mapping_path=(),
-            diagnostics=_dedup_sort_diagnostics(
-                (
-                    Diagnostic(
-                        code="M04_DUPLICATE_CONFLICT_KEY",
-                        message="conflicting duplicate rows for raw_subject_id in active directory view",
-                        key=(key,),
-                    ),
-                    *upstream_l1_diags,
-                )
-            ),
-        )
-
-    node = nodes_by_id.get(key)
-    if node is None:
-        return RootMapEntry(
-            raw_subject_key=key,
-            status=ArtifactStatus.UNKNOWN,
-            verified_l1_root_id=None,
-            root_mapping_path=(),
-            diagnostics=_dedup_sort_diagnostics(
-                (
-                    Diagnostic(
-                        code="M04_BROKEN_ANCESTOR_CHAIN",
-                        message="subject_key not present in active directory view",
-                        key=(key,),
-                    ),
-                    *upstream_l1_diags,
-                )
-            ),
-        )
-
-    clue_diags = _ancestors_clue_diagnostic(key, node.ancestors_raw)
-
-    if node.level is None or node.level < 1:
-        return RootMapEntry(
-            raw_subject_key=key,
-            status=ArtifactStatus.UNKNOWN,
-            verified_l1_root_id=None,
-            root_mapping_path=(),
-            diagnostics=_dedup_sort_diagnostics(
-                (
-                    Diagnostic(
-                        code="M04_LEVEL_INVERSION",
-                        message=f"invalid node level {node.level!r}",
-                        key=(key,),
-                    ),
-                    *clue_diags,
-                    *upstream_l1_diags,
-                )
-            ),
-        )
-
-    # Parse starting node's ancestors_raw (if present) for R4 consistency check
-    try:
-        start_anc_segs = _parse_ancestors_raw(node.ancestors_raw)
-    except ValueError:
-        return RootMapEntry(
-            raw_subject_key=key,
-            status=ArtifactStatus.UNKNOWN,
-            verified_l1_root_id=None,
-            root_mapping_path=(),
-            diagnostics=_dedup_sort_diagnostics(
-                (
-                    Diagnostic(
-                        code="M04_BROKEN_ANCESTOR_CHAIN",
-                        message="malformed ancestors_raw on subject node",
-                        key=(key,),
-                    ),
-                    *clue_diags,
-                    *upstream_l1_diags,
-                )
-            ),
-        )
-
-    if node.level == 1:
-        if start_anc_segs:
-            return RootMapEntry(
-                raw_subject_key=key,
-                status=ArtifactStatus.UNKNOWN,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=_dedup_sort_diagnostics(
-                    (
-                        Diagnostic(
-                            code="M04_PARENT_ANCESTOR_PATH_CONFLICT",
-                            message="level=1 entity declares non-empty ancestors_raw",
-                            key=(key,),
-                        ),
-                        *clue_diags,
-                        *upstream_l1_diags,
-                    )
-                ),
-            )
-        if not _is_valid_l1_entity(node, key, conflicting_keys):
-            return RootMapEntry(
-                raw_subject_key=key,
-                status=ArtifactStatus.UNKNOWN,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=_dedup_sort_diagnostics(
-                    (
-                        Diagnostic(
-                            code="M04_L1_ENTITY_MISSING_OR_INVALID",
-                            message="level=1 node failed R5 entity validity criteria",
-                            key=(key,),
-                        ),
-                        *clue_diags,
-                        *upstream_l1_diags,
-                    )
-                ),
-            )
-        return RootMapEntry(
-            raw_subject_key=key,
-            status=ArtifactStatus.COMPLETE,
-            verified_l1_root_id=key,
-            root_mapping_path=(key,),
-            diagnostics=(),
-        )
-
-    # level > 1: walk upward via R2 (parent_source_id primary) & R3 (ancestors_raw fallback when parent is NULL)
-    chain_reversed: list[ThemeDirectoryRow] = [node]
-    visited: set[str] = {node.raw_subject_id}
-    cur = node
-
-    while cur.level is not None and cur.level > 1:
-        cur_clue = _ancestors_clue_diagnostic(key, cur.ancestors_raw) or clue_diags
-        parent_id = (
-            cur.parent_source_id
-            if cur.parent_source_id not in (None, "")
-            else None
-        )
-
-        try:
-            cur_anc_segs = _parse_ancestors_raw(cur.ancestors_raw)
-        except ValueError:
-            return RootMapEntry(
-                raw_subject_key=key,
-                status=ArtifactStatus.UNKNOWN,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=_dedup_sort_diagnostics(
-                    (
-                        Diagnostic(
-                            code="M04_BROKEN_ANCESTOR_CHAIN",
-                            message="malformed ancestors_raw during upward traversal",
-                            key=(key, cur.raw_subject_id),
-                        ),
-                        *cur_clue,
-                        *upstream_l1_diags,
-                    )
-                ),
-            )
-
-        if parent_id is not None and parent_id != "0":
-            # R4 direct parent check when both parent_source_id and ancestors_raw are present
-            if cur_anc_segs is not None:
-                if len(cur_anc_segs) == 0 or cur_anc_segs[-1] != parent_id:
-                    return RootMapEntry(
-                        raw_subject_key=key,
-                        status=ArtifactStatus.UNKNOWN,
-                        verified_l1_root_id=None,
-                        root_mapping_path=(),
-                        diagnostics=_dedup_sort_diagnostics(
-                            (
-                                Diagnostic(
-                                    code="M04_PARENT_ANCESTOR_PATH_CONFLICT",
-                                    message=(
-                                        f"parent_source_id={parent_id!r} disagrees with "
-                                        f"ancestors_raw={cur.ancestors_raw!r}"
-                                    ),
-                                    key=(key, cur.raw_subject_id),
-                                ),
-                                *cur_clue,
-                                *upstream_l1_diags,
-                            )
-                        ),
-                    )
-            if parent_id in visited:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_ANCESTOR_CYCLE",
-                                message=f"cycle detected at ancestor {parent_id!r}",
-                                key=(key, parent_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            if parent_id in conflicting_keys:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_DUPLICATE_CONFLICT_KEY",
-                                message=f"conflicting duplicate rows for ancestor {parent_id!r}",
-                                key=(key, parent_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            parent_node = nodes_by_id.get(parent_id)
-            if parent_node is None:
-                code = (
-                    "M04_L1_ENTITY_MISSING_OR_INVALID"
-                    if cur.level == 2
-                    else "M04_BROKEN_ANCESTOR_CHAIN"
-                )
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code=code,
-                                message=f"parent entity {parent_id!r} missing in active directory view",
-                                key=(key, parent_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            if (
-                parent_node.level is None
-                or parent_node.level < 1
-                or parent_node.level >= cur.level
-            ):
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_LEVEL_INVERSION",
-                                message=(
-                                    f"ancestor {parent_id!r} level={parent_node.level!r} "
-                                    f"is not strictly less than child level={cur.level!r}"
-                                ),
-                                key=(key, parent_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            visited.add(parent_id)
-            chain_reversed.append(parent_node)
-            cur = parent_node
-        else:
-            # Rule R3: parent_source_id is NULL (or '0' on level > 1) -> verify ancestors_raw chain
-            if parent_id == "0" and cur_anc_segs is None:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_L1_ENTITY_MISSING_OR_INVALID",
-                                message="level > 1 node points to virtual root '0' without L1 entity",
-                                key=(key, cur.raw_subject_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            if not cur_anc_segs:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_BROKEN_ANCESTOR_CHAIN",
-                                message="parent_source_id is NULL and ancestors_raw has no ancestor IDs",
-                                key=(key, cur.raw_subject_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            if len(set(cur_anc_segs)) != len(cur_anc_segs) or any(
-                seg in visited for seg in cur_anc_segs
-            ):
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_ANCESTOR_CYCLE",
-                                message=f"cycle detected in ancestors_raw={cur.ancestors_raw!r}",
-                                key=(key, cur.raw_subject_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            for seg in cur_anc_segs:
-                if seg in conflicting_keys:
-                    return RootMapEntry(
-                        raw_subject_key=key,
-                        status=ArtifactStatus.UNKNOWN,
-                        verified_l1_root_id=None,
-                        root_mapping_path=(),
-                        diagnostics=_dedup_sort_diagnostics(
-                            (
-                                Diagnostic(
-                                    code="M04_DUPLICATE_CONFLICT_KEY",
-                                    message=f"conflicting duplicate rows for ancestor {seg!r}",
-                                    key=(key, seg),
-                                ),
-                                *cur_clue,
-                                *upstream_l1_diags,
-                            )
-                        ),
-                    )
-            top_id = cur_anc_segs[0]
-            missing_intermediate = [
-                seg for seg in cur_anc_segs[1:] if seg not in nodes_by_id
-            ]
-            top_missing = top_id not in nodes_by_id
-            if top_missing or missing_intermediate:
-                diags: list[Diagnostic] = []
-                if top_missing:
-                    diags.append(
-                        Diagnostic(
-                            code="M04_L1_ENTITY_MISSING_OR_INVALID",
-                            message=(
-                                f"candidate top L1 entity {top_id!r} from ancestors_raw "
-                                "is missing in active directory view"
-                            ),
-                            key=(key, top_id),
-                        )
-                    )
-                if missing_intermediate:
-                    diags.append(
-                        Diagnostic(
-                            code="M04_BROKEN_ANCESTOR_CHAIN",
-                            message=(
-                                f"intermediate ancestors {missing_intermediate!r} missing "
-                                "in active directory view"
-                            ),
-                            key=(key, cur.raw_subject_id),
-                        )
-                    )
-                diags.extend(cur_clue)
-                diags.extend(upstream_l1_diags)
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(diags),
-                )
-
-            anc_nodes = [nodes_by_id[seg] for seg in cur_anc_segs]
-            # Verify strict level progression L1 -> L2 -> ... -> cur.level
-            full_seq = anc_nodes + [cur]
-            if full_seq[0].level != 1:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_L1_ENTITY_MISSING_OR_INVALID",
-                                message=f"top ancestor {top_id!r} has level={full_seq[0].level!r}, expected 1",
-                                key=(key, top_id),
-                            ),
-                            *cur_clue,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            for idx in range(1, len(full_seq)):
-                prev_n = full_seq[idx - 1]
-                next_n = full_seq[idx]
-                if (
-                    prev_n.level is None
-                    or next_n.level is None
-                    or prev_n.level < 1
-                    or next_n.level <= prev_n.level
-                ):
-                    return RootMapEntry(
-                        raw_subject_key=key,
-                        status=ArtifactStatus.UNKNOWN,
-                        verified_l1_root_id=None,
-                        root_mapping_path=(),
-                        diagnostics=_dedup_sort_diagnostics(
-                            (
-                                Diagnostic(
-                                    code="M04_LEVEL_INVERSION",
-                                    message=(
-                                        f"non-increasing levels in ancestors_raw chain: "
-                                        f"{prev_n.raw_subject_id}(L{prev_n.level}) -> "
-                                        f"{next_n.raw_subject_id}(L{next_n.level})"
-                                    ),
-                                    key=(key, next_n.raw_subject_id),
-                                ),
-                                *cur_clue,
-                                *upstream_l1_diags,
-                            )
-                        ),
-                    )
-                # R4 check on intermediate ancestor nodes
-                if (
-                    idx < len(anc_nodes)
-                    and next_n.parent_source_id not in (None, "", "0")
-                    and next_n.parent_source_id != prev_n.raw_subject_id
-                ):
-                    return RootMapEntry(
-                        raw_subject_key=key,
-                        status=ArtifactStatus.UNKNOWN,
-                        verified_l1_root_id=None,
-                        root_mapping_path=(),
-                        diagnostics=_dedup_sort_diagnostics(
-                            (
-                                Diagnostic(
-                                    code="M04_PARENT_ANCESTOR_PATH_CONFLICT",
-                                    message=(
-                                        f"intermediate ancestor {next_n.raw_subject_id!r} parent_source_id "
-                                        f"conflicts with ancestors_raw chain"
-                                    ),
-                                    key=(key, next_n.raw_subject_id),
-                                ),
-                                *cur_clue,
-                                *upstream_l1_diags,
-                            )
-                        ),
-                    )
-
-            for anc_node in reversed(anc_nodes):
-                visited.add(anc_node.raw_subject_id)
-                chain_reversed.append(anc_node)
-            cur = anc_nodes[0]
-
-    top_node = chain_reversed[-1]
-    full_path = tuple(n.raw_subject_id for n in reversed(chain_reversed))
-
-    # Global R4 verification: if any node along the resolved chain declares both parent_source_id
-    # and ancestors_raw, verify top L1 and full ancestor prefix match the resolved chain.
-    for idx, chain_node in enumerate(reversed(chain_reversed)):
-        if chain_node.ancestors_raw is not None and chain_node.ancestors_raw.strip() != "":
-            try:
-                node_anc_segs = _parse_ancestors_raw(chain_node.ancestors_raw)
-            except ValueError:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_BROKEN_ANCESTOR_CHAIN",
-                                message="malformed ancestors_raw on resolved chain",
-                                key=(key, chain_node.raw_subject_id),
-                            ),
-                            *clue_diags,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-            expected_prefix = full_path[:idx]
-            if node_anc_segs != expected_prefix:
-                return RootMapEntry(
-                    raw_subject_key=key,
-                    status=ArtifactStatus.UNKNOWN,
-                    verified_l1_root_id=None,
-                    root_mapping_path=(),
-                    diagnostics=_dedup_sort_diagnostics(
-                        (
-                            Diagnostic(
-                                code="M04_PARENT_ANCESTOR_PATH_CONFLICT",
-                                message=(
-                                    f"resolved path prefix {expected_prefix!r} conflicts with "
-                                    f"ancestors_raw={chain_node.ancestors_raw!r}"
-                                ),
-                                key=(key, chain_node.raw_subject_id),
-                            ),
-                            *clue_diags,
-                            *upstream_l1_diags,
-                        )
-                    ),
-                )
-
-    # Rule R5: final top L1 entity 5-conjunct validity check
-    if not _is_valid_l1_entity(top_node, top_node.raw_subject_id, conflicting_keys):
-        return RootMapEntry(
-            raw_subject_key=key,
-            status=ArtifactStatus.UNKNOWN,
-            verified_l1_root_id=None,
-            root_mapping_path=(),
-            diagnostics=_dedup_sort_diagnostics(
-                (
-                    Diagnostic(
-                        code="M04_L1_ENTITY_MISSING_OR_INVALID",
-                        message=f"top entity {top_node.raw_subject_id!r} failed R5 L1 validity criteria",
-                        key=(key, top_node.raw_subject_id),
-                    ),
-                    *clue_diags,
-                    *upstream_l1_diags,
-                )
-            ),
-        )
-
-    return RootMapEntry(
-        raw_subject_key=key,
-        status=ArtifactStatus.COMPLETE,
-        verified_l1_root_id=top_node.raw_subject_id,
-        root_mapping_path=full_path,
-        diagnostics=(),
-    )
+def _resolver_diagnostic(raw: str, key: str) -> Diagnostic:
+    # Registered split: code = segment before the first colon, original
+    # string verbatim in message.
+    return Diagnostic(code=raw.split(":", 1)[0], message=raw, key=(key,))
 
 
 def evaluate_deterministic_root_map_from_directory(
     request: DeterministicRootMapRequest,
-    directory_result: ReadResult[ThemeDirectoryRow] | None,
+    catalog_snapshot: OfficialL1CatalogSnapshot | None = None,
+    taxonomy_snapshot: TaxonomyEdgesSnapshot | None = None,
     *,
-    directory_exception: str | None = None,
+    snapshot_exception: str | None = None,
 ) -> DeterministicRootMapResponse:
-    """Pure Proof B evaluation for RC-01(M) deterministic L1 Root mapping (zero side effects)."""
+    """RC-01(M) via the transplanted OfficialRootResolver, the sole root
+    path (integration v0.1 §5.3).  The old ancestors_raw/parent main chain
+    is deleted, not kept as fallback or positive control.  Both snapshots
+    are read once by the assembly and injected here."""
 
-    # B1: Pre-request validation (cutoff_at aware, purpose non-empty/non-blank)
-    pre_diags: list[Diagnostic] = []
+    def respond(status, entries, diags, view=request.directory_view, semantics="CURRENT_READ"):
+        return DeterministicRootMapResponse(
+            directory_view=view, read_semantics=semantics, status=status,
+            entries=tuple(entries), diagnostics=_dedup_sort_diagnostics(diags),
+        )
+
+    def all_entries(status, diags):
+        return [RootMapEntry(k, status, None, (), tuple(diags)) for k in request.subject_keys]
+
+    pre: list[Diagnostic] = []
     if not is_valid_aware_datetime(request.cutoff_at):
-        pre_diags.append(
-            Diagnostic(
-                code="M04_INVALID_CUTOFF",
-                message="cutoff_at must be a timezone-aware datetime with non-None utcoffset",
-                field="cutoff_at",
-            )
-        )
+        pre.append(Diagnostic("M04_INVALID_CUTOFF", "cutoff_at must be a timezone-aware datetime with non-None utcoffset", field="cutoff_at"))
     if not isinstance(request.purpose, str) or request.purpose.strip() == "":
-        pre_diags.append(
-            Diagnostic(
-                code="M04_UNAUTHORIZED_PURPOSE",
-                message="purpose must be a non-empty non-whitespace string",
-                field="purpose",
-            )
-        )
-    if pre_diags:
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.BLOCKED,
-            entries=(),
-            diagnostics=_dedup_sort_diagnostics(pre_diags),
-        )
-
-    # B2: strict_pit == True -> fail-closed UNKNOWN / PIT_REJECTED
+        pre.append(Diagnostic("M04_UNAUTHORIZED_PURPOSE", "purpose must be a non-empty non-whitespace string", field="purpose"))
+    if pre:
+        return respond(ArtifactStatus.BLOCKED, (), pre)
     if request.strict_pit:
-        pit_diag = Diagnostic(
-            code="M04_STRICT_PIT_REJECTED",
-            message="Phase 1A runs exclusively under CURRENT_READ; strict_pit=True is rejected",
-            field="strict_pit",
-        )
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.UNKNOWN,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=(pit_diag,),
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="PIT_REJECTED",
-            status=ArtifactStatus.UNKNOWN,
-            entries=entries,
-            diagnostics=(pit_diag,),
-        )
-
-    # B3: Upstream directory exception or FAILED
-    if directory_exception is not None or directory_result is None:
-        fail_diag = Diagnostic(
-            code="FAILED_SOURCE",
-            message=f"read_theme_directory failed: {directory_exception or 'missing directory result'}",
-            field="directory",
-        )
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.FAILED,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=(fail_diag,),
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.FAILED,
-            entries=entries,
-            diagnostics=(fail_diag,),
-        )
-
-    q_dir = map_m01_quality(directory_result.quality)
-    dir_diags = _dedup_sort_diagnostics(directory_result.diagnostics)
-
-    if q_dir is ArtifactStatus.FAILED:
-        eff_diags = dir_diags or (
-            Diagnostic(
-                code="FAILED_SOURCE",
-                message="read_theme_directory returned FAILED",
-                field="directory",
-            ),
-        )
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.FAILED,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=eff_diags,
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.FAILED,
-            entries=entries,
-            diagnostics=eff_diags,
-        )
-
-    # B4: Upstream directory BLOCKED
-    if q_dir is ArtifactStatus.BLOCKED:
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.BLOCKED,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=dir_diags,
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.BLOCKED,
-            entries=entries,
-            diagnostics=dir_diags,
-        )
-
-    # B5: Legal empty subject_keys (upstream not FAILED / BLOCKED)
+        d = Diagnostic("M04_STRICT_PIT_REJECTED", "Phase 1A runs exclusively under CURRENT_READ; strict_pit=True is rejected", field="strict_pit")
+        return respond(ArtifactStatus.UNKNOWN, all_entries(ArtifactStatus.UNKNOWN, (d,)), (d,), semantics="PIT_REJECTED")
+    if snapshot_exception is not None:
+        d = Diagnostic("FAILED_SOURCE", f"snapshot read failed: {snapshot_exception}", field="directory")
+        return respond(ArtifactStatus.FAILED, all_entries(ArtifactStatus.FAILED, (d,)), (d,))
+    if catalog_snapshot is None or taxonomy_snapshot is None:
+        d = Diagnostic("M04_SNAPSHOT_NOT_SUPPLIED", "official catalog and taxonomy snapshots must be injected by the assembly", field="directory")
+        return respond(ArtifactStatus.BLOCKED, all_entries(ArtifactStatus.BLOCKED, (d,)), (d,))
+    for snap in (catalog_snapshot, taxonomy_snapshot):
+        if snap.status == "FAILED":
+            diags = snap.run_diagnostics or (Diagnostic("FAILED_SOURCE", "snapshot read failed"),)
+            return respond(ArtifactStatus.FAILED, all_entries(ArtifactStatus.FAILED, diags), diags)
+        if snap.status != "COMPLETE" or snap.content_identity is None:
+            diags = snap.run_diagnostics or (Diagnostic("M04_SNAPSHOT_BLOCKED", f"snapshot status {snap.status}"),)
+            return respond(ArtifactStatus.BLOCKED, all_entries(ArtifactStatus.BLOCKED, diags), diags)
+    view = DirectorySnapshotView(catalog_snapshot.content_identity, taxonomy_snapshot.content_identity)
+    if request.directory_view is not None and request.directory_view != view:
+        d = Diagnostic("M04_DIRECTORY_VIEW_MISMATCH", "request directory_view differs from the injected snapshot content identities", field="directory_view")
+        return respond(ArtifactStatus.BLOCKED, all_entries(ArtifactStatus.BLOCKED, (d,)), (d,), view=view)
     if len(request.subject_keys) == 0:
-        empty_diag = Diagnostic(
-            code="M04_EMPTY_SUBJECT_KEYS",
-            message="subject_keys is empty; nothing to resolve",
-            field="subject_keys",
+        d = Diagnostic("M04_EMPTY_SUBJECT_KEYS", "subject_keys is empty; nothing to resolve", field="subject_keys")
+        return respond(ArtifactStatus.NOT_EVALUABLE, (), (d,), view=view)
+    try:
+        resolver = OfficialRootResolver(
+            catalog_snapshot.rows,
+            catalog_snapshot_ref=_snapshot_ref(catalog_snapshot.content_identity),
+            taxonomy_records=taxonomy_snapshot.rows,
+            taxonomy_snapshot_ref=_snapshot_ref(taxonomy_snapshot.content_identity),
         )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.NOT_EVALUABLE,
-            entries=(),
-            diagnostics=_dedup_sort_diagnostics((*dir_diags, empty_diag)),
-        )
+    except ContractError as exc:
+        d = Diagnostic("M04_SNAPSHOT_CONTRACT_ERROR", str(exc), field="directory")
+        return respond(ArtifactStatus.BLOCKED, all_entries(ArtifactStatus.BLOCKED, (d,)), (d,), view=view)
 
-    # B6a: q_dir == UNKNOWN
-    if q_dir is ArtifactStatus.UNKNOWN:
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.UNKNOWN,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=dir_diags,
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.UNKNOWN,
-            entries=entries,
-            diagnostics=dir_diags,
-        )
-
-    # B6b: q_dir == NOT_EVALUABLE with non-empty subject_keys -> 1-to-1 NOT_EVALUABLE entries
-    if q_dir is ArtifactStatus.NOT_EVALUABLE:
-        ne_diag = Diagnostic(
-            code="M04_DIRECTORY_NOT_EVALUABLE",
-            message="upstream read_theme_directory returned NOT_EVALUABLE",
-            field="directory",
-        )
-        combined = _dedup_sort_diagnostics((*dir_diags, ne_diag))
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.NOT_EVALUABLE,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=combined,
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=request.directory_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.NOT_EVALUABLE,
-            entries=entries,
-            diagnostics=combined,
-        )
-
-    # q_dir in {COMPLETE, PARTIAL} -> R1(a) view selection & R1(b)–R5 per-key resolution
-    effective_view, nodes_by_id, conflicting_keys, view_err = _prepare_directory_view(
-        directory_result.rows, request.directory_view
-    )
-    upstream_l1_diags = tuple(
-        d for d in dir_diags if d.code == "UNKNOWN_L1_COMPLETENESS"
-    )
-
-    if view_err is not None:
-        all_diags = _dedup_sort_diagnostics((*dir_diags, view_err))
-        entries = tuple(
-            RootMapEntry(
-                raw_subject_key=k,
-                status=ArtifactStatus.UNKNOWN,
-                verified_l1_root_id=None,
-                root_mapping_path=(),
-                diagnostics=all_diags,
-            )
-            for k in request.subject_keys
-        )
-        return DeterministicRootMapResponse(
-            directory_view=effective_view,
-            read_semantics="CURRENT_READ",
-            status=ArtifactStatus.UNKNOWN,
-            entries=entries,
-            diagnostics=all_diags,
-        )
-
-    entries_list = [
-        _resolve_single_key(k, nodes_by_id, conflicting_keys, upstream_l1_diags)
-        for k in request.subject_keys
-    ]
-    entries = tuple(entries_list)
-    complete_count = sum(1 for e in entries if e.status is ArtifactStatus.COMPLETE)
-
-    # B7 / B8 / B9
-    if complete_count == 0:
-        batch_status = ArtifactStatus.UNKNOWN
-    elif complete_count == len(entries) and q_dir is ArtifactStatus.COMPLETE:
-        batch_status = ArtifactStatus.COMPLETE
-    else:
-        batch_status = ArtifactStatus.PARTIAL
-
-    resp_diags = list(dir_diags)
-    for entry in entries:
-        for d in entry.diagnostics:
-            if d.code != "M04_ANCESTORS_RAW_CLUE":
-                resp_diags.append(d)
-
-    return DeterministicRootMapResponse(
-        directory_view=effective_view,
-        read_semantics="CURRENT_READ",
-        status=batch_status,
-        entries=entries,
-        diagnostics=_dedup_sort_diagnostics(resp_diags),
-    )
+    entries: list[RootMapEntry] = []
+    for key in request.subject_keys:
+        if not isinstance(key, str) or not key.isdigit() or key != key.strip():
+            d = Diagnostic("NON_NUMERIC_KEY", f"subject_key must be a numeric key: {key!r}", key=(str(key),))
+            entries.append(RootMapEntry(key, ArtifactStatus.UNKNOWN, None, (), (d,)))
+            continue
+        res = resolver.resolve(key)
+        diags = tuple(_resolver_diagnostic(x, key) for x in res.diagnostics)
+        if res.status is RootResolutionStatus.RESOLVED:
+            paths = tuple(sorted({tuple(reversed(x)) for x in res.mapping_paths}))
+            entries.append(RootMapEntry(
+                raw_subject_key=key, status=ArtifactStatus.COMPLETE,
+                verified_l1_root_id=res.root_keys[0], root_mapping_path=paths[0],
+                diagnostics=diags, mapping_paths=paths,
+            ))
+        else:
+            status_diag = Diagnostic(res.status.value, f"official root resolution {res.status.value} for {key}", key=(key,))
+            entries.append(RootMapEntry(key, ArtifactStatus.UNKNOWN, None, (), _dedup_sort_diagnostics((*diags, status_diag))))
+    complete = sum(1 for e in entries if e.status is ArtifactStatus.COMPLETE)
+    batch = ArtifactStatus.UNKNOWN if complete == 0 else ArtifactStatus.COMPLETE if complete == len(entries) else ArtifactStatus.PARTIAL
+    return respond(batch, entries, [d for e in entries for d in e.diagnostics], view=view)
 
 
 def resolve_deterministic_root_map(
     request: DeterministicRootMapRequest,
     *,
-    m01: M04M01ReadPort,
+    catalog_snapshot: OfficialL1CatalogSnapshot | None = None,
+    taxonomy_snapshot: TaxonomyEdgesSnapshot | None = None,
 ) -> DeterministicRootMapResponse:
-    """Port-wired RC-01(M) deterministic L1 Root mapping public entrypoint."""
-
-    if (
-        not is_valid_aware_datetime(request.cutoff_at)
-        or not isinstance(request.purpose, str)
-        or request.purpose.strip() == ""
-        or request.strict_pit
-    ):
-        return evaluate_deterministic_root_map_from_directory(request, None)
-
-    try:
-        dir_result = m01.read_theme_directory(
-            scope=Scope.all(),
-            purpose=request.purpose,
-        )
-    except Exception as exc:
-        return evaluate_deterministic_root_map_from_directory(
-            request,
-            None,
-            directory_exception=f"{type(exc).__name__}: {exc}",
-        )
-    return evaluate_deterministic_root_map_from_directory(request, dir_result)
+    """Snapshots are read once by the assembly; this entrypoint never
+    re-reads a directory behind the caller's back."""
+    return evaluate_deterministic_root_map_from_directory(request, catalog_snapshot, taxonomy_snapshot)
 
 
 def project_entries_for_m05(
@@ -1433,25 +600,24 @@ class M04RootMapPortAdapter:
 
     def __init__(
         self,
-        m01: M04M01ReadPort,
         *,
-        cutoff_at: datetime | None = None,
+        catalog_snapshot: OfficialL1CatalogSnapshot,
+        taxonomy_snapshot: TaxonomyEdgesSnapshot,
+        cutoff_at: datetime,
     ) -> None:
-        self._m01 = m01
+        # F-10: cutoff is required injection; no default now().
+        self._catalog = catalog_snapshot
+        self._taxonomy = taxonomy_snapshot
         self._cutoff_at = cutoff_at
 
     def resolve_deterministic_roots(
         self,
         *,
         subject_keys: Sequence[str],
-        directory_view: tuple[str, str, str] | None,
+        directory_view: DirectorySnapshotView | None,
         purpose: str,
     ) -> tuple[RootMapEntry, ...]:
-        cutoff = (
-            self._cutoff_at
-            if self._cutoff_at is not None
-            else datetime.now(timezone.utc)
-        )
+        cutoff = self._cutoff_at
         req = DeterministicRootMapRequest(
             subject_keys=tuple(subject_keys),
             purpose=purpose,
@@ -1459,12 +625,12 @@ class M04RootMapPortAdapter:
             directory_view=directory_view,
             strict_pit=False,
         )
-        resp = resolve_deterministic_root_map(req, m01=self._m01)
+        resp = resolve_deterministic_root_map(req, catalog_snapshot=self._catalog, taxonomy_snapshot=self._taxonomy)
         return project_entries_for_m05(resp.entries)
 
 
 # ---------------------------------------------------------------------------
-# Cross-Root Union Helper & Deterministic Digest Engine (M04-DIGEST-v1, §5.1)
+# Cross-Root Union Helper & Deterministic Digest Engine (M04-DIGEST-v2, §5.1)
 # ---------------------------------------------------------------------------
 
 
@@ -1576,14 +742,12 @@ def _serialize_rejected_record(
 
 
 def canonical_digest_preimage(artifact: M04ArtifactUnion) -> bytes:
-    """Build exact UTF-8 canonical JSON preimage per M04-DIGEST-v1 (Contract §5.1).
+    """Build exact UTF-8 canonical JSON preimage per M04-DIGEST-v2 (Contract §5.1).
 
     Explicitly excludes content_digest, outer publish_eligibility, run_id, and correlation_id.
     """
 
-    dir_view_json = (
-        list(artifact.directory_view) if artifact.directory_view is not None else None
-    )
+    dir_view_json = directory_view_digest_json(artifact.directory_view)
     cutoff_utc = to_utc_micro_iso(artifact.cutoff_at)
     diags_json = _serialize_diagnostics_for_digest(artifact.diagnostics)
 
@@ -1664,6 +828,7 @@ def canonical_digest_preimage(artifact: M04ArtifactUnion) -> bytes:
                     "diagnostics": _serialize_diagnostics_for_digest(r.diagnostics),
                     "event_id": r.event_id,
                     "raw_subject_key": r.raw_subject_key,
+                    "mapping_paths": [list(x) for x in r.mapping_paths],
                     "root_mapping_path": list(r.root_mapping_path),
                     "source": r.source,
                     "status": r.status.value,
@@ -1771,7 +936,7 @@ def canonical_digest_preimage(artifact: M04ArtifactUnion) -> bytes:
 
 
 def compute_content_digest(artifact: M04ArtifactUnion) -> str:
-    """Compute 64-char lowercase SHA-256 hex digest per M04-DIGEST-v1."""
+    """Compute 64-char lowercase SHA-256 hex digest per M04-DIGEST-v2."""
 
     return hashlib.sha256(canonical_digest_preimage(artifact)).hexdigest()
 
@@ -1782,11 +947,14 @@ def compute_content_digest(artifact: M04ArtifactUnion) -> str:
 
 
 def derive_scope_version(
-    directory_view: tuple[str, str, str] | None,
+    directory_view: DirectorySnapshotView | None,
 ) -> str | None:
     if directory_view is None:
         return None
-    return f"dir:{directory_view[0]}:{directory_view[1]}:{directory_view[2]}"
+    fingerprint = hashlib.sha256(
+        _canonical_json(directory_view_digest_json(directory_view)).encode("utf-8")
+    ).hexdigest()
+    return f"dir:{fingerprint}"
 
 
 def derive_m04_natural_version_key(artifact: M04ArtifactUnion) -> str:
@@ -1797,9 +965,10 @@ def derive_m04_natural_version_key(artifact: M04ArtifactUnion) -> str:
         "artifact_kind": artifact.artifact_kind,
         "contract_version": artifact.contract_version,
         "cutoff_at_utc": to_utc_micro_iso(artifact.cutoff_at),
-        "directory_view": (
-            list(artifact.directory_view) if artifact.directory_view is not None else None
-        ),
+        # B-2: full content_digest in the key spec (preimage excludes it,
+        # so no cycle); changing only a second path changes both.
+        "content_digest": artifact.content_digest,
+        "directory_view": directory_view_digest_json(artifact.directory_view),
         "rule_version": M04_RULE_VERSION,
         "trade_date": artifact.trade_date.isoformat(),
     }
@@ -1919,7 +1088,7 @@ def build_m04_evidence_refs(
         else "dir:UNSPECIFIED_VIEW"
     )
     dir_note = (
-        "UNKNOWN_L1_COMPLETENESS; official L1 directory entities unavailable (OPEN-M04-02)"
+        f"M01_THEME_DIRECTORY quality={dir_quality}; L2/L3 identity only"
         if dir_quality in _LIMITED_SOURCE_QUALITIES
         else None
     )
@@ -1945,7 +1114,7 @@ def build_m04_evidence_refs(
         )
     if isinstance(artifact, OfficialRootFundingScope) and len(artifact.verified_root_scopes) == 0:
         mem_notes.append(
-            "M04_NO_VERIFIED_L1_ROOT_FOR_SCOPE; L1 directory entities unavailable (OPEN-M04-02)"
+            "M04_NO_VERIFIED_L1_ROOT_FOR_SCOPE"
         )
     if mem_quality in _LIMITED_SOURCE_QUALITIES and not mem_notes:
         mem_notes.append(f"M01_THEME_MEMBERS quality={mem_quality}")
@@ -2056,9 +1225,6 @@ def _derive_limitations_and_disclosures(
     if isinstance(artifact, SubjectMembershipCoverageManifest):
         if artifact.coverage_scope is CoverageScope.DIRECTORY_ENUMERABLE_ONLY:
             items.add("OPEN-M04-03")
-    elif isinstance(artifact, OfficialRootFundingScope):
-        if len(artifact.verified_root_scopes) == 0:
-            items.add("OPEN-M04-02")
     elif isinstance(artifact, JyhfEventEvidenceArtifact):
         if artifact.artifact_status is ArtifactStatus.BLOCKED:
             items.add("OPEN-M04-01")
@@ -2146,7 +1312,7 @@ def build_m12_artifact_save_request(
 
 
 class M04DigestVerifier(M12DigestVerifierProtocol):
-    """M04-DIGEST-v1 verifier implementing M12DigestVerifierProtocol (Contract §5.3(3))."""
+    """M04-DIGEST-v2 verifier implementing M12DigestVerifierProtocol (Contract §5.3(3))."""
 
     def __init__(self, expected_payload_type: type) -> None:
         self._expected_payload_type = expected_payload_type
@@ -2201,7 +1367,7 @@ class M04DigestVerifier(M12DigestVerifierProtocol):
                 diagnostics=(
                     Diagnostic(
                         code="M12_DIGEST_PAYLOAD_MISMATCH",
-                        message="recomputed M04-DIGEST-v1 digest does not match request or payload content_digest",
+                        message="recomputed M04-DIGEST-v2 digest does not match request or payload content_digest",
                     ),
                 ),
             )
@@ -2317,7 +1483,7 @@ class M04DigestVerifier(M12DigestVerifierProtocol):
 
 
 class M04DigestVerifierRegistry:
-    """5-tuple M04-DIGEST-v1 verifier dispatch registry aligned with M12 OPEN-M12-05."""
+    """5-tuple M04-DIGEST-v2 verifier dispatch registry aligned with M12 OPEN-M12-05."""
 
     def __init__(self, *, register_frozen_m04: bool = False) -> None:
         self._verifiers: dict[tuple[str, str, str], M12DigestVerifierProtocol] = {}
@@ -2966,9 +2132,10 @@ def _evaluate_s_leg_and_sort(
     batch: JiuyanBatchRow | None,
     manifest: SubjectMembershipCoverageManifest,
     q_mem: ArtifactStatus,
-    directory_result: ReadResult[ThemeDirectoryRow] | None,
-    directory_exception: str | None,
-    effective_directory_view: tuple[str, str, str] | None,
+    catalog_snapshot: OfficialL1CatalogSnapshot | None,
+    taxonomy_snapshot: TaxonomyEdgesSnapshot | None,
+    snapshot_exception: str | None,
+    effective_directory_view: DirectorySnapshotView | None,
     leg_enabled: bool,
     leg_output: SemanticLegOutput | None,
     leg_exception: str | None,
@@ -3268,9 +2435,8 @@ def _evaluate_s_leg_and_sort(
             strict_pit=False,
         )
         rc01_resp = evaluate_deterministic_root_map_from_directory(
-            rc01_req,
-            directory_result,
-            directory_exception=directory_exception,
+            rc01_req, catalog_snapshot, taxonomy_snapshot,
+            snapshot_exception=snapshot_exception,
         )
         if rc01_resp.status is ArtifactStatus.FAILED:
             out_diags.append(
@@ -3821,17 +2987,14 @@ def evaluate_m04_evidence_from_inputs(
         q_dir = map_m01_quality(dir_result.quality)
         dir_quality_str = dir_result.quality
         dir_diags = list(dir_result.diagnostics)
-        if request.directory_view is not None:
-            effective_dir_view = request.directory_view
-            scoped_dir_rows = [
-                r
-                for r in dir_result.rows
-                if _row_view_tuple(r) == request.directory_view
-            ]
-        else:
-            distinct_views = sorted({_row_view_tuple(r) for r in dir_result.rows})
-            effective_dir_view = distinct_views[0] if len(distinct_views) == 1 else None
-            scoped_dir_rows = list(dir_result.rows)
+        # Registered (§3): L2/L3 scope keeps the unspecified-view = all-rows
+        # semantics (the L2/L3 table holds two views; none is pretended
+        # unique) and root mapping goes only through the Resolver.  The
+        # snapshot directory_view never filters L2/L3 identity rows.
+        effective_dir_view = request.directory_view
+        if effective_dir_view is None and inputs.catalog_snapshot is not None and inputs.taxonomy_snapshot is not None and inputs.catalog_snapshot.content_identity is not None and inputs.taxonomy_snapshot.content_identity is not None:
+            effective_dir_view = DirectorySnapshotView(inputs.catalog_snapshot.content_identity, inputs.taxonomy_snapshot.content_identity)
+        scoped_dir_rows = list(dir_result.rows)
         requested_dir_keys = tuple(
             dict.fromkeys(r.raw_subject_id for r in scoped_dir_rows)
         )
@@ -3959,8 +3122,8 @@ def evaluate_m04_evidence_from_inputs(
         )
         c3_scope_resp = evaluate_deterministic_root_map_from_directory(
             c3_scope_req,
-            dir_result,
-            directory_exception=dir_exc,
+            inputs.catalog_snapshot, inputs.taxonomy_snapshot,
+            snapshot_exception=inputs.snapshot_exception,
         )
     else:
         # Still evaluate C3 status on directory keys if any, else q_dir
@@ -3973,8 +3136,8 @@ def evaluate_m04_evidence_from_inputs(
         )
         c3_scope_resp = evaluate_deterministic_root_map_from_directory(
             c3_scope_req,
-            dir_result,
-            directory_exception=dir_exc,
+            inputs.catalog_snapshot, inputs.taxonomy_snapshot,
+            snapshot_exception=inputs.snapshot_exception,
         )
 
     root_to_subjects: dict[str, set[str]] = {}
@@ -4015,7 +3178,7 @@ def evaluate_m04_evidence_from_inputs(
         scope_diags.append(
             Diagnostic(
                 code="M04_NO_VERIFIED_L1_ROOT_FOR_SCOPE",
-                message="0 verified official L1 roots available; official_root_funding_scope fails closed to UNKNOWN (OPEN-M04-02)",
+                message="0 verified official L1 roots in scope; official_root_funding_scope fails closed to UNKNOWN",
             )
         )
     scope_tmp = OfficialRootFundingScope(
@@ -4081,8 +3244,8 @@ def evaluate_m04_evidence_from_inputs(
                 directory_view=request.directory_view,
                 strict_pit=False,
             ),
-            dir_result,
-            directory_exception=dir_exc,
+            inputs.catalog_snapshot, inputs.taxonomy_snapshot,
+            snapshot_exception=inputs.snapshot_exception,
         )
         s_c3_ev = c3_ev_resp.status
         jyhf_diags.extend(c3_ev_resp.diagnostics)
@@ -4110,6 +3273,7 @@ def evaluate_m04_evidence_from_inputs(
                     ),
                     status=entry.status,
                     diagnostics=entry.diagnostics,
+                    mapping_paths=entry.mapping_paths,
                 )
             )
     else:
@@ -4170,8 +3334,9 @@ def evaluate_m04_evidence_from_inputs(
         batch=jiuyan_batch,
         manifest=manifest,
         q_mem=q_mem,
-        directory_result=dir_result,
-        directory_exception=dir_exc,
+        catalog_snapshot=inputs.catalog_snapshot,
+        taxonomy_snapshot=inputs.taxonomy_snapshot,
+        snapshot_exception=inputs.snapshot_exception,
         effective_directory_view=request.directory_view,
         leg_enabled=inputs.event_leg_enabled,
         leg_output=inputs.event_leg_output,
@@ -4207,8 +3372,9 @@ def evaluate_m04_evidence_from_inputs(
         batch=jiuyan_batch,
         manifest=manifest,
         q_mem=q_mem,
-        directory_result=dir_result,
-        directory_exception=dir_exc,
+        catalog_snapshot=inputs.catalog_snapshot,
+        taxonomy_snapshot=inputs.taxonomy_snapshot,
+        snapshot_exception=inputs.snapshot_exception,
         effective_directory_view=request.directory_view,
         leg_enabled=inputs.industry_logic_leg_enabled,
         leg_output=inputs.industry_logic_leg_output,
@@ -4340,6 +3506,8 @@ def run_m04_evidence(
     request: M04EvidenceRunRequest,
     *,
     m01: M04M01ReadPort,
+    catalog_snapshot: OfficialL1CatalogSnapshot | None = None,
+    taxonomy_snapshot: TaxonomyEdgesSnapshot | None = None,
     semantic_port: M04SemanticLegPort | None = None,
     handover_port: M04M12HandoverPort | None = None,
     m12_context: ExecutionContext | None = None,
@@ -4372,14 +3540,7 @@ def run_m04_evidence(
     if dir_exc is None and dir_result is not None:
         q_dir = map_m01_quality(dir_result.quality)
         if q_dir in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
-            if request.directory_view is not None:
-                dir_rows = [
-                    r
-                    for r in dir_result.rows
-                    if _row_view_tuple(r) == request.directory_view
-                ]
-            else:
-                dir_rows = list(dir_result.rows)
+            dir_rows = list(dir_result.rows)  # L2/L3 all-rows semantics (§3)
             dir_keys = tuple(dict.fromkeys(r.raw_subject_id for r in dir_rows))
             try:
                 mem_result = m01.read_theme_members(
@@ -4434,6 +3595,8 @@ def run_m04_evidence(
             M04PureInputBundle(
                 directory_result=dir_result,
                 directory_exception=dir_exc,
+                catalog_snapshot=catalog_snapshot,
+                taxonomy_snapshot=taxonomy_snapshot,
                 members_result=mem_result,
                 members_exception=mem_exc,
                 jyhf_events_result=jyhf_result,
@@ -4468,8 +3631,9 @@ def run_m04_evidence(
                 logic_leg_exc = f"{type(exc).__name__}: {exc}"
 
     bundle = M04PureInputBundle(
-        directory_result=dir_result,
-        directory_exception=dir_exc,
+        catalog_snapshot=inputs.catalog_snapshot,
+        taxonomy_snapshot=inputs.taxonomy_snapshot,
+        snapshot_exception=inputs.snapshot_exception,
         members_result=mem_result,
         members_exception=mem_exc,
         jyhf_events_result=jyhf_result,

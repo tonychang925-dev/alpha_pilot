@@ -12,14 +12,19 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Mapping, Protocol, Sequence
 
-from core.contracts.m01 import Diagnostic
+from core.contracts.m01 import (
+    Diagnostic,
+    DirectorySnapshotView,
+    HotspotBatchCredential,
+    validate_mapping_paths,
+)
 
 
 # ---------------------------------------------------------------------------
 # Version, Schema, Policy & Registered OPEN Constants (Contract §2.3 & §7)
 # ---------------------------------------------------------------------------
 
-DIGEST_SCHEMA_VERSION = "M05-DIGEST-v1"
+DIGEST_SCHEMA_VERSION = "M05-DIGEST-v2"  # v2: dual-snapshot directory_view + mapping_paths (integration v0.1 §5.3)
 RULE_VERSION_DEFAULT = "M05-v0.1"
 CONTRACT_VERSION_M05 = "M05-v0.1.2"
 READ_SEMANTICS_PHASE1A = "CURRENT_READ"
@@ -195,6 +200,7 @@ class HotspotBatchReadResult:
     records: tuple[RawHotspotRecord, ...]
     read_semantics: str = READ_SEMANTICS_PHASE1A
     diagnostics: tuple[Diagnostic, ...] = ()
+    credential: HotspotBatchCredential | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +210,7 @@ class M04RootMapEntry:
     verified_l1_root_id: str | None
     root_mapping_path: tuple[str, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    mapping_paths: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in _M04_ENTRY_ALLOWED_STATUSES:
@@ -226,6 +233,12 @@ class M04RootMapEntry:
                 raise ValueError(
                     f"Non-COMPLETE M04RootMapEntry ({self.status.value}) must have verified_l1_root_id=None and root_mapping_path=()"
                 )
+        validate_mapping_paths(
+            self.mapping_paths,
+            root_id=self.verified_l1_root_id,
+            root_mapping_path=self.root_mapping_path,
+            label="M04RootMapEntry",
+        )
 
 
 @dataclass(frozen=True)
@@ -274,7 +287,7 @@ class M04RootMapPort(Protocol):
         self,
         *,
         subject_keys: Sequence[str],
-        directory_view: tuple[str, str, str] | None,
+        directory_view: DirectorySnapshotView | None,
         purpose: str,
     ) -> tuple[M04RootMapEntry, ...]: ...
 
@@ -312,7 +325,7 @@ class CandidateDiscoveryRequest:
     run_id: str
     purpose: str
     hotspot_batch_id: str | None = None
-    directory_view: tuple[str, str, str] | None = None  # (source, source_version, source_batch)
+    directory_view: DirectorySnapshotView | None = None  # dual-snapshot content identities (F-02)
     m12_snapshot_version: str | None = None  # Authoritative M12 CURRENT_READ snapshot version (Registry + Live)
     inclusion_rules: tuple[InclusionRule, ...] = ()
     analyst_merge: AnalystMergeDirective | None = None
@@ -326,6 +339,15 @@ class RawHotspotRef:
     batch_id: str
     verified_l1_root_id: str | None = None  # Verbatim copy of M04RootMapEntry.verified_l1_root_id
     root_mapping_path: tuple[str, ...] = ()  # Verbatim copy of M04RootMapEntry.root_mapping_path
+    mapping_paths: tuple[tuple[str, ...], ...] = ()  # Verbatim copy of all M04 paths (F-01)
+
+    def __post_init__(self) -> None:
+        validate_mapping_paths(
+            self.mapping_paths,
+            root_id=self.verified_l1_root_id,
+            root_mapping_path=self.root_mapping_path,
+            label="RawHotspotRef",
+        )
 
 
 @dataclass(frozen=True)
@@ -361,6 +383,7 @@ class UnmappedHotspotRecord:
     reason_code: str
     verified_l1_root_id: str | None = None  # Must always be None per Contract §2.4(5)
     root_mapping_path: tuple[str, ...] = ()  # Must always be () per Contract §2.4(5)
+    mapping_paths: tuple[tuple[str, ...], ...] = ()  # Must always be () (F-01)
 
     def __post_init__(self) -> None:
         if self.status not in _UNMAPPED_ALLOWED_STATUSES:
@@ -375,6 +398,8 @@ class UnmappedHotspotRecord:
             raise ValueError(
                 "UnmappedHotspotRecord.root_mapping_path must always be ()"
             )
+        if self.mapping_paths != ():
+            raise ValueError("UnmappedHotspotRecord.mapping_paths must always be ()")
 
 
 @dataclass(frozen=True)
@@ -445,7 +470,7 @@ class FixedCandidateSet:
     candidate_set_version: str
     parent_candidate_set_version: str | None
     hotspot_batch_id: str | None
-    directory_view: tuple[str, str, str] | None  # Verbatim copy of request.directory_view
+    directory_view: DirectorySnapshotView | None  # Verbatim copy of request.directory_view
     read_semantics: str  # Phase 1A constant "CURRENT_READ"
     artifact_status: ArtifactStatus
     digest_publish_eligibility: PublishEligibility
