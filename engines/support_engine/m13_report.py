@@ -2024,7 +2024,7 @@ class M13ReportService:
                 ArtifactStatus.COMPLETE if p.report_gate_status is ReportGateStatus.GENERATED
                 else ArtifactStatus.PARTIAL,
                 eligibility, p, (), p.referenced_pinned_versions, (),
-                parent_version_ref=p.parent_report_version_ref,
+                target_scope_key="MARKET_WIDE", parent_version_ref=p.parent_report_version_ref,
                 report_type=p.report_type.value, template_version=p.template_version,
                 referenced_pinned_versions=p.referenced_pinned_versions,
                 approval_state=p.approval_state.value))

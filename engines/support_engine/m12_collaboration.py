@@ -145,6 +145,7 @@ from core.contracts.m12 import (
     SaveHandoverReceipt,
     SaveStatus,
     SnapshotDomain,
+    SnapshotEmptyKind,
     WholeNodeAggregationRequest,
     WholeNodeAggregationResult,
     WritePortKind,
@@ -176,6 +177,9 @@ from core.contracts.m12 import (
     M12_SEED_UNVERIFIED_OR_UNAPPROVED,
     M12_STORE_IO_OR_TX_FAILED,
     M12_VERSION_CONFLICT,
+)
+from engines.support_engine.rs05_internal_anchor import (
+    ANCHOR_DOMAIN, ANCHOR_SNAPSHOT_VERSION, validate_internal_anchor_row,
 )
 
 # ---------------------------------------------------------------------------
@@ -210,7 +214,7 @@ class BudgetCheck:
 REQUIRED_ASSET_ROW_FIELDS = (
     "asset_category", "authority_class", "write_port", "producer_module",
     "artifact_kind", "natural_version_key", "pinned_version_ref",
-    "subject_ref", "trade_date", "cutoff_at", "read_semantics",
+    "subject_ref", "target_scope_key", "trade_date", "cutoff_at", "read_semantics",
     "contract_version", "rule_version", "digest_schema_version",
     "content_digest", "artifact_status", "digest_publish_eligibility",
     "publish_eligibility", "save_status", "persisted_at", "payload",
@@ -430,7 +434,7 @@ def save_request_guard(req: ArtifactSaveRequest) -> GuardFailure | None:
             value = getattr(ref, name)
             if value is not None and not is_aware(value):
                 return _fail(M12_INVALID_CUTOFF, f"evidence_refs.{name} naive", name)
-    for name in ("producer_module", "artifact_kind", "subject_ref",
+    for name in ("producer_module", "artifact_kind", "subject_ref", "target_scope_key",
                  "contract_version", "rule_version", "digest_schema_version",
                  "content_digest"):
         if is_blank(getattr(req, name)):
@@ -881,9 +885,22 @@ class _FrozenModuleVerifier:
             out.append(("plan_id", "核心产物 plan 恒 None"))
         # 模块异名归属（notes-upstream）
         if self._module == "M05":
-            from core.contracts.m05 import M05_ARTIFACT_KIND
+            from core.contracts.m05 import CONTRACT_VERSION_M05, DIGEST_SCHEMA_VERSION, M05_ARTIFACT_KIND
+            # G7/G8 stage-1 M05-only attribution; exact fields, no getattr defaults.
             check("artifact_kind", M05_ARTIFACT_KIND, req.artifact_kind)
             check("natural_version_key", p.candidate_set_version, req.natural_version_key)
+            check("subject_ref", "market:m05_fixed_candidate_set", req.subject_ref)
+            check("target_scope_key", "MARKET_WIDE", req.target_scope_key)
+            check("contract_version", CONTRACT_VERSION_M05, req.contract_version)
+            check("digest_schema_version", DIGEST_SCHEMA_VERSION, req.digest_schema_version)
+            if p.directory_view is None:
+                out.append(("directory_view", "M05 dual-snapshot directory_view is required"))
+            if is_blank(p.hotspot_batch_id):
+                out.append(("hotspot_batch_id", "M05 credentialed hotspot_batch_id is required"))
+            if not req.upstream_pinned_refs:
+                out.append(("upstream_pinned_refs", "M05 fixed upstream/anchor refs are required"))
+            if req.scope_version is not None:
+                out.append(("scope_version", "M05 stage-1 scope is target_scope_key, not scope_version"))
         elif self._module == "M08":
             from core.contracts.m08 import M08_ARTIFACT_KIND
             check("artifact_kind", M08_ARTIFACT_KIND, req.artifact_kind)
@@ -963,11 +980,13 @@ def not_attempted_outer(artifact_status: ArtifactStatus,
 
 
 def classify_receipt(receipt: SaveHandoverReceipt | None, verified_digest: str) -> str:
-    """RC1 三条件充要；RC2 数学完整补集（None/SAVE_FAILED/NOT_ATTEMPTED/空白/错配）。"""
+    """RC1: SAVED/ref/digest plus F-04 aware-UTC persisted_at; RC2 complement."""
     if (receipt is not None and receipt.save_status is SaveStatus.SAVED
             and not is_blank(receipt.pinned_version_ref)
             and receipt.echoed_content_digest == verified_digest
-            and not is_blank(receipt.echoed_content_digest)):
+            and not is_blank(receipt.echoed_content_digest)
+            and is_aware(receipt.persisted_at)
+            and receipt.persisted_at.utcoffset() == timedelta(0)):
         return "RC1"
     return "RC2"
 
@@ -994,7 +1013,8 @@ def apply_save_receipt_outer(receipt: SaveHandoverReceipt | None, verified_diges
 
 def classify_save_store(h_store: str, k_ver: str, r_check: str, *,
                         pinned_ref: str | None = None, verified_digest: str = "",
-                        diagnostics: tuple[Diagnostic, ...] = ()) -> SaveHandoverReceipt:
+                        diagnostics: tuple[Diagnostic, ...] = (),
+                        persisted_at: datetime | None = None) -> SaveHandoverReceipt:
     """S-B 12 格：HS2 全故障；KV3 冲突优先于回执；RC2 拒认且摘要恒 None。"""
     if h_store == "HS2":
         return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
@@ -1006,7 +1026,8 @@ def classify_save_store(h_store: str, k_ver: str, r_check: str, *,
         return SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None, False,
                                     M12_STORE_IO_OR_TX_FAILED, diagnostics)
     return SaveHandoverReceipt(SaveStatus.SAVED, pinned_ref, verified_digest,
-                                k_ver == "KV2", None, diagnostics)
+                                k_ver == "KV2", None, diagnostics,
+                                persisted_at=persisted_at)
 
 
 def allocate_pinned_version_ref(asset_category: str, producer_module: str,
@@ -1027,6 +1048,8 @@ def _missing_row_fields(row: dict) -> list[str]:
         missing.append("cutoff_at(naive)")
     if row.get("persisted_at") is not None and not is_aware(row["persisted_at"]):
         missing.append("persisted_at(naive)")
+    if row.get("target_scope_key") is not None and is_blank(row["target_scope_key"]):
+        missing.append("target_scope_key(blank)")
     payload = row.get("payload")
     if payload is not None and hasattr(payload, "has_internal_scope_conflict") \
             and type(getattr(payload, "has_internal_scope_conflict")) is not bool:
@@ -1110,6 +1133,7 @@ def _descriptor_from_row(row: dict) -> AssetDescriptor:
         evidence_refs=tuple(row.get("evidence_refs") or ()),
         limitations_and_open_disclosures=tuple(
             row.get("limitations_and_open_disclosures") or ()),
+        target_scope_key=row["target_scope_key"],
     )
 
 
@@ -1163,6 +1187,22 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
             or row.get("snapshot_domain") != req.snapshot_domain.value
             or row.get("trade_date") != req.trade_date):
         return st5(M12_RS05_SNAPSHOT_NOT_FOUND, "版本/域/日期回显错配")
+    if (row.get("snapshot_domain") == ANCHOR_DOMAIN
+            and row.get("snapshot_version") == ANCHOR_SNAPSHOT_VERSION):
+        # Closed section 6.5.1 branch.  Identity命中后只走这里；违例整批
+        # ST5/零透传，绝不回落 CMD 分支让伪造 CMD 形绕过。
+        if req.expected_as_of_basis is not None and row.get("snapshot_as_of_basis") != req.expected_as_of_basis:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "internal anchor basis expectation mismatch")
+        violation = validate_internal_anchor_row(row)
+        if violation is not None:
+            return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
+                       f"RS05 internal anchor closed predicate violation: {violation}")
+        filtered = tuple(row["records"])
+        for field, wanted in (("mainline_id", req.mainline_id_filter),
+                              ("root_id", req.root_id_filter), ("domain", req.domain_filter)):
+            if wanted is not None:
+                filtered = tuple(r for r in filtered if r.get(field) == wanted)
+        return "ST1", None, filtered, ()
     if row.get("seed_provenance") == SEED_PROVENANCE_R_A3_20261204:  # OPEN-M12-02 关闭前恒阻断，无开关
         return ("ST4", M12_SEED_UNVERIFIED_OR_UNAPPROVED, (),
                 (_diag(M12_SEED_UNVERIFIED_OR_UNAPPROVED, "R-a3 种子未核证/未授权"),))
@@ -1300,9 +1340,12 @@ def project_snapshot(req: FormalHistorySnapshotRequest, h_store: str, s_truth: s
     if s_truth == "ST3":
         return FormalHistorySnapshotEnvelope(ArtifactStatus.UNKNOWN,
                                              is_verified_legal_empty=None, **common)
+    empty_kind = (SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY if s_truth == "ST2"
+                  else SnapshotEmptyKind.NON_EMPTY if records
+                  else SnapshotEmptyKind.FILTERED_EMPTY_NOT_LEGAL_EMPTY)
     return FormalHistorySnapshotEnvelope(
         ArtifactStatus.COMPLETE, is_verified_legal_empty=(s_truth == "ST2"),
-        records=tuple(records),
+        records=tuple(records), empty_kind=empty_kind,
         isolated_unconfirmed_candidates=tuple(row.get("isolated_unconfirmed_candidates") or ()),
         candidate_channel_status=row.get("candidate_channel_status"), **common)
 
@@ -1542,9 +1585,20 @@ def check_snapshot_envelope(env: FormalHistorySnapshotEnvelope, e: Rs05SnapshotE
                    and env.contains_same_day_t_cmd_changes is False)))
     if ok and env.read_status is ArtifactStatus.COMPLETE:
         ok = (type(env.is_verified_legal_empty) is bool
-              and env.is_verified_legal_empty == (len(env.records) == 0)
+              and env.empty_kind in tuple(SnapshotEmptyKind)
+              and (env.empty_kind is not SnapshotEmptyKind.NON_EMPTY or bool(env.records))
+              and (env.empty_kind is not SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
+                   or (not env.records and env.is_verified_legal_empty is True))
+              and (env.empty_kind is not SnapshotEmptyKind.FILTERED_EMPTY_NOT_LEGAL_EMPTY
+                   or (not env.records and env.is_verified_legal_empty is False))
               and (e.expected_mainline_id is None or all(
                   isinstance(r, dict) and r.get("mainline_id") == e.expected_mainline_id
+                  for r in env.records))
+              and (e.expected_root_id_filter is None or all(
+                  isinstance(r, dict) and r.get("root_id") == e.expected_root_id_filter
+                  for r in env.records))
+              and (e.expected_domain_filter is None or all(
+                  isinstance(r, dict) and r.get("domain") == e.expected_domain_filter
                   for r in env.records)))
     if ok and env.read_status is ArtifactStatus.UNKNOWN:
         ok = env.records == () and env.is_verified_legal_empty is None
@@ -1704,7 +1758,8 @@ def _idempotency_meta(req: ArtifactSaveRequest, verified: str) -> dict:
         "asset_category": req.asset_category.value, "authority_class": req.authority_class.value,
         "write_port": req.target_write_port.value, "producer_module": req.producer_module,
         "artifact_kind": req.artifact_kind, "natural_version_key": req.natural_version_key,
-        "subject_ref": req.subject_ref, "trade_date": req.trade_date.isoformat(),
+        "subject_ref": req.subject_ref, "target_scope_key": req.target_scope_key,
+        "trade_date": req.trade_date.isoformat(),
         "cutoff_at": req.cutoff_at.astimezone(timezone.utc).isoformat(),
         "read_semantics": req.read_semantics, "contract_version": req.contract_version,
         "rule_version": req.rule_version, "digest_schema_version": req.digest_schema_version,
@@ -1813,17 +1868,28 @@ class M12Service:
                                   (issued, p.principal_id, context.correlation_id, channel, params))
         return issued
 
-    def _trusted_projection(self, projection, context, channel, params) -> bool:
+    def _projection_identity_params(self, projection, context, channel):
+        """T15f first half: registration/tamper/principal/correlation/channel.
+
+        Returns bound params only for a genuinely trusted projection.  A
+        params mismatch is deliberately not permission denial here; callers
+        adjudicate it as binding BE2/BB2 after identity and auth pass.
+        """
         entry = self._live(self._projections, projection.projection_id or "")
         if entry is None:
-            return False
+            return None
         original, principal_id, correlation_id, bound_channel, bound_params = entry
         p = context.verified_caller_principal
-        return (projection == original
+        if not (projection == original
                 and projection.issued_by_read_port_id == self._read_port_id
                 and principal_id == (p.principal_id if p else None)
                 and correlation_id == context.correlation_id
-                and bound_channel is channel and bound_params == params)
+                and bound_channel is channel):
+            return None
+        return bound_params
+
+    def _trusted_projection(self, projection, context, channel, params) -> bool:
+        return self._projection_identity_params(projection, context, channel) == params
 
     def _issue_edge(self, edge: HandoverEdgeRecord) -> HandoverEdgeRecord:
         self._prune(self._edges)
@@ -1942,7 +2008,8 @@ class M12Service:
             "pinned_version_ref": allocate_pinned_version_ref(
                 request.asset_category.value, request.producer_module,
                 request.artifact_kind, request.natural_version_key),
-            "subject_ref": request.subject_ref, "trade_date": request.trade_date,
+            "subject_ref": request.subject_ref,
+            "target_scope_key": request.target_scope_key, "trade_date": request.trade_date,
             "cutoff_at": request.cutoff_at, "read_semantics": request.read_semantics,
             "contract_version": request.contract_version,
             "rule_version": request.rule_version,
@@ -1975,14 +2042,18 @@ class M12Service:
             k_ver = "KV3"
             diagnostics = (*diagnostics, _diag(
                 M12_VERSION_CONFLICT, "同幂等键异摘要或归属/证据/上游引用冲突，旧版零改动"))
+        stored_persisted = authoritative.get("persisted_at")
+        persisted_at = (stored_persisted.astimezone(timezone.utc)
+                        if is_aware(stored_persisted) else None)
         candidate = SaveHandoverReceipt(
             SaveStatus.SAVED if k_ver != "KV3" else SaveStatus.SAVE_FAILED,
             authoritative.get("pinned_version_ref"), authoritative.get("content_digest"),
-            k_ver == "KV2")
+            k_ver == "KV2", persisted_at=persisted_at)
         receipt = classify_save_store(
             "HS1", k_ver, classify_receipt(candidate, verified),
             pinned_ref=authoritative.get("pinned_version_ref"),
-            verified_digest=verified, diagnostics=diagnostics)
+            verified_digest=verified, diagnostics=diagnostics,
+            persisted_at=persisted_at)
         # 回执三条件自检（成功态必 RC1，否则标准化失败、摘要恒 None）
         if receipt.save_status is SaveStatus.SAVED and classify_receipt(receipt, verified) != "RC1":
             receipt, _, _ = apply_save_receipt_outer(
@@ -2174,10 +2245,13 @@ class M12Service:
         params = (request.requested_pinned_version_ref, b.expected_asset_category,
                   b.expected_authority_class, b.expected_producer_module,
                   b.expected_artifact_kind, b.expected_plan_id, b.expected_plan_version)
-        if failure is None and not self._trusted_projection(
-                request.read_result, request.context, OperationChannel.READ_PINNED, params):
-            failure = _fail(M12_PERMISSION_DENIED,
-                            "投影未命中可信登记/篡改/绑定不符", "read_result", audit=True)
+        bound_params = None
+        if failure is None:
+            bound_params = self._projection_identity_params(
+                request.read_result, request.context, OperationChannel.READ_PINNED)
+            if bound_params is None:
+                failure = _fail(M12_PERMISSION_DENIED,
+                                "投影未命中可信登记/篡改/主体不符", "read_result", audit=True)
         if failure:
             return self._rejected_edge(
                 request.context, request.consumer_node_id, request.edge_kind,
@@ -2192,6 +2266,11 @@ class M12Service:
         ne_raw = getattr(payload, "has_coexisting_not_evaluable", None)
         r_echo = classify_r_echo(result, request.requested_pinned_version_ref)
         b_bind, binding_codes, binding_diags = check_pinned_binding(result, b, request.context)
+        if bound_params != params:
+            b_bind = "BB2"
+            binding_codes = tuple(dict.fromkeys((*binding_codes, M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH)))
+            binding_diags = (*binding_diags, _diag(M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,
+                                                    "T15f trusted projection params binding mismatch"))
         # 带权威字段或 M07：缺失/None/非 bool -> PA4；无此字段的非 M07
         # 冻结载荷不适用（见文件头 13，Contract L866/L1101 冲突点）
         if hasattr(payload, "has_internal_scope_conflict"):
@@ -2243,6 +2322,7 @@ class M12Service:
                      if snapshot and request.snapshot_expectation else None)
         failure = rs05_handover_request_guard(request) or rs05_handover_auth_guard(request)
         env = request.snapshot_envelope if snapshot else request.series_envelope
+        bound_params = params = None
         if failure is None:
             if snapshot:
                 e = request.snapshot_expectation
@@ -2258,8 +2338,10 @@ class M12Service:
                                    e.expected_window_end_date, e.expected_select_mode,
                                    e.expected_pinned_e1_refs_by_date), \
                     OperationChannel.READ_RS05_SERIES
-            if env is None or not self._trusted_projection(env, request.context, channel, params):
-                failure = _fail(M12_PERMISSION_DENIED, "信封未命中可信登记/篡改/绑定不符",
+            bound_params = (None if env is None else
+                            self._projection_identity_params(env, request.context, channel))
+            if bound_params is None:
+                failure = _fail(M12_PERMISSION_DENIED, "信封未命中可信登记/篡改/主体不符",
                                 "envelope", audit=True)
         if failure:
             return self._rejected_edge(
@@ -2270,6 +2352,8 @@ class M12Service:
         b_env = (check_snapshot_envelope(env, request.snapshot_expectation, request.context)
                  if snapshot else
                  check_series_envelope(env, request.series_expectation, request.context))
+        if bound_params != params:
+            b_env = "BE2"  # T15f: identity/auth passed, binding mismatch is reachable
         verdict, codes = adjudicate_rs05_handover(
             env.read_status, b_env, tuple(dict.fromkeys(d.code for d in env.diagnostics)))
         p = request.context.verified_caller_principal

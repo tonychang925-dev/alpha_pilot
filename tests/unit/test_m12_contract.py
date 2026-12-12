@@ -199,14 +199,14 @@ def save_request(payload=None, ctx=None, **over):
         target_write_port=WritePortKind.RW, asset_category=AssetCategory.CORE_AUTHORITATIVE,
         authority_class=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, producer_module="M05",
         artifact_kind="FIXED_CANDIDATE_SET", natural_version_key="m05-20261203-v1-70c297a6ab943dd8",
-        subject_ref="market", trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+        subject_ref="market:m05_fixed_candidate_set", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
         contract_version="M05-v0.1.2", rule_version=M05_RULE, digest_schema_version=M05_SCHEMA,
         content_digest=payload.content_digest, artifact_status=S.PARTIAL,
         digest_publish_eligibility=P.PUBLISHABLE_WITH_LIMITS, payload_envelope=payload,
         evidence_refs=(EvidenceRef(
             evidence_id="ev-1", source_system="JYHF_OFFICIAL", source_original_id="hot-1",
             cutoff_at=CUTOFF, source_quality="OK", adapter_or_rule_version="a1",
-            license_and_retention_class="INTERNAL", snapshot_or_stable_ref="snap-ev-1"),))
+            license_and_retention_class="INTERNAL", snapshot_or_stable_ref="snap-ev-1"),), upstream_pinned_refs=("rs05:REGISTRY_LIVE_IDENTITY:rs05-registry-live-20261203-dblive001-internal-v1",))
     return ArtifactSaveRequest(**{**base, **over})
 
 
@@ -218,7 +218,7 @@ def asset_row(**over):
     row = dict(asset_category="CORE_AUTHORITATIVE", authority_class="CORE_AUTHORITATIVE_RESEARCH",
                write_port="RW", producer_module="M05", artifact_kind="FIXED_CANDIDATE_SET",
                natural_version_key="m05-20261203-v1-70c297a6ab943dd8", pinned_version_ref=REF,
-               subject_ref="market", trade_date=DAY, cutoff_at=CUTOFF,
+               subject_ref="market:m05_fixed_candidate_set", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
                read_semantics="CURRENT_READ", contract_version="M05-v0.1.2",
                rule_version=M05_RULE, digest_schema_version=M05_SCHEMA, content_digest=D_ORIG,
                artifact_status="PARTIAL", digest_publish_eligibility="PUBLISHABLE_WITH_LIMITS",
@@ -520,7 +520,7 @@ class TestGoldenVectors(unittest.TestCase):
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))
-        good = SaveHandoverReceipt(SaveStatus.SAVED, REF, D_M03)
+        good = SaveHandoverReceipt(SaveStatus.SAVED, REF, D_M03, persisted_at=CUTOFF.astimezone(timezone.utc))
         self.assertEqual("RC1", classify_receipt(good, D_M03))
         bad_receipts = [None, SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None),
                         SaveHandoverReceipt(SaveStatus.NOT_ATTEMPTED, None, None),
@@ -727,7 +727,7 @@ class TestGuardsAndCases(unittest.TestCase):
         self.assertEqual("BE1", check_snapshot_envelope(env, exp, context()))
         self.assertEqual("BE2", check_snapshot_envelope(
             replace(env, contains_same_day_t_cmd_changes=True), exp, context()))
-        unknown = replace(env, read_status=S.UNKNOWN, is_verified_legal_empty=None)
+        unknown = replace(env, read_status=S.UNKNOWN, is_verified_legal_empty=None, empty_kind=None)
         self.assertEqual("BE1", check_snapshot_envelope(unknown, exp, context()))
         # 序列 UNKNOWN 合法部分切片 vs 请求日降格 GAP / 冲突不一致
         from engines.support_engine.m12_collaboration import e1_slice_from_row
@@ -893,7 +893,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         from source_adapters.market.m12_postgres import (
             FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
 
-        self.assertEqual(141, len(FROZEN_TYPED_JSON_CLASSES))
+        self.assertEqual(144, len(FROZEN_TYPED_JSON_CLASSES))  # +directory audit/entry +anchor audit
         payload = golden_m05()  # 白名单内真实载荷全等往返
         self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
         with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）

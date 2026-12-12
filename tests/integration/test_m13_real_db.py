@@ -200,7 +200,7 @@ class M13RealDbRejection(unittest.TestCase):
             artifact_kind=M13_WR_ARTIFACT_KIND_DRAFT,
             natural_version_key="REPORT_DRAFT:POST_MARKET_REVIEW:CLIENT_FACING:"
                                 "2026-12-03:pmr-20261203-client-v1",
-            subject_ref="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
+            subject_ref="MARKET_WIDE", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
             read_semantics="CURRENT_READ", contract_version=CONTRACT_VERSION_M13,
             rule_version=CONTRACT_VERSION_M13, digest_schema_version=DIGEST_SCHEMA_VERSION_M13,
             content_digest=draft.report_content_digest, artifact_status=ArtifactStatus.PARTIAL,

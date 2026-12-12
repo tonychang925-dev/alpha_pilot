@@ -44,7 +44,8 @@ from engines.theme_engine.m05_hotspot_discovery import (
     run_m05_candidate_discovery,
 )
 import source_adapters.jyhf.m08_m12_bridge as m08_bridge_mod
-from source_adapters.jyhf.m04_m01_bridge import M01PostgresM04Bridge
+from engines.support_engine.rs05_internal_anchor import ANCHOR_SNAPSHOT_VERSION
+from tests.integration.stage1_directory import absent_numeric_key, load_directory_snapshots
 from source_adapters.jyhf.m05_m01_bridge import (
     M01PostgresM05HotspotBridge,
     M04ToM05RootMapBridge,
@@ -71,7 +72,6 @@ TZ_SHANGHAI = timezone(timedelta(hours=8))
 CUTOFF_M05 = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_M08_SH = datetime(2026, 12, 3, 16, 30, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_M08_UTC = datetime(2026, 12, 3, 8, 30, 0, tzinfo=timezone.utc)
-JYHF_VIEW = ("jyhf", "", "20260331164916")
 M05_PIN_REF = "m12:m05:20261203:real-baseline"
 
 
@@ -86,10 +86,11 @@ class M08RealDataAcceptance(unittest.TestCase):
             allowed_all_purposes={M05_PURPOSE},
         )
         m01_hotspot_bridge = M01PostgresM05HotspotBridge(m01_pg)
-        m04_m01_bridge = M01PostgresM04Bridge(m01_pg)
+        catalog, taxonomy, view = load_directory_snapshots(m01_pg, M05_PURPOSE)
+        roots = tuple(r.subject_key for r in catalog.rows)
+        absent = absent_numeric_key(catalog, taxonomy)
         m04_root_bridge = M04ToM05RootMapBridge(
-            m04_m01_bridge, cutoff_at=CUTOFF_M05
-        )
+            catalog_snapshot=catalog, taxonomy_snapshot=taxonomy, cutoff_at=CUTOFF_M05)
         m12_history_port = M12HistoryIdentityUnavailablePort()
 
         # Run the real baseline M05 pipeline against read-only PostgreSQL (2026-12-03 anchor)
@@ -99,16 +100,17 @@ class M08RealDataAcceptance(unittest.TestCase):
                 cutoff_at=CUTOFF_M05,
                 run_id="m05-real-baseline-for-m08",
                 purpose=M05_PURPOSE,
-                directory_view=JYHF_VIEW,
+                directory_view=view, m12_snapshot_version=ANCHOR_SNAPSHOT_VERSION,
             ),
             m01_hotspot_port=m01_hotspot_bridge,
             m04_root_map_port=m04_root_bridge,
             m12_history_port=m12_history_port,
+            verified_l1_catalog_roots=roots,
         )
-        # Also query real M04 RC-01(M) zero-L1 path on 2026-12-03 -> real M05 UNKNOWN/WITHHELD
+        # A numeric key absent from both real snapshots -> explicit UNKNOWN/WITHHELD
         real_m04_entries = m04_root_bridge.resolve_deterministic_roots(
-            subject_keys=("13", "10", "133"),
-            directory_view=JYHF_VIEW,
+            subject_keys=(absent,),
+            directory_view=view,
             purpose=M05_PURPOSE,
         )
         cls.real_m05_unknown_output = evaluate_candidate_discovery_from_inputs(
@@ -118,7 +120,7 @@ class M08RealDataAcceptance(unittest.TestCase):
                 run_id="m05-real-unknown-for-m08",
                 purpose=M05_PURPOSE,
                 hotspot_batch_id="real-db-m08-batch-20261203",
-                directory_view=JYHF_VIEW,
+                directory_view=view,
             ),
             M05PureInputBundle(
                 hotspot_batch_result=HotspotBatchReadResult(
@@ -132,10 +134,11 @@ class M08RealDataAcceptance(unittest.TestCase):
                             batch_id="real-db-m08-batch-20261203",
                             trade_date=DAY,
                         )
-                        for k in ("13", "10", "133")
+                        for k in (absent,)
                     ),
                 ),
                 m04_entries=real_m04_entries,
+                verified_l1_catalog_roots=roots,
             ),
         )
         cls.m12_read_bridge = M12AdjudicationFailClosedReadBridge(
@@ -191,7 +194,7 @@ class M08RealDataAcceptance(unittest.TestCase):
         self.assertEqual((), batch_a.review_queue_proposals)
         diag_codes_a = {d.code for d in batch_a.diagnostics}
         self.assertIn("M08_M05_BATCH_BLOCKED", diag_codes_a)
-        self.assertIn("M05_HOTSPOT_PORT_BLOCKED", diag_codes_a)
+        self.assertIn("M05_IDENTITY_SOURCE_UNAVAILABLE", diag_codes_a)
         self.assertIn("M12_M05_NOT_PINNED_OR_UNPROVISIONED", diag_codes_a)
         self.assertTrue(verify_m08_digest(batch_a))
 
@@ -226,7 +229,7 @@ class M08RealDataAcceptance(unittest.TestCase):
         self.assertEqual(ArtifactStatus.BLOCKED, m07_r.read_status)
         self.assertIsNone(m07_r.result)
 
-        # Path C: Real M04 zero-L1 UNKNOWN M05 output fed into M08 -> also fail-closed BLOCKED
+        # Path C: Real-directory absent-key UNKNOWN M05 output fed into M08 -> also fail-closed BLOCKED
         assert self.real_m05_unknown_output.candidate_set is not None
         self.assertEqual(
             ArtifactStatus.UNKNOWN,
