@@ -37,10 +37,13 @@ from core.contracts.m04 import (
     JiuyanBatchRow,
     JiuyanRawGroupRow,
     JiuyanRawMemberRow,
+    JyhfEventEvidenceArtifact,
+    JyhfEventEvidenceRecord,
     JyhfMatchedEventRow,
+    TripartiteTimestamps,
     M04EvidenceRunRequest,
     M04M01ReadPort,
-    M04PureInputBundle,
+    M04PureInputBundle as _M04PureInputBundle,
     OperationChannel,
     ProducerAuthorityKind,
     ProducerAuthorityRef,
@@ -80,20 +83,31 @@ from engines.theme_engine.m04_root_evidence import (
     validate_m12_context_for_m04,
 )
 
+from tests.unit.snapshot_fixtures import catalog_snapshot, snapshot_view, taxonomy_snapshot
+
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
 CUTOFF_SH = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 IMPORTED_AT = datetime(2026, 12, 3, 16, 36, 46, tzinfo=TZ_SHANGHAI)
-VIEW_SINGLE = ("jyhf", "", "20260331164916")
-VIEW_ALT = ("jyhf_children", "", "")
+L2_VIEW = ("jyhf", "", "20260331164916")
+VIEW_SINGLE = snapshot_view()
+
+
+def M04PureInputBundle(**kw):
+    kw.setdefault("catalog_snapshot", catalog_snapshot())
+    kw.setdefault("taxonomy_snapshot", taxonomy_snapshot())
+    return _M04PureInputBundle(**kw)
 BATCH_ID = "6f63c016-f755-4e2a-a1bc-fdd51ac43c28"
 PURPOSE = "M04_EVIDENCE_ORG"
 
-GOLDEN_MANIFEST_BYTES = 1182
+# v1 archive only (never a v2 PASS): bytes=1182,
+# sha256=e7d3db44191b5404a673f3f02acbe9fe8e7f748380462668ed72f9f62813b709,
+# nvk=m04-manifest-20261203-4420ef7f8b791108
+GOLDEN_MANIFEST_BYTES = 2053
 GOLDEN_MANIFEST_SHA256 = (
-    "e7d3db44191b5404a673f3f02acbe9fe8e7f748380462668ed72f9f62813b709"
+    "cc62d31eb0377745928128dd365ea54fbe0d99da76c9157ad5050f1d13c9a607"
 )
-GOLDEN_MANIFEST_NVK = "m04-manifest-20261203-4420ef7f8b791108"
+GOLDEN_MANIFEST_NVK = "m04-manifest-20261203-e388a05cad433ec3"
 
 
 class _NullOffsetTz(tzinfo):
@@ -154,15 +168,13 @@ def _make_trusted_m12_context(
     )
 
 
-def _make_l1_complete_directory(
-    view: tuple[str, str, str] = VIEW_SINGLE,
-) -> ReadResult[ThemeDirectoryRow]:
-    src, ver, batch = view
+def _make_l1_complete_directory() -> ReadResult[ThemeDirectoryRow]:
+    src, ver, batch = L2_VIEW
     rows = (
-        ThemeDirectoryRow("R1", "医药生物", 1, None, None, src, ver, batch),
-        ThemeDirectoryRow("R2", "算力基础设施", 1, None, None, src, ver, batch),
-        ThemeDirectoryRow("10", "百白破", 2, "R1", "0,R1", src, ver, batch),
-        ThemeDirectoryRow("20", "液冷服务器", 2, "R2", "0,R2", src, ver, batch),
+        ThemeDirectoryRow("1001", "医药生物", 1, None, None, src, ver, batch),
+        ThemeDirectoryRow("1002", "算力基础设施", 1, None, None, src, ver, batch),
+        ThemeDirectoryRow("10", "百白破", 2, "1001", "0,R1", src, ver, batch),
+        ThemeDirectoryRow("20", "液冷服务器", 2, "1002", "0,R2", src, ver, batch),
         ThemeDirectoryRow("99", "断链题材", 2, None, "0,MISSING_L1", src, ver, batch),
     )
     return ReadResult(rows=rows, quality="OK", source="jyhf_subject_node_staging", scope=Scope.all())
@@ -294,7 +306,7 @@ class M04ContractUnitTests(unittest.TestCase):
                 cutoff_at=CUTOFF_SH,
                 run_id="r3",
                 purpose=PURPOSE,
-                candidate_root_scope=("R1",),
+                candidate_root_scope=("1001",),
             )
         with self.assertRaises(TypeError):
             DeterministicRootMapRequest(  # type: ignore[call-arg]
@@ -355,193 +367,51 @@ class M04ContractUnitTests(unittest.TestCase):
     # U-M04-02: RC-01(M) L1=0 fail-closed (M04-S01)
     # ------------------------------------------------------------------
     def test_u_m04_02_rc01_zero_l1_fail_closed(self) -> None:
-        src, ver, batch = VIEW_SINGLE
-        dir_rows = (
-            ThemeDirectoryRow("13", "医疗服务", 2, None, "0,1", src, ver, batch),
-            ThemeDirectoryRow("4", "生物疫苗", 2, None, "0,1", src, ver, batch),
-            ThemeDirectoryRow("10", "百白破", 3, "4", "0,1,4", src, ver, batch),
-            ThemeDirectoryRow("130", "航空运输", 2, None, "0,129", src, ver, batch),
-            ThemeDirectoryRow("133", "航空公司", 3, None, "0,129,130", src, ver, batch),
-        )
-        dir_res = ReadResult(
-            rows=dir_rows,
-            quality="PARTIAL",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-            diagnostics=(
-                Diagnostic(
-                    "UNKNOWN_L1_COMPLETENESS",
-                    "observed directory is not an evidenced complete official L1 hierarchy",
-                ),
-            ),
-        )
-        req = DeterministicRootMapRequest(
-            subject_keys=("13", "10", "133"),
-            purpose=PURPOSE,
-            cutoff_at=CUTOFF_SH,
-            directory_view=VIEW_SINGLE,
-        )
-        resp = evaluate_deterministic_root_map_from_directory(req, dir_res)
+        # §5.5: official catalog exists; keys outside it are explicit
+        # UNKNOWN rows (NO_PARENT), never dropped or name-matched.
+        req = DeterministicRootMapRequest(("13", "133", "X1"), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE)
+        resp = evaluate_deterministic_root_map_from_directory(req, catalog_snapshot(), taxonomy_snapshot())
         self.assertEqual(ArtifactStatus.UNKNOWN, resp.status)
         self.assertEqual(3, len(resp.entries))
-        for entry in resp.entries:
-            self.assertEqual(ArtifactStatus.UNKNOWN, entry.status)
-            self.assertIsNone(entry.verified_l1_root_id)
-            self.assertEqual((), entry.root_mapping_path)
-            codes = {d.code for d in entry.diagnostics}
-            self.assertIn("M04_L1_ENTITY_MISSING_OR_INVALID", codes)
-            self.assertIn("UNKNOWN_L1_COMPLETENESS", codes)
-            self.assertIn("M04_ANCESTORS_RAW_CLUE", codes)
+        self.assertIn("NO_PARENT", {d.code for d in resp.entries[0].diagnostics})
+        self.assertIn("NON_NUMERIC_KEY", {d.code for d in resp.entries[2].diagnostics})
+        for e in resp.entries:
+            self.assertEqual((ArtifactStatus.UNKNOWN, None, (), ()), (e.status, e.verified_l1_root_id, e.root_mapping_path, e.mapping_paths))
 
-    # ------------------------------------------------------------------
-    # U-M04-03: RC-01(M) 5-rule deterministic decision table (positive & negative)
-    # ------------------------------------------------------------------
     def test_u_m04_03_rc01_five_rule_decision_table(self) -> None:
-        src, ver, batch = VIEW_SINGLE
-        # (a) Dual-source directory with directory_view=None -> M04_DIRECTORY_VIEW_AMBIGUOUS
-        dual_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("1", "医药", 1, None, None, src, ver, batch),
-                ThemeDirectoryRow("2", "其他", 1, None, None, "jyhf_children", "", ""),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_a = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("1",), PURPOSE, CUTOFF_SH, directory_view=None),
-            dual_dir,
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_a.status)
-        self.assertIn("M04_DIRECTORY_VIEW_AMBIGUOUS", {d.code for d in resp_a.entries[0].diagnostics})
-
-        # (a2) Explicit empty directory_view -> M04_DIRECTORY_VIEW_EMPTY
-        resp_empty_view = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("1",), PURPOSE, CUTOFF_SH, directory_view=("nonexistent", "", "")),
-            dual_dir,
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_empty_view.status)
-        self.assertIn("M04_DIRECTORY_VIEW_EMPTY", {d.code for d in resp_empty_view.entries[0].diagnostics})
-
-        # (a3) R5 invalid L1 entity (blank name / non-root parent) -> M04_L1_ENTITY_MISSING_OR_INVALID
-        bad_l1_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("1", "   ", 1, None, None, src, ver, batch),
-                ThemeDirectoryRow("2", "有效名", 1, "99", None, src, ver, batch),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_bad_l1 = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("1", "2"), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            bad_l1_dir,
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_bad_l1.status)
-        for e in resp_bad_l1.entries:
-            self.assertIn("M04_L1_ENTITY_MISSING_OR_INVALID", {d.code for d in e.diagnostics})
-
-        # (b) Duplicate conflicting key in active view -> M04_DUPLICATE_CONFLICT_KEY
-        dup_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("1", "医药", 1, None, None, src, ver, batch),
-                ThemeDirectoryRow("10", "百白破A", 2, "1", "0,1", src, ver, batch),
-                ThemeDirectoryRow("10", "百白破B", 2, "1", "0,1", src, ver, batch),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_b = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            dup_dir,
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_b.status)
-        self.assertIn("M04_DUPLICATE_CONFLICT_KEY", {d.code for d in resp_b.entries[0].diagnostics})
-
-        # (c) R4 conflict: parent_source_id="4" vs ancestors_raw="0,9,4" (top L1 conflict)
-        r4_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("1", "医药", 1, None, None, src, ver, batch),
-                ThemeDirectoryRow("9", "其他L1", 1, None, None, src, ver, batch),
-                ThemeDirectoryRow("4", "生物疫苗", 2, "1", "0,1", src, ver, batch),
-                ThemeDirectoryRow("10", "百白破", 3, "4", "0,9,4", src, ver, batch),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_c = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            r4_dir,
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_c.status)
-        self.assertIn(
-            "M04_PARENT_ANCESTOR_PATH_CONFLICT",
-            {d.code for d in resp_c.entries[0].diagnostics},
-        )
-
-        # (d) Cycle A->B->A and level inversion
-        cycle_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("A", "节点A", 3, "B", None, src, ver, batch),
-                ThemeDirectoryRow("B", "节点B", 2, "A", None, src, ver, batch),
-                ThemeDirectoryRow("C", "倒挂父", 3, None, None, src, ver, batch),
-                ThemeDirectoryRow("D", "倒挂子", 2, "C", None, src, ver, batch),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_d = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("A", "D"), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            cycle_dir,
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_d.status)
-        # B -> A fails level inversion on B(2)->A(3), so test pure cycle via ancestors_raw too
-        self.assertIn("M04_LEVEL_INVERSION", {d.code for d in resp_d.entries[1].diagnostics})
-        pure_cycle_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("X", "环X", 2, None, "0,Y,X", src, ver, batch),
-                ThemeDirectoryRow("Y", "环Y", 1, None, None, src, ver, batch),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_cycle = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("X",), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            pure_cycle_dir,
-        )
-        self.assertIn("M04_ANCESTOR_CYCLE", {d.code for d in resp_cycle.entries[0].diagnostics})
-
-        # (e) Positive: L1=1 -> L2=4 -> L3=10 (both parent_source_id and NULL parent via R3 ancestors_raw)
-        pos_dir = ReadResult(
-            rows=(
-                ThemeDirectoryRow("1", "医药", 1, None, None, src, ver, batch),
-                ThemeDirectoryRow("4", "生物疫苗", 2, None, "0,1", src, ver, batch),
-                ThemeDirectoryRow("10", "百白破", 3, None, "0,1,4", src, ver, batch),
-                ThemeDirectoryRow("11", "水痘", 3, "4", "0,1,4", src, ver, batch),
-            ),
-            quality="OK",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_e = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("10", "11"), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            pos_dir,
-        )
-        self.assertEqual(ArtifactStatus.COMPLETE, resp_e.status)
-        for entry, expected_path in zip(resp_e.entries, (("1", "4", "10"), ("1", "4", "11"))):
-            self.assertEqual(ArtifactStatus.COMPLETE, entry.status)
-            self.assertEqual("1", entry.verified_l1_root_id)
-            self.assertEqual(expected_path, entry.root_mapping_path)
+        # Resolver semantics: multi-parent single root keeps all paths;
+        # multi-root / cycle / non-official terminal stay UNKNOWN.
+        cat = catalog_snapshot((("1", "医药"), ("9", "其他")))
+        tax = taxonomy_snapshot((("1", "4"), ("4", "10"), ("1", "5"), ("5", "10"),
+                                 ("9", "11"), ("1", "11"), ("30", "31"), ("31", "30"), ("40", "41")))
+        view = snapshot_view(cat, tax)
+        resp = evaluate_deterministic_root_map_from_directory(
+            DeterministicRootMapRequest(("10", "11", "30", "41", "1"), PURPOSE, CUTOFF_SH, directory_view=view), cat, tax)
+        e = {x.raw_subject_key: x for x in resp.entries}
+        self.assertEqual(ArtifactStatus.COMPLETE, e["10"].status)
+        self.assertEqual((("1", "4", "10"), ("1", "5", "10")), e["10"].mapping_paths)
+        self.assertEqual(e["10"].mapping_paths[0], e["10"].root_mapping_path)
+        self.assertIn("MULTI_PARENT", {d.code for d in e["10"].diagnostics})
+        self.assertIn("MULTI_ROOT", {d.code for d in e["11"].diagnostics})
+        self.assertIn("TAXONOMY_CYCLE", {d.code for d in e["30"].diagnostics})
+        self.assertIn("NON_OFFICIAL_TERMINAL", {d.code for d in e["41"].diagnostics})
+        self.assertEqual((("1",),), e["1"].mapping_paths)
+        # view mismatch and invalid snapshot fail closed
+        bad = evaluate_deterministic_root_map_from_directory(
+            DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE), cat, tax)
+        self.assertEqual(ArtifactStatus.BLOCKED, bad.status)
+        self.assertIn("M04_DIRECTORY_VIEW_MISMATCH", {d.code for d in bad.diagnostics})
+        blank = catalog_snapshot((("1", "   "),))
+        bad2 = evaluate_deterministic_root_map_from_directory(
+            DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH), blank, tax)
+        self.assertEqual(ArtifactStatus.BLOCKED, bad2.status)
+        self.assertIn("M04_SNAPSHOT_CONTRACT_ERROR", {d.code for d in bad2.diagnostics})
 
     # ------------------------------------------------------------------
     # U-M04-04: Two-layer scope separation & cross-root deduplicated union (M04-S02)
     # ------------------------------------------------------------------
     def test_u_m04_04_two_layer_scope_separation_and_cross_root_union(self) -> None:
-        src, ver, batch = VIEW_SINGLE
+        src, ver, batch = L2_VIEW
         # (a) 4 directory keys, 3 hit, L1=0
         dir_l0 = ReadResult(
             rows=(
@@ -553,7 +423,7 @@ class M04ContractUnitTests(unittest.TestCase):
             quality="PARTIAL",
             source="jyhf_subject_node_staging",
             scope=Scope.all(),
-            diagnostics=(Diagnostic("UNKNOWN_L1_COMPLETENESS", "no L1"),),
+            diagnostics=(Diagnostic("M04_DIRECTORY_ENUMERABLE_ONLY", "l2 only"),),
         )
         mem_3 = ReadResult(
             rows=(
@@ -571,7 +441,7 @@ class M04ContractUnitTests(unittest.TestCase):
             run_id="r-s02-a",
             purpose=PURPOSE,
             jiuyan_batch_id=BATCH_ID,
-            directory_view=VIEW_SINGLE,
+            directory_view=None,
         )
         out_a = evaluate_m04_evidence_from_inputs(
             req,
@@ -580,6 +450,7 @@ class M04ContractUnitTests(unittest.TestCase):
                 members_result=mem_3,
                 jyhf_events_result=_make_blocked_jyhf_result(),
                 jiuyan_batch_result=_make_jiuyan_batch(),
+                taxonomy_snapshot=taxonomy_snapshot((("1001", "777"), ("1002", "778"))),
             ),
         )
         man = out_a.membership_manifest
@@ -607,7 +478,7 @@ class M04ContractUnitTests(unittest.TestCase):
             ),
             quality="OK",
             source="subject_stock_daily_snapshot",
-            scope=Scope.ids("R1", "R2", "10", "20", "99"),
+            scope=Scope.ids("1001", "1002", "10", "20", "99"),
         )
         out_b = evaluate_m04_evidence_from_inputs(
             req,
@@ -770,7 +641,7 @@ class M04ContractUnitTests(unittest.TestCase):
                     claim_text="液冷服务器产业逻辑",
                     span_ref=SpanReference("CL-B1", 4, 13, "算力中心液冷服务器"),
                     attribution_state=AttributionState.ATTRIBUTED,
-                    candidate_l1_root_id="R2",
+                    candidate_l1_root_id="1002",
                 ),
             ),
         )
@@ -903,7 +774,7 @@ class M04ContractUnitTests(unittest.TestCase):
         self.assertEqual(ArtifactStatus.PARTIAL, p1_a.artifact_status)
         self.assertEqual(PublishEligibility.PUBLISHABLE_WITH_LIMITS, p1_a.digest_publish_eligibility)
         e1_roots = [r.verified_l1_root_id for r in p1_a.records if r.event_id == "E1"]
-        self.assertEqual(["R1", "R2"], e1_roots)
+        self.assertEqual(["1001", "1002"], e1_roots)
         e2_recs = [r for r in p1_a.records if r.event_id == "E2"]
         self.assertEqual(1, len(e2_recs))
         self.assertEqual(ArtifactStatus.UNKNOWN, e2_recs[0].status)
@@ -979,7 +850,7 @@ class M04ContractUnitTests(unittest.TestCase):
             ),
             quality="OK",
             source="subject_stock_daily_snapshot",
-            scope=Scope.ids("R1", "R2", "10", "20", "99"),
+            scope=Scope.ids("1001", "1002", "10", "20", "99"),
         )
         valid_sv = TimeFieldValue(CUTOFF_SH, FieldStatus.VALID, None)
 
@@ -1037,13 +908,13 @@ class M04ContractUnitTests(unittest.TestCase):
 
         # (a) FULL_ENUMERATION_VERIFIED mixed 6 states + 1 INVALID_SPAN
         mixed_claims = (
-            SemanticClaimCandidate("C1", 1, 0, "S1", "t1", SpanReference("C1", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "R1"),
-            SemanticClaimCandidate("C2", 1, 0, "S1", "t2", SpanReference("C2", 4, 13, "算力中心液冷服务器"), AttributionState.UNIQUE_CANDIDATE, "R1"),
+            SemanticClaimCandidate("C1", 1, 0, "S1", "t1", SpanReference("C1", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "1001"),
+            SemanticClaimCandidate("C2", 1, 0, "S1", "t2", SpanReference("C2", 4, 13, "算力中心液冷服务器"), AttributionState.UNIQUE_CANDIDATE, "1001"),
             SemanticClaimCandidate("C3", 1, 0, "S1", "t3", SpanReference("C3", 4, 13, "算力中心液冷服务器"), AttributionState.AMBIGUOUS_ROOT, None),
             SemanticClaimCandidate("C4", 1, 0, "S1", "t4", SpanReference("C4", 4, 13, "算力中心液冷服务器"), AttributionState.CONFLICTED, None),
             SemanticClaimCandidate("C5", 1, 0, "S1", "t5", SpanReference("C5", 4, 13, "算力中心液冷服务器"), AttributionState.UNMAPPED, None),
             SemanticClaimCandidate("C6", 1, 0, "S_NONE", "t6", SpanReference("C6", 4, 13, "算力中心液冷服务器"), AttributionState.NO_OFFICIAL_MEMBER_ROOT, None),
-            SemanticClaimCandidate("C7", 1, 0, "S1", "t7", SpanReference("C7", 4, 13, "错误子串"), AttributionState.ATTRIBUTED, "R1"),
+            SemanticClaimCandidate("C7", 1, 0, "S1", "t7", SpanReference("C7", 4, 13, "错误子串"), AttributionState.ATTRIBUTED, "1001"),
         )
         out_a = run_case(mixed_claims, full_enum=True)
         assert out_a.jiuyan_event_evidence is not None and out_a.jiuyan_industry_logic_evidence is not None
@@ -1057,7 +928,7 @@ class M04ContractUnitTests(unittest.TestCase):
 
         # (b1) FULL_ENUMERATION_VERIFIED mismatch -> M04_STOCK_NOT_MEMBER_OF_CANDIDATE_ROOT
         mismatch_claim = (
-            SemanticClaimCandidate("CM", 1, 0, "S1", "t", SpanReference("CM", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "R2"),
+            SemanticClaimCandidate("CM", 1, 0, "S1", "t", SpanReference("CM", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "1002"),
         )
         out_b1 = run_case(mismatch_claim, full_enum=True)
         assert out_b1.jiuyan_event_evidence is not None
@@ -1065,8 +936,8 @@ class M04ContractUnitTests(unittest.TestCase):
         self.assertEqual((), out_b1.jiuyan_event_evidence.confirmed_queue)
         rej_b1 = out_b1.jiuyan_event_evidence.rejected_diagnostics[0]
         self.assertEqual("M04_STOCK_NOT_MEMBER_OF_CANDIDATE_ROOT", rej_b1.reason_code)
-        self.assertEqual("R2", rej_b1.candidate_l1_root_id)
-        self.assertEqual(("R1",), rej_b1.observed_member_l1_root_ids)
+        self.assertEqual("1002", rej_b1.candidate_l1_root_id)
+        self.assertEqual(("1001",), rej_b1.observed_member_l1_root_ids)
 
         # (b2) DIRECTORY_ENUMERABLE_ONLY mismatch -> M04_MEMBER_COVERAGE_INCOMPLETE_UNKNOWN (never STOCK_NOT_MEMBER)
         out_b2 = run_case(mismatch_claim, full_enum=False, mem_quality="PARTIAL")
@@ -1074,13 +945,13 @@ class M04ContractUnitTests(unittest.TestCase):
         self.assertEqual(ArtifactStatus.UNKNOWN, out_b2.jiuyan_event_evidence.artifact_status)
         rej_b2 = out_b2.jiuyan_event_evidence.rejected_diagnostics[0]
         self.assertEqual("M04_MEMBER_COVERAGE_INCOMPLETE_UNKNOWN", rej_b2.reason_code)
-        self.assertEqual(("R1",), rej_b2.observed_member_l1_root_ids)
+        self.assertEqual(("1001",), rej_b2.observed_member_l1_root_ids)
         self.assertIn("M04_DIRECTORY_ENUMERABLE_ONLY", {d.code for d in out_b2.jiuyan_event_evidence.diagnostics})
 
         # (c1) FULL_ENUMERATION_VERIFIED S_NONE -> NO_OFFICIAL_MEMBER_ROOT / M04_NO_OFFICIAL_MEMBER_ROOT
         for attr_st in (AttributionState.ATTRIBUTED, AttributionState.NO_OFFICIAL_MEMBER_ROOT):
             c_none = (
-                SemanticClaimCandidate("CN", 1, 0, "S_NONE", "t", SpanReference("CN", 4, 13, "算力中心液冷服务器"), attr_st, "R1"),
+                SemanticClaimCandidate("CN", 1, 0, "S_NONE", "t", SpanReference("CN", 4, 13, "算力中心液冷服务器"), attr_st, "1001"),
             )
             out_c1 = run_case(c_none, full_enum=True)
             assert out_c1.jiuyan_event_evidence is not None
@@ -1093,7 +964,7 @@ class M04ContractUnitTests(unittest.TestCase):
         # (c2) DIRECTORY_ENUMERABLE_ONLY S_NONE -> M04_MEMBER_COVERAGE_INCOMPLETE_UNKNOWN (never NO_OFFICIAL_MEMBER_ROOT)
         for attr_st in (AttributionState.ATTRIBUTED, AttributionState.NO_OFFICIAL_MEMBER_ROOT):
             c_none = (
-                SemanticClaimCandidate("CN", 1, 0, "S_NONE", "t", SpanReference("CN", 4, 13, "算力中心液冷服务器"), attr_st, "R1"),
+                SemanticClaimCandidate("CN", 1, 0, "S_NONE", "t", SpanReference("CN", 4, 13, "算力中心液冷服务器"), attr_st, "1001"),
             )
             out_c2 = run_case(c_none, full_enum=False, mem_quality="PARTIAL")
             assert out_c2.jiuyan_event_evidence is not None
@@ -1112,7 +983,7 @@ class M04ContractUnitTests(unittest.TestCase):
         rej_c3 = out_c3.jiuyan_event_evidence.rejected_diagnostics[0]
         self.assertEqual(AttributionState.CONFLICTED, rej_c3.attribution_state)
         self.assertEqual("CONFLICTED", rej_c3.reason_code)
-        self.assertEqual(("R1",), rej_c3.observed_member_l1_root_ids)
+        self.assertEqual(("1001",), rej_c3.observed_member_l1_root_ids)
 
         # (c4) Step 2 missing/blank stock_id -> M04_MISSING_STOCK_ID
         missing_sid = (
@@ -1126,31 +997,31 @@ class M04ContractUnitTests(unittest.TestCase):
 
         # (d1) Multi-Root full preservation under FULL_ENUMERATION_VERIFIED
         multi_claims = (
-            SemanticClaimCandidate("C_MULTI", 1, 0, "S_MULTI", "t", SpanReference("C_MULTI", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "R2"),
-            SemanticClaimCandidate("C_MULTI", 1, 0, "S_MULTI", "t", SpanReference("C_MULTI", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "R1"),
+            SemanticClaimCandidate("C_MULTI", 1, 0, "S_MULTI", "t", SpanReference("C_MULTI", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "1002"),
+            SemanticClaimCandidate("C_MULTI", 1, 0, "S_MULTI", "t", SpanReference("C_MULTI", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "1001"),
         )
         out_d1 = run_case(multi_claims, full_enum=True)
         assert out_d1.jiuyan_event_evidence is not None
         self.assertEqual(ArtifactStatus.COMPLETE, out_d1.jiuyan_event_evidence.artifact_status)
         self.assertEqual(2, len(out_d1.jiuyan_event_evidence.confirmed_queue))
-        self.assertEqual(("R1", "R2"), tuple(r.verified_l1_root_id for r in out_d1.jiuyan_event_evidence.confirmed_queue))
+        self.assertEqual(("1001", "1002"), tuple(r.verified_l1_root_id for r in out_d1.jiuyan_event_evidence.confirmed_queue))
         self.assertEqual(("10",), out_d1.jiuyan_event_evidence.confirmed_queue[0].official_member_subject_keys)
         self.assertEqual(("20",), out_d1.jiuyan_event_evidence.confirmed_queue[1].official_member_subject_keys)
 
         # (d2) DIRECTORY_ENUMERABLE_ONLY positive proof preserved -> confirmed + PARTIAL product
         pos_one = (
-            SemanticClaimCandidate("CP", 1, 0, "S1", "t", SpanReference("CP", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "R1"),
+            SemanticClaimCandidate("CP", 1, 0, "S1", "t", SpanReference("CP", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "1001"),
         )
         out_d2 = run_case(pos_one, full_enum=False, mem_quality="PARTIAL")
         assert out_d2.jiuyan_event_evidence is not None
         self.assertEqual(ArtifactStatus.PARTIAL, out_d2.jiuyan_event_evidence.artifact_status)
         self.assertEqual(PublishEligibility.PUBLISHABLE_WITH_LIMITS, out_d2.jiuyan_event_evidence.digest_publish_eligibility)
         self.assertEqual(1, len(out_d2.jiuyan_event_evidence.confirmed_queue))
-        self.assertEqual("R1", out_d2.jiuyan_event_evidence.confirmed_queue[0].verified_l1_root_id)
+        self.assertEqual("1001", out_d2.jiuyan_event_evidence.confirmed_queue[0].verified_l1_root_id)
 
         # (e) Binding source UNKNOWN / BLOCKED / FAILED
         unk_claim = (
-            SemanticClaimCandidate("CU", 1, 0, "S_UNK", "t", SpanReference("CU", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "R1"),
+            SemanticClaimCandidate("CU", 1, 0, "S_UNK", "t", SpanReference("CU", 4, 13, "算力中心液冷服务器"), AttributionState.ATTRIBUTED, "1001"),
         )
         out_e_unk = run_case(unk_claim, full_enum=True)
         assert out_e_unk.jiuyan_event_evidence is not None
@@ -1205,8 +1076,8 @@ class M04ContractUnitTests(unittest.TestCase):
         self.assertEqual(ArtifactStatus.FAILED, out_h2.jiuyan_event_evidence.artifact_status)
 
         dup_conflict_claims = (
-            SemanticClaimCandidate("CDUP", 1, 0, "S1", "text-A", valid_span, AttributionState.ATTRIBUTED, "R1"),
-            SemanticClaimCandidate("CDUP", 1, 0, "S1", "text-B", valid_span, AttributionState.ATTRIBUTED, "R1"),
+            SemanticClaimCandidate("CDUP", 1, 0, "S1", "text-A", valid_span, AttributionState.ATTRIBUTED, "1001"),
+            SemanticClaimCandidate("CDUP", 1, 0, "S1", "text-B", valid_span, AttributionState.ATTRIBUTED, "1001"),
         )
         out_h3 = run_case(dup_conflict_claims, full_enum=True)
         assert out_h3.jiuyan_event_evidence is not None
@@ -1296,7 +1167,7 @@ class M04ContractUnitTests(unittest.TestCase):
                 self.assertEqual(orig_digest, compute_content_digest(man))
 
     # ------------------------------------------------------------------
-    # U-M04-13: M04-DIGEST-v1 Golden Vector & deterministic rerun
+    # U-M04-13: M04-DIGEST-v2 Golden Vector & deterministic rerun
     # ------------------------------------------------------------------
     def test_u_m04_13_golden_vector_and_deterministic_rerun(self) -> None:
         manifest_base = SubjectMembershipCoverageManifest(
@@ -1324,8 +1195,8 @@ class M04ContractUnitTests(unittest.TestCase):
             content_digest="",
             diagnostics=(
                 Diagnostic(
-                    code="UNKNOWN_L1_COMPLETENESS",
-                    message="observed directory is not an evidenced complete official L1 hierarchy",
+                    code="M04_DIRECTORY_ENUMERABLE_ONLY",
+                    message="directory keys only",
                     field="directory",
                     key=(),
                 ),
@@ -1333,6 +1204,7 @@ class M04ContractUnitTests(unittest.TestCase):
         )
         preimage = canonical_digest_preimage(manifest_base)
         digest = compute_content_digest(manifest_base)
+        manifest_base = replace(manifest_base, content_digest=digest)
         nvk = derive_m04_natural_version_key(manifest_base)
         self.assertEqual(GOLDEN_MANIFEST_BYTES, len(preimage))
         self.assertEqual(GOLDEN_MANIFEST_SHA256, digest)
@@ -1349,6 +1221,19 @@ class M04ContractUnitTests(unittest.TestCase):
         self.assertEqual(GOLDEN_MANIFEST_NVK, derive_m04_natural_version_key(manifest_utc))
         self.assertEqual(GOLDEN_MANIFEST_SHA256, compute_content_digest(manifest_not_pub))
         self.assertEqual(GOLDEN_MANIFEST_NVK, derive_m04_natural_version_key(manifest_not_pub))
+        # §5.3 counterexample: only the second path changes -> digest and
+        # natural version both change; only the edge hash changes -> digest.
+        ts = TripartiteTimestamps(*[TimeFieldValue(None, FieldStatus.UNKNOWN)] * 3)
+        def _jyhf(paths, view=VIEW_SINGLE):
+            rec = JyhfEventEvidenceRecord("e1", "10", "1001", paths[0], "jyhf", ts, ArtifactStatus.COMPLETE, (), paths)
+            a = JyhfEventEvidenceArtifact("JYHF_EVENT_EVIDENCE", DAY, CUTOFF_SH, view, "CURRENT_READ", CONTRACT_VERSION_DRAFT, ArtifactStatus.COMPLETE, PublishEligibility.PUBLISHABLE, PublishEligibility.PUBLISHABLE, (rec,), "")
+            return replace(a, content_digest=compute_content_digest(a))
+        a1 = _jyhf((("1001", "4", "10"), ("1001", "5", "10")))
+        a2 = _jyhf((("1001", "4", "10"), ("1001", "6", "10")))
+        self.assertNotEqual(a1.content_digest, a2.content_digest)
+        self.assertNotEqual(derive_m04_natural_version_key(a1), derive_m04_natural_version_key(a2))
+        a3 = _jyhf(a1.records[0].mapping_paths, snapshot_view(taxonomy=taxonomy_snapshot((("1001", "10"), ("1002", "21")))))
+        self.assertNotEqual(a1.content_digest, a3.content_digest)
 
     # ------------------------------------------------------------------
     # U-M04-14: Exhaustive state-space proof traversal (Proofs A–E)
@@ -1429,44 +1314,44 @@ class M04ContractUnitTests(unittest.TestCase):
         b3 = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH),
             None,
-            directory_exception="RuntimeError: boom",
+            snapshot_exception="RuntimeError: boom",
         )
         self.assertEqual((ArtifactStatus.FAILED, ArtifactStatus.FAILED), (b3.status, b3.entries[0].status))
         b4 = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH),
-            ReadResult((), "BLOCKED", "dir", Scope.all()),
+            DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH), None, None,
         )
         self.assertEqual((ArtifactStatus.BLOCKED, ArtifactStatus.BLOCKED), (b4.status, b4.entries[0].status))
         b4_m05 = project_entries_for_m05(b4.entries)
         self.assertEqual(ArtifactStatus.UNKNOWN, b4_m05[0].status)
         b5 = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest((), PURPOSE, CUTOFF_SH),
-            _make_l1_complete_directory(),
+            catalog_snapshot(), taxonomy_snapshot(),
         )
         self.assertEqual((ArtifactStatus.NOT_EVALUABLE, 0), (b5.status, len(b5.entries)))
+        from dataclasses import replace as _replace
         b6a = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH),
-            ReadResult((), "UNKNOWN", "dir", Scope.all()),
+            _replace(catalog_snapshot(), status="FAILED", rows=(), content_identity=None), taxonomy_snapshot(),
         )
-        self.assertEqual((ArtifactStatus.UNKNOWN, ArtifactStatus.UNKNOWN), (b6a.status, b6a.entries[0].status))
+        self.assertEqual((ArtifactStatus.FAILED, ArtifactStatus.FAILED), (b6a.status, b6a.entries[0].status))
         b6b = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH),
-            ReadResult((), "NOT_EVALUABLE", "dir", Scope.all()),
+            _replace(catalog_snapshot(), status="BLOCKED", rows=()), taxonomy_snapshot(),
         )
-        self.assertEqual((ArtifactStatus.NOT_EVALUABLE, ArtifactStatus.NOT_EVALUABLE), (b6b.status, b6b.entries[0].status))
+        self.assertEqual((ArtifactStatus.BLOCKED, ArtifactStatus.BLOCKED), (b6b.status, b6b.entries[0].status))
         b7 = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("99",), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            _make_l1_complete_directory(),
+            catalog_snapshot(), taxonomy_snapshot(),
         )
         self.assertEqual((ArtifactStatus.UNKNOWN, ArtifactStatus.UNKNOWN), (b7.status, b7.entries[0].status))
         b8 = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("10", "99"), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            _make_l1_complete_directory(),
+            catalog_snapshot(), taxonomy_snapshot(),
         )
         self.assertEqual((ArtifactStatus.PARTIAL, ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN), (b8.status, b8.entries[0].status, b8.entries[1].status))
         b9 = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("10",), PURPOSE, CUTOFF_SH, directory_view=VIEW_SINGLE),
-            _make_l1_complete_directory(),
+            catalog_snapshot(), taxonomy_snapshot(),
         )
         self.assertEqual((ArtifactStatus.COMPLETE, ArtifactStatus.COMPLETE), (b9.status, b9.entries[0].status))
 
@@ -1636,8 +1521,8 @@ class M04ContractUnitTests(unittest.TestCase):
             content_digest=GOLDEN_MANIFEST_SHA256,
             diagnostics=(
                 Diagnostic(
-                    code="UNKNOWN_L1_COMPLETENESS",
-                    message="observed directory is not an evidenced complete official L1 hierarchy",
+                    code="M04_DIRECTORY_ENUMERABLE_ONLY",
+                    message="directory keys only",
                     field="directory",
                     key=(),
                 ),
@@ -1722,60 +1607,25 @@ class M04ContractUnitTests(unittest.TestCase):
     # U-M04-16: RC-01(M) Branch B6b (q_dir == NOT_EVALUABLE) & Entry Invariant 3
     # ------------------------------------------------------------------
     def test_u_m04_16_rc01_branch_b6b_and_entry_invariant_3(self) -> None:
-        # (a) B6b positive: q_dir == NOT_EVALUABLE with non-empty subject_keys
-        ne_dir = ReadResult(
-            rows=(),
-            quality="NOT_EVALUABLE",
-            source="jyhf_subject_node_staging",
-            scope=Scope.all(),
-        )
-        resp_b6b = evaluate_deterministic_root_map_from_directory(
+        # Blocked snapshot stays BLOCKED (not legal empty); projection -> UNKNOWN.
+        resp = evaluate_deterministic_root_map_from_directory(
             DeterministicRootMapRequest(("10", "13"), PURPOSE, CUTOFF_SH),
-            ne_dir,
-        )
-        self.assertEqual(ArtifactStatus.NOT_EVALUABLE, resp_b6b.status)
-        self.assertEqual(2, len(resp_b6b.entries))
-        self.assertEqual(("10", "13"), tuple(e.raw_subject_key for e in resp_b6b.entries))
-        for e in resp_b6b.entries:
-            self.assertEqual(ArtifactStatus.NOT_EVALUABLE, e.status)
-            self.assertIsNone(e.verified_l1_root_id)
-            self.assertEqual((), e.root_mapping_path)
-            self.assertIn("M04_DIRECTORY_NOT_EVALUABLE", {d.code for d in e.diagnostics})
-
-        # M05 compatible thin projection converges NOT_EVALUABLE -> UNKNOWN keeping diagnostic
-        proj = project_entries_for_m05(resp_b6b.entries)
-        self.assertEqual(2, len(proj))
-        for e in proj:
-            self.assertEqual(ArtifactStatus.UNKNOWN, e.status)
-            self.assertIsNone(e.verified_l1_root_id)
-            self.assertEqual((), e.root_mapping_path)
-            self.assertIn("M04_DIRECTORY_NOT_EVALUABLE", {d.code for d in e.diagnostics})
-
-        # (b) Control B5 (empty keys) vs B6a (q_dir == UNKNOWN)
+            replace(catalog_snapshot(), status="BLOCKED", rows=()), taxonomy_snapshot())
+        self.assertEqual(ArtifactStatus.BLOCKED, resp.status)
+        proj = project_entries_for_m05(resp.entries)
+        self.assertTrue(all(e.status is ArtifactStatus.UNKNOWN for e in proj))
         resp_b5 = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest((), PURPOSE, CUTOFF_SH),
-            _make_l1_complete_directory(),
-        )
+            DeterministicRootMapRequest((), PURPOSE, CUTOFF_SH), catalog_snapshot(), taxonomy_snapshot())
         self.assertEqual(ArtifactStatus.NOT_EVALUABLE, resp_b5.status)
-        self.assertEqual((), resp_b5.entries)
         self.assertIn("M04_EMPTY_SUBJECT_KEYS", {d.code for d in resp_b5.diagnostics})
-
-        resp_b6a = evaluate_deterministic_root_map_from_directory(
-            DeterministicRootMapRequest(("10", "13"), PURPOSE, CUTOFF_SH),
-            ReadResult(rows=(), quality="UNKNOWN", source="jyhf_subject_node_staging", scope=Scope.all()),
-        )
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_b6a.status)
-        self.assertEqual(2, len(resp_b6a.entries))
-        self.assertTrue(all(e.status is ArtifactStatus.UNKNOWN for e in resp_b6a.entries))
-
-        # (c) Invariant 3 counterexamples rejected by RootMapEntry.__post_init__
         with self.assertRaises(ValueError):
             RootMapEntry("10", ArtifactStatus.NOT_EVALUABLE, "1", ("1",))
         with self.assertRaises(ValueError):
             RootMapEntry("10", ArtifactStatus.PARTIAL, None, ())
         with self.assertRaises(ValueError):
             RootMapEntry("10", ArtifactStatus.COMPLETE, None, ())
-
+        with self.assertRaises(ValueError):  # COMPLETE without mapping_paths
+            RootMapEntry("10", ArtifactStatus.COMPLETE, "1", ("1", "10"))
 
 class M04CodexPr3RegressionTests(unittest.TestCase):
     def _req(self):
@@ -1784,7 +1634,7 @@ class M04CodexPr3RegressionTests(unittest.TestCase):
         base=dict(directory_result=_make_l1_complete_directory(), members_result=ReadResult(rows=(ThemeMemberRow("20","000002.SZ",DAY,"b1"),),quality="PARTIAL",source="subject_stock_daily_snapshot",scope=Scope.ids("20")), jyhf_events_result=_make_blocked_jyhf_result(), jiuyan_batch_result=_make_jiuyan_batch())
         base.update(kw); return M04PureInputBundle(**base)
     def test_p1_claim_stock_must_match_raw_member(self):
-        claim=SemanticClaimCandidate("CL-X",1,0,"000002.SZ","x",SpanReference("CL-X",4,13,"算力中心液冷服务器"),AttributionState.ATTRIBUTED,"R2")
+        claim=SemanticClaimCandidate("CL-X",1,0,"000002.SZ","x",SpanReference("CL-X",4,13,"算力中心液冷服务器"),AttributionState.ATTRIBUTED,"1002")
         out=evaluate_m04_evidence_from_inputs(self._req(), self._bundle(industry_logic_leg_enabled=True, industry_logic_leg_output=SemanticLegOutput(ArtifactStatus.COMPLETE,ProducerAuthorityRef(ProducerAuthorityKind.DETERMINISTIC_RULE,"rule-v1","1.0"),(claim,))))
         art=out.jiuyan_industry_logic_evidence
         self.assertEqual(0,len(art.confirmed_dataset)); self.assertEqual(0,len(art.candidate_dataset))

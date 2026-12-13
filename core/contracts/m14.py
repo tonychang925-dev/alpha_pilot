@@ -441,11 +441,16 @@ class FullMarketLiveAnchorProjection:
     cutoff_at: datetime                                      # aware datetime
     read_semantics: str                                      # 恒 "CURRENT_READ"
     read_status: ArtifactStatus                              # COMPLETE / UNKNOWN / BLOCKED / FAILED
-    is_verified_legal_empty: bool | None                     # COMPLETE 时精确 bool 且与 len(verified_live_mainline_ids)==0 双向自洽；UNKNOWN 时恒 None
+    is_verified_legal_empty: bool | None                     # B-4: COMPLETE 时精确 bool 且核 len(records)==0（截面空，非 Live 空）；UNKNOWN 时恒 None
     verified_live_mainline_ids: tuple[str, ...]              # 按字典序升序去重；仅 VERIFIED_HAS_LIVE 非空，VERIFIED_ZERO_LIVE / UNKNOWN / BLOCKED / FAILED 恒 ()
     version_and_date_binding_verified: bool                  # 仅正面核验全部回显/基线/过滤/自洽通过时为 True
     live_anchor_verdict: LiveAnchorVerdict                   # VERIFIED_HAS_LIVE / VERIFIED_ZERO_LIVE / LIVE_SNAPSHOT_UNKNOWN / ANCHOR_BLOCKED / ANCHOR_FAILED
     diagnostics: tuple[Diagnostic, ...] = ()
+
+    @property
+    def verified_live_count(self) -> int | None:
+        """B-4 Live count listed separately from snapshot legal-empty."""
+        return len(self.verified_live_mainline_ids) if self.read_status is ArtifactStatus.COMPLETE else None
 
 
 @dataclass(frozen=True)

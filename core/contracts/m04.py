@@ -15,7 +15,15 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Any, Mapping, Protocol, Sequence
 
-from core.contracts.m01 import Diagnostic, ReadResult, Scope
+from core.contracts.m01 import (
+    Diagnostic,
+    DirectorySnapshotView,
+    OfficialL1CatalogSnapshot,
+    ReadResult,
+    Scope,
+    TaxonomyEdgesSnapshot,
+    validate_mapping_paths,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -28,7 +36,7 @@ M01_CONTRACT_VERSION_BOUND = "M01-v0.3"
 M12_CONTRACT_VERSION_BOUND = "M12-v0.1"
 M04_PRODUCER_MODULE = "M04"
 M04_RULE_VERSION = "M04-RULES-v0.1"
-DIGEST_SCHEMA_VERSION = "M04-DIGEST-v1"
+DIGEST_SCHEMA_VERSION = "M04-DIGEST-v2"  # v2: dual-snapshot directory_view + mapping_paths (integration v0.1 §5.3)
 CROSS_ROOT_UNION_RULE = "DEDUPLICATED_STOCK_UNION_NO_SUM"
 INDUSTRY_LOGIC_CLAIM_DOMAIN = "INDUSTRY_LOGIC_ONLY"
 
@@ -63,7 +71,9 @@ FORBIDDEN_IMPLICIT_VERSION_TOKENS: frozenset[str] = frozenset(
 # Registered OPEN items from Design v0.1.3 §10 & Contract v0.1 §8 (preserved verbatim)
 M04_OPEN_ITEMS: tuple[tuple[str, str], ...] = (
     ("OPEN-M04-01", "JYHF matched event authorized M01 read port unavailable; P1 remains BLOCKED"),
-    ("OPEN-M04-02", "Authoritative official L1 directory entities unavailable (level=1 count=0); RC-01 and OfficialRootFundingScope remain UNKNOWN"),
+    # OPEN-M04-02 CLOSED by integration contract v0.1 §5.5 erratum: the
+    # level=1 count=0 premise was a wrong-table query against the L2/L3
+    # staging table; the official catalog is confirmed since 2026-10-29.
     ("OPEN-M04-03", "Full T-day subject_id enumeration port unavailable (directory-only enumeration); manifest remains PARTIAL and negative binding claims fail-closed UNKNOWN"),
     ("OPEN-M04-04", "Jiuyan source_visible_at and captured_at timestamps unavailable in M01 DTO; fields remain UNKNOWN"),
     ("OPEN-M04-05", "Computing-power nine-node cross-root exception unfrozen; only general deduplicated union applies"),
@@ -446,6 +456,22 @@ class M04M01ReadPort(Protocol):
         purpose: str,
     ) -> ReadResult[ThemeDirectoryRow]: ...
 
+    def read_official_l1_catalog(
+        self,
+        *,
+        verified_batch_id: str,
+        purpose: str,
+        expected_content_hash: str,
+    ) -> OfficialL1CatalogSnapshot: ...
+
+    def read_taxonomy_edges(
+        self,
+        *,
+        purpose: str,
+        signed_row_count: int | None = None,
+        signed_content_hash: str | None = None,
+    ) -> TaxonomyEdgesSnapshot: ...
+
     def read_theme_members(
         self,
         *,
@@ -533,7 +559,7 @@ class DeterministicRootMapRequest:
     subject_keys: tuple[str, ...]
     purpose: str
     cutoff_at: datetime
-    directory_view: tuple[str, str, str] | None = None
+    directory_view: DirectorySnapshotView | None = None
     strict_pit: bool = False
 
 
@@ -546,6 +572,7 @@ class RootMapEntry:
     verified_l1_root_id: str | None
     root_mapping_path: tuple[str, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    mapping_paths: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in _NATIVE_ROOT_ENTRY_ALLOWED_STATUSES:
@@ -568,11 +595,17 @@ class RootMapEntry:
                 raise ValueError(
                     f"Non-COMPLETE RootMapEntry ({self.status.value}) must have verified_l1_root_id=None and root_mapping_path=()"
                 )
+        validate_mapping_paths(
+            self.mapping_paths,
+            root_id=self.verified_l1_root_id,
+            root_mapping_path=self.root_mapping_path,
+            label="RootMapEntry",
+        )
 
 
 @dataclass(frozen=True)
 class DeterministicRootMapResponse:
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     read_semantics: str
     status: ArtifactStatus
     entries: tuple[RootMapEntry, ...]
@@ -624,7 +657,7 @@ class M04EvidenceRunRequest:
     run_id: str
     purpose: str
     jiuyan_batch_id: str | None = None
-    directory_view: tuple[str, str, str] | None = None
+    directory_view: DirectorySnapshotView | None = None
     strict_pit: bool = False
     contract_version: str = CONTRACT_VERSION_DRAFT
 
@@ -666,7 +699,7 @@ class SubjectMembershipCoverageManifest:
     artifact_kind: str
     trade_date: date
     cutoff_at: datetime
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     read_semantics: str
     contract_version: str
     artifact_status: ArtifactStatus
@@ -727,7 +760,7 @@ class OfficialRootFundingScope:
     artifact_kind: str
     trade_date: date
     cutoff_at: datetime
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     read_semantics: str
     contract_version: str
     artifact_status: ArtifactStatus
@@ -769,6 +802,15 @@ class JyhfEventEvidenceRecord:
     timestamps: TripartiteTimestamps
     status: ArtifactStatus
     diagnostics: tuple[Diagnostic, ...] = ()
+    mapping_paths: tuple[tuple[str, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_mapping_paths(
+            self.mapping_paths,
+            root_id=self.verified_l1_root_id,
+            root_mapping_path=self.root_mapping_path,
+            label="JyhfEventEvidenceRecord",
+        )
 
 
 @dataclass(frozen=True)
@@ -778,7 +820,7 @@ class JyhfEventEvidenceArtifact:
     artifact_kind: str
     trade_date: date
     cutoff_at: datetime
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     read_semantics: str
     contract_version: str
     artifact_status: ArtifactStatus
@@ -821,7 +863,7 @@ class M04SemanticLegPort(Protocol):
         *,
         trade_date: date,
         prep: JiuyanPrepRecord,
-        directory_view: tuple[str, str, str] | None,
+        directory_view: DirectorySnapshotView | None,
     ) -> SemanticLegOutput: ...
 
     def extract_and_attribute_industry_logic(
@@ -829,7 +871,7 @@ class M04SemanticLegPort(Protocol):
         *,
         trade_date: date,
         prep: JiuyanPrepRecord,
-        directory_view: tuple[str, str, str] | None,
+        directory_view: DirectorySnapshotView | None,
     ) -> SemanticLegOutput: ...
 
 
@@ -900,7 +942,7 @@ class JiuyanEventEvidenceArtifact:
     trade_date: date
     cutoff_at: datetime
     batch_id: str | None
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     read_semantics: str
     contract_version: str
     producer_authority: ProducerAuthorityRef
@@ -947,7 +989,7 @@ class JiuyanIndustryLogicEvidenceArtifact:
     trade_date: date
     cutoff_at: datetime
     batch_id: str | None
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     read_semantics: str
     contract_version: str
     producer_authority: ProducerAuthorityRef
@@ -1091,6 +1133,9 @@ class M04PureInputBundle:
 
     directory_result: ReadResult[ThemeDirectoryRow] | None = None
     directory_exception: str | None = None
+    catalog_snapshot: OfficialL1CatalogSnapshot | None = None
+    taxonomy_snapshot: TaxonomyEdgesSnapshot | None = None
+    snapshot_exception: str | None = None
     members_result: ReadResult[ThemeMemberRow] | None = None
     members_exception: str | None = None
     jyhf_events_result: ReadResult[JyhfMatchedEventRow] | None = None

@@ -45,6 +45,7 @@ from source_adapters.market.m01_postgres import (
     PostgresM01Adapter,
     psycopg2_connection_factory,
 )
+from tests.integration.stage1_directory import load_directory_snapshots
 
 RUN_REAL = os.environ.get("M06_REAL_DB") == "1"
 DB_DSN = os.environ.get(
@@ -59,7 +60,7 @@ CUTOFF_SH = datetime(2026, 12, 3, 16, 15, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_UTC = datetime(2026, 12, 3, 8, 15, 0, tzinfo=TZ_UTC)
 CUTOFF_M04 = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 JIUYAN_BATCH_1203 = "6f63c016-f755-4e2a-a1bc-fdd51ac43c28"
-JYHF_VIEW = ("jyhf", "", "20260331164916")
+STAGE2_OLD_TRIPLE = ("jyhf", "", "20260331164916")  # M06 reshaping is stage 2
 
 REF_JYHF = "m12:m04:jyhf-ev:20261203:real-anchor"
 REF_JIUYAN_EV = "m12:m04:jiuyan-ev:20261203:real-anchor"
@@ -89,6 +90,7 @@ class M06RealDataAcceptance(unittest.TestCase):
             allowed_all_purposes={PURPOSE_M04, PURPOSE_M06},
         )
         cls.m04_bridge = M01PostgresM04Bridge(m01_pg)
+        cls.catalog, cls.taxonomy, cls.view = load_directory_snapshots(m01_pg, PURPOSE_M04)
         # Execute real M04 on 2026-12-03 anchor day to produce real Phase 1A day-1 3-track outputs
         m04_req = M04EvidenceRunRequest(
             trade_date=DAY,
@@ -96,10 +98,10 @@ class M06RealDataAcceptance(unittest.TestCase):
             run_id="m06-real-setup-m04",
             purpose=PURPOSE_M04,
             jiuyan_batch_id=JIUYAN_BATCH_1203,
-            directory_view=JYHF_VIEW,
+            directory_view=cls.view,
             strict_pit=False,
         )
-        cls.m04_out = run_m04_evidence(m04_req, m01=cls.m04_bridge)
+        cls.m04_out = run_m04_evidence(m04_req, m01=cls.m04_bridge, catalog_snapshot=cls.catalog, taxonomy_snapshot=cls.taxonomy)
         assert cls.m04_out.jyhf_event_evidence is not None
         assert cls.m04_out.jiuyan_event_evidence is not None
         assert cls.m04_out.jiuyan_industry_logic_evidence is not None
@@ -181,7 +183,7 @@ class M06RealDataAcceptance(unittest.TestCase):
             pinned_m04_tracks=self.pinned_m04,
             live_mainline_scopes=self.live_scopes,
             m04_m01_port_for_rc01=self.m04_bridge,
-            rc01_directory_view=JYHF_VIEW,
+            rc01_directory_view=self.view,
         )
         req = self._make_live_request(run_id="m06-real-t01")
         out = evaluate_industry_logic(req, upstream_port=bridge)
@@ -206,7 +208,7 @@ class M06RealDataAcceptance(unittest.TestCase):
         self.assertIn("M06_M04_ALL_TRACKS_BLOCKED", {d.code for d in out.result.diagnostics})
         self.assertEqual(out.result.content_digest, compute_content_digest(out.result))
 
-        # Also test real WORKSHOP_SPECIFIED against real RC-01(M) (0 L1 rows -> UNKNOWN -> C1 BLOCKED)
+        # M06 old-triple RC-01 is explicitly stage-2 pending and must stay BLOCKED
         ws_req = IndustryLogicEvalRequest(
             trade_date=DAY,
             cutoff_at=CUTOFF_SH,
@@ -229,7 +231,7 @@ class M06RealDataAcceptance(unittest.TestCase):
         out_ws = evaluate_industry_logic(ws_req, upstream_port=bridge)
         assert out_ws.result is not None
         self.assertEqual(ArtifactStatus.BLOCKED, out_ws.result.artifact_status)
-        self.assertIn("M06_L1_VERIFICATION_INVALID", {d.code for d in out_ws.result.diagnostics})
+        self.assertTrue({"M06_L1_VERIFICATION_INVALID", "M06_L1_VERIFICATION_STAGE2_PENDING"} & {d.code for d in out_ws.result.diagnostics})
 
         self.actual["t_m06_01"] = {
             "artifact_status": out.result.artifact_status.value,

@@ -265,7 +265,7 @@ class M12RealDbAcceptance(unittest.TestCase):
                          result.publish_eligibility)
         self.assertEqual(golden_m05(), result.payload_view)  # payload 全等往返
         d = result.descriptor
-        self.assertEqual(("M05", "FIXED_CANDIDATE_SET", "m05-20261203-v1", D_ORIG, DAY),
+        self.assertEqual(("M05", "FIXED_CANDIDATE_SET", golden_m05().candidate_set_version, D_ORIG, DAY),
                          (d.producer_module, d.artifact_kind, d.natural_version_key,
                           d.content_digest, d.trade_date))
         self.assertEqual(CUTOFF, d.cutoff_at)
@@ -294,8 +294,11 @@ class M12RealDbAcceptance(unittest.TestCase):
                          (stale.save_status, stale.pinned_version_ref,
                           stale.echoed_content_digest, stale.error_code))
 
-        # 载荷-摘要自洽的同键异摘要：KV3 版本冲突，旧版零改动
-        conflict = self.service.save_artifact(save_request(_tampered_m05(self_consistent=True)))
+        # M-01: 自洽篡改版本非 B-2 派生，保存边界先拒；KV3 由同键异上游引用覆盖
+        rejected = self.service.save_artifact(save_request(_tampered_m05(self_consistent=True)))
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", rejected.error_code)
+        conflict = self.service.save_artifact(save_request(
+            upstream_pinned_refs=("rs05:other-anchor",)))
         self.assertEqual((SaveStatus.SAVE_FAILED, None, None, "M12_VERSION_CONFLICT"),
                          (conflict.save_status, conflict.pinned_version_ref,
                           conflict.echoed_content_digest, conflict.error_code))
@@ -383,14 +386,15 @@ class M12RealDbAcceptance(unittest.TestCase):
         self.assertEqual(1, self._count("m12_assets"))
 
     def test_concurrent_different_content_one_success_one_conflict(self):
+        # M-01 后 M05 同键异内容在核验层拒识；并发 KV3 用同键异上游引用
         results = self._concurrent_saves(
-            [save_request(), save_request(_tampered_m05(self_consistent=True))])
+            [save_request(), save_request(upstream_pinned_refs=("rs05:other-anchor",))])
         saved = [r for r in results if r.save_status is SaveStatus.SAVED]
         failed = [r for r in results if r.save_status is SaveStatus.SAVE_FAILED]
         self.assertEqual((1, 1), (len(saved), len(failed)))
         self.assertEqual("M12_VERSION_CONFLICT", failed[0].error_code)
         self.assertIsNone(failed[0].pinned_version_ref)
-        self.assertIn(saved[0].echoed_content_digest, (D_ORIG, D_MOD))
+        self.assertEqual(D_ORIG, saved[0].echoed_content_digest)
         self.assertEqual(1, self._count("m12_assets"))
         stored = self._query(
             f'SELECT content_digest FROM "{self.schema}"."m12_assets"')[0][0]

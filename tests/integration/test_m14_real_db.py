@@ -119,7 +119,7 @@ class M14RealDbRejection(unittest.TestCase):
             authority_class=AuthorityClass.WORKSHOP_APPLICATION_STUDY,
             producer_module="M14", artifact_kind=M14_CW_ARTIFACT_KIND_AP_R26,
             natural_version_key="DEFAULT_POST_MARKET:1.0.0:2026-12-03:r26-v1",
-            subject_ref="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
+            subject_ref="MARKET_WIDE", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
             read_semantics="CURRENT_READ", contract_version=CONTRACT_VERSION_M14,
             rule_version=CONTRACT_VERSION_M14,
             digest_schema_version=DIGEST_SCHEMA_VERSION_M14,

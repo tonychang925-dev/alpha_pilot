@@ -225,22 +225,21 @@ class M06PinnedAssetReadBridge(M06UpstreamReadPort):
                     ),
                 ),
             )
-        resp = resolve_deterministic_root_map(
-            DeterministicRootMapRequest(
-                subject_keys=tuple(member_root_ids),
-                purpose=purpose,
-                cutoff_at=cutoff_at,
-                directory_view=self._rc01_directory_view,
-                strict_pit=False,
-            ),
-            m01=self._m04_m01_port,
-        )
+        # Stage 2 (registered, not silently adapted): M06 still carries the
+        # old directory_view triple and its len(dv)==3 validator; until the
+        # stage-2 dual-snapshot reshaping, this bridge must not positively
+        # consume the new M04 snapshot products.
         return WorkshopL1ProofReadResult(
-            read_status=ArtifactStatus(resp.status.value),
-            directory_view=resp.directory_view,
-            entries=resp.entries,
-            diagnostics=resp.diagnostics,
+            read_status=ArtifactStatus.BLOCKED,
+            directory_view=None,
+            entries=(),
+            diagnostics=(
+                Diagnostic(
+                    code="M06_L1_VERIFICATION_STAGE2_PENDING",
+                    field="l1_verification_refs",
+                    message="M06 dual-snapshot directory_view reshaping is stage 2; old triple must not consume new M04 products",
+                ),
+            ),
         )
-
 
 __all__ = ["M06PinnedAssetReadBridge"]

@@ -87,7 +87,8 @@ __all__ = [
     "decode_typed_json",
     "FROZEN_TYPED_JSON_CLASSES",
     "DEFAULT_PGPASSFILE",
-    "DEFAULT_DATA_DIRECTORY",
+    "DEFAULT_DATA_DIRECTORY", "PUBLIC_SHAPE", "STAGE1_SHAPE",
+    "DIRECTORY_AUDIT_TABLE", "ANCHOR_AUDIT_TABLE",
 ]
 
 DEFAULT_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass"
@@ -133,8 +134,12 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # same change: until then such a payload fails closed at encode time
 # rather than being admitted by a prefix rule.
 FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
-    # core.contracts.m01 (1)
+    # core.contracts.m01 (5; M05 closure + directory audit, stage 1)
     ("core.contracts.m01", "Diagnostic"),
+    ("core.contracts.m01", "DirectorySnapshotView"),
+    ("core.contracts.m01", "SnapshotContentIdentity"),
+    ("core.contracts.m01", "DirectorySnapshotRunAuditRecord"),
+    ("core.contracts.m01", "SnapshotRunAuditEntry"),
     # core.contracts.m03 (20)
     ("core.contracts.m03", "CompletenessEvidence"),
     ("core.contracts.m03", "CompositeStatus"),
@@ -263,11 +268,12 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m10", "ZhongjunContinuityState"),
     ("core.contracts.m10", "ZhongjunContinuityStudy"),
     ("core.contracts.m10", "ZhongjunEvidencePartition"),
-    # core.contracts.m12 (5)
+    # core.contracts.m12 (6; anchor audit added stage 1)
     ("core.contracts.m12", "AuditAccessRecord"),
     ("core.contracts.m12", "AuthorizationDecisionKind"),
     ("core.contracts.m12", "EvidenceRef"), ("core.contracts.m12", "ExecutionMode"),
     ("core.contracts.m12", "OperationChannel"),
+    ("core.contracts.m12", "Rs05InternalAnchorAuditRecord"),
 })
 
 _TYPE_MARKER = "__m12_type__"
@@ -522,6 +528,14 @@ _SNAPSHOT_COLUMNS = (
     "coverage_status", "is_verified_legal_empty", "seed_provenance",
     "records", "isolated_unconfirmed_candidates", "candidate_channel_status",
 )
+PUBLIC_SHAPE = "public_v1"
+STAGE1_SHAPE = "e2e_stage1_v1"
+_STAGE1_ASSET_SCALAR_COLUMNS = (
+    _ASSET_SCALAR_COLUMNS[:8] + ("target_scope_key",) + _ASSET_SCALAR_COLUMNS[8:]
+)
+_STAGE1_SNAPSHOT_COLUMNS = _SNAPSHOT_COLUMNS + ("content_digest",)
+DIRECTORY_AUDIT_TABLE = "m12_directory_snapshot_run_audits"
+ANCHOR_AUDIT_TABLE = "m12_rs05_internal_anchor_audits"
 
 
 class PostgresM12Repository:
@@ -544,6 +558,7 @@ class PostgresM12Repository:
         user: str = "alphapilot",
         pgpassfile: str | None = DEFAULT_PGPASSFILE,
         data_directory: str = DEFAULT_DATA_DIRECTORY,
+        shape: str = PUBLIC_SHAPE,
     ) -> None:
         if not _IDENTIFIER.match(schema) or len(schema) > 63:
             raise ValueError(f"invalid schema identifier: {schema!r}")
@@ -556,12 +571,31 @@ class PostgresM12Repository:
         self._schema = schema
         self._connect_params = {"host": host, "port": port,
                                 "dbname": dbname, "user": user}
+        if shape not in (PUBLIC_SHAPE, STAGE1_SHAPE):
+            raise ValueError(f"unknown M12 repository shape: {shape!r}")
         self._pgpassfile = pgpassfile
         self._data_directory = data_directory
+        self._shape = shape
 
     @property
     def schema(self) -> str:
         return self._schema
+
+    @property
+    def shape(self) -> str:
+        return self._shape
+
+    @property
+    def _asset_scalar_columns(self):
+        return _STAGE1_ASSET_SCALAR_COLUMNS if self._shape == STAGE1_SHAPE else _ASSET_SCALAR_COLUMNS
+
+    @property
+    def _asset_columns(self):
+        return self._asset_scalar_columns + _ASSET_JSON_COLUMNS
+
+    @property
+    def _snapshot_columns(self):
+        return _STAGE1_SNAPSHOT_COLUMNS if self._shape == STAGE1_SHAPE else _SNAPSHOT_COLUMNS
 
     # -- connection plumbing ------------------------------------------------
 
@@ -627,7 +661,13 @@ class PostgresM12Repository:
         assets = self._table("m12_assets")
         audit = self._table("m12_audit_records")
         snapshots = self._table("m12_formal_history_snapshots")
+        directory_audit = self._table(DIRECTORY_AUDIT_TABLE)
+        anchor_audit = self._table(ANCHOR_AUDIT_TABLE)
         reject = self._table("m12_reject_mutation")
+        stage1 = self._shape == STAGE1_SHAPE
+        target_column = ("target_scope_key text NOT NULL "
+                         "CHECK (btrim(target_scope_key) <> ''),") if stage1 else ""
+        digest_column = "content_digest text," if stage1 else ""
         statements = [
             f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"',
             f"""
@@ -640,6 +680,7 @@ class PostgresM12Repository:
                 natural_version_key text NOT NULL,
                 pinned_version_ref text NOT NULL,
                 subject_ref text,
+                {target_column}
                 trade_date date,
                 cutoff_at timestamptz,
                 read_semantics text,
@@ -726,6 +767,7 @@ class PostgresM12Repository:
                 records jsonb,
                 isolated_unconfirmed_candidates jsonb,
                 candidate_channel_status text,
+                {digest_column}
                 CONSTRAINT m12_formal_history_snapshots_unique UNIQUE
                     (snapshot_domain, snapshot_version)
             )
@@ -743,11 +785,26 @@ class PostgresM12Repository:
             $m12$
             """,
         ]
-        for table, trigger in (
-            (assets, "m12_assets_immutable"),
-            (audit, "m12_audit_records_immutable"),
-            (snapshots, "m12_formal_history_snapshots_immutable"),
-        ):
+        tables = [(assets, "m12_assets_immutable"),
+                  (audit, "m12_audit_records_immutable"),
+                  (snapshots, "m12_formal_history_snapshots_immutable")]
+        if stage1:
+            statements += [
+                f"""CREATE TABLE IF NOT EXISTS {directory_audit} (
+                    run_id text PRIMARY KEY CHECK (btrim(run_id) <> ''),
+                    correlation_id text NOT NULL CHECK (btrim(correlation_id) <> ''),
+                    record_json jsonb NOT NULL)""",
+                f"""CREATE TABLE IF NOT EXISTS {anchor_audit} (
+                    snapshot_domain text NOT NULL,
+                    snapshot_version text NOT NULL,
+                    content_digest text NOT NULL,
+                    record_json jsonb NOT NULL,
+                    CONSTRAINT m12_rs05_internal_anchor_audits_unique
+                        UNIQUE (snapshot_domain, snapshot_version))""",
+            ]
+            tables += [(directory_audit, "m12_directory_snapshot_run_audits_immutable"),
+                       (anchor_audit, "m12_rs05_internal_anchor_audits_immutable")]
+        for table, trigger in tables:
             statements.append(f"DROP TRIGGER IF EXISTS {trigger} ON {table}")
             # Statement-level so TRUNCATE is covered too: a row-level
             # UPDATE/DELETE trigger alone would leave TRUNCATE as a
@@ -843,7 +900,7 @@ class PostgresM12Repository:
             raise M12StoreError(
                 f"asset row is not storable: {type(exc).__name__}: {exc}"
             ) from exc
-        return [row.get(c) for c in _ASSET_SCALAR_COLUMNS] + [
+        return [row.get(c) for c in self._asset_scalar_columns] + [
             encoded_json[c] for c in _ASSET_JSON_COLUMNS
         ]
 
@@ -867,7 +924,7 @@ class PostgresM12Repository:
         return tuple(value)
 
     def _decode_asset(self, stored: Mapping[str, Any]) -> dict[str, Any]:
-        row = {c: stored[c] for c in _ASSET_SCALAR_COLUMNS}
+        row = {c: stored[c] for c in self._asset_scalar_columns}
         row["upstream_pinned_refs"] = self._decode_string_tuple(
             stored["upstream_pinned_refs"], "upstream_pinned_refs")
         row["limitations_and_open_disclosures"] = self._decode_string_tuple(
@@ -885,6 +942,11 @@ class PostgresM12Repository:
         if meta is not None and not isinstance(meta, dict):
             raise _corrupted("idempotency_meta is not a JSON object")
         row["idempotency_meta"] = meta
+        if self._shape == PUBLIC_SHAPE:
+            # Public DDL is not migrated in stage 1.  New saves carry G5 in
+            # service idempotency metadata; an old row without it remains
+            # None and is rejected by the read classifier, never backfilled.
+            row["target_scope_key"] = meta.get("target_scope_key") if isinstance(meta, dict) else None
         return row
 
     def insert_asset(self, row: dict) -> tuple[bool, dict]:
@@ -898,10 +960,10 @@ class PostgresM12Repository:
         idempotency conflict and surfaces as ``M12StoreError``.
         """
         values = self._encode_asset(row)
-        columns = ", ".join(_ASSET_COLUMNS)
+        columns = ", ".join(self._asset_columns)
         placeholders = ", ".join(
             "%s::jsonb" if c in _ASSET_JSON_COLUMNS else "%s"
-            for c in _ASSET_COLUMNS
+            for c in self._asset_columns
         )
         with self._connection() as connection:
             with connection.cursor() as cursor:
@@ -938,7 +1000,7 @@ class PostgresM12Repository:
         with self._connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    f"SELECT {', '.join(_ASSET_COLUMNS)} "
+                    f"SELECT {', '.join(self._asset_columns)} "
                     f"FROM {self._table('m12_assets')} "
                     f"WHERE pinned_version_ref = %s",
                     (pinned_version_ref,),
@@ -952,7 +1014,7 @@ class PostgresM12Repository:
         with self._connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    f"SELECT {', '.join(_ASSET_COLUMNS)} "
+                    f"SELECT {', '.join(self._asset_columns)} "
                     f"FROM {self._table('m12_assets')} "
                     f"WHERE producer_module = %s "
                     f"AND trade_date >= %s AND trade_date <= %s "
@@ -982,7 +1044,7 @@ class PostgresM12Repository:
         with self._connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    f"SELECT {', '.join(_SNAPSHOT_COLUMNS)} "
+                    f"SELECT {', '.join(self._snapshot_columns)} "
                     f"FROM {self._table('m12_formal_history_snapshots')} "
                     f"WHERE snapshot_domain = %s AND snapshot_version = %s",
                     (snapshot_domain, snapshot_version),
@@ -996,6 +1058,32 @@ class PostgresM12Repository:
             row["isolated_unconfirmed_candidates"],
             "isolated_unconfirmed_candidates")
         return row
+
+    def append_directory_snapshot_audit(self, record: Any) -> None:
+        """Stage-1 run audit; unique run_id, every failure raises."""
+        if self._shape != STAGE1_SHAPE:
+            raise M12StoreError("directory snapshot audit requires e2e_stage1_v1 shape")
+        try:
+            record_json = self._jsonb(encode_typed_json(record))
+        except (TypeError, ValueError) as exc:
+            raise M12StoreError(f"directory audit is not storable: {type(exc).__name__}: {exc}") from exc
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"INSERT INTO {self._table(DIRECTORY_AUDIT_TABLE)} "
+                    "(run_id, correlation_id, record_json) VALUES (%s, %s, %s::jsonb)",
+                    (record.run_id, record.correlation_id, record_json))
+
+    def get_directory_snapshot_audit(self, run_id: str) -> Any | None:
+        if self._shape != STAGE1_SHAPE:
+            raise M12StoreError("directory snapshot audit requires e2e_stage1_v1 shape")
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT record_json FROM {self._table(DIRECTORY_AUDIT_TABLE)} WHERE run_id=%s",
+                    (run_id,))
+                rows = self._fetch_dicts(cursor)
+        return decode_typed_json(rows[0]["record_json"]) if rows else None
 
     # -- audit (append-only) ------------------------------------------------------
 
@@ -1058,6 +1146,7 @@ def bootstrap_m12(
     user: str = "alphapilot",
     pgpassfile: str | None = DEFAULT_PGPASSFILE,
     data_directory: str = DEFAULT_DATA_DIRECTORY,
+    shape: str = PUBLIC_SHAPE,
 ) -> PostgresM12Repository:
     """Controlled production assembly entry point for the M12 store.
 
@@ -1089,6 +1178,7 @@ def bootstrap_m12(
         user=user,
         pgpassfile=pgpassfile,
         data_directory=data_directory,
+        shape=shape,
     )
     repository.ensure_schema()
     return repository

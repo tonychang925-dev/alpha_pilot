@@ -15,7 +15,7 @@ No SQL, no fallback, no mock behavior.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
 from typing import Any, Mapping, Protocol
@@ -101,6 +101,13 @@ class CallerKind(str, Enum):
     AI_OPINION_AGENT = "AI_OPINION_AGENT"        # 获准 AI 助理意见路径
     AUTHORIZED_READER = "AUTHORIZED_READER"      # 获准内部只读查询方
     TEMP_EXPLORER = "TEMP_EXPLORER"              # 临时研究（TMP，零落盘写权）
+
+
+class SnapshotEmptyKind(str, Enum):
+    """F-06/G9 registered literals: filtered empty is never legal empty."""
+    NON_EMPTY = "NON_EMPTY"
+    VERIFIED_LEGAL_EMPTY = "VERIFIED_LEGAL_EMPTY"
+    FILTERED_EMPTY_NOT_LEGAL_EMPTY = "FILTERED_EMPTY_NOT_LEGAL_EMPTY"
 
 
 class SnapshotDomain(str, Enum):
@@ -287,6 +294,10 @@ class ArtifactSaveRequest:
     approval_state: str | None = None                        # WR 审核状态
     stale_flag: bool | None = None                           # WR 过时标记（触发协议待 OPEN-M12-06 冻结）
     human_confirmation_refs: tuple[str, ...] = ()            # 仅引用留痕，绝不等于 CMD 正式生效
+    # G5 shape registered stage 1: dataclass default only preserves old
+    # construction sites; M12 save_request_guard makes it mandatory
+    # non-empty for every actual save, and the isolated table is NOT NULL.
+    target_scope_key: str | None = None
     contains_formal_state_mutation_intent: bool = False      # 仅声明标记不可免检；任何正式状态直写企图均由 C2 独立检出拒识 FORMAL_CMD_BOUNDARY_VIOLATION
 
 
@@ -540,6 +551,7 @@ class AssetDescriptor:
     upstream_pinned_refs: tuple[str, ...] = ()
     evidence_refs: tuple[EvidenceRef, ...] = ()
     limitations_and_open_disclosures: tuple[str, ...] = ()
+    target_scope_key: str = field(kw_only=True)  # G5: required, guard/read reject blank
 
 
 @dataclass(frozen=True)
@@ -551,6 +563,7 @@ class SaveHandoverReceipt:
     idempotent_reused: bool = False                          # 同 IdempotencyKey 且经核验同 payload/摘要/归属复用既有版本时为 True
     error_code: str | None = None                            # 失败时必填规范错误码（适配上游端口时映射为源模块约定冲突码）
     diagnostics: tuple[Diagnostic, ...] = ()
+    persisted_at: datetime | None = None  # F-04: aware UTC on SAVED; original row value on reuse
 
 
 @dataclass(frozen=True)
@@ -587,6 +600,21 @@ class FormalHistorySnapshotEnvelope:
     diagnostics: tuple[Diagnostic, ...] = ()
     projection_id: str | None = None                         # 经同进程可信读口通过前置守卫（QHA3）签发并登记的非空唯一投影标识；前置拒识态（QHA1/QHA2）恒 None
     issued_by_read_port_id: str | None = None                # 签发该投影的同进程可信读口实例标识；前置拒识态恒 None
+    empty_kind: SnapshotEmptyKind | None = None              # F-06: COMPLETE only; non-COMPLETE None
+
+    def __post_init__(self) -> None:
+        derived = None
+        if self.read_status is ArtifactStatus.COMPLETE and type(self.is_verified_legal_empty) is bool:
+            if self.records:
+                derived = SnapshotEmptyKind.NON_EMPTY if self.is_verified_legal_empty is False else None
+            elif self.is_verified_legal_empty is True:
+                derived = SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
+            else:
+                derived = SnapshotEmptyKind.FILTERED_EMPTY_NOT_LEGAL_EMPTY
+        if self.empty_kind is None:
+            object.__setattr__(self, "empty_kind", derived)
+        elif self.empty_kind is not derived:
+            raise ValueError("empty_kind inconsistent with read_status/records/is_verified_legal_empty")
 
 
 @dataclass(frozen=True)
@@ -682,6 +710,24 @@ class AuditAccessRecord:
     target_asset_key: str
     auth_decision: AuthorizationDecisionKind
     deny_reason_code: str | None = None
+
+
+@dataclass(frozen=True)
+class Rs05InternalAnchorAuditRecord:
+    """Stage-1 B-5 independent immutable anchor audit (not AuditAccessRecord)."""
+    snapshot_domain: str
+    snapshot_version: str
+    content_digest: str
+    digest_schema_version: str
+    authorization_ref: str
+    source_attestation_id: str
+    source_member_set_sha256: str
+    mainlines_input_sha256: str
+    mainlines_strong_input_sha256: str
+    produced_at: datetime
+    loader_version: str
+    record_count: int
+    live_count: int
 
 
 # --- §3.3 规范错误与诊断码表 (contract.md L813-L844) ---

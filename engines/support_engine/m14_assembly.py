@@ -1282,8 +1282,20 @@ def project_live_anchor(env: Any, version: str, req: PostMarketAssemblyRequest
     bound = _envelope_binding(env, SnapshotDomain.REGISTRY_LIVE_IDENTITY, version, req)
     if bound and env.read_status is AS.COMPLETE \
             and type(env.is_verified_legal_empty) is bool:
-        ids = _record_ids(env.records, "mainline_id")
-        if ids is not None and env.is_verified_legal_empty == (len(ids) == 0):
+        records = env.records
+        # B-4: every record must carry exact-bool is_live; only True is Live.
+        # legal_empty keeps snapshot meaning len(records)==0, so records>0
+        # with zero Live is VERIFIED_ZERO_LIVE rather than BLOCKED.
+        live_records = None
+        if isinstance(records, (list, tuple)) and all(
+                _field(r, "is_live")[0] and type(_field(r, "is_live")[1]) is bool
+                for r in records):
+            live_records = tuple(r for r in records if _field(r, "is_live")[1] is True)
+        ids = _record_ids(live_records, "mainline_id") if live_records is not None else None
+        # Duplicate IDs anywhere in the section are also invalid shape.
+        if _record_ids(records, "mainline_id") is None:
+            ids = None
+        if ids is not None and env.is_verified_legal_empty == (len(records) == 0):
             return make(AS.COMPLETE,
                         LiveAnchorVerdict.VERIFIED_ZERO_LIVE if not ids
                         else LiveAnchorVerdict.VERIFIED_HAS_LIVE,

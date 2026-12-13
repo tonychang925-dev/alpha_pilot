@@ -4,7 +4,7 @@
 - C1: Request validation, forbidden-source rejection, row integrity check, M04 RC-01(M) root verification
 - C2: Deterministic deduplication, directional inclusion aggregation, anti-prohibition guards, analyst merge versioning
 - C3: 24-cell exhaustive representative-root history identity classification & member diagnostic isolation
-- C4: Immutable FixedCandidateSet assembly, M05-DIGEST-v1 deterministic SHA-256, and M12 append-only handover
+- C4: Immutable FixedCandidateSet assembly, M05-DIGEST-v2 deterministic SHA-256, and M12 append-only handover
 
 Zero SQL, zero database connections, zero LLM calls, zero fallback/mock/stub logic,
 and strict Phase 1A CURRENT_READ enforcement.
@@ -20,7 +20,7 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
-from core.contracts.m01 import Diagnostic
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView, directory_view_digest_json
 from core.contracts.m05 import (
     DIGEST_SCHEMA_VERSION,
     FORBIDDEN_AGGREGATION_BASES,
@@ -70,8 +70,6 @@ STATUS_SEVERITY: Mapping[ArtifactStatus, int] = {
     ArtifactStatus.BLOCKED: 5,
     ArtifactStatus.FAILED: 6,
 }
-
-_VERSION_SUFFIX_RE = re.compile(r"^(.*?)([vV])(\d+)$")
 
 _FORBIDDEN_SOURCE_SUBSTRINGS: tuple[str, ...] = (
     "ap-r38",
@@ -130,21 +128,26 @@ def is_forbidden_hotspot_source(source: str | None) -> bool:
     return any(sub in norm for sub in _FORBIDDEN_SOURCE_SUBSTRINGS)
 
 
-def derive_candidate_set_version(
-    trade_date: date,
-    parent_candidate_set_version: str | None = None,
-) -> str:
-    """Derive deterministic immutable candidate_set_version; strictly increments on analyst merge."""
-
+def _candidate_set_seq(parent_candidate_set_version: str | None) -> int:
     if parent_candidate_set_version is None:
-        return f"m05-{trade_date.strftime('%Y%m%d')}-v1"
-    parent = parent_candidate_set_version.strip()
-    m = _VERSION_SUFFIX_RE.match(parent)
-    if m:
-        prefix, v_char, num_str = m.group(1), m.group(2), m.group(3)
-        return f"{prefix}{v_char}{int(num_str) + 1}"
-    return f"{parent}-v2"
+        return 1
+    m = re.search(r"-v(\d+)(?:-[0-9a-f]{16})?$", parent_candidate_set_version.strip())
+    if m is None:
+        m = re.search(r"[vV](\d+)$", parent_candidate_set_version.strip())
+    return int(m.group(1)) + 1 if m else 2
 
+
+def derive_content_candidate_set_version(candidate_set: "FixedCandidateSet") -> str:
+    """B-2: m05-{yyyymmdd}-v{seq}-{fp16}; fp16 is the first 16 hex of the
+    SHA-256 of the complete new digest preimage excluding
+    candidate_set_version / content_digest / run_id.  content_digest then
+    includes the full version, so there is no cycle and identical content
+    reruns to the identical version."""
+    preimage = _digest_preimage_dict(candidate_set)
+    preimage.pop("candidate_set_version")
+    fp16 = hashlib.sha256(_canonical_json(preimage).encode("utf-8")).hexdigest()[:16]
+    seq = _candidate_set_seq(candidate_set.parent_candidate_set_version)
+    return f"m05-{candidate_set.trade_date:%Y%m%d}-v{seq}-{fp16}"
 
 def _canonical_json(obj: Any) -> str:
     return json.dumps(
@@ -171,9 +174,7 @@ def _dedup_sort_diagnostics(
 def _sort_raw_hotspot_refs(
     refs: Sequence[RawHotspotRef],
 ) -> tuple[RawHotspotRef, ...]:
-    seen: dict[
-        tuple[str, str, str, str, tuple[str, ...]], RawHotspotRef
-    ] = {}
+    seen: dict[tuple, RawHotspotRef] = {}
     for ref in refs:
         k = (
             ref.raw_subject_key,
@@ -181,6 +182,7 @@ def _sort_raw_hotspot_refs(
             ref.batch_id,
             ref.verified_l1_root_id or "",
             tuple(ref.root_mapping_path),
+            tuple(ref.mapping_paths),
         )
         if k not in seen:
             seen[k] = ref
@@ -210,13 +212,14 @@ def _sort_unmapped_hotspots(
                 u.batch_id,
                 u.status.value,
                 u.reason_code,
+                tuple(u.mapping_paths),
             ),
         )
     )
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Digest Engine (M05-DIGEST-v1, Contract §4.1 & §4.2)
+# Deterministic Digest Engine (M05-DIGEST-v2, Contract §4.1 & §4.2)
 # ---------------------------------------------------------------------------
 
 
@@ -272,6 +275,7 @@ def _serialize_candidate_for_digest(c: CandidateCluster) -> dict[str, Any]:
                 {
                     "batch_id": ref.batch_id,
                     "raw_subject_key": ref.raw_subject_key,
+                    "mapping_paths": [list(x) for x in ref.mapping_paths],
                     "root_mapping_path": list(ref.root_mapping_path),
                     "source": ref.source,
                     "verified_l1_root_id": ref.verified_l1_root_id,
@@ -291,8 +295,8 @@ def _serialize_candidate_for_digest(c: CandidateCluster) -> dict[str, Any]:
     }
 
 
-def canonical_digest_preimage(candidate_set: FixedCandidateSet) -> bytes:
-    """Build canonical UTF-8 JSON preimage for M05-DIGEST-v1 (Contract §4.1).
+def _digest_preimage_dict(candidate_set: FixedCandidateSet) -> dict[str, Any]:
+    """Build canonical UTF-8 JSON preimage for M05-DIGEST-v2 (Contract §4.1).
 
     Includes exactly the 14 contract top-level keys; explicitly excludes
     content_digest, publish_eligibility, run_id, and handover output fields.
@@ -314,11 +318,7 @@ def canonical_digest_preimage(candidate_set: FixedCandidateSet) -> bytes:
         "diagnostics": _serialize_diagnostics_for_digest(candidate_set.diagnostics),
         "digest_publish_eligibility": candidate_set.digest_publish_eligibility.value,
         "digest_schema_version": candidate_set.digest_schema_version,
-        "directory_view": (
-            list(candidate_set.directory_view)
-            if candidate_set.directory_view is not None
-            else None
-        ),
+        "directory_view": directory_view_digest_json(candidate_set.directory_view),
         "hotspot_batch_id": candidate_set.hotspot_batch_id,
         "parent_candidate_set_version": candidate_set.parent_candidate_set_version,
         "read_semantics": candidate_set.read_semantics,
@@ -329,6 +329,7 @@ def canonical_digest_preimage(candidate_set: FixedCandidateSet) -> bytes:
                 "batch_id": u.batch_id,
                 "raw_subject_key": u.raw_subject_key,
                 "reason_code": u.reason_code,
+                "mapping_paths": [list(x) for x in u.mapping_paths],
                 "root_mapping_path": list(u.root_mapping_path),
                 "source": u.source,
                 "status": u.status.value,
@@ -337,11 +338,15 @@ def canonical_digest_preimage(candidate_set: FixedCandidateSet) -> bytes:
             for u in ordered_unmapped
         ],
     }
-    return _canonical_json(preimage).encode("utf-8")
+    return preimage
+
+
+def canonical_digest_preimage(candidate_set: FixedCandidateSet) -> bytes:
+    return _canonical_json(_digest_preimage_dict(candidate_set)).encode("utf-8")
 
 
 def compute_content_digest(candidate_set: FixedCandidateSet) -> str:
-    """Compute 64-char lowercase hex SHA-256 per M05-DIGEST-v1."""
+    """Compute 64-char lowercase hex SHA-256 per M05-DIGEST-v2."""
 
     return hashlib.sha256(canonical_digest_preimage(candidate_set)).hexdigest()
 
@@ -350,7 +355,7 @@ def verify_m05_digest(
     candidate_set: FixedCandidateSet,
     claimed_digest: str | None = None,
 ) -> bool:
-    """Verify M05-DIGEST-v1 payload digest integrity (M12 Contract §5.2 M12-GV-01 alignment)."""
+    """Verify M05-DIGEST-v2 payload digest integrity (M12 Contract §5.2 M12-GV-01 alignment)."""
 
     expected = claimed_digest if claimed_digest is not None else candidate_set.content_digest
     return compute_content_digest(candidate_set) == expected
@@ -362,10 +367,10 @@ def _build_fixed_candidate_set(
     cutoff_at: datetime,
     run_id: str,
     rule_version: str,
-    candidate_set_version: str,
+    candidate_set_version: str | None,
     parent_candidate_set_version: str | None,
     hotspot_batch_id: str | None,
-    directory_view: tuple[str, str, str] | None,
+    directory_view: DirectorySnapshotView | None,
     artifact_status: ArtifactStatus,
     digest_publish_eligibility: PublishEligibility,
     candidates: Sequence[CandidateCluster],
@@ -382,7 +387,7 @@ def _build_fixed_candidate_set(
         cutoff_at=cutoff_at,
         run_id=run_id,
         rule_version=rule_version,
-        candidate_set_version=candidate_set_version,
+        candidate_set_version=candidate_set_version or "",
         parent_candidate_set_version=parent_candidate_set_version,
         hotspot_batch_id=hotspot_batch_id,
         directory_view=directory_view,
@@ -396,8 +401,35 @@ def _build_fixed_candidate_set(
         diagnostics=ordered_diags,
         digest_schema_version=DIGEST_SCHEMA_VERSION,
     )
-    digest = compute_content_digest(draft)
-    return replace(draft, content_digest=digest)
+    derived = derive_content_candidate_set_version(draft)
+    if candidate_set_version is not None and candidate_set_version != derived:
+        # M-01: an explicit version is only an assertion of the B-2
+        # content-derived value, never an alternative naming path.  The
+        # whole run is BLOCKED with no candidate asset, and _finalize
+        # refuses handover for this diagnostic (zero persistence).
+        draft = replace(
+            draft,
+            candidate_set_version="",
+            artifact_status=ArtifactStatus.BLOCKED,
+            digest_publish_eligibility=PublishEligibility.WITHHELD,
+            publish_eligibility=PublishEligibility.WITHHELD,
+            candidates=(),
+            unmapped_hotspots=(),
+            diagnostics=_dedup_sort_diagnostics((
+                *draft.diagnostics,
+                Diagnostic(
+                    code="M05_VERSION_OVERRIDE_MISMATCH",
+                    field="candidate_set_version",
+                    message=(
+                        f"explicit candidate_set_version {candidate_set_version!r} "
+                        f"!= B-2 content-derived {derived!r}"
+                    ),
+                ),
+            )),
+        )
+        derived = derive_content_candidate_set_version(draft)
+    draft = replace(draft, candidate_set_version=derived)
+    return replace(draft, content_digest=compute_content_digest(draft))
 
 
 # ---------------------------------------------------------------------------
@@ -796,7 +828,9 @@ def _aggregate_accepted_roots(
         comp_multi = sorted(comp & multi_parent_nodes)
 
         if comp_cycles or comp_multi:
-            has_c2_conflict = True
+            # A4 / frozen U02: no covering evidence or a non-unique/cyclic
+            # target means keep independent with diagnostics; the stricter
+            # candidate-level BLOCKED is not the frozen design.
             reason_detail = []
             if comp_cycles:
                 reason_detail.append(f"cyclic_inclusion={comp_cycles}")
@@ -804,33 +838,15 @@ def _aggregate_accepted_roots(
                 reason_detail.append(f"multi_non_unique_inclusion={comp_multi}")
             detail_str = "; ".join(reason_detail)
             for r in comp_accepted:
-                refs = _sort_raw_hotspot_refs(accepted_refs_by_root[r])
-                c2_blocked_clusters.append(
-                    CandidateCluster(
-                        representative_root_id=r,
-                        member_root_ids=(r,),
-                        aggregation_evidence=AggregationEvidence(
-                            raw_hotspot_refs=refs,
-                            inclusion_rules_applied=(),
-                            analyst_merge_ref=None,
-                        ),
-                        identity_classification=IdentityClassification.BLOCKED,
-                        resolved_mainline_id=None,
-                        downstream_dispatch_eligibility=DownstreamDispatchEligibility.STOPPED_BLOCKED,
-                        member_identity_diagnostics=(),
-                    )
-                )
-                diagnostics.append(
-                    Diagnostic(
-                        code="M05_AGGREGATION_CONFLICT_BLOCKED",
-                        field="representative_root_id",
-                        key=(r,),
-                        message=(
-                            f"Candidate root {r!r} isolated as candidate-level BLOCKED due to "
-                            f"aggregation conflict ({detail_str}); OPEN-M05-03 unresolved"
-                        ),
-                    )
-                )
+                legal_groups.append((r, (r,), AggregationEvidence(
+                    raw_hotspot_refs=_sort_raw_hotspot_refs(accepted_refs_by_root[r]),
+                    inclusion_rules_applied=(), analyst_merge_ref=None,
+                )))
+                diagnostics.append(Diagnostic(
+                    code="M05_AGGREGATION_KEPT_INDEPENDENT",
+                    field="representative_root_id", key=(r,),
+                    message=f"Candidate root {r!r} kept independent ({detail_str}); unique broader target not proven",
+                ))
             continue
 
         # Acyclic & every node in comp has a unique maximal sink -> group by representative sink
@@ -1350,6 +1366,15 @@ def _finalize_with_optional_handover(
     pure_handover_receipt: HandoverReceipt | None = None,
     pure_handover_exception: str | None = None,
 ) -> CandidateDiscoveryRunOutput:
+    if any(d.code == "M05_VERSION_OVERRIDE_MISMATCH"
+           for d in candidate_set.diagnostics):
+        return CandidateDiscoveryRunOutput(
+            candidate_set=candidate_set,
+            job_status=ArtifactStatus.BLOCKED,
+            save_status=SaveStatus.NOT_ATTEMPTED,
+            pinned_version_ref=None,
+            handover_diagnostics=candidate_set.diagnostics,
+        )
     if handover_port is not None:
         try:
             receipt = handover_port.save_candidate_set(
@@ -1439,12 +1464,7 @@ def _run_analyst_merge_core(
             candidate_set_version_override
             if candidate_set_version_override
             and not is_forbidden_implicit_version(candidate_set_version_override)
-            else derive_candidate_set_version(
-                request.trade_date,
-                parent_candidate_set.candidate_set_version
-                if parent_candidate_set is not None
-                else None,
-            )
+            else None
         )
         blocked_set = _build_fixed_candidate_set(
             trade_date=request.trade_date,
@@ -1506,14 +1526,8 @@ def _run_analyst_merge_core(
             field="parent_candidate_set_version",
         )
 
-    new_version = (
-        candidate_set_version_override
-        if candidate_set_version_override is not None
-        else derive_candidate_set_version(
-            request.trade_date, parent_candidate_set.candidate_set_version
-        )
-    )
-    if (
+    new_version = candidate_set_version_override  # None: B-2 content-derived
+    if new_version is not None and (
         is_forbidden_implicit_version(new_version)
         or new_version == parent_candidate_set.candidate_set_version
         or new_version == directive.parent_candidate_set_version
@@ -1738,11 +1752,7 @@ def _evaluate_pipeline(
             ),
         )
 
-    candidate_set_version = (
-        candidate_set_version_override
-        if candidate_set_version_override is not None
-        else derive_candidate_set_version(request.trade_date, None)
-    )
+    candidate_set_version = candidate_set_version_override  # None: B-2
 
     def _batch_blocked(
         diags: Sequence[Diagnostic],
@@ -2068,6 +2078,7 @@ def _evaluate_pipeline(
                         verified_l1_root_id=e.verified_l1_root_id,
                         root_mapping_path=tuple(e.root_mapping_path),
                         diagnostics=tuple(e.diagnostics),
+                        mapping_paths=tuple(tuple(x) for x in e.mapping_paths),
                     )
                     for e in raw_entries
                 )
@@ -2132,6 +2143,7 @@ def _evaluate_pipeline(
                     )
                 )
             elif entry.status is ArtifactStatus.COMPLETE and entry.verified_l1_root_id is not None:
+                diagnostics.extend(entry.diagnostics)
                 accepted_refs_by_root[entry.verified_l1_root_id].append(
                     RawHotspotRef(
                         raw_subject_key=rec.raw_subject_key,
@@ -2139,6 +2151,7 @@ def _evaluate_pipeline(
                         batch_id=rec.batch_id,
                         verified_l1_root_id=entry.verified_l1_root_id,
                         root_mapping_path=entry.root_mapping_path,
+                        mapping_paths=entry.mapping_paths,
                     )
                 )
             else:
@@ -2193,6 +2206,9 @@ def _evaluate_pipeline(
         )
 
     # 5. C2 Concept Aggregation, Deduplication & Anti-Prohibition Guards
+    # Stage-1 registration (A6, assembly block): the controlled assembly
+    # must inject verified_l1_catalog_roots derived from the same catalog
+    # snapshot; deleting this pure-entry default is not in block-1 scope.
     effective_l1_catalog = (
         verified_l1_catalog_roots
         if verified_l1_catalog_roots is not None

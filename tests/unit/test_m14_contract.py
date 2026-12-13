@@ -583,14 +583,14 @@ class ServiceGates(unittest.TestCase):
         req = request()
         z = project_live_anchor(env(AS.COMPLETE, (), True), "v1", req)
         self.assertEqual(LiveAnchorVerdict.VERIFIED_ZERO_LIVE, z.live_anchor_verdict)
-        h = project_live_anchor(env(AS.COMPLETE, ({"mainline_id": "ML-2"},
-                                                  {"mainline_id": "ML-1"}), False),
+        h = project_live_anchor(env(AS.COMPLETE, ({"mainline_id": "ML-2", "is_live": True},
+                                                  {"mainline_id": "ML-1", "is_live": True}), False),
                                 "v1", req)
         self.assertEqual(("ML-1", "ML-2"), h.verified_live_mainline_ids)
         u = project_live_anchor(env(AS.UNKNOWN), "v1", req)
         self.assertEqual(LiveAnchorVerdict.LIVE_SNAPSHOT_UNKNOWN, u.live_anchor_verdict)
-        for bad in (env(AS.BLOCKED, ({"mainline_id": "ML-1"},)),
-                    env(AS.COMPLETE, (), False), env(AS.UNKNOWN, ({"mainline_id": "ML-1"},)),
+        for bad in (env(AS.BLOCKED, ({"mainline_id": "ML-1", "is_live": True},)),
+                    env(AS.COMPLETE, (), False), env(AS.UNKNOWN, ({"mainline_id": "ML-1", "is_live": True},)),
                     env(AS.COMPLETE, (), True, echoed_snapshot_version="other")):
             self.assertEqual(LiveAnchorVerdict.ANCHOR_BLOCKED,
                              project_live_anchor(bad, "v1", req).live_anchor_verdict)

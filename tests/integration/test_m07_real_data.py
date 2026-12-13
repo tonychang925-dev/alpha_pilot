@@ -2,7 +2,7 @@
 
 Strictly uses 2026-12-03 anchor day (and 2026-12-06 closed SSE Sunday for T-M07-03)
 via PostgresM01Adapter (read-only) wrapped by M01PostgresM07Bridge, real M04
-OfficialRootFundingScope against real jyhf_subject_node_staging (level=1 count=0),
+OfficialRootFundingScope with stage-2 snapshot wiring still pending,
 and real cryptographic HmacWorkshopCredentialVerifier.
 Zero direct SQL, zero mocks/stubs/fakes, zero DB writes, 2026-12-04 strictly forbidden.
 """
@@ -54,6 +54,7 @@ from source_adapters.market.m07_m01_bridge import (
     M12ReadUnavailableM07Port,
     project_real_m04_official_scope_for_m07,
 )
+from tests.integration.stage1_directory import load_directory_snapshots
 
 RUN_REAL = os.environ.get("M07_REAL_DB") == "1"
 DB_DSN = os.environ.get(
@@ -66,7 +67,6 @@ TZ_SHANGHAI = timezone(timedelta(hours=8))
 CUTOFF_SH = datetime(2026, 12, 3, 16, 15, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_UTC = datetime(2026, 12, 3, 8, 15, 0, tzinfo=timezone.utc)
 CUTOFF_CLOSED_SH = datetime(2026, 12, 6, 16, 15, 0, tzinfo=TZ_SHANGHAI)
-JYHF_VIEW = ("jyhf", "", "20260331164916")
 SSE_BASKET: tuple[str, ...] = ("600000.SH", "600519.SH", "601318.SH")
 WS_ISSUER_ID = "owner-workshop-authority"
 WS_ISSUER_SECRET = b"alphapilot-m07-real-db-test-hmac-key"
@@ -154,6 +154,7 @@ class M07RealDataAcceptance(unittest.TestCase):
             allowed_all_purposes={PURPOSE, "M04_EVIDENCE_ORG"},
         )
         cls.m01_bridge = M01PostgresM07Bridge(cls.m01_pg)
+        cls.catalog, cls.taxonomy, cls.view = load_directory_snapshots(cls.m01_pg, "M04_EVIDENCE_ORG")
         cls.m12_unavail = M12ReadUnavailableM07Port()
         cls.ws_verifier = HmacWorkshopCredentialVerifier(
             issuer_secrets={WS_ISSUER_ID: WS_ISSUER_SECRET}
@@ -278,21 +279,21 @@ class M07RealDataAcceptance(unittest.TestCase):
             "study_version": res.study_version,
         }
 
-    def test_t_m07_02_real_m04_l1_zero_official_root_fail_closed_s4a_no_fake_conflict(
+    def test_t_m07_02_stage2_snapshot_wiring_pending_fail_closed_s4a_no_fake_conflict(
         self,
     ) -> None:
-        # Execute real read-only M04 against real jyhf_subject_node_staging (level=1 count=0 -> UNKNOWN)
+        # Signature is dual-snapshot; M07 snapshot injection itself is stage 2, so M04 fails closed
         real_m04_view = project_real_m04_official_scope_for_m07(
             m01_adapter=self.m01_pg,
             trade_date=DAY_ANCHOR,
             cutoff_at=CUTOFF_SH,
-            directory_view=JYHF_VIEW,
+            directory_view=self.view,
             pinned_version_ref="m12:m04:20261203:real-rootscope:v1",
             purpose="M04_EVIDENCE_ORG",
             run_id="m07-real-t02-m04",
         )
         self.assertEqual("OFFICIAL_ROOT_FUNDING_SCOPE", real_m04_view.artifact_kind)
-        self.assertEqual(ArtifactStatus.UNKNOWN, real_m04_view.artifact_status)
+        self.assertEqual(ArtifactStatus.BLOCKED, real_m04_view.artifact_status)
         self.assertEqual((), real_m04_view.verified_root_stock_map)
 
         # Run M07 on official root path using real calendar + real M04 OfficialRootFundingScope

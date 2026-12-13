@@ -32,6 +32,7 @@ from source_adapters.market.m01_postgres import (
     PostgresM01Adapter,
     psycopg2_connection_factory,
 )
+from tests.integration.stage1_directory import absent_numeric_key, load_directory_snapshots
 
 RUN_REAL = os.environ.get("M04_REAL_DB") == "1"
 DB_DSN = os.environ.get(
@@ -42,7 +43,6 @@ DAY = date(2026, 12, 3)
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 CUTOFF_EOD = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 JIUYAN_BATCH_1203 = "6f63c016-f755-4e2a-a1bc-fdd51ac43c28"
-JYHF_VIEW = ("jyhf", "", "20260331164916")
 
 
 @unittest.skipUnless(
@@ -56,6 +56,7 @@ class M04RealDataAcceptance(unittest.TestCase):
             allowed_all_purposes={PURPOSE},
         )
         cls.bridge = M01PostgresM04Bridge(m01_pg)
+        cls.catalog, cls.taxonomy, cls.view = load_directory_snapshots(m01_pg, PURPOSE)
         cls.actual: dict[str, object] = {}
 
     @classmethod
@@ -65,59 +66,42 @@ class M04RealDataAcceptance(unittest.TestCase):
             + json.dumps(cls.actual, ensure_ascii=False, sort_keys=True, default=str)
         )
 
-    def test_t_m04_01_rc01_zero_l1_fail_closed_real_db(self) -> None:
-        # 1. Explicit single directory_view -> M04_L1_ENTITY_MISSING_OR_INVALID + UNKNOWN_L1_COMPLETENESS
-        req_explicit = DeterministicRootMapRequest(
-            subject_keys=("13", "10", "133"),
-            purpose=PURPOSE,
-            cutoff_at=CUTOFF_EOD,
-            directory_view=JYHF_VIEW,
-            strict_pit=False,
-        )
-        resp_explicit = resolve_deterministic_root_map(req_explicit, m01=self.bridge)
-        self.assertEqual("CURRENT_READ", resp_explicit.read_semantics)
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_explicit.status)
-        self.assertEqual(3, len(resp_explicit.entries))
-        for entry in resp_explicit.entries:
-            self.assertEqual(ArtifactStatus.UNKNOWN, entry.status)
-            self.assertIsNone(entry.verified_l1_root_id)
-            self.assertEqual((), entry.root_mapping_path)
-            codes = {d.code for d in entry.diagnostics}
-            self.assertIn("M04_L1_ENTITY_MISSING_OR_INVALID", codes)
-            self.assertIn("UNKNOWN_L1_COMPLETENESS", codes)
-            self.assertIn("M04_ANCESTORS_RAW_CLUE", codes)
+    def test_t_m04_01_snapshot_root_map_real_db(self) -> None:
+        roots = tuple(r.subject_key for r in self.catalog.rows[:3])
+        absent = absent_numeric_key(self.catalog, self.taxonomy)
+        req = DeterministicRootMapRequest(
+            subject_keys=(*roots, absent), purpose=PURPOSE,
+            cutoff_at=CUTOFF_EOD, directory_view=self.view, strict_pit=False)
+        resp = resolve_deterministic_root_map(
+            req, catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
+        self.assertEqual("CURRENT_READ", resp.read_semantics)
+        self.assertEqual(ArtifactStatus.PARTIAL, resp.status)
+        self.assertEqual(self.view, resp.directory_view)
+        for entry, root in zip(resp.entries[:3], roots):
+            self.assertEqual(ArtifactStatus.COMPLETE, entry.status)
+            self.assertEqual(root, entry.verified_l1_root_id)
+            self.assertTrue(entry.root_mapping_path)
+        self.assertEqual(ArtifactStatus.UNKNOWN, resp.entries[3].status)
+        self.assertIsNone(resp.entries[3].verified_l1_root_id)
+        self.assertEqual((), resp.entries[3].root_mapping_path)
 
-        # 2. Unspecified directory_view (real DB dual-source) -> M04_DIRECTORY_VIEW_AMBIGUOUS
-        req_ambig = DeterministicRootMapRequest(
-            subject_keys=("13", "10", "133"),
-            purpose=PURPOSE,
-            cutoff_at=CUTOFF_EOD,
-            directory_view=None,
-            strict_pit=False,
-        )
-        resp_ambig = resolve_deterministic_root_map(req_ambig, m01=self.bridge)
-        self.assertEqual(ArtifactStatus.UNKNOWN, resp_ambig.status)
-        for entry in resp_ambig.entries:
-            self.assertEqual(ArtifactStatus.UNKNOWN, entry.status)
-            self.assertIsNone(entry.verified_l1_root_id)
-            self.assertEqual((), entry.root_mapping_path)
-            self.assertIn("M04_DIRECTORY_VIEW_AMBIGUOUS", {d.code for d in entry.diagnostics})
-
-        # 3. M05 thin compatible adapter projection
-        m05_port = M04RootMapPortAdapter(self.bridge, cutoff_at=CUTOFF_EOD)
-        m05_entries = m05_port.resolve_deterministic_roots(
-            subject_keys=("13", "10", "133"),
-            directory_view=JYHF_VIEW,
-            purpose=PURPOSE,
-        )
-        self.assertEqual(3, len(m05_entries))
-        self.assertTrue(all(e.status is ArtifactStatus.UNKNOWN for e in m05_entries))
-
+        # Bound snapshots also define the view when the request omits it;
+        # there is no old dual-source ambiguity path.
+        unbound_view = resolve_deterministic_root_map(
+            DeterministicRootMapRequest(roots, PURPOSE, CUTOFF_EOD, None, False),
+            catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
+        self.assertEqual((ArtifactStatus.COMPLETE, self.view),
+                         (unbound_view.status, unbound_view.directory_view))
+        m05_port = M04RootMapPortAdapter(
+            catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy,
+            cutoff_at=CUTOFF_EOD)
+        entries = m05_port.resolve_deterministic_roots(
+            subject_keys=roots, directory_view=self.view, purpose=PURPOSE)
+        self.assertTrue(all(e.status is ArtifactStatus.COMPLETE for e in entries))
         self.actual["t_m04_01"] = {
-            "explicit_status": resp_explicit.status.value,
-            "ambiguous_status": resp_ambig.status.value,
-            "sample_keys": [e.raw_subject_key for e in resp_explicit.entries],
-        }
+            "catalog_rows": len(self.catalog.rows),
+            "taxonomy_rows": len(self.taxonomy.rows),
+            "sample_roots": list(roots), "absent_key": absent}
 
     def test_t_m04_02_two_layer_scope_reconciliation_real_db(self) -> None:
         req = M04EvidenceRunRequest(
@@ -126,10 +110,10 @@ class M04RealDataAcceptance(unittest.TestCase):
             run_id="m04-real-t02",
             purpose=PURPOSE,
             jiuyan_batch_id=JIUYAN_BATCH_1203,
-            directory_view=None,
+            directory_view=self.view,
             strict_pit=False,
         )
-        out = run_m04_evidence(req, m01=self.bridge)
+        out = run_m04_evidence(req, m01=self.bridge, catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
         man = out.membership_manifest
         fs = out.official_root_funding_scope
         assert man is not None and fs is not None
@@ -149,9 +133,13 @@ class M04RealDataAcceptance(unittest.TestCase):
         self.assertEqual(FieldStatus.UNKNOWN, man.full_table_coverage_status)
         self.assertEqual(10802, len(man.memberships))
 
-        self.assertEqual(ArtifactStatus.UNKNOWN, fs.artifact_status)
-        self.assertEqual(PublishEligibility.WITHHELD, fs.publish_eligibility)
-        self.assertEqual((), fs.verified_root_scopes)
+        # Stage-1 snapshots supply real verified roots.  The manifest is
+        # PARTIAL, so the funding scope cannot honestly be COMPLETE.
+        self.assertTrue(fs.verified_root_scopes)
+        self.assertEqual(ArtifactStatus.PARTIAL, fs.artifact_status)
+        self.assertEqual(PublishEligibility.PUBLISHABLE_WITH_LIMITS, fs.publish_eligibility)
+        self.assertTrue({x.verified_l1_root_id for x in fs.verified_root_scopes}
+                        <= {r.subject_key for r in self.catalog.rows})
 
         self.actual["t_m04_02"] = {
             "requested_subject_count": man.requested_subject_count,
@@ -169,10 +157,10 @@ class M04RealDataAcceptance(unittest.TestCase):
             run_id="m04-real-t03",
             purpose=PURPOSE,
             jiuyan_batch_id=JIUYAN_BATCH_1203,
-            directory_view=JYHF_VIEW,
+            directory_view=self.view,
             strict_pit=False,
         )
-        out = run_m04_evidence(req, m01=self.bridge)
+        out = run_m04_evidence(req, m01=self.bridge, catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
         assert out.jiuyan_prep is not None
         assert out.jyhf_event_evidence is not None
         assert out.jiuyan_event_evidence is not None
@@ -240,7 +228,7 @@ class M04RealDataAcceptance(unittest.TestCase):
             run_id="run-a",
             purpose=PURPOSE,
             jiuyan_batch_id=JIUYAN_BATCH_1203,
-            directory_view=JYHF_VIEW,
+            directory_view=self.view,
             strict_pit=False,
         )
         req_b = M04EvidenceRunRequest(
@@ -249,11 +237,11 @@ class M04RealDataAcceptance(unittest.TestCase):
             run_id="run-b",
             purpose=PURPOSE,
             jiuyan_batch_id=JIUYAN_BATCH_1203,
-            directory_view=JYHF_VIEW,
+            directory_view=self.view,
             strict_pit=False,
         )
-        out_a = run_m04_evidence(req_a, m01=self.bridge)
-        out_b = run_m04_evidence(req_b, m01=self.bridge)
+        out_a = run_m04_evidence(req_a, m01=self.bridge, catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
+        out_b = run_m04_evidence(req_b, m01=self.bridge, catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
 
         pairs = (
             ("manifest", out_a.membership_manifest, out_b.membership_manifest),

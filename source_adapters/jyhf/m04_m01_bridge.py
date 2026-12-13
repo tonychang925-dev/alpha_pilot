@@ -64,6 +64,12 @@ class M01PostgresM04Bridge(M04M01ReadPort):
             read_semantics=raw.read_semantics,
         )
 
+    def read_official_l1_catalog(self, *, verified_batch_id, purpose, expected_content_hash):
+        return self._m01.read_official_l1_catalog(verified_batch_id=verified_batch_id, purpose=purpose, expected_content_hash=expected_content_hash)
+
+    def read_taxonomy_edges(self, *, purpose, signed_row_count=None, signed_content_hash=None):
+        return self._m01.read_taxonomy_edges(purpose=purpose, signed_row_count=signed_row_count, signed_content_hash=signed_content_hash)
+
     def read_theme_members(
         self,
         *,

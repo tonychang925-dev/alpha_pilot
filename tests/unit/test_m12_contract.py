@@ -30,6 +30,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 from core.contracts.m01 import Diagnostic
+from tests.unit.snapshot_fixtures import snapshot_view
 from core.contracts.m05 import (
     DIGEST_SCHEMA_VERSION as M05_SCHEMA,
     READ_SEMANTICS_PHASE1A,
@@ -121,8 +122,8 @@ TZ = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
 CUTOFF = datetime(2026, 12, 3, 16, 0, tzinfo=TZ)
 CMD_AT = "2026-12-02T16:00:00+08:00"  # T-1 CMD 生效时点 (JSONB 记录形状)
-D_ORIG = "826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9"
-D_MOD = "aa243e1df77c707e47833f078bbdcd7e6b195143c59bc99fd9aaff2b35534368"
+D_ORIG = "232c46e824282cafd502c51252d4f7fcfe9ca9b9df5d64efd165f47475a6fa3b"
+D_MOD = "6389b63a8543f2e069e262a10063f179726b705fe5150e4311a1c8de2188159f"
 D_M03 = "4dbde01ed94f8cc07614255875f6ff8d190895f00124a341943b31340645f399"
 V = DependencyHandoverVerdict
 S, P = ArtifactStatus, PublishEligibility
@@ -134,8 +135,8 @@ def golden_m05():
     cand_1 = CandidateCluster(
         representative_root_id="1", member_root_ids=("1", "2"),
         aggregation_evidence=AggregationEvidence(
-            raw_hotspot_refs=(RawHotspotRef("1", source, batch, "1", ("1",)),
-                              RawHotspotRef("2", source, batch, "2", ("2",))),
+            raw_hotspot_refs=(RawHotspotRef("1", source, batch, "1", ("1",), (("1",),)),
+                              RawHotspotRef("2", source, batch, "2", ("2",), (("2",),))),
             inclusion_rules_applied=(AppliedInclusionRecord("INC-001", "2", "1"),),
             analyst_merge_ref=None),
         identity_classification=IdentityClassification.FIRST_TIME, resolved_mainline_id=None,
@@ -144,7 +145,7 @@ def golden_m05():
     cand_129 = CandidateCluster(
         representative_root_id="129", member_root_ids=("129",),
         aggregation_evidence=AggregationEvidence(
-            raw_hotspot_refs=(RawHotspotRef("129", source, batch, "129", ("129",)),),
+            raw_hotspot_refs=(RawHotspotRef("129", source, batch, "129", ("129",), (("129",),)),),
             inclusion_rules_applied=(), analyst_merge_ref=None),
         identity_classification=IdentityClassification.LIVE_EXISTING,
         resolved_mainline_id="ML-2026-001",
@@ -152,8 +153,8 @@ def golden_m05():
         member_identity_diagnostics=())
     return FixedCandidateSet(
         trade_date=DAY, cutoff_at=CUTOFF, run_id="run-1", rule_version=M05_RULE,
-        candidate_set_version="m05-20261203-v1", parent_candidate_set_version=None,
-        hotspot_batch_id=batch, directory_view=("jyhf_official", "v20261203", "batch-20261203-01"),
+        candidate_set_version="m05-20261203-v1-70c297a6ab943dd8", parent_candidate_set_version=None,
+        hotspot_batch_id=batch, directory_view=snapshot_view(),
         read_semantics=READ_SEMANTICS_PHASE1A, artifact_status=S.PARTIAL,
         digest_publish_eligibility=P.PUBLISHABLE_WITH_LIMITS,
         publish_eligibility=P.PUBLISHABLE_WITH_LIMITS, candidates=(cand_1, cand_129),
@@ -197,27 +198,27 @@ def save_request(payload=None, ctx=None, **over):
         context=ctx or context(), operation_channel=OperationChannel.RW_SAVE,
         target_write_port=WritePortKind.RW, asset_category=AssetCategory.CORE_AUTHORITATIVE,
         authority_class=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, producer_module="M05",
-        artifact_kind="FIXED_CANDIDATE_SET", natural_version_key="m05-20261203-v1",
-        subject_ref="market", trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+        artifact_kind="FIXED_CANDIDATE_SET", natural_version_key="m05-20261203-v1-70c297a6ab943dd8",
+        subject_ref="market:m05_fixed_candidate_set", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
         contract_version="M05-v0.1.2", rule_version=M05_RULE, digest_schema_version=M05_SCHEMA,
         content_digest=payload.content_digest, artifact_status=S.PARTIAL,
         digest_publish_eligibility=P.PUBLISHABLE_WITH_LIMITS, payload_envelope=payload,
         evidence_refs=(EvidenceRef(
             evidence_id="ev-1", source_system="JYHF_OFFICIAL", source_original_id="hot-1",
             cutoff_at=CUTOFF, source_quality="OK", adapter_or_rule_version="a1",
-            license_and_retention_class="INTERNAL", snapshot_or_stable_ref="snap-ev-1"),))
+            license_and_retention_class="INTERNAL", snapshot_or_stable_ref="snap-ev-1"),), upstream_pinned_refs=("rs05:REGISTRY_LIVE_IDENTITY:rs05-registry-live-20261203-dblive001-internal-v1",))
     return ArtifactSaveRequest(**{**base, **over})
 
 
 REF = allocate_pinned_version_ref("CORE_AUTHORITATIVE", "M05", "FIXED_CANDIDATE_SET",
-                                  "m05-20261203-v1")
+                                  "m05-20261203-v1-70c297a6ab943dd8")
 
 
 def asset_row(**over):
     row = dict(asset_category="CORE_AUTHORITATIVE", authority_class="CORE_AUTHORITATIVE_RESEARCH",
                write_port="RW", producer_module="M05", artifact_kind="FIXED_CANDIDATE_SET",
-               natural_version_key="m05-20261203-v1", pinned_version_ref=REF,
-               subject_ref="market", trade_date=DAY, cutoff_at=CUTOFF,
+               natural_version_key="m05-20261203-v1-70c297a6ab943dd8", pinned_version_ref=REF,
+               subject_ref="market:m05_fixed_candidate_set", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
                read_semantics="CURRENT_READ", contract_version="M05-v0.1.2",
                rule_version=M05_RULE, digest_schema_version=M05_SCHEMA, content_digest=D_ORIG,
                artifact_status="PARTIAL", digest_publish_eligibility="PUBLISHABLE_WITH_LIMITS",
@@ -488,7 +489,7 @@ class Test138States(unittest.TestCase):
 class TestGoldenVectors(unittest.TestCase):
     def test_gv01(self):
         payload = golden_m05()
-        self.assertEqual(1919, len(m05_preimage(payload)))
+        self.assertEqual(2923, len(m05_preimage(payload)))
         self.assertEqual(D_ORIG, m05_digest(payload))
         registry = default_digest_verifiers()
         ok = registry.verify(save_request(payload))
@@ -500,9 +501,16 @@ class TestGoldenVectors(unittest.TestCase):
         bad = registry.verify(save_request(tampered))
         self.assertFalse(bad.is_valid)
         self.assertEqual("M12_DIGEST_PAYLOAD_MISMATCH", bad.error_code)
-        # 载荷-摘要自洽的篡改版核验通过（落库 KV3 冲突归层 2）
-        self.assertTrue(registry.verify(
-            save_request(replace(tampered, content_digest=D_MOD))).is_valid)
+        # M-01: 载荷-摘要自洽但版本非 B-2 内容派生，M12 独立复算拒识
+        # （旧口径放行到落库 KV3；KV3 层 2 改由同键异上游引用覆盖）
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", registry.verify(
+            save_request(replace(tampered, content_digest=D_MOD))).error_code)
+        arbitrary = replace(payload, candidate_set_version="arbitrary-r1")
+        arbitrary = replace(arbitrary, content_digest=m05_digest(arbitrary))
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", registry.verify(
+            save_request(arbitrary, natural_version_key="arbitrary-r1")).error_code)
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", registry.verify(
+            save_request(payload, natural_version_key="arbitrary-r1")).error_code)
         # 归属错配 / 未冻结 / NOT_PUBLISHED / 精确类型
         self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH",
                          registry.verify(save_request(payload, rule_version="X")).error_code)
@@ -512,14 +520,14 @@ class TestGoldenVectors(unittest.TestCase):
             payload, digest_publish_eligibility=P.NOT_PUBLISHED)).error_code)
         self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH",
                          registry.verify(save_request(payload, payload_envelope={"x": 1})).error_code)
-        self.assertEqual({("M03", "M03-DIGEST-v1"), ("M05", "M05-DIGEST-v1"),
+        self.assertEqual({("M03", "M03-DIGEST-v1"), ("M05", "M05-DIGEST-v2"),
                           ("M08", "M08-DIGEST-v1"), ("M09", "M09-DIGEST-v1"),
                           ("M10", "M10-DIGEST-v1")},
                          {(a, b) for a, b, _ in registry.registered_routes()})
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))
-        good = SaveHandoverReceipt(SaveStatus.SAVED, REF, D_M03)
+        good = SaveHandoverReceipt(SaveStatus.SAVED, REF, D_M03, persisted_at=CUTOFF.astimezone(timezone.utc))
         self.assertEqual("RC1", classify_receipt(good, D_M03))
         bad_receipts = [None, SaveHandoverReceipt(SaveStatus.SAVE_FAILED, None, None),
                         SaveHandoverReceipt(SaveStatus.NOT_ATTEMPTED, None, None),
@@ -726,7 +734,7 @@ class TestGuardsAndCases(unittest.TestCase):
         self.assertEqual("BE1", check_snapshot_envelope(env, exp, context()))
         self.assertEqual("BE2", check_snapshot_envelope(
             replace(env, contains_same_day_t_cmd_changes=True), exp, context()))
-        unknown = replace(env, read_status=S.UNKNOWN, is_verified_legal_empty=None)
+        unknown = replace(env, read_status=S.UNKNOWN, is_verified_legal_empty=None, empty_kind=None)
         self.assertEqual("BE1", check_snapshot_envelope(unknown, exp, context()))
         # 序列 UNKNOWN 合法部分切片 vs 请求日降格 GAP / 冲突不一致
         from engines.support_engine.m12_collaboration import e1_slice_from_row
@@ -799,7 +807,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         with self.assertRaises(RuntimeError):  # 私有口冻结后亦拒（新路由与覆盖同拒）
             registry._register("M02", "M02-DIGEST-v2", object())
         with self.assertRaises(RuntimeError):
-            registry._register("M05", "M05-DIGEST-v1", object())
+            registry._register("M05", "M05-DIGEST-v2", object())
         self.assertEqual({"M03", "M05", "M08", "M09", "M10"},
                          {m for m, _, _ in registry.registered_routes()})
         params = inspect.signature(M12Service.__init__).parameters
@@ -892,7 +900,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         from source_adapters.market.m12_postgres import (
             FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
 
-        self.assertEqual(139, len(FROZEN_TYPED_JSON_CLASSES))
+        self.assertEqual(144, len(FROZEN_TYPED_JSON_CLASSES))  # +directory audit/entry +anchor audit
         payload = golden_m05()  # 白名单内真实载荷全等往返
         self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
         with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）
