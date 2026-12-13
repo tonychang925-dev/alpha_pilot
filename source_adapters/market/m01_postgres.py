@@ -7,6 +7,7 @@ static SELECT statements with bound values are accepted.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from dataclasses import asdict
@@ -18,8 +19,11 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from core.contracts.m01 import (
     RUN_BOUND_SNAPSHOT_NOT_PUBLICATION,
     AvailabilityStatus,
+    Df07LimitFactRow,
+    Df07LimitFactsSnapshot,
     Diagnostic,
     HotspotBatchCredential,
+    JiuyanCommittedBatchHeader,
     OfficialL1CatalogRow,
     OfficialL1CatalogSnapshot,
     ProviderCapability,
@@ -29,6 +33,16 @@ from core.contracts.m01 import (
     SnapshotContentIdentity,
     TaxonomyEdgeRow,
     TaxonomyEdgesSnapshot,
+    ThsHotReasonRow,
+    ThsHotReasonSnapshot,
+)
+from engines.market_state_engine.m01_facts import (
+    DF07_CALENDAR_BASIS,
+    DF07_SOURCE_ORDER,
+    classify_board,
+    df07_is_new_listing,
+    df07_lu_status,
+    df07_resolve_st,
 )
 from core.contracts.m05 import ArtifactStatus, HotspotBatchReadResult, RawHotspotRecord
 from core.contracts.u01_snapshot_contract import SNAPSHOT_HASH_SPECS, hash_row_stream
@@ -285,6 +299,30 @@ def psycopg2_connection_factory(dsn: str) -> ConnectionFactory:
     return connect
 
 
+
+def _stage2_canonical(value: Any) -> Any:
+    """One scalar canon for DF-07/THS content hashes (no read_at anywhere)."""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat() if value.tzinfo else value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, (tuple, list)):
+        return [_stage2_canonical(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _stage2_canonical(v) for k, v in sorted(value.items())}
+    return value
+
+
+def _stage2_content_hash(kind: str, trade_date: date, rows: Sequence[dict[str, Any]]) -> str:
+    payload = {"kind": kind, "trade_date": trade_date.isoformat(),
+               "rows": [_stage2_canonical(r) for r in rows]}
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False).encode("utf-8")).hexdigest()
+
+
 class PostgresM01Adapter:
     def __init__(
         self,
@@ -315,6 +353,9 @@ class PostgresM01Adapter:
             ProviderCapability("read_official_l1_catalog", "subject_node_staging:jyhf_full_theme_list", ("subject_key", "subject_name", "node_level"), (), available, "integration v0.1 §5.1; explicit verified batch, signed hash gate"),
             ProviderCapability("read_taxonomy_edges", "jyhf_subject_taxonomy_relation", ("parent_subject_key", "child_subject_key", "relation_type"), (), available, "integration v0.1 §5.1-5.2; RUN_BOUND content-addressed snapshot"),
             ProviderCapability("read_official_hotspots", "subject_rank_daily:snapshot_agg", ("subject_key", "heat"), (), available, "integration v0.1 §3/§4; single-source build-run credential gate"),
+            ProviderCapability("discover_jiuyan_committed_batch", "jiuyan_attribution_import_batch", ("batch_id", "source_sha256", "group_count", "member_count"), (), available, "stage-2 13-item ruling item 7; header identity/counts/SHA only, 0 batches UNKNOWN, many BLOCKED, never latest/MAX"),
+            ProviderCapability("read_df07_limit_facts", "stock_daily_snapshot+stock_listing+stock_name_change+trade_calendar", ("status", "is_st", "board", "has_bar"), (), available, "stage-2 DF-07 (mf SQL_FACT_INPUTS transcribed); main-board identity, halt, streak and big-bull remain unproven/BLOCKED; SSE calendar basis disclosed"),
+            ProviderCapability("read_ths_hot_reasons", "ths_hot_reason_snapshot", ("code6", "reason_raw", "reason_tags"), (), available, "stage-2 13-item ruling item 12; mf SQL_ATTR_THS caliber, bare 6-digit codes only"),
             ProviderCapability("read_jyhf_raw", "jyhf_market_raw_capture", ("endpoint_key", "response_hash", "raw_payload"), (), available, "raw capture only; official hotspots via read_official_hotspots"),
         )
 
@@ -1257,3 +1298,310 @@ class PostgresM01Adapter:
         typed = tuple(JyhfRawCaptureRow(r["id"], r["captured_at"], r["endpoint_key"], r["endpoint"], r["request_params"], r["response_hash"], r["raw_json"], r["parse_status"]) for r in rows)
         diagnostics = (Diagnostic("UNKNOWN_OFFICIAL_HOTSPOT_ENTRYPOINT", "raw capture is not an official hotspot match"),)
         return ReadResult(typed, "PARTIAL", source, scope, diagnostics=diagnostics)
+
+    # -- Stage-2 read-only ports (13-item ruling items 7/12, DF-07 B8/B9) --
+
+    def discover_jiuyan_committed_batch(
+        self, *, trade_date: date, purpose: str
+    ) -> ReadResult[JiuyanCommittedBatchHeader]:
+        """trade_date -> committed batch header only (identity/counts/SHA).
+
+        0 batches UNKNOWN, many BLOCKED; ORDER BY only makes the diagnostic
+        deterministic -- the first row is never taken, no latest/MAX guess.
+        Raw text still goes through the explicit-batch read_jiuyan_batch.
+        """
+        scope = Scope.all()
+        source = "jiuyan_attribution_import_batch"
+        invalid = self._validate_request(
+            start_date=trade_date, end_date=trade_date, scope=scope, purpose=purpose)
+        if invalid:
+            return self._blocked(source, scope, invalid)
+        try:
+            rows = self._query(
+                """SELECT batch_id, trade_date, source_sha256, imported_at,
+                          group_count, member_count, status
+                   FROM jiuyan_attribution_import_batch
+                   WHERE trade_date = %s AND status = 'committed'
+                   ORDER BY batch_id""",
+                (trade_date,),
+            )
+        except Exception as error:
+            return self._failed(source, scope, error)
+        if not rows:
+            return ReadResult((), "UNKNOWN", source, scope, diagnostics=(
+                Diagnostic("UNKNOWN_BATCH", "no committed Jiuyan batch for trade_date",
+                           key=(trade_date.isoformat(),)),))
+        if len(rows) != 1:
+            return ReadResult((), "BLOCKED", source, scope, diagnostics=(
+                Diagnostic("BLOCKED_MULTIPLE_COMMITTED_BATCHES",
+                           f"expected exactly one committed batch, got {len(rows)}: "
+                           + ",".join(str(r["batch_id"]) for r in rows),
+                           key=(trade_date.isoformat(),)),))
+        r = rows[0]
+        header = JiuyanCommittedBatchHeader(
+            str(r["batch_id"]), r["trade_date"], str(r["source_sha256"]).strip(),
+            r["imported_at"], r["group_count"], r["member_count"], r["status"])
+        return ReadResult((header,), "OK", source, scope,
+                          requested_keys=(trade_date.isoformat(),),
+                          returned_keys=(header.batch_id,))
+
+    def read_ths_hot_reasons(
+        self, *, trade_date: date, stock_codes: Sequence[str], purpose: str
+    ) -> ThsHotReasonSnapshot:
+        """Same-day THS reasons, mf SQL_ATTR_THS caliber (market_feedback_calc.py
+        SHA-256 0ab901c3e1db1a49bb3d934eddcd244907775aada01784d3a91a8fe1dac6e231),
+        plus trade_date/source_name primary-key identity.  Bare 6-digit codes
+        only; the caller must first prove code6 -> stock_id unique in its
+        target set.  Duplicate source rows are kept, never picked between.
+        Empty targets are a legal empty snapshot, distinct from BLOCKED.
+        """
+        scope = Scope.all()
+        invalid = self._validate_request(
+            start_date=trade_date, end_date=trade_date, scope=scope, purpose=purpose)
+        if invalid:
+            return ThsHotReasonSnapshot("BLOCKED", trade_date, (), None, (invalid,))
+        codes = tuple(stock_codes)
+        if len(set(codes)) != len(codes) or any(
+                not isinstance(c, str) or not re.fullmatch(r"[0-9]{6}", c) for c in codes):
+            return ThsHotReasonSnapshot("BLOCKED", trade_date, (), None, (
+                Diagnostic("INVALID_STOCK_CODE_6",
+                           "stock_codes must be unique bare 6-digit codes"),))
+        if not codes:
+            return ThsHotReasonSnapshot(
+                "COMPLETE", trade_date, (),
+                _stage2_content_hash("THS_HOT_REASONS", trade_date, ()), ())
+        try:
+            rows = self._query(
+                """SELECT trade_date, stock_code AS code6, source_name, reason_raw,
+                          reason_tags, created_at AS collected_at
+                   FROM ths_hot_reason_snapshot
+                   WHERE trade_date = %s::date AND stock_code = ANY(%s::text[])
+                   ORDER BY stock_code, source_name""",
+                (trade_date, list(codes)),
+            )
+        except Exception as error:
+            return ThsHotReasonSnapshot("FAILED", trade_date, (), None, (
+                Diagnostic("FAILED_SOURCE", f"source read failed: {type(error).__name__}"),))
+        typed: list[ThsHotReasonRow] = []
+        for r in rows:
+            tags = r["reason_tags"]
+            if isinstance(tags, str):
+                try:
+                    tags = json.loads(tags)
+                except ValueError:
+                    tags = None
+            if (not isinstance(tags, list)
+                    or any(not isinstance(t, str) or not t.strip() for t in tags)):
+                return ThsHotReasonSnapshot("BLOCKED", trade_date, (), None, (
+                    Diagnostic("THS_REASON_TAGS_INVALID",
+                               "reason_tags must be a list of non-blank strings",
+                               key=(str(r["code6"]), str(r["source_name"]))),))
+            typed.append(ThsHotReasonRow(
+                code6=str(r["code6"]), reason_raw=r["reason_raw"],
+                reason_tags=tuple(tags), collected_at=r["collected_at"],
+                trade_date=r["trade_date"], source_name=r["source_name"]))
+        return ThsHotReasonSnapshot(
+            "COMPLETE", trade_date, tuple(typed),
+            _stage2_content_hash("THS_HOT_REASONS", trade_date,
+                                 [asdict(t) for t in typed]), ())
+
+    def read_df07_limit_facts(
+        self, *, trade_date: date, purpose: str
+    ) -> Df07LimitFactsSnapshot:
+        """DF-07 per-stock limit facts for one SSE trading day.
+
+        SQL transcribed from mf SQL_CALENDAR + SQL_FACT_INPUTS
+        (market_feedback_calc.py, KB origin/main
+        654a66a72e7e443323fbc624938c8c146c7c15d3, SHA-256
+        0ab901c3e1db1a49bb3d934eddcd244907775aada01784d3a91a8fe1dac6e231):
+        tushare% daily bars with exact-tushare priority (a stated caliber
+        difference from read_equity_daily's exact source), listing,
+        name_change and the four same-day name sources in one read.
+        Registered structural difference from mf: the fact universe is
+        same-day bars UNION stock_listing list_status='L', so a listed
+        stock with no bar is UNKNOWN/NO_BAR (never a halt claim) instead
+        of absent.  Calendar basis is SSE only and disclosed as such;
+        SZSE/BSE calendars are not proven.  No proven-main supply exists,
+        so code-pattern ELSE boards stay UNKNOWN.
+        """
+        from zoneinfo import ZoneInfo
+
+        def blocked(diag: Diagnostic) -> Df07LimitFactsSnapshot:
+            return Df07LimitFactsSnapshot(
+                "BLOCKED", trade_date, (), None, DF07_CALENDAR_BASIS, (diag,))
+
+        invalid = self._validate_request(
+            start_date=trade_date, end_date=trade_date, scope=Scope.all(), purpose=purpose)
+        if invalid:
+            return blocked(invalid)
+        try:
+            cal_rows = self._query(
+                """SELECT c.cal_date, c.is_open, c.pretrade_date,
+                          (SELECT max(p.cal_date) FROM trade_calendar p
+                            WHERE p.exchange = c.exchange AND p.is_open = 1
+                              AND p.cal_date < c.cal_date) AS prev_open,
+                          (SELECT min(n.cal_date) FROM trade_calendar n
+                            WHERE n.exchange = c.exchange AND n.is_open = 1
+                              AND n.cal_date > c.cal_date) AS next_open
+                   FROM trade_calendar c
+                   WHERE c.exchange = 'SSE' AND c.cal_date = %s::date""",
+                (trade_date,),
+            )
+        except Exception as error:
+            return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
+                                          DF07_CALENDAR_BASIS, (
+                Diagnostic("FAILED_SOURCE", f"calendar read failed: {type(error).__name__}"),))
+        if len(cal_rows) != 1:
+            return blocked(Diagnostic("DF07_CALENDAR_MISSING",
+                                      "trade_calendar has no unique SSE row for trade_date"))
+        cal = cal_rows[0]
+        if cal["is_open"] not in (0, 1) or cal["prev_open"] is None \
+                or cal["pretrade_date"] != cal["prev_open"] or cal["next_open"] is None:
+            return blocked(Diagnostic("DF07_CALENDAR_INCONSISTENT",
+                                      "SSE calendar row inconsistent (is_open/pretrade/next_open)"))
+        if cal["is_open"] == 0:
+            return blocked(Diagnostic("NON_TRADING_DAY",
+                                      "SSE calendar says trade_date is not a trading day"))
+        st_cutoff = datetime.combine(cal["next_open"], time(9, 0),
+                                     tzinfo=ZoneInfo("Asia/Shanghai"))
+        try:
+            rows = self._query(_DF07_FACT_INPUTS_SQL, (trade_date,) * 8)
+        except Exception as error:
+            return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
+                                          DF07_CALENDAR_BASIS, (
+                Diagnostic("FAILED_SOURCE", f"fact read failed: {type(error).__name__}"),))
+        if not rows:
+            return blocked(Diagnostic("DF07_NO_FACT_ROWS",
+                                      "no daily bars and no listed stocks for trade_date"))
+        seen_ids: set[str] = set()
+        seen_codes: dict[str, str] = {}
+        typed: list[Df07LimitFactRow] = []
+        for r in rows:
+            stock_id, code6 = str(r["stock_id"]), str(r["code6"])
+            if not _EQUITY_ID.fullmatch(stock_id) or stock_id.split(".")[0] != code6:
+                return blocked(Diagnostic("DF07_IDENTITY_INVALID",
+                                          f"stock identity {stock_id!r}/{code6!r} invalid",
+                                          key=(stock_id,)))
+            if stock_id in seen_ids:
+                return blocked(Diagnostic("DF07_DUPLICATE_STOCK_ID",
+                                          "two fact rows share one stock_id", key=(stock_id,)))
+            if code6 in seen_codes:
+                return blocked(Diagnostic(
+                    "DF07_DUPLICATE_CODE6",
+                    f"code6 {code6} maps to {seen_codes[code6]} and {stock_id}",
+                    key=(code6,)))
+            seen_ids.add(stock_id)
+            seen_codes[code6] = stock_id
+            names, starts = r["name_change_names"], r["name_change_starts"]
+            name_change = list(zip(names, starts)) if names is not None else []
+            sources = {
+                src: (list(r[f"{src}_names"]), r[f"{src}_as_of"], r[f"{src}_ingested_at"])
+                for src in DF07_SOURCE_ORDER if r[f"{src}_names"] is not None
+            }
+            is_st, st_problem = df07_resolve_st(name_change, sources, st_cutoff)
+            board = classify_board(stock_id)
+            if board is None:
+                new_listing, listing_problem = None, "MAIN_BOARD_IDENTITY_UNPROVEN"
+            else:
+                new_listing, listing_problem = df07_is_new_listing(
+                    board=board, trade_date=trade_date, list_date=r["list_date"],
+                    listing_open_days=r["listing_open_days"],
+                    calendar_start=r["calendar_start"])
+            status, reasons = df07_lu_status(
+                trade_date=trade_date, board=board, close=r["close_price"],
+                pre_close=r["pre_close"], is_st=is_st, new_listing=new_listing,
+                has_bar=bool(r["has_bar"]), listing_problem=listing_problem,
+                st_problem=st_problem)
+            typed.append(Df07LimitFactRow(
+                stock_id=stock_id, code6=code6, trade_date=trade_date,
+                status=status.value, is_st=is_st,
+                board=board.value if board is not None else None,
+                has_bar=bool(r["has_bar"]), close=r["close_price"],
+                pre_close=r["pre_close"], list_date=r["list_date"],
+                new_listing=new_listing, reason_codes=tuple(sorted(set(reasons)))))
+        typed.sort(key=lambda t: t.stock_id)
+        return Df07LimitFactsSnapshot(
+            "COMPLETE", trade_date, tuple(typed),
+            _stage2_content_hash("DF07_LIMIT_FACTS", trade_date,
+                                 [asdict(t) for t in typed]),
+            DF07_CALENDAR_BASIS,
+            (Diagnostic("SSE_ONLY_UNPROVEN_FOR_SZSE_BSE",
+                        "next_open and listing open days use the SSE calendar; "
+                        "SZSE/BSE calendars are empty and unproven"),))
+
+
+# mf SQL_FACT_INPUTS (see read_df07_limit_facts docstring for source/SHA);
+# only structural change is the bars-UNION-listed universe with has_bar.
+_DF07_FACT_INPUTS_SQL = """
+WITH win AS (
+    SELECT (SELECT min(cal_date) FROM trade_calendar WHERE exchange = 'SSE') AS calendar_start,
+           (SELECT min(trade_date) FROM stock_daily_snapshot) AS data_start
+),
+px AS (
+    SELECT DISTINCT ON (stock_id) stock_id, split_part(stock_id, '.', 1) AS code6, close_price, pre_close
+    FROM stock_daily_snapshot
+    WHERE trade_date = %s::date AND source_name LIKE 'tushare%%'
+    ORDER BY stock_id, CASE WHEN source_name = 'tushare' THEN 0 ELSE 1 END, updated_at DESC NULLS LAST
+),
+universe AS (
+    SELECT stock_id, code6, close_price, pre_close, true AS has_bar FROM px
+    UNION ALL
+    SELECT sl.ts_code, split_part(sl.ts_code, '.', 1), NULL, NULL, false
+    FROM stock_listing sl
+    WHERE sl.list_status = 'L'
+      AND NOT EXISTS (SELECT 1 FROM px WHERE px.stock_id = sl.ts_code)
+),
+snc AS (
+    SELECT ts_code, array_agg(name ORDER BY start_date, name) AS names,
+           array_agg(start_date ORDER BY start_date, name) AS starts
+    FROM stock_name_change
+    WHERE start_date <= %s::date AND (end_date IS NULL OR end_date >= %s::date)
+    GROUP BY ts_code
+),
+jy AS (
+    SELECT stock_code AS code6, array_agg(DISTINCT stock_name) AS names, max(loaded_at)::text AS as_of,
+           max(loaded_at) AS ingested_at
+    FROM jiuyan_limitup_attribution_raw
+    WHERE trade_date = %s::date AND stock_name <> ''
+    GROUP BY stock_code
+),
+ths AS (
+    SELECT stock_code AS code6, array_agg(DISTINCT stock_name) AS names, max(created_at)::text AS as_of,
+           max(greatest(created_at, coalesce(updated_at, created_at))) AS ingested_at
+    FROM ths_hot_reason_snapshot
+    WHERE trade_date = %s::date AND stock_name <> ''
+    GROUP BY stock_code
+),
+em AS (
+    SELECT stock_code AS code6, array_agg(DISTINCT stock_name) AS names, max(created_at)::text AS as_of,
+           max(created_at) AS ingested_at
+    FROM eastmoney_board_pool_daily
+    WHERE trade_date = %s::date AND stock_name <> ''
+    GROUP BY stock_code
+),
+jyhf AS (
+    SELECT split_part(stock_id, '.', 1) AS code6, array_agg(DISTINCT stock_name) AS names, max(created_at)::text AS as_of,
+           max(greatest(created_at, coalesce(updated_at, created_at))) AT TIME ZONE 'Asia/Shanghai' AS ingested_at
+    FROM subject_stock_daily_snapshot
+    WHERE trade_date = %s::date AND stock_name <> ''
+    GROUP BY split_part(stock_id, '.', 1)
+)
+SELECT u.stock_id, u.code6, u.close_price, u.pre_close, u.has_bar, win.calendar_start, win.data_start,
+       sl.list_date, sl.delist_date,
+       CASE WHEN sl.list_date IS NULL THEN NULL ELSE
+           (SELECT count(*) FROM trade_calendar c WHERE c.exchange = 'SSE' AND c.is_open = 1
+             AND c.cal_date BETWEEN greatest(sl.list_date, win.calendar_start) AND %s::date) END AS listing_open_days,
+       snc.names AS name_change_names, snc.starts AS name_change_starts,
+       jy.names AS jiuyan_names, jy.as_of AS jiuyan_as_of, jy.ingested_at AS jiuyan_ingested_at,
+       ths.names AS ths_names, ths.as_of AS ths_as_of, ths.ingested_at AS ths_ingested_at,
+       em.names AS eastmoney_names, em.as_of AS eastmoney_as_of, em.ingested_at AS eastmoney_ingested_at,
+       jyhf.names AS jyhf_names, jyhf.as_of AS jyhf_as_of, jyhf.ingested_at AS jyhf_ingested_at
+FROM universe u CROSS JOIN win
+LEFT JOIN stock_listing sl ON sl.ts_code = u.stock_id
+LEFT JOIN snc ON snc.ts_code = u.stock_id
+LEFT JOIN jy ON jy.code6 = u.code6
+LEFT JOIN ths ON ths.code6 = u.code6
+LEFT JOIN em ON em.code6 = u.code6
+LEFT JOIN jyhf ON jyhf.code6 = u.code6
+ORDER BY u.stock_id
+"""

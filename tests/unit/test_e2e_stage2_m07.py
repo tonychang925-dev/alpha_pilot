@@ -1,0 +1,252 @@
+"""阶段2 M07/B2 纯函数与引擎测试（零 mock/替身：真实 DTO 构造行+真哈希）。"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import json
+import unittest
+
+from core.contracts.m01 import ReadResult, Scope
+from core.contracts.m05 import (
+    AggregationEvidence, CandidateCluster, DownstreamDispatchEligibility,
+    FixedCandidateSet, IdentityClassification, RawHotspotRef,
+)
+from core.contracts.m07 import *
+from core.contracts.m07 import M07_PARAMETER_VERSION_B2, THETA_COV_LO_HI_SENTINEL
+from engines.theme_engine.m07_b2 import (
+    attribute_stock, b2_grade, competition_ranks, compute_b2_universe,
+)
+from engines.theme_engine.m07_market_recognition import (
+    M07DigestVerifier, build_m12_artifact_save_request, canonical_digest_preimage,
+    compute_content_digest, evaluate_market_recognition_from_inputs,
+)
+from runtime.e2e_stage2_m07 import make_m07_context
+from source_adapters.market.m01_postgres import (
+    Df07LimitFactRow, Df07LimitFactsSnapshot, JiuyanBatchRow, JiuyanGroup,
+    JiuyanMember, ThsHotReasonRow, ThsHotReasonSnapshot,
+)
+from tests.unit.snapshot_fixtures import snapshot_view
+
+DAY = date(2026, 12, 3)
+CUTOFF = datetime(2026, 12, 3, 23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
+PURPOSE = "E2E_STAGE2_20261203_INTERNAL"
+SHA = "7" * 64
+M05_REF = "m12:CORE_AUTHORITATIVE:M05:FIXED_CANDIDATE_SET:m05-20261203-v1-x"
+M04_REF = "m12:CORE_AUTHORITATIVE:M04:OFFICIAL_ROOT_FUNDING_SCOPE:m04-x"
+
+
+def fact(sid, status="NORMAL", is_st=False):
+    return Df07LimitFactRow(
+        stock_id=sid, code6=sid[:6], trade_date=DAY, status=status, is_st=is_st,
+        board="CHINEXT", has_bar=True, close=Decimal("10"), pre_close=Decimal("10"),
+        list_date=date(2020, 1, 1), new_listing=False, reason_codes=())
+
+
+def universe(root_members, rows, jiuyan=None, ths=(), names=None):
+    return compute_b2_universe(
+        root_members=root_members,
+        root_names=names or {r: f"根{r}" for r in root_members},
+        df07_rows=rows, jiuyan_field_names_by_code6=jiuyan or {}, ths_rows=ths,
+        rank_universe_ref=f"{M04_REF}@{'a'*64}", df07_content_hash="b" * 64,
+        ths_content_hash="c" * 64, jiuyan_batch_id="batch-1", jiuyan_source_sha256=SHA)
+
+
+class B2PureTests(unittest.TestCase):
+    def test_grade_boundaries(self):
+        self.assertIs(b2_grade(15, 1000, 9), B2Grade.LARGE_BOARD_EFFECT)
+        self.assertIs(b2_grade(3, 20, 9), B2Grade.LARGE_BOARD_EFFECT)  # 15% 等号,小n也LARGE
+        self.assertIs(b2_grade(5, 100, 3), B2Grade.BOARD_EFFECT)
+        self.assertIs(b2_grade(5, 100, 4), B2Grade.UNCLASSIFIED_N5_RANK_GT3)
+        self.assertIs(b2_grade(4, 100, 1), B2Grade.SMALL_COHESION)
+        self.assertIs(b2_grade(2, 100, 1), B2Grade.SMALL_COHESION)
+        self.assertIs(b2_grade(1, 100, 1), B2Grade.SINGLE_STOCK)
+        self.assertIs(b2_grade(0, 0, 1), B2Grade.NONE)
+
+    def test_competition_ranks_ties(self):
+        self.assertEqual(competition_ranks({"a": 5, "b": 5, "c": 3, "d": 0}),
+                         {"a": 1, "b": 1, "c": 3, "d": 4})
+
+    def test_attribution_five_classes_and_priority(self):
+        roots = {"1": "PCB", "2": "机器人"}
+        ths = (ThsHotReasonRow("300001", "机器人", ("机器人",), None),)
+        # 别名 PCB板->PCB；韭研优先于同花顺
+        self.assertEqual(attribute_stock(code6="300001", stock_roots=roots,
+                                         jiuyan_field_names=("PCB板",), ths_rows=ths),
+                         ("ATTRIBUTED", "1"))
+        self.assertEqual(attribute_stock(code6="x", stock_roots=roots,
+                                         jiuyan_field_names=("PCB", "机器人"), ths_rows=())[0],
+                         "AMBIGUOUS_ROOT")
+        self.assertEqual(attribute_stock(code6="x", stock_roots={}, jiuyan_field_names=(), ths_rows=())[0], "NO_ROOT")
+        # 非题材桶不置 had_reason
+        self.assertEqual(attribute_stock(code6="x", stock_roots=roots,
+                                         jiuyan_field_names=("公告",), ths_rows=())[0],
+                         "ATTRIB_MEMBERSHIP_ONLY")
+        self.assertEqual(attribute_stock(code6="x", stock_roots=roots,
+                                         jiuyan_field_names=("未映射",), ths_rows=())[0], "UNMAPPED_ALIAS")
+        # THS tags 空但 raw 非占位 = 有理由
+        self.assertEqual(attribute_stock(code6="x", stock_roots=roots, jiuyan_field_names=(),
+                                         ths_rows=(ThsHotReasonRow("x", "真实原因", (), None),))[0],
+                         "UNMAPPED_ALIAS")
+
+    def test_lo_hi_q09_rank_none_and_st(self):
+        # 4 根各 6 LU + 目标根 lo 5/hi 6：lo 排名4? 构造 Q09: 三根7,目标5
+        members, rows = {}, []
+        code = 300000
+        def add(root, n, status):
+            nonlocal code
+            for _ in range(n):
+                code += 1
+                sid = f"{code}.SZ"
+                members.setdefault(root, []).append(sid)
+                rows.append(fact(sid, status))
+        for r in ("1", "2", "3"):
+            add(r, 7, "LIMIT_UP")
+        add("4", 5, "LIMIT_UP")
+        add("4", 1, "UNKNOWN")
+        add("5", 1, "NORMAL")
+        for i in range(80):  # 稀释 N，避免 5 只占比触 15% LARGE
+            add(f"d{i}", 1, "LIMIT_UP")
+        # ST 股剔除
+        members["4"].append("301999.SZ"); rows.append(fact("301999.SZ", "LIMIT_UP", is_st=True))
+        recs = universe({k: tuple(v) for k, v in members.items()}, rows)
+        r = recs["4"]
+        self.assertEqual((r.raw.n_lo, r.raw.unknown, r.st_excluded_count), (5, 1, 1))
+        self.assertIs(r.raw.grade_lo, B2Grade.UNCLASSIFIED_N5_RANK_GT3)
+        self.assertTrue(r.q09_pending)
+        self.assertIn("M07_B2_Q09_PENDING", {d.code for d in r.diagnostics})
+        self.assertEqual(recs["5"].raw.grade, B2Grade.NONE)
+
+    def test_unknown_and_no_evidence_and_missing_member(self):
+        rows = [fact("300001.SZ", "UNKNOWN"), fact("300002.SZ", "LIMIT_UP", is_st=True)]
+        rows += [fact(f"3010{i:02d}.SZ", "LIMIT_UP") for i in range(20)]
+        recs = universe({"1": ("300001.SZ",), "2": ("300002.SZ",),
+                         "3": tuple(f"3010{i:02d}.SZ" for i in range(20))}, rows)
+        self.assertIs(recs["1"].raw.grade, B2Grade.UNKNOWN)
+        self.assertFalse(recs["2"].has_market_evidence)
+        self.assertIs(recs["2"].market_state_raw, B2MarketStateRaw.UNKNOWN)
+        with self.assertRaisesRegex(ValueError, "M07_B2_MEMBER_FACT_MISSING"):
+            universe({"1": ("399999.SZ",)}, rows)
+
+    def test_dedup_unknown_is_hi_minus_lo(self):
+        rows = [fact("300001.SZ", "UNKNOWN"), fact("300002.SZ", "NORMAL")]
+        recs = universe({"1": ("300001.SZ",), "2": ("300002.SZ",)}, rows,
+                        jiuyan={"300001": ("根1",)})
+        self.assertEqual((recs["1"].dedup.n_lo, recs["1"].dedup.unknown), (0, 1))
+
+
+def _eq(sid):
+    return EquityDailyRow(sid, DAY, None, Decimal(10), Decimal(10), Decimal(10), Decimal(10),
+                          Decimal(10), Decimal("1.0"), Decimal(100000), Decimal(100000000),
+                          "tushare", None, None)
+
+
+def _engine_case(members_roots=("1",), jiuyan_ok=True):
+    stocks1 = ("300001.SZ", "300002.SZ", "300003.SZ")
+    stocks2 = ("300004.SZ",)
+    root_map = (("1", stocks1), ("2", stocks2))
+    all_stocks = stocks1 + stocks2
+    cand = CandidateCluster(
+        representative_root_id="1", member_root_ids=members_roots,
+        aggregation_evidence=AggregationEvidence(raw_hotspot_refs=(RawHotspotRef(
+            raw_subject_key="1", source="official_hotspot_rank", batch_id="b1",
+            verified_l1_root_id="1", root_mapping_path=("1",), mapping_paths=(("1",),)),)),
+        identity_classification=IdentityClassification.FIRST_TIME, resolved_mainline_id=None,
+        downstream_dispatch_eligibility=DownstreamDispatchEligibility.ELIGIBLE_FOR_EVALUATION)
+    cs = FixedCandidateSet(
+        trade_date=DAY, cutoff_at=CUTOFF, run_id="m05-run", rule_version="M05-v0.1",
+        candidate_set_version="m05-20261203-v1", parent_candidate_set_version=None,
+        hotspot_batch_id="b1", directory_view=snapshot_view(), read_semantics="CURRENT_READ",
+        artifact_status=ArtifactStatus.PARTIAL,
+        digest_publish_eligibility=PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+        publish_eligibility=PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+        candidates=(cand,), unmapped_hotspots=(), content_digest="a" * 64)
+    req = MarketRecognitionRunRequest(
+        trade_date=DAY, cutoff_at=CUTOFF, run_id="run-1", purpose=PURPOSE,
+        target_scope_ref=TargetScopeRef(
+            ScopeSourceKind.M05_CANDIDATE, f"m05-candidate:1:{'-'.join(members_roots)}",
+            "m05-20261203-v1",
+            ScopeGranularity.SINGLE_ROOT if len(members_roots) == 1 else ScopeGranularity.AGGREGATE_CONCEPT,
+            representative_root_id="1", member_root_ids=members_roots,
+            m05_pinned_version_ref=M05_REF),
+        m04_official_scope_pinned_ref=M04_REF, persist_to_m12=False, persist_withheld=True,
+        contract_version=CONTRACT_VERSION_FROZEN, parameter_version=M07_PARAMETER_VERSION_B2,
+        jiuyan_batch_id="batch-1" if jiuyan_ok else None,
+        jiuyan_source_sha256=SHA if jiuyan_ok else None)
+    batch = JiuyanBatchRow("batch-1", DAY, "f", SHA, CUTOFF, 1, 1, "committed",
+                           (JiuyanGroup(0, None, "根1", 1, None, {}),),
+                           (JiuyanMember(0, 0, "300001", "300001", "SZ", "x", "e", {}),))
+    bundle = M07PureInputBundle(
+        m05_candidate_set_view=PinnedM05CandidateSetView(
+            ArtifactStatus.COMPLETE, SaveStatus.SAVED, M05_REF, cs),
+        m04_official_scope_view=PinnedM04OfficialScopeView(
+            read_status=ArtifactStatus.COMPLETE, save_status=SaveStatus.SAVED,
+            pinned_version_ref=M04_REF, trade_date=DAY, cutoff_at=CUTOFF,
+            read_semantics="CURRENT_READ", artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
+            artifact_status=ArtifactStatus.PARTIAL, verified_root_stock_map=root_map,
+            content_digest="a" * 64, directory_view=snapshot_view(),
+            root_name_map=(("1", "根1"), ("2", "根2"))),
+        calendar_result=ReadResult((CalendarRow("SSE", DAY, True, date(2026, 12, 2), None, CUTOFF),),
+                                   "OK", "trade_calendar", Scope.ids("SSE")),
+        equity_daily_result=ReadResult(tuple(_eq(s) for s in all_stocks), "OK", "d", Scope.ids(*all_stocks)),
+        equity_basic_result=ReadResult((), "UNKNOWN", "b", Scope.ids(*all_stocks)),
+        moneyflow_result=ReadResult((), "UNKNOWN", "m", Scope.ids(*all_stocks)),
+        range_flow_fact_view=M01RangeFlowFactView(traded_amount_status=FieldStatus.BLOCKED,
+                                                  rank_status=FieldStatus.BLOCKED),
+        df07_snapshot=Df07LimitFactsSnapshot(
+            "COMPLETE", DAY,
+            (fact("300001.SZ", "LIMIT_UP"), fact("300002.SZ", "LIMIT_UP"),
+             fact("300003.SZ"), fact("300004.SZ")),
+            "b" * 64, "SSE_ONLY_UNPROVEN_FOR_SZSE_BSE", ()),
+        ths_snapshot=ThsHotReasonSnapshot("COMPLETE", DAY, (), "c" * 64, ()),
+        jiuyan_batch_result=ReadResult((batch,), "OK", "jiuyan", Scope.ids("batch-1")),
+    )
+    return req, bundle
+
+
+class EngineStage2Tests(unittest.TestCase):
+    def test_single_root_b2_positive_digest_v2_and_verifier(self):
+        req, bundle = _engine_case()
+        out = evaluate_market_recognition_from_inputs(req, bundle)
+        r = out.result
+        self.assertIsNotNone(r, out.handover_diagnostics)
+        self.assertIsNotNone(r.b2_market_grade, r.diagnostics)
+        self.assertIs(r.scope_coverage_state, ScopeCoverageState.FULL_COVERED)
+        self.assertIs(r.effective_market_state, EffectiveMarketState.STRONG)
+        self.assertIs(r.artifact_status, ArtifactStatus.PARTIAL)  # K 受限 E2
+        self.assertEqual(r.resolved_scope.theta_cov_applied, THETA_COV_LO_HI_SENTINEL)
+        self.assertTrue(r.credibility_diagnostics.thresholds_frozen)
+        self.assertEqual(r.evidence_bundle.k1_limit_up_echelon.limit_up_count, 2)
+        preimage = json.loads(canonical_digest_preimage(r))
+        self.assertEqual(len(preimage), 29)
+        self.assertIn("b2_market_grade", preimage)
+        self.assertEqual(compute_content_digest(r), r.content_digest)
+        ctx = make_m07_context(run_id="run-1", correlation_id="c1", trade_date=DAY, purpose=PURPOSE)
+        save = build_m12_artifact_save_request(result=r, m12_context=ctx, request=req)
+        self.assertEqual(save.target_scope_key, "1")
+        self.assertTrue(all(e.snapshot_or_stable_ref for e in save.evidence_refs))
+        verdict = M07DigestVerifier().verify_payload_and_metadata(request=save)
+        self.assertTrue(verdict.is_valid, verdict.diagnostics)
+        draft = replace(save, contract_version="M07-v0.1-DRAFT")
+        self.assertFalse(M07DigestVerifier().verify_payload_and_metadata(request=draft).is_valid)
+        tampered = replace(save, target_scope_key="2")
+        self.assertFalse(M07DigestVerifier().verify_payload_and_metadata(request=tampered).is_valid)
+
+    def test_multi_root_local_only_unknown(self):
+        req, bundle = _engine_case(("1", "2"))
+        r = evaluate_market_recognition_from_inputs(req, bundle).result
+        self.assertIs(r.effective_market_state, EffectiveMarketState.UNKNOWN)
+        self.assertTrue(r.b2_market_grade.local_only)
+        self.assertIn("SCOPE_NOT_VERIFIED", {d.code for d in r.diagnostics})
+
+    def test_b2_blocked_without_jiuyan_binding(self):
+        req, bundle = _engine_case(jiuyan_ok=False)
+        r = evaluate_market_recognition_from_inputs(req, bundle).result
+        self.assertIsNone(r.b2_market_grade)
+        self.assertIs(r.artifact_status, ArtifactStatus.BLOCKED)
+        self.assertIs(r.scope_coverage_state, ScopeCoverageState.INSUFFICIENT_COVERAGE)
+        self.assertIsNone(json.loads(canonical_digest_preimage(r))["b2_market_grade"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import fields, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
+import hashlib
 import itertools
+import json
 from decimal import Decimal
 import unittest
 
@@ -27,17 +29,21 @@ from core.contracts.m07 import (
     ARTIFACT_KIND_M07,
     BELIEF_PROXY_USAGE_MODE,
     CONTRACT_VERSION_DRAFT,
+    CONTRACT_VERSION_FROZEN,
     DIGEST_SCHEMA_VERSION,
     LOCAL_REP_ISOLATION_LABEL,
     M07_OPEN_ITEMS,
+    M07_PARAMETER_VERSION_B2,
     M07_PARAMETER_VERSION_UNFROZEN,
     M07_PRODUCER_MODULE,
     M07_RULE_VERSION,
     READ_SEMANTICS_PHASE1A,
+    THETA_COV_LO_HI_SENTINEL,
     THETA_COV_STRUCTURAL_BASELINE,
     VERIFIABLE_SCOPE_CONFLICT_EVIDENCE_CODES,
     WORKSHOP_REQUIRED_PERMISSION,
     ArtifactStatus,
+    B2Grade,
     AssetCategory,
     BeliefProxyReferenceView,
     CalendarRow,
@@ -101,21 +107,37 @@ from engines.theme_engine.m07_market_recognition import (
     project_to_m08_market_result_view,
     validate_m12_context_for_m07,
 )
+from source_adapters.market.m01_postgres import (
+    Df07LimitFactRow,
+    Df07LimitFactsSnapshot,
+    JiuyanBatchRow,
+    JiuyanGroup,
+    JiuyanMember,
+    ThsHotReasonSnapshot,
+)
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
 CUTOFF_SH = datetime(2026, 12, 3, 16, 15, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_UTC = datetime(2026, 12, 3, 8, 15, 0, tzinfo=timezone.utc)
 PURPOSE = "M07_MARKET_RECOGNITION"
+M05_PINNED_REF = "m12:CORE_AUTHORITATIVE:M05:FIXED_CANDIDATE_SET:m05-20261203-v1-contract"
+M04_PINNED_REF = "m12:CORE_AUTHORITATIVE:M04:OFFICIAL_ROOT_FUNDING_SCOPE:m04-20261203-contract"
 
 GV1_WS_DIGEST = "78798fd4de835f883087a8ad7799babaf2386a276f707feed21dc6b5938e3ce3"
 GV1_STUDY_VERSION = "m07-20261203-1ef798b44fa5a263"
-GV1_BYTES = 5992
-GV1_SHA256 = "4663b3f0de7ff347107eeb2b5812d0fd065b54622fdc0bd41849844acf7c0121"
-
-GV2_STUDY_VERSION = "m07-20261203-de5bb5d0519a003a"
-GV2_BYTES = 5544
-GV2_SHA256 = "9b5eb4bc85c146f7fa476f7c998df076f62c1dd37f5aa4bc3503b01fa7eac293"
+# V1 历史金向量：只登记旧形状，绝不冒充 M07-DIGEST-v2 当前形状。
+GV1_V1_BYTES = 5992
+GV1_V1_SHA256 = "4663b3f0de7ff347107eeb2b5812d0fd065b54622fdc0bd41849844acf7c0121"
+GV2_V1_STUDY_VERSION = "m07-20261203-de5bb5d0519a003a"
+GV2_V1_BYTES = 5544
+GV2_V1_SHA256 = "9b5eb4bc85c146f7fa476f7c998df076f62c1dd37f5aa4bc3503b01fa7eac293"
+# 当前 v2：先在测试里核 29 键/B2/theta/schema 形状，再 pin 字节与摘要。
+GV1_BYTES = 6051
+GV1_SHA256 = "3d688a3b6b4bf10a8fe230314b0589a63c55e441a80d7c6ed40da6380922a8ce"
+GV2_STUDY_VERSION = "m07-20261203-8e8c23cafc8adc26"
+GV2_BYTES = 8055
+GV2_SHA256 = "da7fdf03409048ef793231ad0d87ede7174284a913a17e51c4b8c3b6a8ec179a"
 
 
 class _NullOffsetTz(tzinfo):
@@ -404,7 +426,7 @@ def _gv1_request_and_bundle(
 
 def _make_m05_candidate_set_view(
     *,
-    pinned_ref: str = "m12:m05:20261203:v1",
+    pinned_ref: str = M05_PINNED_REF,
     version: str = "m05-20261203-v1",
     trade_date: date = DAY,
     cutoff_at: datetime = CUTOFF_SH,
@@ -467,6 +489,80 @@ def _make_m05_candidate_set_view(
     )
 
 
+def _fixture_hash(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _m04_view(label, root_map, *, artifact_status=ArtifactStatus.PARTIAL, cutoff_at=CUTOFF_SH):
+    """阶段2形状的真实 DTO：pinned ref/digest/双快照/根名齐备，摘要随案例内容变。"""
+    return PinnedM04OfficialScopeView(
+        read_status=ArtifactStatus.COMPLETE,
+        save_status=SaveStatus.SAVED,
+        pinned_version_ref=M04_PINNED_REF,
+        trade_date=DAY,
+        cutoff_at=cutoff_at,
+        read_semantics=READ_SEMANTICS_PHASE1A,
+        artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
+        artifact_status=artifact_status,
+        verified_root_stock_map=tuple(root_map),
+        content_digest=_fixture_hash([label, root_map]),
+        directory_view=snapshot_view(),
+        root_name_map=tuple((root_id, f"根{root_id}") for root_id, _ in root_map),
+    )
+
+
+def _b2_supply(label, statuses, jiuyan=(("根1", "600000.SH"),)):
+    """真实 DTO 的 DF-07/韭研/同花顺供应；哈希由案例内容派生，防 B2 缓存撞键。
+
+    这是旧合同套件的确定性夹具迁移，不冒充真库或真 M12 正向证明。
+    """
+    rows = tuple(
+        Df07LimitFactRow(
+            stock_id=sid, code6=sid[:6], trade_date=DAY, status=statuses[sid],
+            is_st=False, board="MAIN", has_bar=True, close=Decimal("10"),
+            pre_close=Decimal("10"), list_date=date(2020, 1, 1),
+            new_listing=False, reason_codes=(),
+        )
+        for sid in sorted(statuses)
+    )
+    batch_id = f"m07-contract-{label}"
+    source_sha = _fixture_hash(["jiuyan", label, jiuyan])
+    field_names = tuple(dict.fromkeys(name for name, _ in jiuyan))
+    groups = tuple(
+        JiuyanGroup(i, None, name, sum(1 for n, _ in jiuyan if n == name), None, {})
+        for i, name in enumerate(field_names)
+    )
+    members = tuple(
+        JiuyanMember(field_names.index(name), i, sid[:6], sid[:6], sid[-2:], "夹具股", "夹具归因", {})
+        for i, (name, sid) in enumerate(jiuyan)
+    )
+    batch = JiuyanBatchRow(
+        batch_id, DAY, f"{label}.json", source_sha, CUTOFF_SH,
+        len(groups), len(members), "committed", groups, members,
+    )
+    request_kwargs = {
+        "contract_version": CONTRACT_VERSION_FROZEN,
+        "parameter_version": M07_PARAMETER_VERSION_B2,
+        "jiuyan_batch_id": batch_id,
+        "jiuyan_source_sha256": source_sha,
+    }
+    bundle_kwargs = {
+        "df07_snapshot": Df07LimitFactsSnapshot(
+            "COMPLETE", DAY, rows, _fixture_hash(["df07", label, statuses]),
+            "SSE_ONLY_UNPROVEN_FOR_SZSE_BSE", (),
+        ),
+        "ths_snapshot": ThsHotReasonSnapshot(
+            "COMPLETE", DAY, (), _fixture_hash(["ths", label]), ()
+        ),
+        "jiuyan_batch_result": ReadResult(
+            rows=(batch,), quality="OK", source="jiuyan_batch", scope=Scope.ids(batch_id)
+        ),
+    }
+    return request_kwargs, bundle_kwargs
+
+
 def _gv2_request_and_bundle(
     *,
     run_id: str = "m07-gv2-run-01",
@@ -479,7 +575,10 @@ def _gv2_request_and_bundle(
         scope_granularity=ScopeGranularity.AGGREGATE_CONCEPT,
         representative_root_id="1",
         member_root_ids=("1", "2"),
-        m05_pinned_version_ref="m12:m05:20261203:v1",
+        m05_pinned_version_ref=M05_PINNED_REF,
+    )
+    b2_request, b2_bundle = _b2_supply(
+        "gv2", {"600000.SH": "LIMIT_UP", "600519.SH": "NORMAL"}
     )
     req = MarketRecognitionRunRequest(
         trade_date=DAY,
@@ -488,23 +587,14 @@ def _gv2_request_and_bundle(
         purpose=PURPOSE,
         target_scope_ref=tsr,
         calendar_exchange="SSE",
-        m04_official_scope_pinned_ref="m12:m04:20261203:rootscope:v1",
+        m04_official_scope_pinned_ref=M04_PINNED_REF,
         persist_to_m12=False,
+        **b2_request,
     )
     rep_stocks = ("600000.SH", "600519.SH")
     bundle = M07PureInputBundle(
         m05_candidate_set_view=_make_m05_candidate_set_view(),
-        m04_official_scope_view=PinnedM04OfficialScopeView(
-            read_status=ArtifactStatus.COMPLETE,
-            save_status=SaveStatus.SAVED,
-            pinned_version_ref="m12:m04:20261203:rootscope:v1",
-            trade_date=DAY,
-            cutoff_at=CUTOFF_SH,
-            read_semantics=READ_SEMANTICS_PHASE1A,
-            artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
-            artifact_status=ArtifactStatus.PARTIAL,
-            verified_root_stock_map=(("1", rep_stocks),),
-        ),
+        m04_official_scope_view=_m04_view("gv2", (("1", rep_stocks),)),
         calendar_result=_cal_open("SSE", DAY),
         local_rep_equity_daily_result=ReadResult(
             rows=(
@@ -524,6 +614,7 @@ def _gv2_request_and_bundle(
             source="stock_moneyflow_tushare",
             scope=Scope.ids(*rep_stocks),
         ),
+        **b2_bundle,
     )
     return req, bundle
 
@@ -589,16 +680,11 @@ class M07ContractPureFunctionTests(unittest.TestCase):
             downstream_dispatch_eligibility=DownstreamDispatchEligibility.ELIGIBLE_FOR_EVALUATION,
         )
         m05_view = _make_m05_candidate_set_view(candidates=(cand_ft, cand_hr))
-        m04_view = PinnedM04OfficialScopeView(
-            read_status=ArtifactStatus.COMPLETE,
-            save_status=SaveStatus.SAVED,
-            pinned_version_ref="m12:m04:20261203:rootscope:v1",
-            trade_date=DAY,
-            cutoff_at=CUTOFF_SH,
-            read_semantics=READ_SEMANTICS_PHASE1A,
-            artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
-            artifact_status=ArtifactStatus.COMPLETE,
-            verified_root_stock_map=(("1", stocks), ("2", stocks)),
+        m04_view = _m04_view(
+            "u01", (("1", stocks), ("2", stocks)), artifact_status=ArtifactStatus.COMPLETE
+        )
+        b2_request, b2_bundle = _b2_supply(
+            "u01", {"600000.SH": "LIMIT_UP", "600519.SH": "NORMAL"}
         )
         for root_id in ("1", "2"):
             req = MarketRecognitionRunRequest(
@@ -613,10 +699,11 @@ class M07ContractPureFunctionTests(unittest.TestCase):
                     scope_granularity=ScopeGranularity.SINGLE_ROOT,
                     representative_root_id=root_id,
                     member_root_ids=(root_id,),
-                    m05_pinned_version_ref="m12:m05:20261203:v1",
+                    m05_pinned_version_ref=M05_PINNED_REF,
                 ),
-                m04_official_scope_pinned_ref="m12:m04:20261203:rootscope:v1",
+                m04_official_scope_pinned_ref=M04_PINNED_REF,
                 persist_to_m12=False,
+                **b2_request,
             )
             out = evaluate_market_recognition_from_inputs(
                 req,
@@ -651,12 +738,18 @@ class M07ContractPureFunctionTests(unittest.TestCase):
                         source="stock_moneyflow_tushare",
                         scope=Scope.ids(*stocks),
                     ),
+                    **b2_bundle,
                 ),
             )
             assert out.result is not None
             self.assertEqual(ScopeCoverageState.FULL_COVERED, out.result.scope_coverage_state)
-            self.assertEqual(ArtifactStatus.NOT_EVALUABLE, out.result.artifact_status)
-            self.assertEqual(EffectiveMarketState.UNKNOWN, out.result.effective_market_state)
+            # 阶段2：M05 单根由真 B2 双情形定档；K 腿受限故 PARTIAL，不再冒充 NOT_EVALUABLE。
+            self.assertEqual(ArtifactStatus.PARTIAL, out.result.artifact_status)
+            self.assertEqual(EffectiveMarketState.STRONG, out.result.effective_market_state)
+            assert out.result.b2_market_grade is not None
+            self.assertFalse(out.result.b2_market_grade.local_only)
+            self.assertEqual(THETA_COV_LO_HI_SENTINEL, out.result.resolved_scope.theta_cov_applied)
+            self.assertTrue(out.result.credibility_diagnostics.thresholds_frozen)
             self.assertEqual(ArtifactStatus.COMPLETE, out.result.evidence_bundle.k3_breadth.status)
 
         # (b) M12_LIVE_EXISTING direct entry (zero M05 dependency)
@@ -856,27 +949,26 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual("1", lrd.local_adv_ratio)
         self.assertEqual("35000000", lrd.local_tushare_large_net_sum_yuan)
         self.assertEqual(("2",), lrd.unresolved_non_rep_root_ids)
+        assert res.b2_market_grade is not None
+        self.assertTrue(res.b2_market_grade.local_only)
+        self.assertEqual(B2Grade.LARGE_BOARD_EFFECT, res.b2_market_grade.raw.grade)
+        self.assertEqual(THETA_COV_LO_HI_SENTINEL, res.resolved_scope.theta_cov_applied)
 
     def test_u_m07_04_cross_root_dedup_union_and_insufficient_coverage(self) -> None:
         # (a) Shared stock 600000.SH across roots {"1", "2"} -> 3 unique stocks (never summed to 4)
         req, bundle = _gv2_request_and_bundle()
         s_all = ("600000.SH", "600519.SH", "601318.SH")
-        m04_both = PinnedM04OfficialScopeView(
-            read_status=ArtifactStatus.COMPLETE,
-            save_status=SaveStatus.SAVED,
-            pinned_version_ref="m12:m04:20261203:rootscope:v1",
-            trade_date=DAY,
-            cutoff_at=CUTOFF_SH,
-            read_semantics=READ_SEMANTICS_PHASE1A,
-            artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
+        m04_both = _m04_view(
+            "u04",
+            (("1", ("600000.SH", "600519.SH")), ("2", ("600000.SH", "601318.SH"))),
             artifact_status=ArtifactStatus.COMPLETE,
-            verified_root_stock_map=(
-                ("1", ("600000.SH", "600519.SH")),
-                ("2", ("600000.SH", "601318.SH")),
-            ),
+        )
+        full_request, full_bundle = _b2_supply(
+            "u04-full",
+            {"600000.SH": "LIMIT_UP", "600519.SH": "NORMAL", "601318.SH": "NORMAL"},
         )
         out_full = evaluate_market_recognition_from_inputs(
-            req,
+            replace(req, **full_request),
             replace(
                 bundle,
                 m04_official_scope_view=m04_both,
@@ -901,6 +993,7 @@ class M07ContractPureFunctionTests(unittest.TestCase):
                     source="stock_moneyflow_tushare",
                     scope=Scope.ids(*s_all),
                 ),
+                **full_bundle,
             ),
         )
         assert out_full.result is not None
@@ -910,10 +1003,19 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual(3, out_full.result.resolved_scope.total_dedup_stock_count)
         self.assertEqual(3, out_full.result.evidence_bundle.k3_breadth.total_count)
         self.assertEqual("20", out_full.result.evidence_bundle.k4_capital_participation.tushare_large_net_sum_yuan)
+        assert out_full.result.b2_market_grade is not None
+        self.assertTrue(out_full.result.b2_market_grade.local_only)
+        self.assertEqual(EffectiveMarketState.UNKNOWN, out_full.result.effective_market_state)
+        self.assertIn("SCOPE_NOT_VERIFIED", {d.code for d in out_full.result.diagnostics})
 
-        # (b) Only 2 of 3 dedup stocks have valid daily rows -> 2/3 < 1 -> INSUFFICIENT_COVERAGE
+        # (b) 阶段2：日线 2/3 只作证据；INSUFFICIENT 必须由 B2 双情形不可定造成。
+        insuff_request, insuff_bundle = _b2_supply(
+            "u04-insufficient",
+            {"600000.SH": "NORMAL", "600519.SH": "UNKNOWN", "601318.SH": "NORMAL"},
+            jiuyan=(("根1", "600519.SH"),),
+        )
         out_insuff = evaluate_market_recognition_from_inputs(
-            req,
+            replace(req, **insuff_request),
             replace(
                 bundle,
                 m04_official_scope_view=m04_both,
@@ -928,6 +1030,7 @@ class M07ContractPureFunctionTests(unittest.TestCase):
                 ),
                 equity_basic_result=ReadResult(rows=(), quality="PARTIAL", source="stock_daily_basic", scope=Scope.ids(*s_all)),
                 moneyflow_result=ReadResult(rows=(), quality="PARTIAL", source="stock_moneyflow_tushare", scope=Scope.ids(*s_all)),
+                **insuff_bundle,
             ),
         )
         assert out_insuff.result is not None
@@ -937,6 +1040,8 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual(EffectiveMarketState.UNKNOWN, out_insuff.result.effective_market_state)
         self.assertEqual(ArtifactStatus.UNKNOWN, out_insuff.result.artifact_status)
         self.assertEqual("0.66666667", out_insuff.result.resolved_scope.member_coverage_ratio)
+        assert out_insuff.result.b2_market_grade is not None
+        self.assertEqual(B2Grade.UNKNOWN, out_insuff.result.b2_market_grade.raw.grade)
 
     def test_u_m07_05_s4a_unresolved_vs_s4b_verifiable_conflict_separation(self) -> None:
         # S4a(a): M04 L1=0 UNKNOWN
@@ -1612,13 +1717,26 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         save_req = build_m12_artifact_save_request(
             result=pos_complete, m12_context=ctx, request=req
         )
-        self.assertEqual(("M07", "MARKET_RECOGNITION_RESULT", "M07-DIGEST-v1"), M07_DIGEST_VERIFIER_ROUTE_KEY)
-        v_unfrozen = M07DigestVerifier(frozen=False).verify_payload_and_metadata(request=save_req)
-        self.assertFalse(v_unfrozen.is_valid)
-        self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN", v_unfrozen.error_code)
-        v_frozen = M07DigestVerifier(frozen=True).verify_payload_and_metadata(request=save_req)
-        self.assertTrue(v_frozen.is_valid)
-        self.assertEqual(pos_complete.content_digest, v_frozen.verified_digest)
+        self.assertEqual(("M07", "MARKET_RECOGNITION_RESULT", "M07-DIGEST-v2"), M07_DIGEST_VERIFIER_ROUTE_KEY)
+        with self.assertRaises(TypeError):
+            M07DigestVerifier(frozen=True)  # 裸 frozen 开关已删，注册即真核验
+        # 手构 workshop 正向不得冒充阶段2 M05/B2 资产。
+        self.assertFalse(M07DigestVerifier().verify_payload_and_metadata(request=save_req).is_valid)
+        req2, bundle2 = _gv2_request_and_bundle()
+        result2 = evaluate_market_recognition_from_inputs(req2, bundle2).result
+        assert result2 is not None
+        save2 = build_m12_artifact_save_request(
+            result=result2, m12_context=_make_m12_context(req2), request=req2
+        )
+        verdict = M07DigestVerifier().verify_payload_and_metadata(request=save2)
+        self.assertTrue(verdict.is_valid, verdict.diagnostics)
+        self.assertEqual(result2.content_digest, verdict.verified_digest)
+        for tampered in (
+            replace(save2, contract_version=CONTRACT_VERSION_DRAFT),
+            replace(save2, target_scope_key="2"),
+            replace(save2, content_digest="0" * 64),
+        ):
+            self.assertFalse(M07DigestVerifier().verify_payload_and_metadata(request=tampered).is_valid)
 
     def test_u_m07_13_golden_vectors_gv1_and_gv2_byte_exact_and_rerun_invariance(self) -> None:
         # GV-1 exact byte length, study_version, WS digest, and SHA-256
@@ -1630,6 +1748,13 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         out1 = evaluate_market_recognition_from_inputs(req1, bundle1)
         assert out1.result is not None
         pre1 = canonical_digest_preimage(out1.result)
+        shape1 = json.loads(pre1)
+        self.assertEqual(29, len(shape1))
+        self.assertIn("b2_market_grade", shape1)
+        self.assertIsNone(shape1["b2_market_grade"])  # workshop 不接 B2，显式 None
+        self.assertEqual("M07-DIGEST-v2", out1.result.digest_schema_version)
+        self.assertEqual(THETA_COV_LO_HI_SENTINEL, out1.result.resolved_scope.theta_cov_applied)
+        self.assertNotEqual(GV1_V1_SHA256, out1.result.content_digest)
         self.assertEqual(GV1_STUDY_VERSION, out1.result.study_version)
         self.assertEqual(GV1_BYTES, len(pre1))
         self.assertEqual(GV1_SHA256, out1.result.content_digest)
@@ -1649,6 +1774,13 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         out2 = evaluate_market_recognition_from_inputs(req2, bundle2)
         assert out2.result is not None
         pre2 = canonical_digest_preimage(out2.result)
+        shape2 = json.loads(pre2)
+        self.assertEqual(29, len(shape2))
+        self.assertTrue(shape2["b2_market_grade"]["local_only"])
+        self.assertEqual("M07-DIGEST-v2", out2.result.digest_schema_version)
+        self.assertEqual(THETA_COV_LO_HI_SENTINEL, out2.result.resolved_scope.theta_cov_applied)
+        self.assertNotEqual(GV2_V1_SHA256, out2.result.content_digest)
+        self.assertNotEqual(GV2_V1_STUDY_VERSION, out2.result.study_version)
         self.assertEqual(GV2_STUDY_VERSION, out2.result.study_version)
         self.assertEqual(GV2_BYTES, len(pre2))
         self.assertEqual(GV2_SHA256, out2.result.content_digest)

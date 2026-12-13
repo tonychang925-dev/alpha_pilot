@@ -33,7 +33,7 @@ import re
 import secrets
 from typing import Any, Mapping, Sequence
 
-from core.contracts.m01 import Diagnostic
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView
 from core.contracts.m04 import (
     ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND,
     READONLY_EXECUTION_MODES,
@@ -1204,6 +1204,10 @@ def _check_draft_market_contamination(draft: SlegSemanticDraft) -> list[Diagnost
     return diags
 
 
+# 研究面（m06_research）复用同一市场污染守卫，禁复制第二套 token 表。
+check_draft_market_contamination = _check_draft_market_contamination
+
+
 # ---------------------------------------------------------------------------
 # C1: Request & 3-Source Scope Admission (M-Leg)
 # ---------------------------------------------------------------------------
@@ -2034,11 +2038,10 @@ def _verify_upstream_scope_authority(
 
     # COMPLETE hard invariants: directory_view non-None & entries cover every member_root_id with COMPLETE
     dv = proof_res.directory_view
-    dv_valid = (
-        isinstance(dv, tuple)
-        and len(dv) == 3
-        and all(isinstance(part, str) for part in dv)
-    )
+    # F-01/F-02 阶段2改形：双凭据精确类型；内部不变式（catalog/taxonomy
+    # kind、SHA、RUN_BOUND 绑定）由 DirectorySnapshotView.__post_init__
+    # 承担。旧三元组正向消费在此被拒（type 精确相等，非 isinstance）。
+    dv_valid = type(dv) is DirectorySnapshotView
     entries_by_root: dict[str, list[RootMapEntry]] = defaultdict(list)
     for entry in proof_res.entries:
         if isinstance(entry, RootMapEntry):
@@ -4899,6 +4902,7 @@ __all__ = [
     "aggregate_m04_three_track_statuses",
     "build_cross_day_logic_timeline",
     "build_digest_preimage",
+    "check_draft_market_contamination",
     "build_evaluation_version_seed",
     "build_m06_evidence_refs",
     "build_m12_artifact_save_request",

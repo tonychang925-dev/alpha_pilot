@@ -3,6 +3,10 @@
 Strictly uses 2026-12-03 anchor day via PostgresM01Adapter (read-only) -> M01PostgresM04Bridge
 -> run_m04_evidence -> M06PinnedAssetReadBridge -> evaluate_industry_logic.
 Zero direct SQL in M06, zero market fields, zero DB writes, 2026-12-04 strictly forbidden.
+
+阶段2处置：本文件是历史隔离的引擎回归。内存 bridge 与手填历史引用是
+测试替身，只迁移、不作真 M12 pinned/SAVED 正向证明；真证明只在临时
+schema 探针与阶段2真跑。正向装配不可达此 bridge。
 """
 
 from __future__ import annotations
@@ -60,11 +64,9 @@ CUTOFF_SH = datetime(2026, 12, 3, 16, 15, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_UTC = datetime(2026, 12, 3, 8, 15, 0, tzinfo=TZ_UTC)
 CUTOFF_M04 = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 JIUYAN_BATCH_1203 = "6f63c016-f755-4e2a-a1bc-fdd51ac43c28"
-STAGE2_OLD_TRIPLE = ("jyhf", "", "20260331164916")  # M06 reshaping is stage 2
-
-REF_JYHF = "m12:m04:jyhf-ev:20261203:real-anchor"
-REF_JIUYAN_EV = "m12:m04:jiuyan-ev:20261203:real-anchor"
-REF_JIUYAN_LOGIC = "m12:m04:jiuyan-logic:20261203:real-anchor"
+REF_JYHF = "historical-memory-bridge:m04:jyhf-ev:20261203"
+REF_JIUYAN_EV = "historical-memory-bridge:m04:jiuyan-ev:20261203"
+REF_JIUYAN_LOGIC = "historical-memory-bridge:m04:jiuyan-logic:20261203"
 
 
 def _collect_all_json_keys(obj: object) -> set[str]:
@@ -208,7 +210,7 @@ class M06RealDataAcceptance(unittest.TestCase):
         self.assertIn("M06_M04_ALL_TRACKS_BLOCKED", {d.code for d in out.result.diagnostics})
         self.assertEqual(out.result.content_digest, compute_content_digest(out.result))
 
-        # M06 old-triple RC-01 is explicitly stage-2 pending and must stay BLOCKED
+        # 历史 workshop RC-01 在阶段2仍 fail-closed，必须 BLOCKED
         ws_req = IndustryLogicEvalRequest(
             trade_date=DAY,
             cutoff_at=CUTOFF_SH,

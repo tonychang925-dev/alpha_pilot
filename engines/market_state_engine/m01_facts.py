@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from math import isfinite
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 
 class Board(str, Enum):
@@ -318,3 +319,153 @@ def qfq_price(
     if factor <= 0 or anchor <= 0:
         return NumericFact(None, "UNKNOWN", "ADJUSTMENT_FACTOR_NOT_POSITIVE")
     return NumericFact(price * factor / anchor, "CURRENT_READ")
+
+
+# ---------------------------------------------------------------------------
+# DF-07 per-stock limit facts (stage 2, B8/B9).  Rules transcribed from:
+#   /Users/admin/Documents/ai-theme-knowledge/project-control/pan-hou-fu-pan/
+#     scripts/ch3_base/ch3_base.py (lu_status)
+#     SHA-256 18ec1ec1872280faf74550d153dea595f2c4416d35d5e302e5d179c540ccf852
+#   /Users/admin/Documents/ai-theme-knowledge/project-control/pan-hou-fu-pan/
+#     scripts/market_feedback/market_feedback_calc.py L42-183
+#     (KB origin/main 654a66a72e7e443323fbc624938c8c146c7c15d3)
+#     SHA-256 0ab901c3e1db1a49bb3d934eddcd244907775aada01784d3a91a8fe1dac6e231
+# No runtime cross-repo import.  The one ruled deviation: board identity is
+# NOT the scripts' "else = MAIN" -- classify_board above only recognises
+# code-pattern boards and MAIN needs explicit proven_main_ids evidence, so
+# an unproven board is UNKNOWN + MAIN_BOARD_IDENTITY_UNPROVEN here, never
+# washed into NOT_APPLICABLE via new-listing logic.  Streak / echelon /
+# big-bull stay BLOCKED above; these DF-07 functions do not open them.
+# ---------------------------------------------------------------------------
+
+
+DF07_ST_RATIO_CHANGE_DATE = date(2026, 7, 6)
+DF07_CALENDAR_OBSERVABLE_FROM = date(2025, 9, 1)
+DF07_CALENDAR_OBSERVABLE_TO = date(2026, 12, 31)
+DF07_SOURCE_ORDER = ("jiuyan", "ths", "eastmoney", "jyhf")
+DF07_CALENDAR_BASIS = "SSE_ONLY_UNPROVEN_FOR_SZSE_BSE"
+_DF07_TZ = ZoneInfo("Asia/Shanghai")
+_DF07_CENT = Decimal("0.01")
+
+
+def df07_st_matters(board: Board, trade_date: date) -> bool:
+    return board is Board.MAIN and trade_date < DF07_ST_RATIO_CHANGE_DATE
+
+
+def df07_limit_ratio(board: Board, is_st: bool | None, trade_date: date) -> Decimal | None:
+    """mf limit_ratio; None (script raised) when MAIN pre-2026-07-06 needs ST."""
+    if board in (Board.STAR, Board.CHINEXT):
+        return Decimal("0.20")
+    if board is Board.BSE:
+        return Decimal("0.30")
+    if df07_st_matters(board, trade_date):
+        if is_st is None:
+            return None
+        return Decimal("0.05") if is_st else Decimal("0.10")
+    return Decimal("0.10")
+
+
+def df07_price_limits(pre_close: Decimal, ratio: Decimal) -> tuple[Decimal, Decimal]:
+    up = (pre_close * (Decimal(1) + ratio)).quantize(_DF07_CENT, rounding=ROUND_HALF_UP)
+    down = (pre_close * (Decimal(1) - ratio)).quantize(_DF07_CENT, rounding=ROUND_HALF_UP)
+    return up, down
+
+
+def df07_is_new_listing(
+    *, board: Board, trade_date: date, list_date: date | None,
+    listing_open_days: int | None, calendar_start: date,
+) -> tuple[bool | None, str | None]:
+    """mf is_new_listing; script ValueErrors become explicit UNKNOWN reasons."""
+    if list_date is None:
+        return None, "LIST_DATE_MISSING"
+    if list_date > trade_date:
+        return None, "LIST_DATE_AFTER_T"
+    if listing_open_days is None:
+        return None, "LISTING_OPEN_DAYS_MISSING"
+    free_days = 1 if board is Board.BSE else 5
+    if list_date >= calendar_start:
+        return listing_open_days <= free_days, None
+    if listing_open_days + 1 > free_days:
+        return False, None
+    return None, "LISTING_DAY_UNDECIDABLE"
+
+
+def df07_is_st_name(name: str) -> bool:
+    return "ST" in name.upper()
+
+
+def _df07_aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=_DF07_TZ)
+
+
+def df07_resolve_st(
+    name_change: Sequence[tuple[str, object]],
+    sources: Mapping[str, tuple[Sequence[str], object, datetime | None]],
+    cutoff: datetime,
+) -> tuple[bool | None, str | None]:
+    """mf resolve_st verbatim: name_change first, then jiuyan/ths/eastmoney/
+    jyhf same-day names ingested by next SSE open day 09:00 Asia/Shanghai."""
+    if name_change:
+        flags = {df07_is_st_name(n) for n, _ in name_change}
+        if len(flags) > 1:
+            return None, "ST_CONFLICT_NAME_CHANGE"
+        return flags.pop(), None
+    present = [(src, sources[src]) for src in DF07_SOURCE_ORDER
+               if src in sources and sources[src][0]]
+    if not present:
+        return None, "ST_NAME_MISSING"
+    on_time = [(src, v) for src, v in present
+               if _df07_aware(v[2]) is not None and _df07_aware(v[2]) <= cutoff]
+    if not on_time:
+        return None, "ST_NAME_INGESTED_AFTER_CUTOFF"
+    flags = {df07_is_st_name(n) for _, (names, _, _) in on_time for n in names}
+    if len(flags) > 1:
+        return None, "ST_CONFLICT_SOURCES"
+    return flags.pop(), None
+
+
+def df07_lu_status(
+    *, trade_date: date, board: Board | None, close: Decimal | None,
+    pre_close: Decimal | None, is_st: bool | None, new_listing: bool | None,
+    has_bar: bool, listing_problem: str | None = None,
+    st_problem: str | None = None,
+) -> tuple[LimitStatus, tuple[str, ...]]:
+    """ch3_base lu_status / mf classify order, with the ruled board gate first.
+
+    board=None -> UNKNOWN (identity unproven; free days depend on board, so
+    new-listing logic must not turn it NOT_APPLICABLE).  No bar is only ever
+    NO_BAR, never a halt claim.  Exact Decimal limit-price equality only.
+    """
+    extra = tuple(r for r in (st_problem,) if r)
+    if board is None:
+        reasons = ["MAIN_BOARD_IDENTITY_UNPROVEN"]
+        if not has_bar:
+            reasons.append("NO_BAR")
+        return LimitStatus.UNKNOWN, tuple(reasons) + extra
+    if not has_bar:
+        return LimitStatus.UNKNOWN, ("NO_BAR",) + extra
+    if not DF07_CALENDAR_OBSERVABLE_FROM <= trade_date <= DF07_CALENDAR_OBSERVABLE_TO:
+        return LimitStatus.UNKNOWN, ("CALENDAR_OUT_OF_OBSERVABLE_RANGE",) + extra
+    if new_listing is None:
+        return LimitStatus.UNKNOWN, (listing_problem or "LISTING_UNKNOWN",) + extra
+    if new_listing:
+        return LimitStatus.NOT_APPLICABLE, extra
+    if close is None:
+        return LimitStatus.UNKNOWN, ("CLOSE_MISSING",) + extra
+    if pre_close is None:
+        return LimitStatus.UNKNOWN, ("PRE_CLOSE_MISSING",) + extra
+    pre = pre_close if isinstance(pre_close, Decimal) else Decimal(str(pre_close))
+    cls = close if isinstance(close, Decimal) else Decimal(str(close))
+    if pre <= 0:
+        return LimitStatus.UNKNOWN, ("PRE_CLOSE_NOT_POSITIVE",) + extra
+    ratio = df07_limit_ratio(board, is_st, trade_date)
+    if ratio is None:
+        return LimitStatus.UNKNOWN, ("ST_UNKNOWN_RATIO_UNDECIDABLE",) + extra
+    up, down = df07_price_limits(pre, ratio)
+    if cls == up:
+        return LimitStatus.LIMIT_UP, extra
+    if cls == down:
+        return LimitStatus.LIMIT_DOWN, extra
+    return LimitStatus.NORMAL, extra

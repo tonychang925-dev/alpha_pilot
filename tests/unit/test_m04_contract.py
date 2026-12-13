@@ -78,6 +78,7 @@ from engines.theme_engine.m04_root_evidence import (
     evaluate_jyhf_event_status,
     evaluate_m04_evidence_from_inputs,
     evaluate_manifest_status,
+    normalize_m04_binding_stock_keys,
     project_entries_for_m05,
     validate_claim_span,
     validate_m12_context_for_m04,
@@ -89,7 +90,8 @@ TZ_SHANGHAI = timezone(timedelta(hours=8))
 DAY = date(2026, 12, 3)
 CUTOFF_SH = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 IMPORTED_AT = datetime(2026, 12, 3, 16, 36, 46, tzinfo=TZ_SHANGHAI)
-L2_VIEW = ("jyhf", "", "20260331164916")
+# ThemeDirectoryRow 的 source/version/batch 行字段，不是旧 directory_view 三元组。
+DIRECTORY_ROW_IDENTITY = ("jyhf", "", "20260331164916")
 VIEW_SINGLE = snapshot_view()
 
 
@@ -169,7 +171,7 @@ def _make_trusted_m12_context(
 
 
 def _make_l1_complete_directory() -> ReadResult[ThemeDirectoryRow]:
-    src, ver, batch = L2_VIEW
+    src, ver, batch = DIRECTORY_ROW_IDENTITY
     rows = (
         ThemeDirectoryRow("1001", "医药生物", 1, None, None, src, ver, batch),
         ThemeDirectoryRow("1002", "算力基础设施", 1, None, None, src, ver, batch),
@@ -411,7 +413,7 @@ class M04ContractUnitTests(unittest.TestCase):
     # U-M04-04: Two-layer scope separation & cross-root deduplicated union (M04-S02)
     # ------------------------------------------------------------------
     def test_u_m04_04_two_layer_scope_separation_and_cross_root_union(self) -> None:
-        src, ver, batch = L2_VIEW
+        src, ver, batch = DIRECTORY_ROW_IDENTITY
         # (a) 4 directory keys, 3 hit, L1=0
         dir_l0 = ReadResult(
             rows=(
@@ -1652,6 +1654,83 @@ class M04CodexPr3RegressionTests(unittest.TestCase):
         out=evaluate_m04_evidence_from_inputs(self._req(), self._bundle(jiuyan_batch_result=bad))
         self.assertEqual(ArtifactStatus.UNKNOWN,out.jiuyan_prep.status)
         self.assertIn("M04_JIUYAN_BATCH_INCONSISTENT",{d.code for d in out.jiuyan_prep.diagnostics})
+
+
+
+class M04BindingStockKeyTests(unittest.TestCase):
+    """真实形状回归：manifest 裸 6 位码，claims 带后缀；只在绑定层对齐。"""
+
+    def _run(self, claims):
+        req = M04EvidenceRunRequest(
+            trade_date=DAY, cutoff_at=CUTOFF_SH, run_id="r-stock-key",
+            purpose=PURPOSE, jiuyan_batch_id=BATCH_ID,
+            directory_view=VIEW_SINGLE)
+        valid = TimeFieldValue(CUTOFF_SH, FieldStatus.VALID, None)
+        return evaluate_m04_evidence_from_inputs(
+            req,
+            M04PureInputBundle(
+                directory_result=_make_l1_complete_directory(),
+                members_result=ReadResult(
+                    rows=(ThemeMemberRow("10", "000001", DAY, "b1"),),
+                    quality="OK", source="subject_stock_daily_snapshot",
+                    scope=Scope.ids("1001", "1002", "10", "20", "99")),
+                jyhf_events_result=_make_blocked_jyhf_result(),
+                jiuyan_batch_result=_make_jiuyan_batch(
+                    expound="公司中标算力中心液冷服务器大单"),
+                full_enumeration_verified=True,
+                jiuyan_source_visible_at=valid,
+                jiuyan_captured_at=valid,
+                event_leg_enabled=True,
+                event_leg_output=SemanticLegOutput(
+                    ArtifactStatus.COMPLETE,
+                    ProducerAuthorityRef(
+                        ProducerAuthorityKind.DETERMINISTIC_RULE, "rule-v1", "1.0"),
+                    claims)))
+
+    @staticmethod
+    def _claim(claim_id, stock_id, root_id):
+        return SemanticClaimCandidate(
+            claim_id, 1, 0, stock_id, "液冷服务器",
+            SpanReference(claim_id, 4, 13, "算力中心液冷服务器"),
+            AttributionState.UNIQUE_CANDIDATE, root_id)
+
+    def test_bare_membership_suffixed_claim_member_match_and_mismatch(self):
+        # MEMBER_MATCH：裸码成员 000001 ∈ 10→1001，claim 000001.SZ 候选 1001。
+        out = self._run((self._claim("C-MATCH", "000001.SZ", "1001"),))
+        art = out.jiuyan_event_evidence
+        self.assertEqual("000001", out.membership_manifest.memberships[0].stock_id)
+        self.assertEqual(1, len(art.candidate_queue))
+        self.assertEqual("000001.SZ", art.candidate_queue[0].stock_id)
+        self.assertEqual(("10",), art.candidate_queue[0].official_member_subject_keys)
+        self.assertEqual((), art.rejected_diagnostics)
+
+        # MEMBER_MISMATCH：同一真实键形状、候选改 1002；须看见成员根 1001
+        # 后明确判非成员，不能再因键不对齐误成空成员/覆盖未知。
+        out = self._run((self._claim("C-MISMATCH", "000001.SZ", "1002"),))
+        art = out.jiuyan_event_evidence
+        self.assertEqual((), art.candidate_queue)
+        self.assertEqual(1, len(art.rejected_diagnostics))
+        self.assertEqual(
+            "M04_STOCK_NOT_MEMBER_OF_CANDIDATE_ROOT",
+            art.rejected_diagnostics[0].reason_code)
+        self.assertEqual(("1001",), art.rejected_diagnostics[0].observed_member_l1_root_ids)
+
+    def test_same_bare_code_multiple_exchanges_blocked_without_guessing(self):
+        keys, collisions = normalize_m04_binding_stock_keys(
+            ("000001", "600519"), ("000001.SZ",))
+        self.assertEqual((), collisions)
+        self.assertEqual("000001.SZ", keys["000001"])
+        self.assertEqual("600519", keys["600519"])  # 无后缀证据，不按前缀猜 SH
+
+        out = self._run((
+            self._claim("C-SZ", "000001.SZ", "1001"),
+            self._claim("C-SH", "000001.SH", "1001"),
+        ))
+        art = out.jiuyan_event_evidence
+        self.assertEqual(ArtifactStatus.BLOCKED, art.artifact_status)
+        self.assertEqual((), art.candidate_queue)
+        self.assertIn(
+            "M04_STOCK_KEY_COLLISION_BLOCKED", {d.code for d in art.diagnostics})
 
 
 if __name__ == "__main__":

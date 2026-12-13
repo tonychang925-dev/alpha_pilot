@@ -14,9 +14,9 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Mapping, Protocol, Sequence
 
-from core.contracts.m01 import Diagnostic, ReadResult, Scope
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView, ReadResult, Scope
 from core.contracts.m03 import InputQuality
-from core.contracts.m04 import (
+from core.contracts.m12 import (
     ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND,
     READONLY_EXECUTION_MODES,
     ArtifactSaveRequest,
@@ -64,7 +64,14 @@ M12_CONTRACT_VERSION_BOUND = "M12-v0.1"
 M07_PRODUCER_MODULE = "M07"
 M07_RULE_VERSION = "M07-RULES-v0.1"
 M07_PARAMETER_VERSION_UNFROZEN = "M07-PARAMS-UNFROZEN-v0.1"
-DIGEST_SCHEMA_VERSION = "M07-DIGEST-v1"
+DIGEST_SCHEMA_VERSION = "M07-DIGEST-v2"
+# 阶段2 B2 预登记绑定：一处全字面常量，装配/verifier/测试共用，禁三处拼。
+# 源 CH1_PREREG_THRESHOLDS_v0.1.md SHA-256 见 spec-m07 §1.2。
+M07_B2_PREREG_REF = "CH1_PREREG_THRESHOLDS_v0.1:57dfb50217e38dc682015dd8553c1f9bed2d50dca49be04088d91d65a5f3f42b"
+M07_PARAMETER_VERSION_B2 = "M07-PARAMS-B2-v1+CH1_PREREG_THRESHOLDS_v0.1:57dfb50217e38dc682015dd8553c1f9bed2d50dca49be04088d91d65a5f3f42b"
+THETA_COV_LO_HI_SENTINEL = "LO_HI_DUAL_SCENARIO"
+# 登记（阶段2）：contract 用冻结常量 M07-v0.1 显式注入、verifier 拒 DRAFT；
+# C3 语义纠偏是否连 contract 一并升版未裁，不工程自定新字面。
 ARTIFACT_KIND_M07 = "MARKET_RECOGNITION_RESULT"
 READ_SEMANTICS_PHASE1A = "CURRENT_READ"
 BELIEF_PROXY_USAGE_MODE = "REFERENCE_DISPLAY_ONLY"
@@ -259,6 +266,106 @@ class EffectiveMarketState(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class B2Grade(str, Enum):
+    """B2 预登记档位（CH1_PREREG_THRESHOLDS_v0.1；0 只格 NONE 见 U02/原件代码）。"""
+
+    LARGE_BOARD_EFFECT = "LARGE_BOARD_EFFECT"
+    BOARD_EFFECT = "BOARD_EFFECT"
+    SMALL_COHESION = "SMALL_COHESION"
+    SINGLE_STOCK = "SINGLE_STOCK"
+    NONE = "NONE"
+    UNCLASSIFIED_N5_RANK_GT3 = "UNCLASSIFIED_N5_RANK_GT3"
+    UNKNOWN = "UNKNOWN"
+
+
+class B2MarketStateRaw(str, Enum):
+    LARGE_BOARD_EFFECT = "LARGE_BOARD_EFFECT"
+    BOARD_EFFECT = "BOARD_EFFECT"
+    PARTIAL = "PARTIAL"
+    SINGLE_OR_BELOW = "SINGLE_OR_BELOW"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class B2BasisResult:
+    """单口径 lo/hi 双情形；n_hi=n_lo+unknown 唯一派生，不另存。"""
+
+    n_lo: int
+    unknown: int
+    N_lo: int
+    N_hi: int
+    rank_lo: int
+    rank_hi: int
+    rank: int | None
+    grade_lo: B2Grade
+    grade_hi: B2Grade
+    grade: B2Grade
+
+    def __post_init__(self) -> None:
+        for name in ("n_lo", "unknown", "N_lo", "N_hi", "rank_lo", "rank_hi"):
+            v = getattr(self, name)
+            if type(v) is not int or v < 0:
+                raise ValueError(f"B2BasisResult.{name} must be a non-negative exact int")
+        if self.N_hi < self.N_lo or self.rank_lo < 1 or self.rank_hi < 1:
+            raise ValueError("B2BasisResult requires N_hi>=N_lo and ranks>=1")
+        expected_rank = self.rank_lo if self.rank_lo == self.rank_hi else None
+        if self.rank != expected_rank:
+            raise ValueError("B2BasisResult.rank must be rank_lo when equal else None")
+        if B2Grade.UNKNOWN in (self.grade_lo, self.grade_hi):
+            raise ValueError("B2 scenario grades must never be UNKNOWN")
+        expected_grade = self.grade_lo if self.grade_lo is self.grade_hi else B2Grade.UNKNOWN
+        if self.grade is not expected_grade:
+            raise ValueError("B2BasisResult.grade must fold lo/hi exactly")
+
+
+@dataclass(frozen=True)
+class B2MarketGradeRecord:
+    root_id: str
+    root_name: str
+    rank_universe_ref: str  # f"{m04_pinned_version_ref}@{m04_content_digest}"
+    rank_universe_root_count: int
+    member_count_after_st_exclusion: int
+    st_excluded_count: int
+    has_market_evidence: bool
+    raw: B2BasisResult
+    dedup: B2BasisResult
+    market_state_raw: B2MarketStateRaw
+    q09_pending: bool
+    local_only: bool
+    isolation_label: str | None
+    df07_content_hash: str
+    ths_content_hash: str
+    jiuyan_batch_id: str
+    jiuyan_source_sha256: str
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.root_id.strip() or not self.root_name.strip():
+            raise ValueError("B2 record requires root_id and root_name")
+        if self.rank_universe_root_count < 1:
+            raise ValueError("B2 rank universe must be non-empty")
+        if self.member_count_after_st_exclusion < 0 or self.st_excluded_count < 0:
+            raise ValueError("B2 member counts must be non-negative")
+        for name in ("has_market_evidence", "q09_pending", "local_only"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"B2MarketGradeRecord.{name} must be exact bool")
+        grades = (self.raw.grade_lo, self.raw.grade_hi, self.dedup.grade_lo, self.dedup.grade_hi)
+        if self.q09_pending is not (B2Grade.UNCLASSIFIED_N5_RANK_GT3 in grades):
+            raise ValueError("q09_pending must equal any-scenario UNCLASSIFIED (U02:96)")
+        if not self.has_market_evidence and self.market_state_raw is not B2MarketStateRaw.UNKNOWN:
+            raise ValueError("no market evidence must yield market_state_raw=UNKNOWN")
+        if self.local_only:
+            if self.isolation_label != LOCAL_REP_ISOLATION_LABEL:
+                raise ValueError("local_only B2 must carry LOCAL_ONLY_NOT_CONCEPT_GRADE")
+        elif self.isolation_label is not None:
+            raise ValueError("non-local B2 isolation_label must be None")
+        codes = {d.code for d in self.diagnostics}
+        if (self.raw.rank is None or self.dedup.rank is None) and "M07_B2_RANK_UNDETERMINED" not in codes:
+            raise ValueError("rank=None requires M07_B2_RANK_UNDETERMINED diagnostic")
+        if self.q09_pending and "M07_B2_Q09_PENDING" not in codes:
+            raise ValueError("q09_pending requires M07_B2_Q09_PENDING diagnostic")
+
+
 class ReturnUnit(str, Enum):
     """K6 relative performance canonical return unit."""
 
@@ -424,6 +531,19 @@ class M07M01ReadPort(Protocol):
         purpose: str,
     ) -> M01RangeFlowFactView: ...
 
+    # 阶段2 DF-07/同花顺/韭研（DTO 真身在 source_adapters.market.m01_postgres，
+    # 子任务A按 spec-m07 §3.4 生产；此处 Any 避免合同层运行时循环导入，
+    # 引擎按规格字段逐项核验，不鸭子放行缺字段对象）。
+    def read_df07_limit_facts(self, *, trade_date: date, purpose: str) -> Any: ...
+
+    def read_ths_hot_reasons(
+        self, *, trade_date: date, stock_codes: Sequence[str], purpose: str
+    ) -> Any: ...
+
+    def read_jiuyan_batch(
+        self, *, trade_date: date, batch_id: str | None, purpose: str
+    ) -> Any: ...
+
 
 @dataclass(frozen=True)
 class PinnedM05CandidateSetView:
@@ -449,6 +569,9 @@ class PinnedM04OfficialScopeView:
     verified_root_stock_map: tuple[tuple[str, tuple[str, ...]], ...] = ()
     conflicted_root_ids: tuple[str, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    content_digest: str | None = None
+    directory_view: DirectorySnapshotView | None = None
+    root_name_map: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -646,6 +769,8 @@ class MarketRecognitionRunRequest:
     contract_version: str = CONTRACT_VERSION_DRAFT
     persist_to_m12: bool = True
     persist_withheld: bool = False
+    jiuyan_batch_id: str | None = None
+    jiuyan_source_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -991,6 +1116,7 @@ class MarketRecognitionResult:
     semantic_evaluation_slot: SemanticEvaluationSlot
     upstream_pinned_refs: tuple[str, ...]
     content_digest: str
+    b2_market_grade: B2MarketGradeRecord | None = None
     diagnostics: tuple[Diagnostic, ...] = ()
     digest_schema_version: str = DIGEST_SCHEMA_VERSION
 
@@ -1100,6 +1226,28 @@ class MarketRecognitionResult:
                 raise ValueError(
                     "LOCAL_REP_ONLY must have empty concept deduplicated_stock_ids"
                 )
+
+        # 阶段2 B2 不变式：代表根绑定、多根封顶、单根正向映射
+        if self.b2_market_grade is not None:
+            b2 = self.b2_market_grade
+            if b2.root_id != self.representative_root_id:
+                raise ValueError("b2_market_grade.root_id must equal representative_root_id")
+            if len(set(self.member_root_ids)) >= 2:
+                if self.effective_market_state is not EffectiveMarketState.UNKNOWN:
+                    raise ValueError("multi-root effective_market_state must be UNKNOWN (aggregate not authorized)")
+                if not b2.local_only:
+                    raise ValueError("multi-root representative B2 must be local_only")
+            if (
+                self.effective_market_state in (EffectiveMarketState.STRONG, EffectiveMarketState.MEDIUM, EffectiveMarketState.WEAK)
+            ):
+                mapping = {
+                    B2MarketStateRaw.LARGE_BOARD_EFFECT: EffectiveMarketState.STRONG,
+                    B2MarketStateRaw.BOARD_EFFECT: EffectiveMarketState.STRONG,
+                    B2MarketStateRaw.PARTIAL: EffectiveMarketState.MEDIUM,
+                    B2MarketStateRaw.SINGLE_OR_BELOW: EffectiveMarketState.WEAK,
+                }
+                if b2.local_only or not b2.has_market_evidence or mapping.get(b2.market_state_raw) is not self.effective_market_state:
+                    raise ValueError("positive effective state must equal single-root B2 mapping")
 
 
 @dataclass(frozen=True)
@@ -1224,6 +1372,13 @@ class M07PureInputBundle:
     handover_exception: str | None = None
     # S-leg injection strictly for pure orthogonality testing (Phase 1A default NOT_ENABLED / NOT_EVALUABLE)
     semantic_evaluation_slot: SemanticEvaluationSlot | None = None
+    # 阶段2 B2 类型化输入（真实 DTO 对象；零端口替身）
+    df07_snapshot: Any = None
+    df07_read_exception: str | None = None
+    ths_snapshot: Any = None
+    ths_read_exception: str | None = None
+    jiuyan_batch_result: Any = None
+    jiuyan_read_exception: str | None = None
 
 
 __all__ = [
@@ -1233,6 +1388,10 @@ __all__ = [
     "ArtifactStatus",
     "AssetCategory",
     "AuthorityClass",
+    "B2BasisResult",
+    "B2Grade",
+    "B2MarketGradeRecord",
+    "B2MarketStateRaw",
     "BELIEF_PROXY_USAGE_MODE",
     "BeliefProxyReferenceView",
     "CONTRACT_VERSION_DRAFT",
@@ -1284,7 +1443,9 @@ __all__ = [
     "M07MarketResultView",
     "M07PureInputBundle",
     "M07WorkshopCredentialVerifierPort",
+    "M07_B2_PREREG_REF",
     "M07_OPEN_ITEMS",
+    "M07_PARAMETER_VERSION_B2",
     "M07_PARAMETER_VERSION_UNFROZEN",
     "M07_PRODUCER_MODULE",
     "M07_RULE_VERSION",
@@ -1321,6 +1482,7 @@ __all__ = [
     "SemanticEvaluationSlot",
     "SnapshotDomain",
     "SourceQualityEntry",
+    "THETA_COV_LO_HI_SENTINEL",
     "THETA_COV_STRUCTURAL_BASELINE",
     "TargetScopeRef",
     "ThemeMemberRow",

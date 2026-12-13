@@ -7,7 +7,8 @@ Business payloads are represented by dedicated dataclasses in the adapter module
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 import re
 from enum import Enum
 from typing import Generic, TypeVar
@@ -394,3 +395,68 @@ def validate_mapping_paths(
         raise ValueError(f"{label}.root_mapping_path must equal mapping_paths[0]")
     if any(not path or path[0] != root_id for path in mapping_paths):
         raise ValueError(f"{label}.mapping_paths must all be root-first")
+
+
+# ---------------------------------------------------------------------------
+# Stage-2 read-only ports (13-item ruling items 7/12 + DF-07 B8/B9).
+# New DTOs only: no stage-1 DTO is reshaped, so pinned stage-1 assets keep
+# decoding under the exact typed-JSON field-set rule.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class JiuyanCommittedBatchHeader:
+    """Committed Jiuyan batch header identity/counts/SHA only (no raw text)."""
+
+    batch_id: str
+    trade_date: date
+    source_sha256: str
+    imported_at: datetime
+    group_count: int
+    member_count: int
+    status: str
+
+
+@dataclass(frozen=True)
+class Df07LimitFactRow:
+    stock_id: str
+    code6: str
+    trade_date: date
+    status: str  # LIMIT_UP / LIMIT_DOWN / NORMAL / UNKNOWN / NOT_APPLICABLE
+    is_st: bool | None
+    board: str | None  # STAR / CHINEXT / BSE / MAIN / None (unproven)
+    has_bar: bool
+    close: Decimal | None
+    pre_close: Decimal | None
+    list_date: date | None
+    new_listing: bool | None
+    reason_codes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Df07LimitFactsSnapshot:
+    status: str  # COMPLETE / BLOCKED / FAILED
+    trade_date: date
+    rows: tuple[Df07LimitFactRow, ...]
+    content_hash: str | None
+    calendar_basis: str  # SSE_ONLY_UNPROVEN_FOR_SZSE_BSE
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class ThsHotReasonRow:
+    code6: str
+    reason_raw: str | None
+    reason_tags: tuple[str, ...]
+    collected_at: datetime | None
+    trade_date: date | None = None
+    source_name: str | None = None
+
+
+@dataclass(frozen=True)
+class ThsHotReasonSnapshot:
+    status: str  # COMPLETE / BLOCKED / FAILED
+    trade_date: date
+    rows: tuple[ThsHotReasonRow, ...]
+    content_hash: str | None
+    diagnostics: tuple[Diagnostic, ...] = ()
