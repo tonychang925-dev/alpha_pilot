@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
 import json
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from core.contracts.m01 import (
@@ -139,6 +139,56 @@ class IndexDailyRow:
     source: str
     created_at: datetime | None
     updated_at: datetime | None
+
+
+INDEX_PRICE_QUANTUM = Decimal("0.001")
+
+
+def normalize_index_price(value: Decimal | None) -> Decimal | None:
+    """Recover an akshare index OHLC price at its 3-decimal source precision.
+
+    Evidence (measured 2026-12-13, 5432 ``index_daily_kline``, SELECT-only):
+    open/high/low/close are unconstrained ``numeric`` (no precision/scale),
+    and all 929 akshare rows x 4 OHLC fields are the exact Decimal expansion
+    of a float64 (``Decimal(float(v)) == v``) whose shortest float64
+    representation has at most 3 decimals -- e.g. SSE 2026-12-03 close
+    3664.02100000000018553691916167736053466796875 is float64 3664.021
+    written through an unconstrained numeric column.  The residual is
+    representation only; the source precision is 3 decimals.
+
+    Contract basis: M02 Contract v0.1 L683 (T-M02-01, SHA-256
+    a88a33d144915219efad226dcb76f230070b3238406cb3dda50408f4ea264d26)
+    compares SSE 1:000001 OHLC after ``quantize("0.001")``; that line
+    writes no rounding parameter, so the rounding detail here is not
+    claimed as contract-frozen.  This code passes ROUND_HALF_EVEN (the
+    Decimal default context rounding) explicitly, and the exact-equality
+    check below makes the mode immaterial for every accepted value: an
+    accepted value is never actually rounded.
+
+    No epsilon and no tolerance: a float64 expansion is recovered exactly
+    via its shortest representation, any other Decimal is taken as-is, and
+    the result must then be *exactly* representable at 3 decimals.  A value
+    carrying real sub-0.001 information (e.g. 3664.0215, plain or as its
+    float64 expansion) raises ``ValueError`` instead of being rounded, so
+    this never masks a source-precision change.  ``None`` passes through.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError(f"index price must be a finite Decimal: {value!r}")
+    try:
+        as_float = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"index price out of float64 range: {value!r}") from exc
+    recovered = Decimal(str(as_float)) if Decimal(as_float) == value else value
+    try:
+        normalized = recovered.quantize(INDEX_PRICE_QUANTUM, rounding=ROUND_HALF_EVEN)
+    except InvalidOperation as exc:
+        raise ValueError(f"index price not representable at 3 decimals: {value!r}") from exc
+    if normalized != recovered:
+        raise ValueError(
+            f"index price carries sub-0.001 information, refusing to round: {value!r}")
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -787,6 +837,15 @@ class PostgresM01Adapter:
                 self._blocked_index_b_fields(row)
             )
             diagnostics.extend(field_diagnostics)
+            prices: dict[str, Decimal | None] = {}
+            for price_field in ("open", "high", "low", "close"):
+                try:
+                    prices[price_field] = normalize_index_price(row[price_field])
+                except ValueError as exc:
+                    prices[price_field] = None
+                    diagnostics.append(Diagnostic(
+                        "BLOCKED_INDEX_PRICE_PRECISION", str(exc), price_field,
+                        (row["market"], row["index_code"], row["trade_date"])))
 
             typed.append(
                 IndexDailyRow(
@@ -795,10 +854,10 @@ class PostgresM01Adapter:
                     row["index_code"],
                     row["trade_date"],
                     row["index_name"] or None,
-                    row["open"],
-                    row["high"],
-                    row["low"],
-                    row["close"],
+                    prices["open"],
+                    prices["high"],
+                    prices["low"],
+                    prices["close"],
                     pre_close,
                     pct_chg,
                     row["volume"],

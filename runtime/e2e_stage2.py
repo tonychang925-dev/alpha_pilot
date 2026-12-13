@@ -36,7 +36,8 @@ from runtime.e2e_stage1 import (
 )
 from runtime.e2e_stage2_common import PURPOSE, SCHEMA
 from runtime.e2e_stage2_m02m04 import (
-    FixedResearchClaimsPort, ResearchClaimsAssetRef, run_m02_day, run_m04_window,
+    FixedResearchClaimsPort, ResearchClaimsAssetRef, run_equity_daily_anchor,
+    run_m02_day, run_m04_window,
 )
 from runtime.e2e_stage2_m06 import (
     M12M06SaveAdapter, M12M06UpstreamAdapter, Stage2M06Blocked,
@@ -347,6 +348,25 @@ def run_stage2(*, run_id: str, output_path: Path,
     if _value(m02.output.save_status) != "SAVED":
         failures.append("M02_NOT_SAVED")
 
+    # 合同 §11.1 个股硬锚载体：M01 真读 000001.SZ -> M02 第二 kind 落库
+    # + pinned 回读。读/组装阻断不造资产，失败显形进 failures 与硬锚段。
+    t0 = time.monotonic()
+    equity_anchor = run_equity_daily_anchor(
+        service=service, m01=m01, context=m02.context, stock_id="000001.SZ")
+    timings["m02_equity_anchor"] = time.monotonic() - t0
+    if equity_anchor.product is not None:
+        assets.append(_asset_row(
+            module="M02", kind="EQUITY_DAILY_ANCHOR_SNAPSHOT",
+            trade_date=ANCHOR_TRADE_DATE, payload=equity_anchor.product,
+            save_status=equity_anchor.save_status,
+            pinned_ref=(equity_anchor.receipt.pinned_version_ref
+                        if equity_anchor.receipt is not None else None),
+            receipt=equity_anchor.receipt, readback=equity_anchor.readback,
+            diagnostics=equity_anchor.diagnostics,
+            extra={"stock_id": equity_anchor.product.stock_id}))
+    if equity_anchor.save_status != "SAVED":
+        failures.append("M02_EQUITY_ANCHOR_NOT_SAVED")
+
     t0 = time.monotonic()
     claims_port = FixedResearchClaimsPort(m01=m01, purpose=PURPOSE, assets=claims_assets)
     m04_days, headers = run_m04_window(
@@ -542,11 +562,42 @@ def run_stage2(*, run_id: str, output_path: Path,
                 failures.append(f"M07_SAVE_FAILED:{candidate.representative_root_id}")
     timings["m07"] = time.monotonic() - t0
 
-    # 硬锚只从 M02 pinned 回读资产取；无回读即 NOT_RUN，绝不另写 SQL 查对。
+    # 硬锚只从 pinned 回读资产取（M02 复合 + 个股硬锚）；无回读即
+    # NOT_RUN，绝不另写 SQL 查对。期望值只在本对账面，不进生产代码。
+    stock_payload = getattr(equity_anchor.readback, "payload_view", None)
+    stock_expected = {"open": "12.18", "high": "12.20",
+                      "low": "12.02", "close": "12.10"}
+    if stock_payload is None or equity_anchor.save_status != "SAVED":
+        stock_anchor: dict[str, Any] = {
+            "state": "NOT_RUN", "expected": stock_expected,
+            "reason": "个股硬锚资产未保存/无 pinned 回读；不以 SQL 冒充资产值",
+            "diagnostics": _jsonable(equity_anchor.diagnostics)}
+    else:
+        stock_actual = {f: str(getattr(stock_payload, f)) for f in stock_expected}
+        stock_anchor = {
+            "state": "READ_FROM_PINNED_EQUITY_ANCHOR",
+            "pinned_version_ref": equity_anchor.receipt.pinned_version_ref,
+            "content_digest": stock_payload.content_digest,
+            "stock_id": stock_payload.stock_id,
+            "actual": stock_actual, "expected": stock_expected,
+            # 源 numeric(12,4) 原值与合同 2 位字面 Decimal 严格等
+            # （Decimal("12.1800") == Decimal("12.18")），无容差。
+            "match": {f: getattr(stock_payload, f) == Decimal(v)
+                      for f, v in stock_expected.items()},
+            "pre_close": str(stock_payload.pre_close),
+            "pct_chg": str(stock_payload.pct_chg),
+            "source": stock_payload.source,
+            "read_source": stock_payload.read_source,
+            "read_quality": stock_payload.read_quality,
+            "artifact_status": stock_payload.artifact_status.value,
+            "diagnostics": _jsonable(stock_payload.diagnostics),
+        }
+        stock_anchor["all_match"] = all(stock_anchor["match"].values())
     readback_payload = getattr(m02.adapter.last_readback, "payload_view", None)
     if readback_payload is None:
         anchors: dict[str, Any] = {"state": "NOT_RUN",
-                                   "reason": "M02 pinned 回读资产缺失"}
+                                   "reason": "M02 pinned 回读资产缺失",
+                                   "stock_000001_sz_ohlc": stock_anchor}
         differences = [{"field": "m02_hard_anchors", "classification": "UNKNOWN-BLOCKED",
                         "evidence": "M02 readback absent", "disposition": "NOT_RUN"}]
     else:
@@ -569,17 +620,9 @@ def run_stage2(*, run_id: str, output_path: Path,
             "big_loss_count": e05.big_loss_count,
             "big_loss_threshold_pct": str(e05.big_loss_threshold_pct),
             "big_loss_expected_le_minus_5": 117,
-            "stock_000001_sz_ohlc": {
-                "state": "NOT_RUN",
-                "expected": {"open": "12.18", "high": "12.20",
-                             "low": "12.02", "close": "12.10"},
-                "reason": "阶段2落库资产无个股 OHLC 字段（M02 E01 只有指数，M04 只有成员身份）；不以 SQL 冒充资产值",
-            },
+            "stock_000001_sz_ohlc": stock_anchor,
         }
         differences = [
-            {"field": "stock_000001_sz_ohlc", "classification": "UNKNOWN-BLOCKED",
-             "evidence": anchors["stock_000001_sz_ohlc"]["reason"],
-             "disposition": "NOT_RUN; 真跑验收前须裁定资产落点或出口口径"},
             {"field": "b2_rank_universe", "classification": "口径差（事前登记）",
              "evidence": "M04 全部 verified 官方根+并集成员，非 mf 843 根/直属",
              "disposition": "不事后放宽"},
@@ -611,6 +654,13 @@ def run_stage2(*, run_id: str, output_path: Path,
                 "field": "breadth", "ap": actual_breadth,
                 "v2": anchors["breadth_expected"], "classification": "UNKNOWN-BLOCKED",
                 "evidence": "M02 pinned E02", "disposition": "须调查"})
+    if not stock_anchor.get("all_match"):
+        differences.append({
+            "field": "stock_000001_sz_ohlc",
+            "ap": stock_anchor.get("actual"), "v2": stock_expected,
+            "classification": "UNKNOWN-BLOCKED",
+            "evidence": stock_anchor.get("pinned_version_ref") or stock_anchor["state"],
+            "disposition": "须调查" if stock_anchor["state"] != "NOT_RUN" else "NOT_RUN"})
     if claims_state["state"] != "MANIFEST_LOADED":
         differences.append({
             "field": "m04_research_claims", "classification": "UNKNOWN-BLOCKED",
@@ -629,7 +679,8 @@ def run_stage2(*, run_id: str, output_path: Path,
         {"item": "m03_history_enhancement", "state": "NOT_RUN"},
         {"item": "pit", "state": "NOT_RUN", "reason": "CURRENT_READ"},
         {"item": "dump_and_restore_drill", "state": "NOT_RUN",
-         "reason": "装配根不做备份；出口另行手工 dump"},
+         "reason": "装配根不做 dump；出口手工 dump 另行执行并单独校验，"
+                   "恢复演练 NOT_RUN"},
         {"item": "contract_section_4_six", "state": "UNKNOWN",
          "items": ["统一日历", "主板身份源", "大阳线等号", "87/88/91", "停牌", "Q-09"]},
     ]

@@ -1145,6 +1145,69 @@ def _m02_attribution_problems(req: ArtifactSaveRequest, p: Any,
     return out
 
 
+def _m02_equity_anchor_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                                            verified: str) -> list[tuple[str, str]]:
+    from core.contracts.m02 import (
+        M02_EQUITY_ANCHOR_ARTIFACT_KIND,
+        M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        M02_EQUITY_ANCHOR_RULE_VERSION,
+    )
+    from engines.market_state_engine.m02_equity_anchor import (
+        derive_equity_anchor_natural_version_key,
+    )
+    from runtime.e2e_stage2_m02m04 import (
+        M02_CONTRACT_VERSION, equity_anchor_evidence_refs,
+        equity_anchor_limitations,
+    )
+
+    out: list[tuple[str, str]] = []
+    _stage2_check(out, "artifact_kind", req.artifact_kind,
+                  M02_EQUITY_ANCHOR_ARTIFACT_KIND)
+    _stage2_check(out, "payload.artifact_kind", p.artifact_kind,
+                  M02_EQUITY_ANCHOR_ARTIFACT_KIND)
+    _stage2_check(out, "subject_ref", req.subject_ref, f"equity:{p.stock_id}")
+    _stage2_check(out, "target_scope_key", req.target_scope_key, p.stock_id)
+    _stage2_check(out, "contract_version", req.contract_version,
+                  M02_CONTRACT_VERSION)
+    _stage2_check(out, "payload.contract_version", p.contract_version,
+                  M02_CONTRACT_VERSION)
+    _stage2_check(out, "rule_version", req.rule_version,
+                  M02_EQUITY_ANCHOR_RULE_VERSION)
+    _stage2_check(out, "payload.rule_version", p.rule_version,
+                  M02_EQUITY_ANCHOR_RULE_VERSION)
+    _stage2_check(out, "digest_schema_version", req.digest_schema_version,
+                  M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "payload.digest_schema_version", p.digest_schema_version,
+                  M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "trade_date", req.trade_date, p.trade_date)
+    _stage2_check(out, "cutoff_at", req.cutoff_at, p.cutoff_at)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    _stage2_check(out, "payload.read_semantics", p.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "artifact_status", req.artifact_status.value,
+                  p.artifact_status.value)
+    _stage2_check(out, "digest_publish_eligibility",
+                  req.digest_publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "payload.digest_publish_eligibility",
+                  p.digest_publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "natural_version_key", req.natural_version_key,
+                  derive_equity_anchor_natural_version_key(
+                      p, verified_digest=verified))
+    _stage2_check(out, "upstream_pinned_refs", tuple(req.upstream_pinned_refs), ())
+    _stage2_check(out, "handover_edges", tuple(req.handover_edges), ())
+    _stage2_check(out, "scope_version", req.scope_version, None)
+    _stage2_check(out, "parameter_version", req.parameter_version, None)
+    _stage2_check(out, "parent_version_ref", req.parent_version_ref, None)
+    _stage2_check(out, "evidence_refs", tuple(req.evidence_refs),
+                  equity_anchor_evidence_refs(p))
+    for item in equity_anchor_limitations(p):
+        if item not in req.limitations_and_open_disclosures:
+            out.append(("limitations_and_open_disclosures", f"缺披露 {item!r}"))
+    return out
+
+
 def _m04_attribution_problems(req: ArtifactSaveRequest, p: Any,
                               verified: str) -> list[tuple[str, str]]:
     from core.contracts.m04 import (
@@ -1311,7 +1374,7 @@ def _m06_research_attribution_problems(req: ArtifactSaveRequest, p: Any,
 def default_digest_verifiers() -> DigestVerifierRegistry:
     """注册已冻结 M03/M05/M08/M09/M10 与阶段2精确 kind 路由。
 
-    阶段2只注册 M02、M04 五 kind、M06 正式/研究、M07 的精确
+    阶段2只注册 M02 复合/个股硬锚、M04 五 kind、M06 正式/研究、M07 的精确
     ``(module, schema, kind)``，不设 kind=None 兜底。runtime 归属函数在
     核验时懒 import，避免 support engine 顶层反向依赖装配面。
     """
@@ -1330,7 +1393,11 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
         compute_content_digest as m05_digest)
     from engines.theme_engine.m09_mainline_cycle import compute_content_digest as m09_digest
     from engines.theme_engine.m10_role_research import compute_content_digest as m10_digest
-    from core.contracts.m02 import MarketEnvironmentComposite
+    from core.contracts.m02 import (
+        M02_EQUITY_ANCHOR_ARTIFACT_KIND,
+        M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        EquityDailyAnchorSnapshot, MarketEnvironmentComposite,
+    )
     from core.contracts.m04 import (
         CANONICAL_ARTIFACT_ORDER as M04_KINDS,
         DIGEST_SCHEMA_VERSION as M04_DIGEST_SCHEMA,
@@ -1345,6 +1412,8 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
     )
     from core.contracts.m07 import ARTIFACT_KIND_M07
     from core.contracts.m07 import DIGEST_SCHEMA_VERSION as M07_DIGEST_SCHEMA
+    from engines.market_state_engine.m02_equity_anchor import (
+        compute_equity_anchor_content_digest)
     from engines.market_state_engine.m02_market_env import (
         compute_content_digest as m02_digest)
     from engines.theme_engine.m04_root_evidence import (
@@ -1372,6 +1441,12 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
         _Stage2Verifier("M02", MarketEnvironmentComposite, m02_digest,
                         _m02_attribution_problems),
         artifact_kind=M02_KIND)
+    registry._register(
+        "M02", M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        _Stage2Verifier("M02", EquityDailyAnchorSnapshot,
+                        compute_equity_anchor_content_digest,
+                        _m02_equity_anchor_attribution_problems),
+        artifact_kind=M02_EQUITY_ANCHOR_ARTIFACT_KIND)
     m04_types = {
         "SUBJECT_MEMBERSHIP_COVERAGE_MANIFEST": SubjectMembershipCoverageManifest,
         "OFFICIAL_ROOT_FUNDING_SCOPE": OfficialRootFundingScope,

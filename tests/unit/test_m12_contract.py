@@ -525,6 +525,7 @@ class TestGoldenVectors(unittest.TestCase):
             ("M08", "M08-DIGEST-v1", None), ("M09", "M09-DIGEST-v1", None),
             ("M10", "M10-DIGEST-v1", None),
             ("M02", "M02-DIGEST-v2", "MARKET_ENVIRONMENT_COMPOSITE"),
+            ("M02", "M02-EQUITY-ANCHOR-DIGEST-v1", "EQUITY_DAILY_ANCHOR_SNAPSHOT"),
             ("M04", "M04-DIGEST-v2", "SUBJECT_MEMBERSHIP_COVERAGE_MANIFEST"),
             ("M04", "M04-DIGEST-v2", "OFFICIAL_ROOT_FUNDING_SCOPE"),
             ("M04", "M04-DIGEST-v2", "JYHF_EVENT_EVIDENCE"),
@@ -910,7 +911,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         from source_adapters.market.m12_postgres import (
             FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
 
-        self.assertEqual(243, len(FROZEN_TYPED_JSON_CLASSES))  # 144 + 阶段2 M02/M04/M06/M07 精确闭包 99
+        self.assertEqual(244, len(FROZEN_TYPED_JSON_CLASSES))  # 144 + 阶段2精确闭包 99 + 个股硬锚 1
         payload = golden_m05()  # 白名单内真实载荷全等往返
         self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
         with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）

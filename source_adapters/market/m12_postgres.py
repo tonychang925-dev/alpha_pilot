@@ -272,13 +272,14 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m10", "ZhongjunContinuityState"),
     ("core.contracts.m10", "ZhongjunContinuityStudy"),
     ("core.contracts.m10", "ZhongjunEvidencePartition"),
-    # core.contracts.m02 (16; stage-2 closure)
+    # core.contracts.m02 (17; stage-2 closure + equity hard anchor)
     ("core.contracts.m02", "CompositeStatus"),
     ("core.contracts.m02", "DeferredGapRecord"),
     ("core.contracts.m02", "E01IndexSubResult"),
     ("core.contracts.m02", "E02BreadthSubResult"),
     ("core.contracts.m02", "E05LossEffectSubResult"),
     ("core.contracts.m02", "E08CapitalSubResult"),
+    ("core.contracts.m02", "EquityDailyAnchorSnapshot"),
     ("core.contracts.m02", "ExtReferenceSubResult"),
     ("core.contracts.m02", "FieldStatus"),
     ("core.contracts.m02", "IndexFieldRecord"),

@@ -20,12 +20,16 @@ from typing import Any, Mapping, Sequence
 
 from core.contracts.m01 import (
     Diagnostic,
+    Scope,
     DirectorySnapshotView,
     JiuyanCommittedBatchHeader,
     OfficialL1CatalogSnapshot,
     TaxonomyEdgesSnapshot,
 )
 from core.contracts.m02 import (
+    M02_EQUITY_ANCHOR_ARTIFACT_KIND,
+    M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+    EquityDailyAnchorSnapshot,
     HandoverReceipt as M02Receipt,
     MarketEnvironmentComposite,
     MarketEnvironmentRequest,
@@ -57,6 +61,10 @@ from core.contracts.m12 import (
     ExecutionContext,
     OperationChannel,
     WritePortKind,
+)
+from engines.market_state_engine.m02_equity_anchor import (
+    assemble_equity_daily_anchor,
+    derive_equity_anchor_natural_version_key,
 )
 from engines.market_state_engine.m02_market_env import run_market_environment
 from engines.support_engine.rs05_internal_anchor import (
@@ -235,6 +243,110 @@ def run_m02_day(*, service: Any, m01: Any, run_id: str, correlation_id: str,
     output = run_market_environment(request, m01=m01, m12=adapter,
                                     allow_current_read=True)
     return M02DayResult(output, adapter, context)
+
+
+# ---------------------------------------------------------------------------
+# M02 equity daily hard anchor (stage-2 fix item 2)
+# ---------------------------------------------------------------------------
+
+def equity_anchor_evidence_refs(
+        payload: EquityDailyAnchorSnapshot) -> tuple[EvidenceRef, ...]:
+    """One content-identity ref for the M01 true read; no run_id/read_at."""
+    return (EvidenceRef(
+        evidence_id=(f"ev:m02:equity-anchor:{payload.stock_id}:"
+                     f"{payload.trade_date:%Y%m%d}"),
+        source_system="M01_ATA_READONLY",
+        source_original_id=(f"{payload.read_source}:{payload.stock_id}:"
+                            f"{payload.trade_date.isoformat()}"),
+        cutoff_at=payload.cutoff_at, source_quality=payload.read_quality,
+        adapter_or_rule_version=f"M01-v0.3/{payload.rule_version}",
+        license_and_retention_class="INTERNAL_READONLY_M01_FACT",
+        unit_and_basis=("capability=read_equity_daily;"
+                        f"source={payload.read_source};rows=1;"
+                        "price=CNY/share numeric(12,4) source original"),
+        verification_limit_note="CURRENT_READ; not PIT"),)
+
+
+def equity_anchor_limitations(
+        payload: EquityDailyAnchorSnapshot) -> tuple[str, ...]:
+    return (
+        "CURRENT_READ internal acceptance; not PIT, not then-visible",
+        "single explicitly requested stock/day hard-anchor snapshot; "
+        "not a full-market equity daily asset",
+        "kind/digest/rule literals are stage-2 engineering form, "
+        "not Owner/contract frozen literals",
+        "WITHHELD internal acceptance asset; never formal consumption or publication",
+    )
+
+
+def build_equity_anchor_save_request(
+        payload: EquityDailyAnchorSnapshot, *,
+        context: ExecutionContext) -> ArtifactSaveRequest:
+    return ArtifactSaveRequest(
+        context=context, operation_channel=OperationChannel.RW_SAVE,
+        target_write_port=WritePortKind.RW,
+        asset_category=AssetCategory.CORE_AUTHORITATIVE,
+        authority_class=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH,
+        producer_module="M02",
+        artifact_kind=M02_EQUITY_ANCHOR_ARTIFACT_KIND,
+        natural_version_key=derive_equity_anchor_natural_version_key(
+            payload, verified_digest=payload.content_digest),
+        subject_ref=f"equity:{payload.stock_id}",
+        target_scope_key=payload.stock_id,
+        trade_date=payload.trade_date, cutoff_at=payload.cutoff_at,
+        read_semantics="CURRENT_READ",
+        contract_version=payload.contract_version,
+        rule_version=payload.rule_version,
+        digest_schema_version=M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        content_digest=payload.content_digest,
+        artifact_status=ArtifactStatus(payload.artifact_status.value),
+        digest_publish_eligibility=PublishEligibility(
+            payload.digest_publish_eligibility.value),
+        payload_envelope=payload,
+        evidence_refs=equity_anchor_evidence_refs(payload),
+        upstream_pinned_refs=(), handover_edges=(), scope_version=None,
+        parameter_version=None,
+        limitations_and_open_disclosures=equity_anchor_limitations(payload))
+
+
+@dataclass(frozen=True)
+class EquityAnchorResult:
+    product: EquityDailyAnchorSnapshot | None
+    save_status: str  # SAVED / SAVE_FAILED / NOT_ATTEMPTED (readback mismatch = SAVE_FAILED)
+    receipt: Any
+    readback: Any
+    diagnostics: tuple[Diagnostic, ...]
+
+
+def run_equity_daily_anchor(*, service: Any, m01: Any,
+                            context: ExecutionContext, stock_id: str,
+                            purpose: str = PURPOSE) -> EquityAnchorResult:
+    """M01 true read (Scope.ids) -> assemble -> real M12 save + pinned readback.
+
+    A blocked read/assembly returns product=None with the original
+    diagnostics and saves nothing; the assembly root records the failure
+    instead of inventing an asset or substituting SQL.
+    """
+    result = m01.read_equity_daily(
+        start_date=context.trade_date, end_date=context.trade_date,
+        scope=Scope.ids(stock_id), purpose=purpose)
+    product, diagnostics = assemble_equity_daily_anchor(
+        result, stock_id=stock_id, trade_date=context.trade_date,
+        cutoff_at=context.cutoff_at)
+    if product is None:
+        return EquityAnchorResult(None, "NOT_ATTEMPTED", None, None, diagnostics)
+    request = build_equity_anchor_save_request(product, context=context)
+    receipt, readback, save_diagnostics = save_and_readback(service, request)
+    if receipt.save_status is SaveStatus.SAVED and any(
+            d.code == "STAGE2_READBACK_MISMATCH" for d in save_diagnostics):
+        save_diagnostics = (*save_diagnostics, Diagnostic(
+            "M02_M12_SAVE_FAILED", "F-04 pinned readback mismatch",
+            field="pinned_version_ref"))
+    save_status = ("SAVE_FAILED" if any(
+        d.code == "M02_M12_SAVE_FAILED" for d in save_diagnostics)
+        else receipt.save_status.value)
+    return EquityAnchorResult(product, save_status, receipt, readback,
+                              save_diagnostics)
 
 
 # ---------------------------------------------------------------------------
