@@ -135,9 +135,15 @@ GV2_V1_SHA256 = "9b5eb4bc85c146f7fa476f7c998df076f62c1dd37f5aa4bc3503b01fa7eac29
 # 当前 v2：先在测试里核 29 键/B2/theta/schema 形状，再 pin 字节与摘要。
 GV1_BYTES = 6051
 GV1_SHA256 = "3d688a3b6b4bf10a8fe230314b0589a63c55e441a80d7c6ed40da6380922a8ce"
-GV2_STUDY_VERSION = "m07-20261203-8e8c23cafc8adc26"
-GV2_BYTES = 8055
-GV2_SHA256 = "da7fdf03409048ef793231ad0d87ede7174284a913a17e51c4b8c3b6a8ec179a"
+# H-01 前 GV2（B2 有产出但 DF-07/THS 内容身份未进自然键）：只登记旧形状。
+GV2_PRE_H01_STUDY_VERSION = "m07-20261203-8e8c23cafc8adc26"
+GV2_PRE_H01_BYTES = 8055
+GV2_PRE_H01_SHA256 = "da7fdf03409048ef793231ad0d87ede7174284a913a17e51c4b8c3b6a8ec179a"
+# H-01 后 GV2：upstream 增 m01:df07/m01:ths 两条内容绑定（前像 +173 字节=
+# 两 ref 84+83+引号逗号 6），study_version 随自然键种子变；GV1 无 B2 逐字节不变。
+GV2_STUDY_VERSION = "m07-20261203-207787a9fd833bd1"
+GV2_BYTES = 8228
+GV2_SHA256 = "03678ce79ce614878a8956ab174b146bb65f41ba883e56b6e9abb179e69e57fc"
 
 
 class _NullOffsetTz(tzinfo):
@@ -1781,6 +1787,8 @@ class M07ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual(THETA_COV_LO_HI_SENTINEL, out2.result.resolved_scope.theta_cov_applied)
         self.assertNotEqual(GV2_V1_SHA256, out2.result.content_digest)
         self.assertNotEqual(GV2_V1_STUDY_VERSION, out2.result.study_version)
+        self.assertNotEqual(GV2_PRE_H01_STUDY_VERSION, out2.result.study_version)
+        self.assertNotEqual(GV2_PRE_H01_SHA256, out2.result.content_digest)
         self.assertEqual(GV2_STUDY_VERSION, out2.result.study_version)
         self.assertEqual(GV2_BYTES, len(pre2))
         self.assertEqual(GV2_SHA256, out2.result.content_digest)

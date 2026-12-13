@@ -248,5 +248,120 @@ class EngineStage2Tests(unittest.TestCase):
         self.assertIsNone(json.loads(canonical_digest_preimage(r))["b2_market_grade"])
 
 
+class H01B2ContentIdentityTests(unittest.TestCase):
+    """H-01（Codex 第1轮 High）：DF-07/THS 内容身份进自然键，集成合同 §11
+    「哈希/快照变即新版本」。真实引擎+真实 DTO 行，零替身；反例只改哈希、
+    事实行不变。"""
+
+    def _run(self, df07_hash=None, ths_hash=None, members=("1",)):
+        req, bundle = _engine_case(members)
+        if df07_hash is not None:
+            bundle = replace(bundle, df07_snapshot=replace(
+                bundle.df07_snapshot, content_hash=df07_hash))
+        if ths_hash is not None:
+            bundle = replace(bundle, ths_snapshot=replace(
+                bundle.ths_snapshot, content_hash=ths_hash))
+        r = evaluate_market_recognition_from_inputs(req, bundle).result
+        self.assertIsNotNone(r.b2_market_grade, r.diagnostics)
+        return req, r
+
+    def test_df07_hash_only_change_new_study_version(self):
+        _, base = self._run()
+        _, changed = self._run(df07_hash="d" * 64)
+        self.assertEqual(base.b2_market_grade.raw, changed.b2_market_grade.raw)
+        self.assertEqual(base.b2_market_grade.dedup, changed.b2_market_grade.dedup)
+        self.assertNotEqual(base.study_version, changed.study_version)
+        self.assertNotEqual(base.content_digest, changed.content_digest)
+        self.assertIn(f"m01:df07:2026-12-03:{'d' * 64}", changed.upstream_pinned_refs)
+        self.assertIn(f"m01:ths:2026-12-03:{'c' * 64}", changed.upstream_pinned_refs)
+
+    def test_ths_hash_only_change_new_study_version(self):
+        _, base = self._run()
+        _, changed = self._run(ths_hash="e" * 64)
+        self.assertEqual(base.b2_market_grade.raw, changed.b2_market_grade.raw)
+        self.assertNotEqual(base.study_version, changed.study_version)
+        self.assertNotEqual(base.content_digest, changed.content_digest)
+        self.assertIn(f"m01:ths:2026-12-03:{'e' * 64}", changed.upstream_pinned_refs)
+
+    def test_same_input_idempotent_version_and_digest(self):
+        _, a = self._run()
+        _, b = self._run()
+        self.assertEqual(a.study_version, b.study_version)
+        self.assertEqual(a.content_digest, b.content_digest)
+        self.assertEqual(a.upstream_pinned_refs, b.upstream_pinned_refs)
+
+    def test_s2_local_rep_only_hash_change_new_version(self):
+        # S2：多根只代表根解析（M04 图无根2），B2 局部产出同样绑定
+        def run(df07_hash=None):
+            req, bundle = _engine_case(("1", "2"))
+            view = bundle.m04_official_scope_view
+            bundle = replace(bundle, m04_official_scope_view=replace(
+                view,
+                verified_root_stock_map=(("1", ("300001.SZ", "300002.SZ", "300003.SZ")),),
+                root_name_map=(("1", "根1"),)))
+            if df07_hash is not None:
+                bundle = replace(bundle, df07_snapshot=replace(
+                    bundle.df07_snapshot, content_hash=df07_hash))
+            return evaluate_market_recognition_from_inputs(req, bundle).result
+        base, changed = run(), run("d" * 64)
+        self.assertIs(base.scope_coverage_state, ScopeCoverageState.LOCAL_REP_ONLY)
+        self.assertIsNotNone(base.b2_market_grade, base.diagnostics)
+        self.assertNotEqual(base.study_version, changed.study_version)
+        self.assertTrue(all(
+            ref.startswith(changed.study_version)
+            for ref in changed.local_representative_diagnostics.diagnostic_refs))
+
+    def test_blocked_b2_no_fabricated_binding(self):
+        req, bundle = _engine_case(jiuyan_ok=False)
+        r = evaluate_market_recognition_from_inputs(req, bundle).result
+        self.assertIsNone(r.b2_market_grade)
+        self.assertFalse([x for x in r.upstream_pinned_refs
+                          if x.startswith(("m01:df07:", "m01:ths:"))])
+
+    def test_unresolved_no_b2_old_shape_and_verifier_passes(self):
+        # 正式 36 件无 B2 UNRESOLVED 同形：原三条 upstream、无伪绑定，
+        # verifier 绑定封闭只在 B2 非空时生效，不得误伤。
+        req, bundle = _engine_case()
+        view = bundle.m04_official_scope_view
+        bundle = replace(bundle, m04_official_scope_view=replace(
+            view, verified_root_stock_map=(("2", ("300004.SZ",)),),
+            root_name_map=(("2", "根2"),)))
+        r = evaluate_market_recognition_from_inputs(req, bundle).result
+        self.assertIsNone(r.b2_market_grade)
+        self.assertIs(r.scope_coverage_state, ScopeCoverageState.UNRESOLVED_OR_CONFLICT)
+        self.assertEqual(3, len(r.upstream_pinned_refs))
+        self.assertFalse([x for x in r.upstream_pinned_refs
+                          if x.startswith(("m01:df07:", "m01:ths:"))])
+        ctx = make_m07_context(run_id="run-1", correlation_id="c1",
+                               trade_date=DAY, purpose=PURPOSE)
+        save = build_m12_artifact_save_request(result=r, m12_context=ctx, request=req)
+        verdict = M07DigestVerifier().verify_payload_and_metadata(request=save)
+        self.assertTrue(verdict.is_valid, verdict.diagnostics)
+
+    def test_verifier_rejects_stripped_or_tampered_binding(self):
+        req, r = self._run()
+        ctx = make_m07_context(run_id="run-1", correlation_id="c1",
+                               trade_date=DAY, purpose=PURPOSE)
+        good = build_m12_artifact_save_request(result=r, m12_context=ctx, request=req)
+        self.assertTrue(M07DigestVerifier().verify_payload_and_metadata(request=good).is_valid)
+        for prefix in ("m01:df07:", "m01:ths:"):
+            for mode in ("strip", "tamper", "extra"):
+                refs = [x for x in r.upstream_pinned_refs if not x.startswith(prefix)]
+                if mode == "tamper":
+                    refs.append(prefix + "2026-12-03:" + "f" * 64)
+                elif mode == "extra":
+                    refs += [x for x in r.upstream_pinned_refs if x.startswith(prefix)]
+                    refs.append(prefix + "2026-12-03:" + "f" * 64)
+                # 摘要与 request/payload 全部一致重算：拒识只能来自绑定封闭本身
+                bad_result = replace(r, upstream_pinned_refs=tuple(sorted(set(refs))))
+                bad_result = replace(bad_result,
+                                     content_digest=compute_content_digest(bad_result))
+                save = build_m12_artifact_save_request(
+                    result=bad_result, m12_context=ctx, request=req)
+                verdict = M07DigestVerifier().verify_payload_and_metadata(request=save)
+                self.assertFalse(verdict.is_valid, (prefix, mode))
+                self.assertIn(prefix, verdict.diagnostics[0].message)
+
+
 if __name__ == "__main__":
     unittest.main()
