@@ -565,17 +565,39 @@ def derive_m07_natural_version_key(
     return f"m07-{trade_date:%Y%m%d}-{fp16}"
 
 
+def _df07_pinned_ref(trade_date: date, content_hash: str) -> str:
+    """M-01 单一真源：DF-07 稳定内容引用（B2/K1-only/EvidenceRef/verifier 共用）。"""
+    return f"m01:df07:{trade_date.isoformat()}:{content_hash}"
+
+
 def _b2_content_pinned_refs(trade_date: date, b2: B2MarketGradeRecord) -> tuple[str, str]:
     """H-01：B2 实际消费的 DF-07/THS 稳定内容身份，与 EvidenceRef 同形。
 
     集成合同 §11「哈希/快照变即新版本」：B2 实际产出时两绑定必须在派生
     study_version 之前进 upstream_pinned_refs（自然键种子），与韭研
-    m01:jiuyan:{batch}:{sha} 同形传播；B2 未产出（BLOCKED/FAILED/无记录）
-    不得调用本函数伪造绑定。
+    m01:jiuyan:{batch}:{sha} 同形传播；B2 未产出不得调用本函数伪造两源绑定
+    （K1 实际消费 DF-07 的单源绑定见 _k1_df07_valued / _df07_pinned_ref）。
     """
     return (
-        f"m01:df07:{trade_date.isoformat()}:{b2.df07_content_hash}",
+        _df07_pinned_ref(trade_date, b2.df07_content_hash),
         f"m01:ths:{trade_date.isoformat()}:{b2.ths_content_hash}",
+    )
+
+
+def _k1_df07_valued(k1: K1LimitUpEchelonEvidence | None) -> bool:
+    """M-01：K1 是否实际消费了可信 DF-07 并产出值。
+
+    _compute_k1_from_df07 只有 DF-07 COMPLETE 且 known 分母非零时才产
+    PARTIAL+count/ratio/denom；UNKNOWN（分母零）/BLOCKED/无值均不算消费，
+    不得绑定（正式无 B2/K1 UNKNOWN 旧形逐字节不变）。LOCAL_REP_ONLY 的
+    evidence 为全 UNKNOWN，同样不命中。
+    """
+    return (
+        k1 is not None
+        and k1.status is ArtifactStatus.PARTIAL
+        and (k1.limit_up_count is not None
+             or k1.limit_up_ratio is not None
+             or (k1.known_limit_denom or 0) > 0)
     )
 
 
@@ -2877,7 +2899,21 @@ def build_m07_evidence_refs(
         add("M01.JIUYAN_BATCH", b2.jiuyan_batch_id,
             f"m01:jiuyan:{b2.jiuyan_batch_id}:{b2.jiuyan_source_sha256}",
             content_hash=b2.jiuyan_source_sha256, batch=b2.jiuyan_batch_id)
-    elif request is not None and request.jiuyan_batch_id and request.jiuyan_source_sha256:
+    if b2 is None and _k1_df07_valued(
+            result.evidence_bundle.k1_limit_up_echelon
+            if result.evidence_bundle is not None else None):
+        # M-01 K1-only：EvidenceRef 与 upstream 中唯一 DF-07 绑定同形同值；
+        # 绑定缺失/重复/畸形时不在此伪造，verifier 封闭拒识。
+        hits = [r for r in upstream if r.startswith("m01:df07:")]
+        if len(hits) == 1:
+            m = re.fullmatch(
+                rf"m01:df07:{re.escape(result.trade_date.isoformat())}:([0-9a-f]{{64}})",
+                hits[0])
+            if m is not None:
+                add("M01.DF07_LIMIT_FACTS", f"df07:{result.trade_date.isoformat()}",
+                    _df07_pinned_ref(result.trade_date, m.group(1)),
+                    content_hash=m.group(1))
+    if b2 is None and request is not None and request.jiuyan_batch_id and request.jiuyan_source_sha256:
         add("M01.JIUYAN_BATCH", request.jiuyan_batch_id,
             f"m01:jiuyan:{request.jiuyan_batch_id}:{request.jiuyan_source_sha256}",
             quality=result.artifact_status.value,
@@ -3030,6 +3066,33 @@ class M07DigestVerifier(M12DigestVerifierProtocol):
                 if hits != [expected_ref]:
                     problems.append(
                         f"B2 {prefix} 内容绑定非精确一条: {hits!r} != [{expected_ref!r}]")
+        elif _k1_df07_valued(p.evidence_bundle.k1_limit_up_echelon
+                              if p.evidence_bundle is not None else None):
+            # M-01：B2 为空但 K1 实际消费 DF-07（PARTIAL/有值）时，upstream
+            # 中 DF-07 绑定恰一条且日期/64 位哈希形状正确、THS 零条，且与
+            # EvidenceRef 精确一致；剥离/重复/畸形/多塞 THS/证据不一致均
+            # 拒识（摘要同步重算也不放行）。K1 未实际消费的旧形不进此段。
+            df07_hits = [r for r in upstream if r.startswith("m01:df07:")]
+            ths_hits = [r for r in upstream if r.startswith("m01:ths:")]
+            if ths_hits:
+                problems.append(f"K1-only m01:ths: 绑定必须零条: {ths_hits!r}")
+            m = (re.fullmatch(
+                    rf"m01:df07:{re.escape(p.trade_date.isoformat())}:([0-9a-f]{{64}})",
+                    df07_hits[0]) if len(df07_hits) == 1 else None)
+            if m is None:
+                problems.append(
+                    f"K1-only m01:df07: 内容绑定非恰一条合法形: {df07_hits!r}")
+            else:
+                expected_ref = _df07_pinned_ref(p.trade_date, m.group(1))
+                ev = [e for e in request.evidence_refs
+                      if e.source_system == "M01.DF07_LIMIT_FACTS"]
+                if (len(ev) != 1
+                        or ev[0].snapshot_or_stable_ref != expected_ref
+                        or ev[0].content_hash != m.group(1)):
+                    problems.append(
+                        "K1-only m01:df07: EvidenceRef 与 upstream 绑定非精确一致: "
+                        f"{[(e.snapshot_or_stable_ref, e.content_hash) for e in ev]!r} "
+                        f"!= {expected_ref!r}")
         if problems:
             return bad("M12_METADATA_PAYLOAD_MISMATCH", "; ".join(problems))
         try:
@@ -5544,6 +5607,15 @@ def _evaluate_core(
         k1_ev, k1_diags, k1_bc = _compute_k1(limit_up_view)
     all_diags.extend(k1_diags)
     bc_blocked_all.extend(k1_bc)
+    if (is_m05_b2 and b2_record is None and df07_snapshot is not None
+            and _k1_df07_valued(k1_ev)):
+        # M-01：B2 未产出（THS 未供应/FAILED/BLOCKED、韭研批次缺失/受阻、
+        # 宇宙计算受阻等）但可信 DF-07 已被 K1 实际消费且有值时，恰一条
+        # DF-07 内容绑定在派生 study_version 前进自然键种子，THS 零条；
+        # B2 已产出路径已由 _b2_content_pinned_refs 绑定两源，此处不重复。
+        df07_ref = _df07_pinned_ref(request.trade_date, df07_snapshot.content_hash)
+        if df07_ref not in upstream_pinned_refs:
+            upstream_pinned_refs.append(df07_ref)
 
     # K3 (strictly delegated to M01 compute_breadth)
     k3_ev, breadth_view = _compute_k3_via_m01_facts(
