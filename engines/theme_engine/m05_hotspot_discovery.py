@@ -401,8 +401,34 @@ def _build_fixed_candidate_set(
         diagnostics=ordered_diags,
         digest_schema_version=DIGEST_SCHEMA_VERSION,
     )
-    if candidate_set_version is None:
-        draft = replace(draft, candidate_set_version=derive_content_candidate_set_version(draft))
+    derived = derive_content_candidate_set_version(draft)
+    if candidate_set_version is not None and candidate_set_version != derived:
+        # M-01: an explicit version is only an assertion of the B-2
+        # content-derived value, never an alternative naming path.  The
+        # whole run is BLOCKED with no candidate asset, and _finalize
+        # refuses handover for this diagnostic (zero persistence).
+        draft = replace(
+            draft,
+            candidate_set_version="",
+            artifact_status=ArtifactStatus.BLOCKED,
+            digest_publish_eligibility=PublishEligibility.WITHHELD,
+            publish_eligibility=PublishEligibility.WITHHELD,
+            candidates=(),
+            unmapped_hotspots=(),
+            diagnostics=_dedup_sort_diagnostics((
+                *draft.diagnostics,
+                Diagnostic(
+                    code="M05_VERSION_OVERRIDE_MISMATCH",
+                    field="candidate_set_version",
+                    message=(
+                        f"explicit candidate_set_version {candidate_set_version!r} "
+                        f"!= B-2 content-derived {derived!r}"
+                    ),
+                ),
+            )),
+        )
+        derived = derive_content_candidate_set_version(draft)
+    draft = replace(draft, candidate_set_version=derived)
     return replace(draft, content_digest=compute_content_digest(draft))
 
 
@@ -1340,6 +1366,15 @@ def _finalize_with_optional_handover(
     pure_handover_receipt: HandoverReceipt | None = None,
     pure_handover_exception: str | None = None,
 ) -> CandidateDiscoveryRunOutput:
+    if any(d.code == "M05_VERSION_OVERRIDE_MISMATCH"
+           for d in candidate_set.diagnostics):
+        return CandidateDiscoveryRunOutput(
+            candidate_set=candidate_set,
+            job_status=ArtifactStatus.BLOCKED,
+            save_status=SaveStatus.NOT_ATTEMPTED,
+            pinned_version_ref=None,
+            handover_diagnostics=candidate_set.diagnostics,
+        )
     if handover_port is not None:
         try:
             receipt = handover_port.save_candidate_set(

@@ -838,6 +838,31 @@ class _FrozenModuleVerifier:
                 (_diag(M12_DIGEST_PAYLOAD_MISMATCH,
                        f"重算摘要 {verified} != 声称 {request.content_digest}",
                        "content_digest"),))
+        if self._module == "M05":
+            # M-01: independently recompute B-2 with the source module's
+            # single derivation function (same frozen-verifier pattern as
+            # compute_content_digest above); echo agreement between payload
+            # and request is not evidence of content derivation.
+            from engines.theme_engine.m05_hotspot_discovery import (
+                derive_content_candidate_set_version)
+            try:
+                derived = derive_content_candidate_set_version(payload)
+            except (TypeError, ValueError, AttributeError) as exc:
+                return self._bad(M12_METADATA_PAYLOAD_MISMATCH,
+                                 f"M05 B-2 版本重算失败: {exc}",
+                                 "candidate_set_version")
+            problems = [
+                (field, f"{field}: {actual!r} != B-2 content-derived {derived!r}")
+                for field, actual in (
+                    ("candidate_set_version", payload.candidate_set_version),
+                    ("natural_version_key", request.natural_version_key),
+                ) if actual != derived
+            ]
+            if problems:
+                return PayloadIntegrityCheckResult(
+                    False, None, M12_METADATA_PAYLOAD_MISMATCH,
+                    tuple(_diag(M12_METADATA_PAYLOAD_MISMATCH, m, f)
+                          for f, m in problems))
         return PayloadIntegrityCheckResult(True, verified)
 
     @staticmethod

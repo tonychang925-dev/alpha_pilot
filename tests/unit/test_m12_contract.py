@@ -501,9 +501,16 @@ class TestGoldenVectors(unittest.TestCase):
         bad = registry.verify(save_request(tampered))
         self.assertFalse(bad.is_valid)
         self.assertEqual("M12_DIGEST_PAYLOAD_MISMATCH", bad.error_code)
-        # 载荷-摘要自洽的篡改版核验通过（落库 KV3 冲突归层 2）
-        self.assertTrue(registry.verify(
-            save_request(replace(tampered, content_digest=D_MOD))).is_valid)
+        # M-01: 载荷-摘要自洽但版本非 B-2 内容派生，M12 独立复算拒识
+        # （旧口径放行到落库 KV3；KV3 层 2 改由同键异上游引用覆盖）
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", registry.verify(
+            save_request(replace(tampered, content_digest=D_MOD))).error_code)
+        arbitrary = replace(payload, candidate_set_version="arbitrary-r1")
+        arbitrary = replace(arbitrary, content_digest=m05_digest(arbitrary))
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", registry.verify(
+            save_request(arbitrary, natural_version_key="arbitrary-r1")).error_code)
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", registry.verify(
+            save_request(payload, natural_version_key="arbitrary-r1")).error_code)
         # 归属错配 / 未冻结 / NOT_PUBLISHED / 精确类型
         self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH",
                          registry.verify(save_request(payload, rule_version="X")).error_code)

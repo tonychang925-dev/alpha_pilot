@@ -22,7 +22,7 @@ from source_adapters.market.m12_postgres import (
     DEFAULT_PGPASSFILE, PostgresM12Repository, STAGE1_SHAPE,
 )
 from tests.unit.snapshot_fixtures import READ_AT, catalog_snapshot, taxonomy_snapshot
-from tests.unit.test_m12_contract import REF, read_request, save_request
+from tests.unit.test_m12_contract import REF, context, golden_m05, read_request, save_request
 
 RUN = os.environ.get("STAGE1_TEMP_DB") == "1"
 PARAMS = {"host": "127.0.0.1", "port": 5434, "dbname": "alphapilot_m12",
@@ -133,6 +133,58 @@ class Stage1Probes(unittest.TestCase):
             with self.subTest(ref=ref):
                 got = service.read_pinned_asset(read_request(pinned_version_ref=ref))
                 self.assertNotEqual(ArtifactStatus.COMPLETE, got.read_status)
+
+    def test_m01_arbitrary_version_zero_persistence(self):
+        from dataclasses import replace
+        from core.contracts.m01 import HotspotBatchCredential
+        from core.contracts.m05 import AnalystMergeDirective, M05PureInputBundle
+        from engines.theme_engine.m05_hotspot_discovery import (
+            apply_analyst_merge, compute_content_digest,
+            evaluate_candidate_discovery_from_inputs)
+        from runtime.e2e_stage1_adapters import M12M05SaveAdapter
+        from tests.unit.test_m05_contract import (
+            BATCH_ID, SOURCE_OK, _hist_first_time, _m04_ok, _make_req, _raw_rec)
+        from core.contracts.m05 import HotspotBatchReadResult, SaveStatus as M05SaveStatus
+        repo = PostgresM12Repository(schema=self.schema, shape=STAGE1_SHAPE)
+        repo.ensure_schema(); service = M12Service(repo)
+        # M12 boundary: digest-self-consistent arbitrary version + echoing
+        # natural key still refused by independent B-2 recomputation.
+        payload = replace(golden_m05(), candidate_set_version="arbitrary-r1")
+        payload = replace(payload, content_digest=compute_content_digest(payload))
+        got = service.save_artifact(save_request(
+            payload, natural_version_key="arbitrary-r1"))
+        self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH", got.error_code)
+        self.assertEqual([(0,)], self.sql(
+            (f'SELECT count(*) FROM "{self.schema}".m12_assets', ())))
+        # M05 entry wired to the real save adapter/repository: arbitrary
+        # explicit merge version is BLOCKED before handover, still 0 rows.
+        parent = evaluate_candidate_discovery_from_inputs(_make_req(), M05PureInputBundle(
+            hotspot_batch_result=HotspotBatchReadResult(
+                status=ArtifactStatus.COMPLETE, batch_id=BATCH_ID, source=SOURCE_OK,
+                records=(_raw_rec("1"), _raw_rec("2"))),
+            m04_entries=(_m04_ok("1"), _m04_ok("2")),
+            history_by_root=(("1", _hist_first_time("1")), ("2", _hist_first_time("2"))),
+        )).candidate_set
+        directive = AnalystMergeDirective(
+            parent_candidate_set_version=parent.candidate_set_version,
+            representative_root_id="1", member_root_ids=("1", "2"),
+            operator_id="probe", reason="M-01 probe", directive_id="M01-PROBE")
+        request = _make_req(run_id="m01-probe", analyst_merge=directive)
+        adapter = M12M05SaveAdapter(
+            service, context=context(run_id="m01-probe"),
+            credential=HotspotBatchCredential("snapshot_agg", 166, "ok", 2, 2),
+            anchor_version="probe-anchor", anchor_digest="0" * 64)
+        out = apply_analyst_merge(
+            request=request, parent_candidate_set=parent,
+            new_candidate_set_version="arbitrary-r1",
+            history_by_root={"1": _hist_first_time("1"), "2": _hist_first_time("2")},
+            handover_port=adapter)
+        self.assertEqual(ArtifactStatus.BLOCKED, out.job_status)
+        self.assertEqual(M05SaveStatus.NOT_ATTEMPTED, out.save_status)
+        self.assertIn("M05_VERSION_OVERRIDE_MISMATCH",
+                      {d.code for d in out.candidate_set.diagnostics})
+        self.assertEqual([(0,)], self.sql(
+            (f'SELECT count(*) FROM "{self.schema}".m12_assets', ())))
 
     def test_directory_audit_failure_stops_whole_run(self):
         repo = PostgresM12Repository(schema=self.schema, shape=STAGE1_SHAPE)

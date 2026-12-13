@@ -1022,16 +1022,18 @@ class M05ContractPureFunctionTests(unittest.TestCase):
                     ("2", _hist_first_time("2")),
                     ("3", _hist_first_time("3")),
                 ),
-                candidate_set_version_override="v1",
             ),
         )
         assert out_v1.candidate_set is not None
         v1 = out_v1.candidate_set
         v1_digest_before = v1.content_digest
+        # M-01: parent is the B-2 content-derived version, not a fixture name
+        self.assertRegex(v1.candidate_set_version, r"^m05-20261203-v1-[0-9a-f]{16}$")
+        self.assertEqual(derive_content_candidate_set_version(v1), v1.candidate_set_version)
 
-        # (a) Valid analyst merge derives immutable v2 with parent="v1", v1 unchanged
+        # (a) Valid analyst merge derives immutable v2, parent unchanged
         directive_ok = AnalystMergeDirective(
-            parent_candidate_set_version="v1",
+            parent_candidate_set_version=v1.candidate_set_version,
             representative_root_id="1",
             member_root_ids=("1", "2"),
             operator_id="analyst_tony",
@@ -1049,7 +1051,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         assert out_v2.candidate_set is not None
         v2 = out_v2.candidate_set
         self.assertRegex(v2.candidate_set_version, r"^m05-20261203-v2-[0-9a-f]{16}$")
-        self.assertEqual("v1", v2.parent_candidate_set_version)
+        self.assertEqual(v1.candidate_set_version, v2.parent_candidate_set_version)
         self.assertEqual(ArtifactStatus.COMPLETE, v2.artifact_status)
         self.assertEqual(2, len(v2.candidates))
         merged_cand = {c.representative_root_id: c for c in v2.candidates}["1"]
@@ -1065,7 +1067,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
         out_overwrite = apply_analyst_merge(
             request=_make_req(run_id="m05-merge-bad-1", analyst_merge=directive_ok),
             parent_candidate_set=v1,
-            new_candidate_set_version="v1",
+            new_candidate_set_version=v1.candidate_set_version,
             history_by_root={"1": _hist_first_time("1"), "2": _hist_first_time("2")},
         )
         assert out_overwrite.candidate_set is not None
@@ -1080,7 +1082,7 @@ class M05ContractPureFunctionTests(unittest.TestCase):
 
         # (b2) Referencing unverified Root "999" -> M05_ANALYST_MERGE_OVERWRITE_DENIED + BLOCKED
         directive_unverified = AnalystMergeDirective(
-            parent_candidate_set_version="v1",
+            parent_candidate_set_version=v1.candidate_set_version,
             representative_root_id="1",
             member_root_ids=("1", "999"),
             operator_id="analyst_tony",
@@ -1102,6 +1104,49 @@ class M05ContractPureFunctionTests(unittest.TestCase):
             "M05_ANALYST_MERGE_OVERWRITE_DENIED",
             {d.code for d in out_unverified.candidate_set.diagnostics},
         )
+
+        # (c) M-01: arbitrary explicit merge version is BLOCKED, no asset;
+        # the exact derived v2 is the only explicit value accepted.
+        out_arb = apply_analyst_merge(
+            request=_make_req(run_id="m05-merge-arb", analyst_merge=directive_ok),
+            parent_candidate_set=v1, new_candidate_set_version="arbitrary-r1",
+            history_by_root={"1": _hist_first_time("1"), "2": _hist_first_time("2")})
+        self.assertEqual(ArtifactStatus.BLOCKED, out_arb.job_status)
+        self.assertEqual(SaveStatus.NOT_ATTEMPTED, out_arb.save_status)
+        self.assertEqual((), out_arb.candidate_set.candidates)
+        self.assertIn("M05_VERSION_OVERRIDE_MISMATCH",
+                      {d.code for d in out_arb.candidate_set.diagnostics})
+        out_exact = apply_analyst_merge(
+            request=_make_req(run_id="m05-merge-01", analyst_merge=directive_ok),
+            parent_candidate_set=v1, new_candidate_set_version=v2.candidate_set_version,
+            history_by_root={"1": _hist_first_time("1"), "2": _hist_first_time("2")})
+        self.assertEqual(v2.candidate_set_version, out_exact.candidate_set.candidate_set_version)
+        self.assertEqual(ArtifactStatus.COMPLETE, out_exact.job_status)
+
+    def test_m01_arbitrary_version_override_blocked(self) -> None:
+        bundle = dict(
+            hotspot_batch_result=HotspotBatchReadResult(
+                status=ArtifactStatus.COMPLETE, batch_id=BATCH_ID, source=SOURCE_OK,
+                records=(_raw_rec("1"),)),
+            m04_entries=(_m04_ok("1"),),
+            history_by_root=(("1", _hist_first_time("1")),))
+        good = evaluate_candidate_discovery_from_inputs(_make_req(), M05PureInputBundle(**bundle))
+        bad = evaluate_candidate_discovery_from_inputs(
+            _make_req(), M05PureInputBundle(
+                **bundle, candidate_set_version_override="arbitrary-r1",
+                attempt_handover=True,
+                handover_receipt=HandoverReceipt(SaveStatus.SAVED, "pin", "0" * 64)))
+        self.assertEqual(ArtifactStatus.BLOCKED, bad.job_status)
+        self.assertEqual(SaveStatus.NOT_ATTEMPTED, bad.save_status)
+        self.assertIsNone(bad.pinned_version_ref)
+        self.assertEqual((), bad.candidate_set.candidates)
+        self.assertIn("M05_VERSION_OVERRIDE_MISMATCH",
+                      {d.code for d in bad.candidate_set.diagnostics})
+        exact = evaluate_candidate_discovery_from_inputs(
+            _make_req(), M05PureInputBundle(
+                **bundle,
+                candidate_set_version_override=good.candidate_set.candidate_set_version))
+        self.assertEqual(good.candidate_set, exact.candidate_set)
 
     # ------------------------------------------------------------------
     # U-M05-09: M12 handover save failure all 4 branches + valid save
