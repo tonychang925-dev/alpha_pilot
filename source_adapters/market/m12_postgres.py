@@ -116,7 +116,9 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # that can actually reach the three typed-JSON columns today:
 # - ``payload_json``: only the payload types the frozen digest verifiers
 #   accept (``m12_collaboration.default_digest_verifiers`` -- an
-#   unregistered producer is rejected before insert): M03
+#   unregistered producer is rejected before insert): stage-2 M02
+#   ``MarketEnvironmentComposite``; M04 five artifacts; M06 formal and
+#   research evaluations; M07 ``MarketRecognitionResult``; M03
 #   ``M03ObjectResult``; M05 ``FixedCandidateSet``; M08
 #   ``MainlineAdjudicationBatchResult``; M09 ``SingleMainlineCycleResult``
 #   / ``CrossMainlineComparisonResult`` / ``FadeR1StructuralResult`` /
@@ -129,10 +131,12 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # - ``evidence_refs``: ``core.contracts.m12.EvidenceRef``;
 # - audit ``record_json``: ``core.contracts.m12.AuditAccessRecord`` and
 #   its enums.
-# Registering a new frozen digest verifier (e.g. M04/M06/M07/M11, whose
-# payloads are rejected as unfrozen today) must extend this set in the
-# same change: until then such a payload fails closed at encode time
-# rather than being admitted by a prefix rule.
+# Stage 2 measured the nine new roots by transitive init-field closure:
+# 105 classes total, 6 already present, 99 added below (M02 16, M04 21,
+# M06 31, M07 31), with no unresolved annotation.  Registering any later
+# frozen digest verifier (e.g. M11) must extend this set in the same
+# change: until then such a payload fails closed at encode time rather
+# than being admitted by a prefix rule.
 FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     # core.contracts.m01 (5; M05 closure + directory audit, stage 1)
     ("core.contracts.m01", "Diagnostic"),
@@ -268,6 +272,110 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m10", "ZhongjunContinuityState"),
     ("core.contracts.m10", "ZhongjunContinuityStudy"),
     ("core.contracts.m10", "ZhongjunEvidencePartition"),
+    # core.contracts.m02 (17; stage-2 closure + equity hard anchor)
+    ("core.contracts.m02", "CompositeStatus"),
+    ("core.contracts.m02", "DeferredGapRecord"),
+    ("core.contracts.m02", "E01IndexSubResult"),
+    ("core.contracts.m02", "E02BreadthSubResult"),
+    ("core.contracts.m02", "E05LossEffectSubResult"),
+    ("core.contracts.m02", "E08CapitalSubResult"),
+    ("core.contracts.m02", "EquityDailyAnchorSnapshot"),
+    ("core.contracts.m02", "ExtReferenceSubResult"),
+    ("core.contracts.m02", "FieldStatus"),
+    ("core.contracts.m02", "IndexFieldRecord"),
+    ("core.contracts.m02", "InputQuality"),
+    ("core.contracts.m02", "InputSourceProvenance"),
+    ("core.contracts.m02", "MarketEnvironmentComposite"),
+    ("core.contracts.m02", "ProvenanceRecord"),
+    ("core.contracts.m02", "PublishEligibility"),
+    ("core.contracts.m02", "ResultUsage"),
+    ("core.contracts.m02", "SubResultStatus"),
+    # core.contracts.m04 (21; stage-2 closure)
+    ("core.contracts.m04", "ArtifactStatus"),
+    ("core.contracts.m04", "AttributionState"),
+    ("core.contracts.m04", "CoverageScope"),
+    ("core.contracts.m04", "EvidenceQueueType"),
+    ("core.contracts.m04", "FieldStatus"),
+    ("core.contracts.m04", "JiuyanClaimEvidenceRecord"),
+    ("core.contracts.m04", "JiuyanEventEvidenceArtifact"),
+    ("core.contracts.m04", "JiuyanIndustryLogicEvidenceArtifact"),
+    ("core.contracts.m04", "JiuyanRejectedAttributionRecord"),
+    ("core.contracts.m04", "JyhfEventEvidenceArtifact"),
+    ("core.contracts.m04", "JyhfEventEvidenceRecord"),
+    ("core.contracts.m04", "OfficialRootFundingScope"),
+    ("core.contracts.m04", "ProducerAuthorityKind"),
+    ("core.contracts.m04", "ProducerAuthorityRef"),
+    ("core.contracts.m04", "PublishEligibility"),
+    ("core.contracts.m04", "SpanValidationResult"),
+    ("core.contracts.m04", "SubjectMembershipCoverageManifest"),
+    ("core.contracts.m04", "SubjectStockMembershipRecord"),
+    ("core.contracts.m04", "TimeFieldValue"),
+    ("core.contracts.m04", "TripartiteTimestamps"),
+    ("core.contracts.m04", "VerifiedRootMemberScope"),
+    # core.contracts.m06 (31; stage-2 closure)
+    ("core.contracts.m06", "ConfirmedEvidenceRef"),
+    ("core.contracts.m06", "ConflictAndCandidateAudit"),
+    ("core.contracts.m06", "CounterEvidenceSufficiency"),
+    ("core.contracts.m06", "CrossDayEventGroup"),
+    ("core.contracts.m06", "CrossDayLogicTimeline"),
+    ("core.contracts.m06", "EvaluationWindow"),
+    ("core.contracts.m06", "EvidenceCoverageAudit"),
+    ("core.contracts.m06", "EvidencePolarity"),
+    ("core.contracts.m06", "EvidencePolarityAssessment"),
+    ("core.contracts.m06", "IndustryLogicEvaluationResult"),
+    ("core.contracts.m06", "IndustryLogicResearchEvaluation"),
+    ("core.contracts.m06", "IsolatedAuditEvidenceRef"),
+    ("core.contracts.m06", "JiuyanSourceShaVerification"),
+    ("core.contracts.m06", "LegalResearchScopeRef"),
+    ("core.contracts.m06", "LineClassification"),
+    ("core.contracts.m06", "LogicLevel"),
+    ("core.contracts.m06", "LogicState"),
+    ("core.contracts.m06", "M04EvidenceTrack"),
+    ("core.contracts.m06", "QualitativeBeliefOutput"),
+    ("core.contracts.m06", "RejectionInfo"),
+    ("core.contracts.m06", "RejectionStage"),
+    ("core.contracts.m06", "ResearchAuditRef"),
+    ("core.contracts.m06", "ResearchEvidenceRef"),
+    ("core.contracts.m06", "RootMatchRole"),
+    ("core.contracts.m06", "ScopeSourceType"),
+    ("core.contracts.m06", "SlegAuthorityKind"),
+    ("core.contracts.m06", "SlegProducerAuthorityMeta"),
+    ("core.contracts.m06", "SlegSemanticDraft"),
+    ("core.contracts.m06", "StageStatusAudit"),
+    ("core.contracts.m06", "TimelineEventEntry"),
+    ("core.contracts.m06", "TrackCoverageSummary"),
+    # core.contracts.m07 (31; stage-2 closure)
+    ("core.contracts.m07", "B2BasisResult"),
+    ("core.contracts.m07", "B2Grade"),
+    ("core.contracts.m07", "B2MarketGradeRecord"),
+    ("core.contracts.m07", "B2MarketStateRaw"),
+    ("core.contracts.m07", "BeliefProxyReferenceView"),
+    ("core.contracts.m07", "CredibilityDiagnostics"),
+    ("core.contracts.m07", "EffectiveMarketState"),
+    ("core.contracts.m07", "FieldStatus"),
+    ("core.contracts.m07", "K1LimitUpEchelonEvidence"),
+    ("core.contracts.m07", "K2SectorEffectEvidence"),
+    ("core.contracts.m07", "K3BreadthEvidence"),
+    ("core.contracts.m07", "K4CapitalParticipationEvidence"),
+    ("core.contracts.m07", "K5TradingActivityEvidence"),
+    ("core.contracts.m07", "K6RelativePerformanceEvidence"),
+    ("core.contracts.m07", "K7RecognitionPersistenceEvidence"),
+    ("core.contracts.m07", "LocalRepresentativeDiagnostics"),
+    ("core.contracts.m07", "MarketRecognitionEvidenceBundle"),
+    ("core.contracts.m07", "MarketRecognitionResult"),
+    ("core.contracts.m07", "ProducerAuthorityKind"),
+    ("core.contracts.m07", "ProducerAuthorityRef"),
+    ("core.contracts.m07", "ResolvedScopeSnapshot"),
+    ("core.contracts.m07", "ReturnInterval"),
+    ("core.contracts.m07", "ReturnUnit"),
+    ("core.contracts.m07", "RootResolutionEntry"),
+    ("core.contracts.m07", "RootResolutionStatus"),
+    ("core.contracts.m07", "ScopeCoverageState"),
+    ("core.contracts.m07", "ScopeGranularity"),
+    ("core.contracts.m07", "ScopeSourceKind"),
+    ("core.contracts.m07", "SemanticEvaluationSlot"),
+    ("core.contracts.m07", "SourceQualityEntry"),
+    ("core.contracts.m07", "TopPerformerFact"),
     # core.contracts.m12 (6; anchor audit added stage 1)
     ("core.contracts.m12", "AuditAccessRecord"),
     ("core.contracts.m12", "AuthorizationDecisionKind"),
@@ -860,6 +968,41 @@ class PostgresM12Repository:
         )
         return BudgetCheck(status=status, disk_avail_bytes=disk_avail,
                            db_bytes=db_bytes, message=message)
+
+    def acceptance_row_counts(self) -> dict[str, dict[str, int | None]]:
+        """Read-only exact row counts for assembly reconciliation.
+
+        Own-schema tables must exist.  Public is inspected only through
+        ``information_schema`` and SELECT; this method never bootstraps,
+        creates or writes public.  A missing public table is ``None``, not
+        a fabricated zero.
+        """
+        own = ["m12_assets", "m12_audit_records",
+               "m12_formal_history_snapshots"]
+        if self._shape == STAGE1_SHAPE:
+            own += [DIRECTORY_AUDIT_TABLE, ANCHOR_AUDIT_TABLE]
+        public = ["m12_assets", "m12_audit_records",
+                  "m12_formal_history_snapshots"]
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION READ ONLY")
+                own_counts: dict[str, int | None] = {}
+                for table in own:
+                    cursor.execute(f"SELECT count(*) FROM {self._table(table)}")
+                    own_counts[table] = int(cursor.fetchone()[0])
+                cursor.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema='public' AND table_name = ANY(%s)",
+                    (public,))
+                present = {row[0] for row in cursor.fetchall()}
+                public_counts: dict[str, int | None] = {}
+                for table in public:
+                    if table not in present:
+                        public_counts[table] = None
+                        continue
+                    cursor.execute(f'SELECT count(*) FROM "public"."{table}"')
+                    public_counts[table] = int(cursor.fetchone()[0])
+        return {self._schema: own_counts, "public": public_counts}
 
     # -- assets -----------------------------------------------------------------
 

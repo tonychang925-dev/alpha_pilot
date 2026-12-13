@@ -1,4 +1,13 @@
-"""Read-only M04/M05/M12 pinned-asset upstream bridge for M06 Contract v0.1.
+"""【阶段2隔离旧桥 — 正向装配禁用】内存字典 M06 upstream bridge。
+
+13项批复非阻断确认：M06 内存桥停用正向路径、明文隔离标注且正向装配
+不可达，不留 fallback。本桥以内存字典自报 SAVED，不是真 M12 pinned
+证明；阶段2正向读口是 runtime/e2e_stage2_m06.M12M06UpstreamAdapter
+（真 M12Service.read_pinned_asset + descriptor/digest/SAVED 全核）。
+runtime 装配根不得 import 本模块；保留本文件仅为旧测试/历史对照，
+其绿灯不作阶段2正向证明。
+
+Read-only M04/M05/M12 pinned-asset upstream bridge for M06 Contract v0.1.
 
 Strictly implements M06UpstreamReadPort with explicit pinned-version lookup only:
 - Zero get_latest_* methods
@@ -14,7 +23,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Mapping, Sequence
 
-from core.contracts.m01 import Diagnostic
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView
 from core.contracts.m04 import (
     DeterministicRootMapRequest,
     JiuyanEventEvidenceArtifact,
@@ -69,7 +78,7 @@ class M06PinnedAssetReadBridge(M06UpstreamReadPort):
             tuple[datetime, LiveMainlineScopeRecord],
         ] = (),  # type: ignore[assignment]
         m04_m01_port_for_rc01: M04M01ReadPort | None = None,
-        rc01_directory_view: tuple[str, str, str] | None = None,
+        rc01_directory_view: DirectorySnapshotView | None = None,
     ) -> None:
         self._pinned_m04: dict[tuple[M04EvidenceTrack, date, str], M04TrackArtifact] = (
             dict(pinned_m04_tracks) if pinned_m04_tracks else {}
@@ -225,10 +234,9 @@ class M06PinnedAssetReadBridge(M06UpstreamReadPort):
                     ),
                 ),
             )
-        # Stage 2 (registered, not silently adapted): M06 still carries the
-        # old directory_view triple and its len(dv)==3 validator; until the
-        # stage-2 dual-snapshot reshaping, this bridge must not positively
-        # consume the new M04 snapshot products.
+        # 阶段2：双凭据改形已落（DirectorySnapshotView），但本桥已隔离，
+        # workshop 正向供应阶段2不触（OPEN-M06-08 保存域未定）；fail-closed，
+        # 不因改形顺手开正向口。
         return WorkshopL1ProofReadResult(
             read_status=ArtifactStatus.BLOCKED,
             directory_view=None,
@@ -237,7 +245,7 @@ class M06PinnedAssetReadBridge(M06UpstreamReadPort):
                 Diagnostic(
                     code="M06_L1_VERIFICATION_STAGE2_PENDING",
                     field="l1_verification_refs",
-                    message="M06 dual-snapshot directory_view reshaping is stage 2; old triple must not consume new M04 products",
+                    message="workshop L1 positive supply not enabled in stage 2 (isolated legacy bridge; OPEN-M06-08)",
                 ),
             ),
         )

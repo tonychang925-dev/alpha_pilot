@@ -9,7 +9,7 @@
 - C3: Upstream read-only ingestion via M07M01ReadPort / M07M12ReadPort
 - C4: Independent K1-K7 quantitative evidence computation & AP-R24 belief proxy reference view
 - C5: P1->P6 deterministic decision table & 40-cell / 50-state exhaustive adjudication
-- C6: Immutable assembly, S-leg physical isolation, M07-DIGEST-v1 SHA-256, M12 RW handover,
+- C6: Immutable assembly, S-leg physical isolation, M07-DIGEST-v2 SHA-256, M12 RW handover,
       and lossless 19-field M08 projection
 
 Zero SQL, zero database connections, zero LLM calls, zero M06 logic consumption,
@@ -29,14 +29,11 @@ import re
 from typing import Any, Mapping, Sequence
 
 from core.contracts.m01 import Diagnostic, ReadResult, Scope
-from core.contracts.m04 import (
-    ArtifactStatus as M04ArtifactStatus,
-    PublishEligibility as M04PublishEligibility,
-)
 from core.contracts.m07 import (
     ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND,
     ARTIFACT_KIND_M07,
     BELIEF_PROXY_USAGE_MODE,
+    CONTRACT_VERSION_FROZEN,
     DIGEST_SCHEMA_VERSION,
     FORBIDDEN_IMPLICIT_VERSION_TOKENS,
     FORBIDDEN_INPUT_TOKENS,
@@ -44,15 +41,18 @@ from core.contracts.m07 import (
     LOCAL_REP_ISOLATION_LABEL,
     M01_BC_BLOCKED_INDICATORS_CANONICAL,
     M01_CONTRACT_VERSION_BOUND,
+    M07_PARAMETER_VERSION_B2,
     M07_PRODUCER_MODULE,
     M07_RULE_VERSION,
     READONLY_EXECUTION_MODES,
     READ_SEMANTICS_PHASE1A,
-    THETA_COV_STRUCTURAL_BASELINE,
+    THETA_COV_LO_HI_SENTINEL,
     VERIFIABLE_SCOPE_CONFLICT_EVIDENCE_CODES,
     WORKSHOP_CREDENTIAL_DIGEST_SCHEMA,
     WORKSHOP_REQUIRED_PERMISSION,
     ArtifactSaveRequest,
+    B2MarketGradeRecord,
+    B2MarketStateRaw,
     ArtifactStatus,
     AssetCategory,
     AuthorityClass,
@@ -125,6 +125,7 @@ from core.contracts.m07 import (
     WritePortKind,
 )
 from engines.market_state_engine.m01_facts import compute_breadth, tushare_large_net
+from engines.theme_engine.m07_b2 import b2_effective_market_state, compute_b2_universe
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +520,7 @@ class HmacWorkshopCredentialVerifier(M07WorkshopCredentialVerifierPort):
 
 
 # ---------------------------------------------------------------------------
-# Deterministic study_version (natural_version_key) & M07-DIGEST-v1 (§5.1-§5.2)
+# Deterministic study_version (natural_version_key) & M07-DIGEST-v2 (§5.1-§5.2)
 # ---------------------------------------------------------------------------
 
 
@@ -562,6 +563,42 @@ def derive_m07_natural_version_key(
     }
     fp16 = hashlib.sha256(_canonical_json(key_spec).encode("utf-8")).hexdigest()[:16]
     return f"m07-{trade_date:%Y%m%d}-{fp16}"
+
+
+def _df07_pinned_ref(trade_date: date, content_hash: str) -> str:
+    """M-01 单一真源：DF-07 稳定内容引用（B2/K1-only/EvidenceRef/verifier 共用）。"""
+    return f"m01:df07:{trade_date.isoformat()}:{content_hash}"
+
+
+def _b2_content_pinned_refs(trade_date: date, b2: B2MarketGradeRecord) -> tuple[str, str]:
+    """H-01：B2 实际消费的 DF-07/THS 稳定内容身份，与 EvidenceRef 同形。
+
+    集成合同 §11「哈希/快照变即新版本」：B2 实际产出时两绑定必须在派生
+    study_version 之前进 upstream_pinned_refs（自然键种子），与韭研
+    m01:jiuyan:{batch}:{sha} 同形传播；B2 未产出不得调用本函数伪造两源绑定
+    （K1 实际消费 DF-07 的单源绑定见 _k1_df07_valued / _df07_pinned_ref）。
+    """
+    return (
+        _df07_pinned_ref(trade_date, b2.df07_content_hash),
+        f"m01:ths:{trade_date.isoformat()}:{b2.ths_content_hash}",
+    )
+
+
+def _k1_df07_valued(k1: K1LimitUpEchelonEvidence | None) -> bool:
+    """M-01：K1 是否实际消费了可信 DF-07 并产出值。
+
+    _compute_k1_from_df07 只有 DF-07 COMPLETE 且 known 分母非零时才产
+    PARTIAL+count/ratio/denom；UNKNOWN（分母零）/BLOCKED/无值均不算消费，
+    不得绑定（正式无 B2/K1 UNKNOWN 旧形逐字节不变）。LOCAL_REP_ONLY 的
+    evidence 为全 UNKNOWN，同样不命中。
+    """
+    return (
+        k1 is not None
+        and k1.status is ArtifactStatus.PARTIAL
+        and (k1.limit_up_count is not None
+             or k1.limit_up_ratio is not None
+             or (k1.known_limit_denom or 0) > 0)
+    )
 
 
 def _serialize_resolved_scope(scope: ResolvedScopeSnapshot) -> dict[str, Any]:
@@ -766,8 +803,32 @@ def _serialize_semantic_slot(slot: SemanticEvaluationSlot) -> dict[str, Any]:
     }
 
 
+def _serialize_b2(b2: B2MarketGradeRecord) -> dict[str, Any]:
+    def basis(b: Any) -> dict[str, Any]:
+        return {"N_hi": b.N_hi, "N_lo": b.N_lo, "grade": b.grade.value,
+                "grade_hi": b.grade_hi.value, "grade_lo": b.grade_lo.value,
+                "n_lo": b.n_lo, "rank": b.rank, "rank_hi": b.rank_hi,
+                "rank_lo": b.rank_lo, "unknown": b.unknown}
+    return {
+        "dedup": basis(b2.dedup), "df07_content_hash": b2.df07_content_hash,
+        "diagnostics": _serialize_diagnostics_for_digest(b2.diagnostics),
+        "has_market_evidence": b2.has_market_evidence,
+        "isolation_label": b2.isolation_label,
+        "jiuyan_batch_id": b2.jiuyan_batch_id,
+        "jiuyan_source_sha256": b2.jiuyan_source_sha256,
+        "local_only": b2.local_only,
+        "market_state_raw": b2.market_state_raw.value,
+        "member_count_after_st_exclusion": b2.member_count_after_st_exclusion,
+        "q09_pending": b2.q09_pending, "rank_universe_ref": b2.rank_universe_ref,
+        "rank_universe_root_count": b2.rank_universe_root_count,
+        "raw": basis(b2.raw), "root_id": b2.root_id, "root_name": b2.root_name,
+        "st_excluded_count": b2.st_excluded_count,
+        "ths_content_hash": b2.ths_content_hash,
+    }
+
+
 def canonical_digest_preimage(result: MarketRecognitionResult) -> bytes:
-    """Build exact 28-key canonical UTF-8 JSON preimage per M07-DIGEST-v1 (Contract §5.1).
+    """Build exact 29-key canonical UTF-8 JSON preimage per M07-DIGEST-v2 (Contract §5.1).
 
     Explicitly excludes content_digest, outer publish_eligibility, run_id, correlation_id,
     scope_source_credential, verified_caller_principal_id, and outer RunOutput fields.
@@ -776,6 +837,9 @@ def canonical_digest_preimage(result: MarketRecognitionResult) -> bytes:
     preimage: dict[str, Any] = {
         "artifact_kind": result.artifact_kind,
         "artifact_status": result.artifact_status.value,
+        "b2_market_grade": (
+            _serialize_b2(result.b2_market_grade) if result.b2_market_grade is not None else None
+        ),
         "belief_proxy_reference_view_ref": result.belief_proxy_reference_view_ref,
         "contract_version": result.contract_version,
         "credibility_diagnostics": _serialize_credibility(result.credibility_diagnostics),
@@ -825,7 +889,7 @@ def canonical_digest_preimage(result: MarketRecognitionResult) -> bytes:
 
 
 def compute_content_digest(result: MarketRecognitionResult) -> str:
-    """Compute 64-char lowercase SHA-256 hex digest per M07-DIGEST-v1."""
+    """Compute 64-char lowercase SHA-256 hex digest per M07-DIGEST-v2."""
 
     return hashlib.sha256(canonical_digest_preimage(result)).hexdigest()
 
@@ -1123,6 +1187,7 @@ def _finalize_result(
     upstream_pinned_refs: Sequence[str],
     diagnostics: Sequence[Diagnostic],
     semantic_slot: SemanticEvaluationSlot | None = None,
+    b2_market_grade: B2MarketGradeRecord | None = None,
 ) -> MarketRecognitionResult:
     dedup_diags = _dedup_sort_diagnostics(diagnostics)
     sorted_refs = tuple(sorted(set(upstream_pinned_refs)))
@@ -1142,7 +1207,7 @@ def _finalize_result(
         conflict_evidence_codes=sorted_conflicts,
         m01_bc_blocked_indicators=sorted_bc,
         f10_source_status=FieldStatus.SOURCE_RETIRED,
-        thresholds_frozen=thresholds_frozen,
+        thresholds_frozen=thresholds_frozen or request.parameter_version == M07_PARAMETER_VERSION_B2,
         diagnostic_refs=cred_refs,
     )
     slot = (
@@ -1190,6 +1255,7 @@ def _finalize_result(
         semantic_evaluation_slot=slot,
         upstream_pinned_refs=sorted_refs,
         content_digest="",
+        b2_market_grade=b2_market_grade,
         diagnostics=dedup_diags,
         digest_schema_version=DIGEST_SCHEMA_VERSION,
     )
@@ -1265,7 +1331,7 @@ def _build_stage_a_terminal_output(
         conflict_evidence_codes=(),
         m01_bc_blocked_indicators=(),
         f10_source_status=FieldStatus.SOURCE_RETIRED,
-        thresholds_frozen=False,
+        thresholds_frozen=request.parameter_version == M07_PARAMETER_VERSION_B2,
         diagnostic_refs=cred_refs,
     )
     slot = (
@@ -2788,44 +2854,80 @@ def derive_m07_subject_ref(
 
 def build_m07_evidence_refs(
     result: MarketRecognitionResult,
+    request: MarketRecognitionRunRequest | None = None,
 ) -> tuple[EvidenceRef, ...]:
-    """Contract §6.4.2 deterministic non-empty EvidenceRef builder (excludes run_id)."""
-
-    limited_notes: list[str] = []
+    """逐源确定性 EvidenceRef：真实稳定引用（pinned ref/content_hash/批次），
+    无内容哈希的 CURRENT_READ 源明文受限说明；read_at 永不入。"""
+    b2 = result.b2_market_grade
+    upstream = result.upstream_pinned_refs
+    def find(token: str) -> str | None:
+        hits = [r for r in upstream if token in r]
+        return hits[0] if len(hits) == 1 else None
+    limits = ["CURRENT_READ_NOT_PIT", "MAIN_BOARD_IDENTITY_UNPROVEN",
+              "SSE_CALENDAR_ONLY_UNPROVEN_FOR_SZSE_BSE", "F10_SOURCE_RETIRED",
+              "DF08_STREAK_BIG_BULL_BLOCKED", "JYHF_SECONDARY_NOT_SUPPLIED_STAGE2"]
+    if b2 is not None and b2.q09_pending:
+        limits.append("Q09_PENDING_NOT_FROZEN")
     if result.credibility_diagnostics.m01_bc_blocked_indicators:
-        limited_notes.append("M01_BC_BLOCKED")
-    if result.credibility_diagnostics.f10_source_status is FieldStatus.SOURCE_RETIRED:
-        limited_notes.append("F10_SOURCE_RETIRED")
-    if result.credibility_diagnostics.missing_or_conflict_keys:
-        limited_notes.append("PARTIAL_MISSING_OR_CONFLICT_KEYS")
-    if not result.credibility_diagnostics.thresholds_frozen:
-        limited_notes.append("OPEN-M07-01_THRESHOLDS_UNFROZEN")
-    limit_note = "; ".join(limited_notes) if limited_notes else None
-
-    sources = result.credibility_diagnostics.input_qualities
-    if not sources:
-        sources = (
-            SourceQualityEntry(
-                source_id="M07.ADMISSION",
-                source_quality=result.artifact_status.value,
-            ),
-        )
-    refs: list[EvidenceRef] = []
-    for entry in sorted(sources, key=lambda s: s.source_id):
-        tag = entry.source_id.lower().replace(".", "_")
-        refs.append(
-            EvidenceRef(
-                evidence_id=f"ev:m07:{tag}:{result.trade_date:%Y%m%d}",
-                source_system=entry.source_id,
-                source_original_id=f"{result.scope_id}:{result.scope_version}",
-                cutoff_at=result.cutoff_at,
-                source_quality=entry.source_quality,
-                adapter_or_rule_version=f"{M01_CONTRACT_VERSION_BOUND}/{M07_RULE_VERSION}",
-                license_and_retention_class="INTERNAL_RESEARCH_ONLY",
-                verification_limit_note=limit_note,
-            )
-        )
-    return tuple(sorted(refs, key=lambda r: r.evidence_id))
+        limits.append("M01_BC_BLOCKED:" + ",".join(result.credibility_diagnostics.m01_bc_blocked_indicators))
+    note = "; ".join(limits)
+    common = dict(cutoff_at=result.cutoff_at,
+                  adapter_or_rule_version=f"{M01_CONTRACT_VERSION_BOUND}/{M07_RULE_VERSION}",
+                  license_and_retention_class="INTERNAL_RESEARCH_ONLY",
+                  verification_limit_note=note)
+    refs: dict[str, EvidenceRef] = {}
+    def add(source, original, stable, quality="OK", content_hash=None, batch=None):
+        if stable is None:
+            return
+        refs[source] = EvidenceRef(
+            evidence_id=f"ev:m07:{source.lower().replace('.', '_')}:{result.trade_date:%Y%m%d}:{result.representative_root_id}",
+            source_system=source, source_original_id=original, source_quality=quality,
+            snapshot_or_stable_ref=stable, content_hash=content_hash,
+            input_batch_or_revision=batch, **common)
+    m05_ref = (request.target_scope_ref.m05_pinned_version_ref if request else None) or find("FIXED_CANDIDATE_SET")
+    m04_ref = (request.m04_official_scope_pinned_ref if request else None) or find("OFFICIAL_ROOT_FUNDING_SCOPE")
+    add("M05.FIXED_CANDIDATE_SET", m05_ref or "", m05_ref)
+    add("M04.OFFICIAL_ROOT_SCOPE", m04_ref or "",
+        b2.rank_universe_ref if b2 is not None else m04_ref,
+        content_hash=(b2.rank_universe_ref.rsplit("@", 1)[-1] if b2 is not None else None))
+    if b2 is not None:
+        df07_ref, ths_ref = _b2_content_pinned_refs(result.trade_date, b2)
+        add("M01.DF07_LIMIT_FACTS", f"df07:{result.trade_date.isoformat()}",
+            df07_ref, content_hash=b2.df07_content_hash)
+        add("M01.THS_HOT_REASONS", f"ths:{result.trade_date.isoformat()}",
+            ths_ref, content_hash=b2.ths_content_hash)
+        add("M01.JIUYAN_BATCH", b2.jiuyan_batch_id,
+            f"m01:jiuyan:{b2.jiuyan_batch_id}:{b2.jiuyan_source_sha256}",
+            content_hash=b2.jiuyan_source_sha256, batch=b2.jiuyan_batch_id)
+    if b2 is None and _k1_df07_valued(
+            result.evidence_bundle.k1_limit_up_echelon
+            if result.evidence_bundle is not None else None):
+        # M-01 K1-only：EvidenceRef 与 upstream 中唯一 DF-07 绑定同形同值；
+        # 绑定缺失/重复/畸形时不在此伪造，verifier 封闭拒识。
+        hits = [r for r in upstream if r.startswith("m01:df07:")]
+        if len(hits) == 1:
+            m = re.fullmatch(
+                rf"m01:df07:{re.escape(result.trade_date.isoformat())}:([0-9a-f]{{64}})",
+                hits[0])
+            if m is not None:
+                add("M01.DF07_LIMIT_FACTS", f"df07:{result.trade_date.isoformat()}",
+                    _df07_pinned_ref(result.trade_date, m.group(1)),
+                    content_hash=m.group(1))
+    if b2 is None and request is not None and request.jiuyan_batch_id and request.jiuyan_source_sha256:
+        add("M01.JIUYAN_BATCH", request.jiuyan_batch_id,
+            f"m01:jiuyan:{request.jiuyan_batch_id}:{request.jiuyan_source_sha256}",
+            quality=result.artifact_status.value,
+            content_hash=request.jiuyan_source_sha256, batch=request.jiuyan_batch_id)
+    for entry in result.credibility_diagnostics.input_qualities:
+        if entry.source_id not in refs:
+            # 日线/日历等无内容哈希源：稳定标识=源+日+scope 版本，受限说明明文在 note
+            add(entry.source_id, f"{result.scope_id}:{result.scope_version}",
+                f"m01:{entry.source_id}:{result.trade_date.isoformat()}:{result.scope_version}",
+                quality=entry.source_quality)
+    if not refs:
+        add("M07.ADMISSION", result.study_version, result.study_version,
+            quality=result.artifact_status.value)
+    return tuple(sorted(refs.values(), key=lambda r: r.evidence_id))
 
 
 def build_m12_artifact_save_request(
@@ -2836,158 +2938,172 @@ def build_m12_artifact_save_request(
     parent_version_ref: str | None = None,
     handover_edges: tuple[Any, ...] = (),
 ) -> ArtifactSaveRequest:
-    """Contract §6.4.2 exact 1:1 ArtifactSaveRequest mapping for M12 RW save."""
-
+    """真 core.contracts.m12 保存映射（阶段2：target_scope_key/披露/逐源证据）。"""
+    if handover_edges:
+        raise ValueError("阶段2真边未发：handover_edges 必须为空")
     tsr = request.target_scope_ref
     subject_ref = derive_m07_subject_ref(
-        scope_source_kind=result.scope_source_kind,
-        scope_id=result.scope_id,
-        representative_root_id=result.representative_root_id,
-        mainline_id=tsr.mainline_id,
-    )
-    payload_for_save = replace(
-        result, publish_eligibility=result.digest_publish_eligibility
-    )
-    disclosures = sorted({d.code for d in result.diagnostics if is_non_empty_str(d.code)})
-    if not result.credibility_diagnostics.thresholds_frozen:
-        disclosures = sorted(set(disclosures) | {"OPEN-M07-01"})
-
+        scope_source_kind=result.scope_source_kind, scope_id=result.scope_id,
+        representative_root_id=result.representative_root_id, mainline_id=tsr.mainline_id)
+    payload_for_save = replace(result, publish_eligibility=result.digest_publish_eligibility)
+    disclosures = {d.code for d in result.diagnostics if is_non_empty_str(d.code)}
+    disclosures |= {"HANDOVER_EDGES_NOT_ISSUED_STAGE2", "CURRENT_READ_NOT_PIT",
+                    "MAIN_BOARD_IDENTITY_UNPROVEN", "SSE_CALENDAR_ONLY_UNPROVEN_FOR_SZSE_BSE",
+                    "JYHF_SECONDARY_NOT_SUPPLIED_STAGE2",
+                    "CONTRACT_M07_V0_1_EXPLICIT_DRAFT_REJECTED_C3_CONTRACT_BUMP_UNRULED"}
+    if result.b2_market_grade is not None and result.b2_market_grade.q09_pending:
+        disclosures.add("Q09_PENDING_NOT_FROZEN")
+    if len(set(result.member_root_ids)) >= 2:
+        disclosures.add("SCOPE_NOT_VERIFIED")
     return ArtifactSaveRequest(
-        context=m12_context,
-        operation_channel=OperationChannel.RW_SAVE,
-        target_write_port=WritePortKind.RW,
-        asset_category=AssetCategory.CORE_AUTHORITATIVE,
+        context=m12_context, operation_channel=OperationChannel.RW_SAVE,
+        target_write_port=WritePortKind.RW, asset_category=AssetCategory.CORE_AUTHORITATIVE,
         authority_class=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH,
-        producer_module=M07_PRODUCER_MODULE,
-        artifact_kind=ARTIFACT_KIND_M07,
-        natural_version_key=result.study_version,
-        subject_ref=subject_ref,
-        trade_date=result.trade_date,
-        cutoff_at=result.cutoff_at,
-        read_semantics=READ_SEMANTICS_PHASE1A,
-        contract_version=result.contract_version,
-        rule_version=result.rule_version,
-        digest_schema_version=DIGEST_SCHEMA_VERSION,
-        content_digest=result.content_digest,
-        artifact_status=M04ArtifactStatus(result.artifact_status.value),
-        digest_publish_eligibility=M04PublishEligibility(
-            result.digest_publish_eligibility.value
-        ),
+        producer_module=M07_PRODUCER_MODULE, artifact_kind=ARTIFACT_KIND_M07,
+        natural_version_key=result.study_version, subject_ref=subject_ref,
+        target_scope_key=result.representative_root_id,
+        trade_date=result.trade_date, cutoff_at=result.cutoff_at,
+        read_semantics=READ_SEMANTICS_PHASE1A, contract_version=result.contract_version,
+        rule_version=result.rule_version, digest_schema_version=DIGEST_SCHEMA_VERSION,
+        content_digest=result.content_digest, artifact_status=result.artifact_status,
+        digest_publish_eligibility=result.digest_publish_eligibility,
         payload_envelope=payload_for_save,
-        evidence_refs=build_m07_evidence_refs(result),
-        upstream_pinned_refs=result.upstream_pinned_refs,
-        handover_edges=handover_edges,
-        scope_version=result.scope_version,
-        parent_version_ref=parent_version_ref,
+        evidence_refs=build_m07_evidence_refs(result, request),
+        upstream_pinned_refs=result.upstream_pinned_refs, handover_edges=(),
+        scope_version=result.scope_version, parent_version_ref=parent_version_ref,
         parameter_version=result.parameter_version,
-        limitations_and_open_disclosures=tuple(disclosures),
-        plan_id=None,
-        plan_version=None,
-        scope_tag=None,
-        filter_rationale_refs=(),
-        pool_change_refs=(),
-        report_type=None,
-        template_version=None,
-        referenced_pinned_versions=(),
-        approval_state=None,
-        stale_flag=None,
-        human_confirmation_refs=(),
-        contains_formal_state_mutation_intent=False,
+        limitations_and_open_disclosures=tuple(sorted(disclosures)),
+        plan_id=None, plan_version=None, scope_tag=None, filter_rationale_refs=(),
+        pool_change_refs=(), report_type=None, template_version=None,
+        referenced_pinned_versions=(), approval_state=None, stale_flag=None,
+        human_confirmation_refs=(), contains_formal_state_mutation_intent=False,
     )
 
 
 class M07DigestVerifier(M12DigestVerifierProtocol):
-    """Contract §5.5 M07-DIGEST-v1 verifier registered under ('M07', 'MARKET_RECOGNITION_RESULT', 'M07-DIGEST-v1')."""
+    """M07-DIGEST-v2 专属 verifier（注册即生效，无裸 frozen 开关；真 M12 类型）。
+
+    M12 注册路由应为 ("M07", "M07-DIGEST-v2", artifact_kind="MARKET_RECOGNITION_RESULT")。
+    """
 
     route_key: tuple[str, str, str] = M07_DIGEST_VERIFIER_ROUTE_KEY
 
-    def __init__(self, *, frozen: bool = False) -> None:
-        self._frozen = frozen
-
-    def verify_payload_and_metadata(
-        self,
-        *,
-        request: ArtifactSaveRequest,
-    ) -> PayloadIntegrityCheckResult:
-        if not self._frozen:
-            return PayloadIntegrityCheckResult(
-                is_valid=False,
-                verified_digest=None,
-                error_code="M12_DIGEST_VERIFIER_UNFROZEN",
-                diagnostics=(
-                    Diagnostic(
-                        code="M12_DIGEST_VERIFIER_UNFROZEN",
-                        field="digest_verifier",
-                        key=self.route_key,
-                        message="M07-DIGEST-v1 verifier is not frozen/registered in M12 (OPEN-M12-05)",
-                    ),
-                ),
-            )
-        payload = request.payload_envelope
-        if not isinstance(payload, MarketRecognitionResult):
-            return PayloadIntegrityCheckResult(
-                is_valid=False,
-                verified_digest=None,
-                error_code="M12_METADATA_PAYLOAD_MISMATCH",
-                diagnostics=(
-                    Diagnostic(
-                        code="M12_METADATA_PAYLOAD_MISMATCH",
-                        field="payload_envelope",
-                        key=(),
-                        message="payload_envelope must be an immutable MarketRecognitionResult",
-                    ),
-                ),
-            )
-        recomputed = compute_content_digest(payload)
-        if recomputed != request.content_digest or recomputed != payload.content_digest:
-            return PayloadIntegrityCheckResult(
-                is_valid=False,
-                verified_digest=recomputed,
-                error_code="M12_DIGEST_PAYLOAD_MISMATCH",
-                diagnostics=(
-                    Diagnostic(
-                        code="M12_DIGEST_PAYLOAD_MISMATCH",
-                        field="content_digest",
-                        key=(request.content_digest, recomputed),
-                        message="Recomputed M07-DIGEST-v1 SHA-256 does not match request/payload content_digest",
-                    ),
-                ),
-            )
-        if (
-            request.producer_module != M07_PRODUCER_MODULE
-            or request.artifact_kind != ARTIFACT_KIND_M07
-            or request.digest_schema_version != DIGEST_SCHEMA_VERSION
-            or request.natural_version_key != payload.study_version
-            or request.trade_date != payload.trade_date
-            or request.read_semantics != READ_SEMANTICS_PHASE1A
-            or request.scope_version != payload.scope_version
-            or request.artifact_status.value != payload.artifact_status.value
-            or request.digest_publish_eligibility.value
-            != payload.digest_publish_eligibility.value
-            or request.digest_publish_eligibility.value
-            == PublishEligibility.NOT_PUBLISHED.value
-            or not request.evidence_refs
-            or request.contains_formal_state_mutation_intent is not False
-        ):
-            return PayloadIntegrityCheckResult(
-                is_valid=False,
-                verified_digest=recomputed,
-                error_code="M12_METADATA_PAYLOAD_MISMATCH",
-                diagnostics=(
-                    Diagnostic(
-                        code="M12_METADATA_PAYLOAD_MISMATCH",
-                        field="metadata",
-                        key=(request.natural_version_key,),
-                        message="ArtifactSaveRequest metadata does not match MarketRecognitionResult",
-                    ),
-                ),
-            )
-        return PayloadIntegrityCheckResult(
-            is_valid=True,
-            verified_digest=recomputed,
-            error_code=None,
-            diagnostics=(),
-        )
+    def verify_payload_and_metadata(self, *, request: ArtifactSaveRequest) -> PayloadIntegrityCheckResult:
+        def bad(code, message, field="metadata"):
+            return PayloadIntegrityCheckResult(False, None, code, (Diagnostic(
+                code=code, field=field, key=(request.natural_version_key,), message=message),))
+        p = request.payload_envelope
+        if type(p) is not MarketRecognitionResult:
+            return bad("M12_METADATA_PAYLOAD_MISMATCH", "payload 精确类型非 MarketRecognitionResult", "payload_envelope")
+        problems: list[str] = []
+        def check(name, actual, expected):
+            if actual != expected:
+                problems.append(f"{name}: {actual!r} != {expected!r}")
+        check("producer_module", request.producer_module, M07_PRODUCER_MODULE)
+        check("artifact_kind", request.artifact_kind, ARTIFACT_KIND_M07)
+        check("operation_channel", request.operation_channel, OperationChannel.RW_SAVE)
+        check("target_write_port", request.target_write_port, WritePortKind.RW)
+        check("asset_category", request.asset_category, AssetCategory.CORE_AUTHORITATIVE)
+        check("authority_class", request.authority_class, AuthorityClass.CORE_AUTHORITATIVE_RESEARCH)
+        check("digest_schema_version", request.digest_schema_version, DIGEST_SCHEMA_VERSION)
+        check("payload.digest_schema_version", p.digest_schema_version, DIGEST_SCHEMA_VERSION)
+        check("contract_version", request.contract_version, CONTRACT_VERSION_FROZEN)  # 拒 DRAFT
+        check("payload.contract_version", p.contract_version, CONTRACT_VERSION_FROZEN)
+        check("rule_version", request.rule_version, p.rule_version)
+        check("parameter_version", request.parameter_version, M07_PARAMETER_VERSION_B2)
+        check("payload.parameter_version", p.parameter_version, M07_PARAMETER_VERSION_B2)
+        check("natural_version_key", request.natural_version_key, p.study_version)
+        check("trade_date", request.trade_date, p.trade_date)
+        check("cutoff_at", request.cutoff_at, p.cutoff_at)
+        check("read_semantics", request.read_semantics, READ_SEMANTICS_PHASE1A)
+        check("scope_version", request.scope_version, p.scope_version)
+        check("artifact_status", request.artifact_status, p.artifact_status)
+        check("digest_publish", request.digest_publish_eligibility, p.digest_publish_eligibility)
+        check("upstream", tuple(request.upstream_pinned_refs), tuple(p.upstream_pinned_refs))
+        check("scope_source_kind", p.scope_source_kind, ScopeSourceKind.M05_CANDIDATE)
+        if not p.representative_root_id or p.scope_coverage_state is None:
+            problems.append("C2: representative_root_id/scope_coverage_state 必须非空")
+        check("target_scope_key", request.target_scope_key, p.representative_root_id)
+        check("subject_ref", request.subject_ref, f"root:{p.representative_root_id}")
+        if type(p.has_internal_scope_conflict) is not bool:
+            problems.append("has_internal_scope_conflict 必须 exact bool")
+        if p.resolved_scope is None or p.resolved_scope.theta_cov_applied != THETA_COV_LO_HI_SENTINEL:
+            problems.append("theta_cov_applied 必须 LO_HI_DUAL_SCENARIO")
+        if request.digest_publish_eligibility is PublishEligibility.NOT_PUBLISHED:
+            problems.append("digest_publish 不得 NOT_PUBLISHED")
+        if not request.evidence_refs or any(
+                not e.snapshot_or_stable_ref and not e.verification_limit_note
+                for e in request.evidence_refs):
+            problems.append("evidence_refs 非空且逐条须稳定引用或受限说明")
+        if request.plan_id is not None or request.plan_version is not None:
+            problems.append("plan 恒 None")
+        if request.contains_formal_state_mutation_intent is not False:
+            problems.append("contains_formal_state_mutation_intent 必须 False")
+        if request.handover_edges or "HANDOVER_EDGES_NOT_ISSUED_STAGE2" not in request.limitations_and_open_disclosures:
+            problems.append("阶段2 handover_edges 空且须披露 HANDOVER_EDGES_NOT_ISSUED_STAGE2")
+        upstream = p.upstream_pinned_refs
+        if not any("FIXED_CANDIDATE_SET" in r for r in upstream):
+            problems.append("upstream 缺 M05 pinned ref")
+        if not any("OFFICIAL_ROOT_FUNDING_SCOPE" in r for r in upstream):
+            problems.append("upstream 缺 M04 pinned ref")
+        if not any(r.startswith("m01:jiuyan:") for r in upstream):
+            problems.append("upstream 缺韭研批次绑定")
+        if p.b2_market_grade is not None:
+            b2 = p.b2_market_grade
+            if b2.root_id != p.representative_root_id:
+                problems.append("B2 root_id 非代表根")
+            m04_refs = [r for r in upstream if "OFFICIAL_ROOT_FUNDING_SCOPE" in r]
+            if len(m04_refs) != 1 or not b2.rank_universe_ref.startswith(m04_refs[0] + "@"):
+                problems.append("rank_universe_ref 非 M04 pinned ref+digest")
+            if f"m01:jiuyan:{b2.jiuyan_batch_id}:{b2.jiuyan_source_sha256}" not in upstream:
+                problems.append("B2 韭研绑定不在 upstream")
+            # H-01：由 B2 哈希重算期望绑定（非 request/payload 回显），
+            # 精确存在且每源恰一条；剥离/篡改任一条或多塞伪绑定均拒识。
+            for expected_ref, prefix in zip(
+                    _b2_content_pinned_refs(p.trade_date, b2),
+                    ("m01:df07:", "m01:ths:")):
+                hits = [r for r in upstream if r.startswith(prefix)]
+                if hits != [expected_ref]:
+                    problems.append(
+                        f"B2 {prefix} 内容绑定非精确一条: {hits!r} != [{expected_ref!r}]")
+        elif _k1_df07_valued(p.evidence_bundle.k1_limit_up_echelon
+                              if p.evidence_bundle is not None else None):
+            # M-01：B2 为空但 K1 实际消费 DF-07（PARTIAL/有值）时，upstream
+            # 中 DF-07 绑定恰一条且日期/64 位哈希形状正确、THS 零条，且与
+            # EvidenceRef 精确一致；剥离/重复/畸形/多塞 THS/证据不一致均
+            # 拒识（摘要同步重算也不放行）。K1 未实际消费的旧形不进此段。
+            df07_hits = [r for r in upstream if r.startswith("m01:df07:")]
+            ths_hits = [r for r in upstream if r.startswith("m01:ths:")]
+            if ths_hits:
+                problems.append(f"K1-only m01:ths: 绑定必须零条: {ths_hits!r}")
+            m = (re.fullmatch(
+                    rf"m01:df07:{re.escape(p.trade_date.isoformat())}:([0-9a-f]{{64}})",
+                    df07_hits[0]) if len(df07_hits) == 1 else None)
+            if m is None:
+                problems.append(
+                    f"K1-only m01:df07: 内容绑定非恰一条合法形: {df07_hits!r}")
+            else:
+                expected_ref = _df07_pinned_ref(p.trade_date, m.group(1))
+                ev = [e for e in request.evidence_refs
+                      if e.source_system == "M01.DF07_LIMIT_FACTS"]
+                if (len(ev) != 1
+                        or ev[0].snapshot_or_stable_ref != expected_ref
+                        or ev[0].content_hash != m.group(1)):
+                    problems.append(
+                        "K1-only m01:df07: EvidenceRef 与 upstream 绑定非精确一致: "
+                        f"{[(e.snapshot_or_stable_ref, e.content_hash) for e in ev]!r} "
+                        f"!= {expected_ref!r}")
+        if problems:
+            return bad("M12_METADATA_PAYLOAD_MISMATCH", "; ".join(problems))
+        try:
+            verified = compute_content_digest(p)
+        except (TypeError, ValueError, AttributeError) as exc:
+            return bad("M12_DIGEST_PAYLOAD_MISMATCH", f"摘要重算失败: {exc}", "content_digest")
+        if verified != request.content_digest or verified != p.content_digest:
+            return PayloadIntegrityCheckResult(False, verified, "M12_DIGEST_PAYLOAD_MISMATCH", (Diagnostic(
+                code="M12_DIGEST_PAYLOAD_MISMATCH", field="content_digest",
+                key=(request.content_digest, verified), message="M07-DIGEST-v2 重算不符"),))
+        return PayloadIntegrityCheckResult(True, verified, None, ())
 
 
 def apply_handover_receipt(
@@ -3142,6 +3258,15 @@ def _perform_handover(
     pure_handover_receipt: M07HandoverReceipt | None,
     pure_handover_exception: str | None,
 ) -> MarketRecognitionRunOutput:
+    if request.target_scope_ref.scope_source_kind is ScopeSourceKind.M05_CANDIDATE and (
+            not result.representative_root_id or result.scope_coverage_state is None):
+        # C2：None scope 产物不保存、不填默认，原诊断保留
+        out = apply_handover_receipt(result=result, attempted=False)
+        return replace(out, handover_diagnostics=_dedup_sort_diagnostics((
+            *result.diagnostics,
+            Diagnostic(code="M07_C2_NONE_SCOPE_NOT_SAVED", field="scope_coverage_state",
+                       key=(result.study_version,),
+                       message="C2: representative/coverage 为空，产物不保存（BLOCKED 登记）"))))
     should_persist = request.persist_to_m12 and (
         result.digest_publish_eligibility is not PublishEligibility.WITHHELD
         or request.persist_withheld
@@ -3229,6 +3354,175 @@ def project_to_m08_market_result_view(
 # ---------------------------------------------------------------------------
 # Core Unified Evaluation Pipeline (Pure Offline & Live Port Entrypoints)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# 阶段2 B2 供应（DF-07 / 韭研显式批次 / 同花顺；BLOCKED/FAILED 分开，零兜底）
+# ---------------------------------------------------------------------------
+
+
+_B2_UNIVERSE_CACHE: dict[tuple, Any] = {}
+
+
+def _b2_supply(request, *, bundle, m01_port, m04_view, conflicted_universe):
+    """返回 (records|None, status, diagnostics, df07_snapshot|None, qualities)。
+
+    status: COMPLETE / BLOCKED / FAILED。DF-07 快照在 B2 其他腿受阻时仍回传供 K1。
+    """
+    diags: list[Diagnostic] = []
+    qualities: list[SourceQualityEntry] = []
+    def blocked(code, message, df07=None):
+        diags.append(Diagnostic(code=code, field="b2_market_grade", key=(), message=message))
+        return (None, ArtifactStatus.BLOCKED, tuple(diags), df07, tuple(qualities))
+    def failed(code, message, df07=None):
+        diags.append(Diagnostic(code=code, field="b2_market_grade", key=(), message=message))
+        return (None, ArtifactStatus.FAILED, tuple(diags), df07, tuple(qualities))
+
+    if request.contract_version != CONTRACT_VERSION_FROZEN:
+        return blocked("M07_CONTRACT_VERSION_REJECTED",
+                       f"contract_version 必须显式 {CONTRACT_VERSION_FROZEN}（拒 DRAFT），得 {request.contract_version!r}")
+    if request.parameter_version != M07_PARAMETER_VERSION_B2:
+        return blocked("M07_B2_PARAMETER_VERSION_REJECTED", "parameter_version 非 B2 全字面常量")
+    if request.rule_version != M07_RULE_VERSION:
+        return blocked("M07_RULE_VERSION_REJECTED", f"rule_version 非 {M07_RULE_VERSION}")
+    if m04_view is None or not m04_view.content_digest or not m04_view.pinned_version_ref:
+        return blocked("M07_B2_M04_DIGEST_MISSING", "M04 pinned view 缺 content_digest/ref，拼不出 rank_universe_ref")
+    if conflicted_universe:
+        return blocked("M07_B2_UNIVERSE_CONFLICT",
+                       f"排名宇宙含成员不一致重复根 {sorted(conflicted_universe)}，宇宙不可信")
+    batch_id, sha = request.jiuyan_batch_id, request.jiuyan_source_sha256
+    if not batch_id or not sha or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return blocked("M07_B2_JIUYAN_BINDING_MISSING", "韭研 batch_id/SHA 缺失或 SHA 非 64 位小写十六进制；不猜批")
+    root_members: dict[str, tuple[str, ...]] = {}
+    for rid, stocks in m04_view.verified_root_stock_map:
+        root_members.setdefault(rid, tuple(sorted(set(stocks))))
+    if not root_members:
+        return blocked("M07_B2_UNIVERSE_EMPTY", "M04 verified 根为空")
+    root_names = dict(m04_view.root_name_map)
+    missing_names = sorted(r for r in root_members if not root_names.get(r, "").strip())
+    if missing_names:
+        return blocked("M07_B2_ROOT_NAME_MISSING", f"verified 根缺根名: {missing_names[:20]}")
+
+    # DF-07
+    try:
+        if m01_port is not None:
+            df07 = m01_port.read_df07_limit_facts(trade_date=request.trade_date, purpose=request.purpose)
+        elif bundle.df07_read_exception is not None:
+            return failed("M07_UPSTREAM_READ_FAILED", f"DF-07 read failed: {bundle.df07_read_exception}")
+        else:
+            df07 = bundle.df07_snapshot
+    except Exception as exc:
+        return failed("M07_UPSTREAM_READ_FAILED", f"DF-07 read raised: {exc}")
+    if df07 is None:
+        return blocked("M07_B2_DF07_NOT_SUPPLIED", "DF-07 快照未供应")
+    diags.extend(getattr(df07, "diagnostics", ()) or ())
+    if df07.status == "FAILED":
+        return failed("M07_UPSTREAM_READ_FAILED", "DF-07 FAILED", df07)
+    if df07.status != "COMPLETE" or not df07.content_hash or df07.trade_date != request.trade_date:
+        return blocked("M07_B2_DF07_BLOCKED", f"DF-07 status={df07.status} date={df07.trade_date}", df07)
+    qualities.append(SourceQualityEntry("M01.DF07_LIMIT_FACTS", "OK"))
+    diags.append(Diagnostic(
+        code="M07_B2_DF07_LIMITS", field="b2_market_grade", key=(),
+        message=(f"calendar_basis={df07.calendar_basis}; 主板身份未证明 ELSE=UNKNOWN 不放宽; "
+                 "无 bar 只称无 bar 进 unknown（与 mf 口径差事前登记）; 87/88/91 未定登记")))
+
+    # 韭研显式批次：committed/日期/batch/SHA/计数全核，CONFLICT_DECLARED_COUNTS 升阻断
+    try:
+        if m01_port is not None:
+            jy = m01_port.read_jiuyan_batch(trade_date=request.trade_date, batch_id=batch_id, purpose=request.purpose)
+        elif bundle.jiuyan_read_exception is not None:
+            return failed("M07_UPSTREAM_READ_FAILED", f"韭研 read failed: {bundle.jiuyan_read_exception}", df07)
+        else:
+            jy = bundle.jiuyan_batch_result
+    except Exception as exc:
+        return failed("M07_UPSTREAM_READ_FAILED", f"韭研 read raised: {exc}", df07)
+    if jy is None:
+        return blocked("M07_B2_JIUYAN_NOT_SUPPLIED", "韭研批次未供应", df07)
+    diags.extend(jy.diagnostics or ())
+    if jy.quality == "FAILED":
+        return failed("M07_UPSTREAM_READ_FAILED", "韭研 FAILED", df07)
+    if any(d.code == "CONFLICT_DECLARED_COUNTS" for d in jy.diagnostics):
+        return blocked("CONFLICT_DECLARED_COUNTS", "韭研头计数与行数不符，升为 B2 BLOCKED", df07)
+    if len(jy.rows) != 1:
+        return blocked("M07_B2_JIUYAN_BATCH_BLOCKED", f"韭研批次行数 {len(jy.rows)} quality={jy.quality}", df07)
+    batch = jy.rows[0]
+    if (batch.batch_id != batch_id or batch.trade_date != request.trade_date
+            or batch.status != "committed" or batch.source_sha256.strip() != sha
+            or len(batch.groups) != batch.declared_group_count
+            or len(batch.members) != batch.declared_member_count):
+        return blocked("M07_B2_JIUYAN_BINDING_MISMATCH",
+                       "韭研 committed/日期/batch/SHA/计数绑定不符（jsonb 已失原字节形，不称字节级复算）", df07)
+    qualities.append(SourceQualityEntry("M01.JIUYAN_BATCH", "OK"))
+    group_names = {g.group_index: g.field_name for g in batch.groups}
+    jiuyan_by_code: dict[str, list] = {}
+    for m in batch.members:
+        if m.stock_code:
+            jiuyan_by_code.setdefault(m.stock_code.strip(), []).append(group_names.get(m.group_index))
+
+    # 同花顺：目标=DF-07 LU∪UNKNOWN 非 ST_TRUE code6（归因目标集）
+    targets = tuple(sorted(r.code6 for r in df07.rows
+                           if r.status in ("LIMIT_UP", "UNKNOWN") and r.is_st is not True))
+    try:
+        if m01_port is not None:
+            ths = m01_port.read_ths_hot_reasons(trade_date=request.trade_date, stock_codes=targets, purpose=request.purpose)
+        elif bundle.ths_read_exception is not None:
+            return failed("M07_UPSTREAM_READ_FAILED", f"同花顺 read failed: {bundle.ths_read_exception}", df07)
+        else:
+            ths = bundle.ths_snapshot
+    except Exception as exc:
+        return failed("M07_UPSTREAM_READ_FAILED", f"同花顺 read raised: {exc}", df07)
+    if ths is None:
+        return blocked("M07_B2_THS_NOT_SUPPLIED", "同花顺快照未供应", df07)
+    diags.extend(getattr(ths, "diagnostics", ()) or ())
+    if ths.status == "FAILED":
+        return failed("M07_UPSTREAM_READ_FAILED", "同花顺 FAILED", df07)
+    if ths.status != "COMPLETE" or not ths.content_hash or ths.trade_date != request.trade_date:
+        return blocked("M07_B2_THS_BLOCKED", f"同花顺 status={ths.status}", df07)
+    qualities.append(SourceQualityEntry("M01.THS_HOT_REASONS", "OK"))
+
+    catalog_hash = (m04_view.directory_view.catalog.content_hash
+                    if m04_view.directory_view is not None else None)
+    cache_key = (m04_view.pinned_version_ref, m04_view.content_digest, catalog_hash,
+                 df07.content_hash, ths.content_hash, batch_id, sha)
+    if cache_key in _B2_UNIVERSE_CACHE:
+        return (_B2_UNIVERSE_CACHE[cache_key], ArtifactStatus.COMPLETE,
+                tuple(diags), df07, tuple(qualities))
+    try:
+        records = compute_b2_universe(
+            root_members=root_members, root_names=root_names, df07_rows=df07.rows,
+            jiuyan_field_names_by_code6={k: tuple(v) for k, v in jiuyan_by_code.items()},
+            ths_rows=ths.rows,
+            rank_universe_ref=f"{m04_view.pinned_version_ref}@{m04_view.content_digest}",
+            df07_content_hash=df07.content_hash, ths_content_hash=ths.content_hash,
+            jiuyan_batch_id=batch_id, jiuyan_source_sha256=sha)
+    except ValueError as exc:
+        code = str(exc).split(":", 1)[0]
+        return blocked(code if code.startswith("M07_") else "M07_B2_SUPPLY_BLOCKED", str(exc), df07)
+    _B2_UNIVERSE_CACHE[cache_key] = records  # 内容寻址：全域只算一次，键变必重算
+    return (records, ArtifactStatus.COMPLETE, tuple(diags), df07, tuple(qualities))
+
+
+def _compute_k1_from_df07(df07, dedup_stock_ids):
+    """K1 由同一 DF-07 快照派生；连板/梯队/大阳线仍受限，不顶替。"""
+    bc = ("BREADTH.MAX_STREAK", "BREADTH.STREAK_COUNT", "EQ.STREAK", "EQ.BIG_BULL_AMPLITUDE")
+    if df07 is None or df07.status != "COMPLETE":
+        return (K1LimitUpEchelonEvidence(ArtifactStatus.BLOCKED, None, None, None, (), None, None,
+                                         ("M07_UPSTREAM_M01_BC_UNAVAILABLE",)),
+                (Diagnostic(code="M07_UPSTREAM_M01_BC_UNAVAILABLE", field="k1_limit_up_echelon",
+                            key=(), message="DF-07 不可信，K1 BLOCKED"),), (*bc, "EQ.LIMIT_UP"))
+    facts = {r.stock_id: r for r in df07.rows}
+    member = [facts[s] for s in dedup_stock_ids if s in facts]
+    known = [r for r in member if r.status in ("LIMIT_UP", "LIMIT_DOWN", "NORMAL")]
+    if not known:
+        return (K1LimitUpEchelonEvidence(ArtifactStatus.UNKNOWN, None, None, None, (), None, 0,
+                                         ("M07_K1_KNOWN_DENOM_ZERO",)), (), bc)
+    lu_count = sum(1 for r in known if r.status == "LIMIT_UP")
+    with decimal.localcontext(_M07_DECIMAL_CONTEXT):
+        ratio = quantize_and_format_decimal(Decimal(lu_count) / Decimal(len(known)))
+    return (K1LimitUpEchelonEvidence(
+        ArtifactStatus.PARTIAL, lu_count, None, None, (), ratio, len(known),
+        ("M07_K1_STREAK_BIG_BULL_BLOCKED",)), (), bc)
+
 
 
 def _evaluate_core(
@@ -3432,6 +3726,9 @@ def _evaluate_core(
             )
 
         upstream_pinned_refs.append(tsr.m05_pinned_version_ref)
+        if request.jiuyan_batch_id and request.jiuyan_source_sha256:
+            upstream_pinned_refs.append(
+                f"m01:jiuyan:{request.jiuyan_batch_id}:{request.jiuyan_source_sha256}")
         input_qualities.append(
             SourceQualityEntry(source_id="M05.FIXED_CANDIDATE_SET", source_quality="OK")
         )
@@ -3634,7 +3931,7 @@ def _evaluate_core(
                 total_dedup_stock_count=None,
                 valid_fact_stock_count=None,
                 member_coverage_ratio=None,
-                theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+                theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
             )
             ev_bundle = _build_unknown_evidence_bundle(
                 study_version=sv,
@@ -3979,7 +4276,7 @@ def _evaluate_core(
             total_dedup_stock_count=None,
             valid_fact_stock_count=None,
             member_coverage_ratio=None,
-            theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+            theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
         )
         result = _finalize_result(
             request=request,
@@ -4056,7 +4353,7 @@ def _evaluate_core(
             total_dedup_stock_count=None,
             valid_fact_stock_count=None,
             member_coverage_ratio=None,
-            theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+            theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
         )
         result = _finalize_result(
             request=request,
@@ -4143,6 +4440,8 @@ def _evaluate_core(
     ]
     missing_or_conflict_keys: list[str] = []
     root_stock_map: dict[str, tuple[str, ...]] = {}
+    bound_m04_view: PinnedM04OfficialScopeView | None = None
+    conflicted_universe: set[str] = set()
 
     if direct_stock_ids is not None:
         dedup_stock_ids = tuple(sorted(set(direct_stock_ids)))
@@ -4252,6 +4551,7 @@ def _evaluate_core(
                 )
 
             upstream_pinned_refs.append(request.m04_official_scope_pinned_ref)
+            bound_m04_view = m04_view
             # Detect duplicate conflicting root entries in verified_root_stock_map
             seen_roots: dict[str, tuple[str, ...]] = {}
             conflicted_roots: set[str] = set(m04_view.conflicted_root_ids)
@@ -4261,6 +4561,7 @@ def _evaluate_core(
                     conflicted_roots.add(rid)
                 else:
                     seen_roots[rid] = canon
+            conflicted_universe = set(conflicted_roots)
 
             resolved_count = 0
             for rid in sorted(set(active_member_root_ids)):
@@ -4294,7 +4595,7 @@ def _evaluate_core(
                     )
                     missing_or_conflict_keys.append(f"root:{rid}:UNRESOLVED")
 
-            if resolved_count == len(active_member_root_ids) and not conflicted_roots:
+            if resolved_count == len(set(active_member_root_ids)):  # 只看候选根；宇宙冲突另层 B2 BLOCKED
                 m04_q = "OK"
             elif resolved_count > 0:
                 m04_q = "PARTIAL"
@@ -4352,7 +4653,7 @@ def _evaluate_core(
                 total_dedup_stock_count=None,
                 valid_fact_stock_count=None,
                 member_coverage_ratio=None,
-                theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+                theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
             )
             result = _finalize_result(
                 request=request,
@@ -4483,6 +4784,38 @@ def _evaluate_core(
                     elif bundle.moneyflow_result is not None:
                         local_mf_rows = bundle.moneyflow_result.rows
 
+                s2_b2 = None
+                s2_status = ArtifactStatus.UNKNOWN
+                s2_diags: tuple[Diagnostic, ...] = ()
+                if tsr.scope_source_kind is ScopeSourceKind.M05_CANDIDATE:
+                    _recs, _st, s2_diags, _df, _q = _b2_supply(
+                        request, bundle=bundle, m01_port=m01_port,
+                        m04_view=bound_m04_view, conflicted_universe=conflicted_universe)
+                    input_qualities.extend(_q)
+                    if _st is ArtifactStatus.COMPLETE and _recs and active_rep_root_id in _recs:
+                        s2_b2 = replace(_recs[active_rep_root_id], local_only=True,
+                                        isolation_label=LOCAL_REP_ISOLATION_LABEL)
+                    elif _st in (ArtifactStatus.BLOCKED, ArtifactStatus.FAILED):
+                        s2_status = _st
+                if s2_b2 is not None:
+                    # H-01：B2 实际产出，DF-07/THS 内容身份先进自然键种子
+                    # 再重派生 study_version（local diag/evidence 均用新键）。
+                    upstream_pinned_refs.extend(
+                        _b2_content_pinned_refs(request.trade_date, s2_b2))
+                    sv = derive_m07_natural_version_key(
+                        trade_date=request.trade_date,
+                        cutoff_at=request.cutoff_at,
+                        contract_version=request.contract_version,
+                        rule_version=request.rule_version,
+                        parameter_version=request.parameter_version,
+                        scope_source_kind=tsr.scope_source_kind,
+                        scope_id=tsr.scope_id,
+                        scope_version=tsr.scope_version,
+                        representative_root_id=active_rep_root_id,
+                        member_root_ids=active_member_root_ids,
+                        explicit_stock_ids=None,
+                        upstream_pinned_refs=upstream_pinned_refs,
+                    )
                 local_rep_diag = _compute_local_rep_diagnostics(
                     study_version=sv,
                     representative_root_id=active_rep_root_id,
@@ -4505,7 +4838,7 @@ def _evaluate_core(
                     total_dedup_stock_count=None,
                     valid_fact_stock_count=None,
                     member_coverage_ratio=None,
-                    theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+                    theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
                 )
                 unres_desc = ",".join(sorted(unresolved_roots))
                 result = _finalize_result(
@@ -4517,12 +4850,13 @@ def _evaluate_core(
                     scope_coverage_state=ScopeCoverageState.LOCAL_REP_ONLY,
                     has_internal_scope_conflict=False,
                     effective_market_state=EffectiveMarketState.UNKNOWN,
-                    artifact_status=ArtifactStatus.UNKNOWN,
+                    artifact_status=s2_status,
                     digest_publish_eligibility=PublishEligibility.WITHHELD,
                     evidence_bundle=_build_unknown_evidence_bundle(
                         study_version=sv,
                         reason_code="M07_SCOPE_LOCAL_REP_ONLY",
                     ),
+                    b2_market_grade=s2_b2,
                     local_representative_diagnostics=local_rep_diag,
                     calendar_status=ArtifactStatus.COMPLETE,
                     input_qualities=input_qualities,
@@ -4532,6 +4866,11 @@ def _evaluate_core(
                     thresholds_frozen=False,
                     upstream_pinned_refs=upstream_pinned_refs,
                     diagnostics=(
+                        *s2_diags,
+                        *(s2_b2.diagnostics if s2_b2 is not None else ()),
+                        Diagnostic(code="SCOPE_NOT_VERIFIED", field="scope_coverage_state",
+                                   key=active_member_root_ids,
+                                   message="聚合整簇未授权；代表根 B2 只作局部证据"),
                         Diagnostic(
                             code="M07_SCOPE_LOCAL_REP_ONLY",
                             field="scope_coverage_state",
@@ -4563,7 +4902,7 @@ def _evaluate_core(
                 total_dedup_stock_count=None,
                 valid_fact_stock_count=None,
                 member_coverage_ratio=None,
-                theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+                theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
             )
             result = _finalize_result(
                 request=request,
@@ -4661,7 +5000,7 @@ def _evaluate_core(
             total_dedup_stock_count=None,
             valid_fact_stock_count=None,
             member_coverage_ratio=None,
-            theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+            theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
         )
         result = _finalize_result(
             request=request,
@@ -4856,7 +5195,10 @@ def _evaluate_core(
 
     # 4. M01 B/C limit-up & range-flow facts
     limit_up_view: M01LimitUpEchelonFactView | None = None
-    if m01_port is not None:
+    is_m05_b2 = tsr.scope_source_kind is ScopeSourceKind.M05_CANDIDATE
+    if is_m05_b2:
+        pass  # K1 由同一 DF-07 快照派生，旧口正向不可达
+    elif m01_port is not None:
         try:
             limit_up_view = m01_port.read_limit_up_and_big_bull_facts(
                 trade_date=request.trade_date,
@@ -5140,7 +5482,7 @@ def _evaluate_core(
             total_dedup_stock_count=None,
             valid_fact_stock_count=None,
             member_coverage_ratio=None,
-            theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+            theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
         )
         result = _finalize_result(
             request=request,
@@ -5198,7 +5540,33 @@ def _evaluate_core(
         cov_ratio_dec = Decimal(valid_count) / Decimal(total_dedup)
     cov_ratio_str = quantize_and_format_decimal(cov_ratio_dec)
 
-    if cov_ratio_dec >= THETA_COV_STRUCTURAL_BASELINE:
+    # 阶段2覆盖改义：根全解析（至此已立）+ B2 双情形取强后可定 = FULL；
+    # 日线 valid/ratio 只作证据，不再作覆盖门。非 M05 纯路径保留旧日线门语义。
+    b2_record = None
+    b2_status = None
+    b2_diags: tuple[Diagnostic, ...] = ()
+    df07_snapshot = None
+    if is_m05_b2:
+        _recs, b2_status, b2_diags, df07_snapshot, _q = _b2_supply(
+            request, bundle=bundle, m01_port=m01_port,
+            m04_view=bound_m04_view, conflicted_universe=conflicted_universe)
+        input_qualities.extend(_q)
+        if b2_status is ArtifactStatus.FAILED:
+            a1b_failures.extend(b2_diags)
+        if _recs and active_rep_root_id in _recs:
+            b2_record = _recs[active_rep_root_id]
+            if len(set(active_member_root_ids)) >= 2:
+                b2_record = replace(b2_record, local_only=True,
+                                    isolation_label=LOCAL_REP_ISOLATION_LABEL)
+            # H-01：B2 实际产出，DF-07/THS 内容身份在派生 study_version
+            # 之前进 upstream（自然键种子）；未产出不伪造绑定。
+            upstream_pinned_refs.extend(
+                _b2_content_pinned_refs(request.trade_date, b2_record))
+        determinable = (b2_record is not None and b2_record.has_market_evidence
+                        and b2_record.market_state_raw is not B2MarketStateRaw.UNKNOWN)
+        scope_cov_state = (ScopeCoverageState.FULL_COVERED if determinable
+                           else ScopeCoverageState.INSUFFICIENT_COVERAGE)
+    elif cov_ratio_dec >= Decimal("1"):
         scope_cov_state = ScopeCoverageState.FULL_COVERED
     else:
         scope_cov_state = ScopeCoverageState.INSUFFICIENT_COVERAGE
@@ -5215,7 +5583,7 @@ def _evaluate_core(
         total_dedup_stock_count=total_dedup,
         valid_fact_stock_count=valid_count,
         member_coverage_ratio=cov_ratio_str,
-        theta_cov_applied=normalize_decimal(THETA_COV_STRUCTURAL_BASELINE),
+        theta_cov_applied=THETA_COV_LO_HI_SENTINEL,
     )
 
     # ------------------------------------------------------------------
@@ -5225,9 +5593,29 @@ def _evaluate_core(
     bc_blocked_all: list[str] = []
 
     # K1
-    k1_ev, k1_diags, k1_bc = _compute_k1(limit_up_view)
+    if is_m05_b2:
+        k1_ev, k1_diags, k1_bc = _compute_k1_from_df07(df07_snapshot, dedup_stock_ids)
+        all_diags.extend(b2_diags)
+        if b2_record is not None:
+            all_diags.extend(b2_record.diagnostics)
+        if len(set(active_member_root_ids)) >= 2:
+            all_diags.append(Diagnostic(
+                code="SCOPE_NOT_VERIFIED", field="effective_market_state",
+                key=active_member_root_ids,
+                message="多根聚合整簇未授权：effective=UNKNOWN，代表根 B2 局部隔离"))
+    else:
+        k1_ev, k1_diags, k1_bc = _compute_k1(limit_up_view)
     all_diags.extend(k1_diags)
     bc_blocked_all.extend(k1_bc)
+    if (is_m05_b2 and b2_record is None and df07_snapshot is not None
+            and _k1_df07_valued(k1_ev)):
+        # M-01：B2 未产出（THS 未供应/FAILED/BLOCKED、韭研批次缺失/受阻、
+        # 宇宙计算受阻等）但可信 DF-07 已被 K1 实际消费且有值时，恰一条
+        # DF-07 内容绑定在派生 study_version 前进自然键种子，THS 零条；
+        # B2 已产出路径已由 _b2_content_pinned_refs 绑定两源，此处不重复。
+        df07_ref = _df07_pinned_ref(request.trade_date, df07_snapshot.content_hash)
+        if df07_ref not in upstream_pinned_refs:
+            upstream_pinned_refs.append(df07_ref)
 
     # K3 (strictly delegated to M01 compute_breadth)
     k3_ev, breadth_view = _compute_k3_via_m01_facts(
@@ -5347,6 +5735,7 @@ def _evaluate_core(
             upstream_pinned_refs=upstream_pinned_refs,
             diagnostics=all_diags,
             semantic_slot=bundle.semantic_evaluation_slot,
+            b2_market_grade=b2_record,
         )
         return _perform_handover(
             result=result,
@@ -5357,34 +5746,43 @@ def _evaluate_core(
             pure_handover_exception=bundle.handover_exception,
         )
 
-    # OPEN-M07-01 unfrozen -> E5 CORE_NOT_EVALUABLE (never unilaterally promotes K1 BLOCKED to E3)
-    readiness = map_core_dimension_partial_to_readiness(thresholds_frozen=False)
-    consistency = CoreEvidenceConsistency.CONSISTENT
+    # B2 核心 / 非 M05 旧语义 -> E5 CORE_NOT_EVALUABLE (never unilaterally promotes K1 BLOCKED to E3)
+    consistency = CoreEvidenceConsistency.CONSISTENT  # 无已定义核心冲突触发器，不自造仲裁
+    positive_grade = None
+    if is_m05_b2:
+        if b2_status is ArtifactStatus.BLOCKED:
+            readiness = CoreEvidenceReadiness.CORE_BLOCKED
+        elif (b2_record is None or not b2_record.has_market_evidence
+              or b2_record.market_state_raw is B2MarketStateRaw.UNKNOWN
+              or len(set(active_member_root_ids)) >= 2):
+            readiness = CoreEvidenceReadiness.CORE_UNKNOWN
+        else:
+            k_statuses = (k1_ev.status, k2_ev.status, k3_ev.status, k4_ev.status,
+                          k5_ev.status, k6_ev.status, k7_ev.status)
+            readiness = (CoreEvidenceReadiness.CORE_VALID_FULL
+                         if all(x is ArtifactStatus.COMPLETE for x in k_statuses) and not bc_blocked_all
+                         else CoreEvidenceReadiness.CORE_VALID_OPT_LIMITED)
+            positive_grade = b2_effective_market_state(b2_record.market_state_raw)
+    else:
+        readiness = map_core_dimension_partial_to_readiness(thresholds_frozen=False)
     _, eff_market_state, art_status, dig_pub = adjudicate_stage_b_cell(
         scope_coverage_state=scope_cov_state,
         evidence_readiness=readiness,
         consistency=consistency,
         has_internal_scope_conflict=False,
+        positive_grade=positive_grade,
     )
-
     if scope_cov_state is ScopeCoverageState.INSUFFICIENT_COVERAGE:
-        all_diags.append(
-            Diagnostic(
-                code="M07_SCOPE_INSUFFICIENT_COVERAGE",
-                field="scope_coverage_state",
-                key=(cov_ratio_str,),
-                message=f"Member market coverage ratio {cov_ratio_str} < theta_cov {normalize_decimal(THETA_COV_STRUCTURAL_BASELINE)}",
-            )
-        )
-    else:
-        all_diags.append(
-            Diagnostic(
-                code="M07_GRADE_THRESHOLDS_UNFROZEN",
-                field="effective_market_state",
-                key=(),
-                message="OPEN-M07-01 unfrozen; positive grade NOT_EVALUABLE",
-            )
-        )
+        all_diags.append(Diagnostic(
+            code="M07_SCOPE_INSUFFICIENT_COVERAGE", field="scope_coverage_state",
+            key=(cov_ratio_str,),
+            message=("B2 lo/hi 档位 UNKNOWN/无证据/供应受阻 = INSUFFICIENT_COVERAGE；"
+                     f"日线覆盖 {cov_ratio_str} 只作证据" if is_m05_b2
+                     else f"Member market coverage ratio {cov_ratio_str} < 1")))
+    elif not is_m05_b2:
+        all_diags.append(Diagnostic(
+            code="M07_GRADE_THRESHOLDS_UNFROZEN", field="effective_market_state", key=(),
+            message="非 M05 路径阶段2不接 B2；OPEN-M07-01 旧语义 NOT_EVALUABLE"))
 
     result = _finalize_result(
         request=request,
@@ -5408,6 +5806,7 @@ def _evaluate_core(
         upstream_pinned_refs=upstream_pinned_refs,
         diagnostics=all_diags,
         semantic_slot=bundle.semantic_evaluation_slot,
+        b2_market_grade=b2_record,
     )
     return _perform_handover(
         result=result,

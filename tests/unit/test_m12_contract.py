@@ -520,10 +520,21 @@ class TestGoldenVectors(unittest.TestCase):
             payload, digest_publish_eligibility=P.NOT_PUBLISHED)).error_code)
         self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH",
                          registry.verify(save_request(payload, payload_envelope={"x": 1})).error_code)
-        self.assertEqual({("M03", "M03-DIGEST-v1"), ("M05", "M05-DIGEST-v2"),
-                          ("M08", "M08-DIGEST-v1"), ("M09", "M09-DIGEST-v1"),
-                          ("M10", "M10-DIGEST-v1")},
-                         {(a, b) for a, b, _ in registry.registered_routes()})
+        self.assertEqual({
+            ("M03", "M03-DIGEST-v1", None), ("M05", "M05-DIGEST-v2", None),
+            ("M08", "M08-DIGEST-v1", None), ("M09", "M09-DIGEST-v1", None),
+            ("M10", "M10-DIGEST-v1", None),
+            ("M02", "M02-DIGEST-v2", "MARKET_ENVIRONMENT_COMPOSITE"),
+            ("M02", "M02-EQUITY-ANCHOR-DIGEST-v1", "EQUITY_DAILY_ANCHOR_SNAPSHOT"),
+            ("M04", "M04-DIGEST-v2", "SUBJECT_MEMBERSHIP_COVERAGE_MANIFEST"),
+            ("M04", "M04-DIGEST-v2", "OFFICIAL_ROOT_FUNDING_SCOPE"),
+            ("M04", "M04-DIGEST-v2", "JYHF_EVENT_EVIDENCE"),
+            ("M04", "M04-DIGEST-v2", "JIUYAN_EVENT_EVIDENCE"),
+            ("M04", "M04-DIGEST-v2", "JIUYAN_INDUSTRY_LOGIC_EVIDENCE"),
+            ("M06", "M06-DIGEST-v1", "INDUSTRY_LOGIC_EVALUATION"),
+            ("M06", "M06-RESEARCH-DIGEST-v1", "INDUSTRY_LOGIC_RESEARCH_EVALUATION"),
+            ("M07", "M07-DIGEST-v2", "MARKET_RECOGNITION_RESULT"),
+        }, set(registry.registered_routes()))  # 阶段2新路由全精确 kind，无 None 兜底
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))
@@ -808,7 +819,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
             registry._register("M02", "M02-DIGEST-v2", object())
         with self.assertRaises(RuntimeError):
             registry._register("M05", "M05-DIGEST-v2", object())
-        self.assertEqual({"M03", "M05", "M08", "M09", "M10"},
+        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10"},
                          {m for m, _, _ in registry.registered_routes()})
         params = inspect.signature(M12Service.__init__).parameters
         self.assertEqual({"self", "repository", "read_port_id", "coordinator_id",
@@ -900,7 +911,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         from source_adapters.market.m12_postgres import (
             FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
 
-        self.assertEqual(144, len(FROZEN_TYPED_JSON_CLASSES))  # +directory audit/entry +anchor audit
+        self.assertEqual(244, len(FROZEN_TYPED_JSON_CLASSES))  # 144 + 阶段2精确闭包 99 + 个股硬锚 1
         payload = golden_m05()  # 白名单内真实载荷全等往返
         self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
         with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）

@@ -2,7 +2,8 @@
 
 Strictly uses 2026-12-03 anchor day (and 2026-12-06 closed SSE Sunday for T-M07-03)
 via PostgresM01Adapter (read-only) wrapped by M01PostgresM07Bridge, real M04
-OfficialRootFundingScope with stage-2 snapshot wiring still pending,
+OfficialRootFundingScope source supply (SELECT-only; true M12 pinned proof is
+in the temporary-schema probes, never a hand-built SAVED projection),
 and real cryptographic HmacWorkshopCredentialVerifier.
 Zero direct SQL, zero mocks/stubs/fakes, zero DB writes, 2026-12-04 strictly forbidden.
 """
@@ -49,10 +50,13 @@ from source_adapters.market.m01_postgres import (
     PostgresM01Adapter,
     psycopg2_connection_factory,
 )
+from core.contracts.m04 import CONTRACT_VERSION_FROZEN as M04_CONTRACT_FROZEN
+from core.contracts.m04 import M04EvidenceRunRequest
+from engines.theme_engine.m04_root_evidence import run_m04_evidence
+from source_adapters.jyhf.m04_m01_bridge import M01PostgresM04Bridge
 from source_adapters.market.m07_m01_bridge import (
     M01PostgresM07Bridge,
     M12ReadUnavailableM07Port,
-    project_real_m04_official_scope_for_m07,
 )
 from tests.integration.stage1_directory import load_directory_snapshots
 
@@ -279,76 +283,59 @@ class M07RealDataAcceptance(unittest.TestCase):
             "study_version": res.study_version,
         }
 
-    def test_t_m07_02_stage2_snapshot_wiring_pending_fail_closed_s4a_no_fake_conflict(
-        self,
-    ) -> None:
-        # Signature is dual-snapshot; M07 snapshot injection itself is stage 2, so M04 fails closed
-        real_m04_view = project_real_m04_official_scope_for_m07(
-            m01_adapter=self.m01_pg,
-            trade_date=DAY_ANCHOR,
-            cutoff_at=CUTOFF_SH,
-            directory_view=self.view,
-            pinned_version_ref="m12:m04:20261203:real-rootscope:v1",
-            purpose="M04_EVIDENCE_ORG",
-            run_id="m07-real-t02-m04",
-        )
-        self.assertEqual("OFFICIAL_ROOT_FUNDING_SCOPE", real_m04_view.artifact_kind)
-        self.assertEqual(ArtifactStatus.BLOCKED, real_m04_view.artifact_status)
-        self.assertEqual((), real_m04_view.verified_root_stock_map)
+    def test_t_m07_02_real_stage2_supply_without_fake_m12_projection(self) -> None:
+        """SELECT-only 真供应锚：韭研发现+M04 双快照+DF-07+同花顺。
 
-        # Run M07 on official root path using real calendar + real M04 OfficialRootFundingScope
-        req, claims = _issue_signed_ws_request(
-            trade_date=DAY_ANCHOR,
-            cutoff_at=CUTOFF_SH,
-            run_id="m07-real-t02",
-            scope_id="ws-real-root-13",
-            scope_version="ws-real-root-20261203-v1",
-            scope_granularity=ScopeGranularity.SINGLE_ROOT,
-            representative_root_id="13",
-            member_root_ids=("13",),
-            m04_official_scope_pinned_ref="m12:m04:20261203:real-rootscope:v1",
-        )
-        real_cal = self.m01_pg.read_calendar(
-            exchange="SSE",
-            start_date=DAY_ANCHOR,
-            end_date=DAY_ANCHOR,
-            purpose=PURPOSE,
-        )
-        out = evaluate_market_recognition_from_inputs(
-            req,
-            M07PureInputBundle(
-                verified_caller_principal_id=WS_PRINCIPAL_ID,
-                workshop_credential_result=WorkshopCredentialVerificationResult(
-                    status=WorkshopCredentialVerifyStatus.VALID,
-                    claims=claims,
-                ),
-                calendar_result=real_cal,
-                m04_official_scope_view=real_m04_view,
-            ),
-        )
-        assert out.result is not None
-        res = out.result
-        self.assertEqual(
-            ScopeCoverageState.UNRESOLVED_OR_CONFLICT, res.scope_coverage_state
-        )
-        self.assertIs(res.has_internal_scope_conflict, False)
-        self.assertEqual((), res.credibility_diagnostics.conflict_evidence_codes)
-        self.assertEqual(EffectiveMarketState.UNKNOWN, res.effective_market_state)
-        self.assertEqual(ArtifactStatus.UNKNOWN, res.artifact_status)
-        self.assertEqual(PublishEligibility.WITHHELD, res.digest_publish_eligibility)
-        self.assertIn("M07_SCOPE_UNRESOLVED", {d.code for d in res.diagnostics})
-        self.assertEqual(res.content_digest, compute_content_digest(res))
-
+        已删的自报 SAVED 投影不恢复；真 M12 pinned/保存证明只在临时
+        schema 探针与阶段2真跑，本测试不手构 pinned ref 或 SAVED view。
+        """
+        found = self.m01_pg.discover_jiuyan_committed_batch(
+            trade_date=DAY_ANCHOR, purpose="M04_EVIDENCE_ORG")
+        self.assertEqual("OK", found.quality, found.diagnostics)
+        self.assertEqual(1, len(found.rows))
+        header = found.rows[0]
+        output = run_m04_evidence(
+            M04EvidenceRunRequest(
+                trade_date=DAY_ANCHOR, cutoff_at=CUTOFF_SH,
+                run_id="m07-real-t02-m04", purpose="M04_EVIDENCE_ORG",
+                jiuyan_batch_id=header.batch_id, directory_view=self.view,
+                strict_pit=False, contract_version=M04_CONTRACT_FROZEN),
+            m01=M01PostgresM04Bridge(self.m01_pg),
+            catalog_snapshot=self.catalog, taxonomy_snapshot=self.taxonomy)
+        funding = output.official_root_funding_scope
+        assert funding is not None
+        self.assertEqual("OFFICIAL_ROOT_FUNDING_SCOPE", funding.artifact_kind)
+        self.assertEqual(M04_CONTRACT_FROZEN, funding.contract_version)
+        self.assertEqual(self.view, funding.directory_view)
+        self.assertGreater(len(funding.verified_root_scopes), 0)
+        self.assertTrue(all(r.pinned_version_ref is None
+                            for r in output.handover_results))
+        df07 = self.m01_pg.read_df07_limit_facts(trade_date=DAY_ANCHOR, purpose=PURPOSE)
+        self.assertEqual("COMPLETE", df07.status, df07.diagnostics)
+        by_code6 = {r.code6: r.stock_id for r in df07.rows}
+        self.assertEqual(len(df07.rows), len(by_code6))  # code6 唯一
+        members = {sid for root in funding.verified_root_scopes
+                   for sid in root.deduplicated_stock_ids}
+        self.assertTrue(members)
+        self.assertTrue(all(len(sid) == 6 for sid in members))
+        self.assertEqual(set(), members - set(by_code6))
+        targets = tuple(sorted(r.code6 for r in df07.rows
+                               if r.status in ("LIMIT_UP", "UNKNOWN")
+                               and r.is_st is not True))
+        ths = self.m01_pg.read_ths_hot_reasons(
+            trade_date=DAY_ANCHOR, stock_codes=targets, purpose=PURPOSE)
+        self.assertEqual("COMPLETE", ths.status, ths.diagnostics)
         self.actual["t_m07_02"] = {
-            "artifact_status": res.artifact_status.value,
-            "conflict_evidence_codes": list(
-                res.credibility_diagnostics.conflict_evidence_codes
-            ),
-            "content_digest": res.content_digest,
-            "effective_market_state": res.effective_market_state.value,
-            "has_internal_scope_conflict": res.has_internal_scope_conflict,
-            "m04_status": real_m04_view.artifact_status.value,
-            "scope_coverage_state": res.scope_coverage_state.value,
+            "m04_status": funding.artifact_status.value,
+            "verified_roots": len(funding.verified_root_scopes),
+            "members": len(members),
+            "m04_digest": funding.content_digest,
+            "m04_diagnostic_codes": sorted({d.code for d in funding.diagnostics}),
+            "jiuyan_batch_id": header.batch_id,
+            "jiuyan_source_sha256": header.source_sha256,
+            "df07_rows": len(df07.rows), "df07_hash": df07.content_hash,
+            "ths_rows": len(ths.rows), "ths_hash": ths.content_hash,
+            "m12_pinned_proof": "NOT_RUN_SELECT_ONLY",
         }
 
     def test_t_m07_03_non_sse_calendar_blocked_and_closed_market_day_real_db(

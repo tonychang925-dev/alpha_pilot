@@ -157,9 +157,8 @@ VALID_UNTIL = datetime(2026, 12, 31, 23, 59, 59, tzinfo=TZ_UTC)
 
 PURPOSE = "M06_INDUSTRY_LOGIC_EVAL"
 DIR_VIEW = snapshot_view()
-# M06 Workshop proof still carries the stage-2 old triple; do not pretend it
-# consumes the new dual-snapshot M04 product (bridge fail-closed).
-M06_WORKSHOP_VIEW_OLD = ("jyhf", "v20261203", "batch-20261203-01")
+# 阶段2：workshop proof 与 M04 产物同用真双快照 DirectorySnapshotView；
+# 本旧套件含内存端口替身，只作迁移回归，不作阶段2真 M12 正向证明。
 
 
 # ---------------------------------------------------------------------------
@@ -1158,7 +1157,7 @@ class M06ContractUnitTests(unittest.TestCase):
             m04_results=up_gv2._m04,
             workshop_result=WorkshopL1ProofReadResult(
                 read_status=ArtifactStatus.COMPLETE,
-                directory_view=M06_WORKSHOP_VIEW_OLD,
+                directory_view=DIR_VIEW,
                 entries=(
                     RootMapEntry(
                         raw_subject_key="129",
@@ -1244,7 +1243,7 @@ class M06ContractUnitTests(unittest.TestCase):
             m04_results=up_base._m04,
             workshop_result=WorkshopL1ProofReadResult(
                 read_status=ArtifactStatus.UNKNOWN,
-                directory_view=M06_WORKSHOP_VIEW_OLD,
+                directory_view=DIR_VIEW,
                 entries=(
                     RootMapEntry(
                         raw_subject_key="1",
@@ -2429,7 +2428,7 @@ class M06ContractUnitTests(unittest.TestCase):
             m04_results=up_gv2._m04,
             workshop_result=WorkshopL1ProofReadResult(
                 ArtifactStatus.COMPLETE,
-                M06_WORKSHOP_VIEW_OLD,
+                DIR_VIEW,
                 (RootMapEntry("129", M04ArtifactStatus.COMPLETE, "129", ("129",), (), (("129",),)),),
             ),
         )

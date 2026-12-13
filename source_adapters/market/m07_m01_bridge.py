@@ -7,12 +7,11 @@ FLOW.TRADED_AMOUNT, and strict fail-closed semantics on unprovisioned upstream p
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from typing import Sequence
 
-from core.contracts.m01 import Diagnostic, DirectorySnapshotView, ReadResult, Scope, indicator_availability
-from core.contracts.m04 import M04EvidenceRunRequest
+from core.contracts.m01 import Diagnostic, ReadResult, Scope, indicator_availability
 from core.contracts.m07 import (
     READ_SEMANTICS_PHASE1A,
     ArtifactStatus,
@@ -36,8 +35,6 @@ from core.contracts.m07 import (
     ThemeMemberRow,
 )
 from engines.market_state_engine.m01_facts import compute_breadth, tushare_large_net
-from engines.theme_engine.m04_root_evidence import run_m04_evidence
-from source_adapters.jyhf.m04_m01_bridge import M01PostgresM04Bridge
 from source_adapters.market.m01_postgres import PostgresM01Adapter
 
 
@@ -180,7 +177,7 @@ class M01PostgresM07Bridge(M07M01ReadPort):
         scope: Scope,
         purpose: str,
     ) -> M01LimitUpEchelonFactView:
-        """M01 B/C DF-07 read port: fails closed with BLOCKED while indicators are unapproved."""
+        """旧兼容面：阶段2正向不可达（K1 由同一 DF-07 快照派生），明文 BLOCKED。"""
 
         lim_avail = indicator_availability("EQ.LIMIT_UP")
         bb_avail = indicator_availability("EQ.BIG_BULL_AMPLITUDE")
@@ -206,6 +203,17 @@ class M01PostgresM07Bridge(M07M01ReadPort):
                 ),
             ),
         )
+
+    def read_df07_limit_facts(self, *, trade_date: date, purpose: str):
+        """DF-07 逐股事实（子任务A M01 口，spec-m07 §3.4 签名）。"""
+        return self._m01.read_df07_limit_facts(trade_date=trade_date, purpose=purpose)
+
+    def read_ths_hot_reasons(self, *, trade_date: date, stock_codes: Sequence[str], purpose: str):
+        return self._m01.read_ths_hot_reasons(
+            trade_date=trade_date, stock_codes=stock_codes, purpose=purpose)
+
+    def read_jiuyan_batch(self, *, trade_date: date, batch_id: str | None, purpose: str):
+        return self._m01.read_jiuyan_batch(trade_date=trade_date, batch_id=batch_id, purpose=purpose)
 
     def read_range_flow_and_rank_facts(
         self,
@@ -239,70 +247,11 @@ class M01PostgresM07Bridge(M07M01ReadPort):
         )
 
 
-def project_real_m04_official_scope_for_m07(
-    *,
-    m01_adapter: PostgresM01Adapter,
-    trade_date: date,
-    cutoff_at: datetime,
-    directory_view: DirectorySnapshotView,
-    pinned_version_ref: str,
-    purpose: str,
-    run_id: str,
-) -> PinnedM04OfficialScopeView:
-    """Execute real read-only M04 OfficialRootFundingScope against Postgres and project to M07 view.
-
-    Stage 2 (registered): signature synced to the dual-snapshot view, but
-    snapshot injection/wiring is stage-2 work; without injected snapshots
-    M04 fails closed rather than consuming an old triple.
-    """
-
-    m04_bridge = M01PostgresM04Bridge(m01_adapter)
-    m04_req = M04EvidenceRunRequest(
-        trade_date=trade_date,
-        cutoff_at=cutoff_at,
-        run_id=run_id,
-        purpose=purpose,
-        directory_view=directory_view,
-        strict_pit=False,
-    )
-    out = run_m04_evidence(
-        m04_req,
-        m01=m04_bridge,
-        handover_port=None,
-    )
-    funding_scope = out.official_root_funding_scope
-    if funding_scope is None:
-        return PinnedM04OfficialScopeView(
-            read_status=ArtifactStatus.FAILED,
-            save_status=None,
-            pinned_version_ref=None,
-            trade_date=trade_date,
-            cutoff_at=cutoff_at,
-            read_semantics=READ_SEMANTICS_PHASE1A,
-            artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
-            artifact_status=ArtifactStatus.FAILED,
-            diagnostics=out.handover_diagnostics,
-        )
-    root_map = tuple(
-        (s.verified_l1_root_id, tuple(sorted(set(s.deduplicated_stock_ids))))
-        for s in funding_scope.verified_root_scopes
-    )
-    return PinnedM04OfficialScopeView(
-        read_status=ArtifactStatus.COMPLETE,
-        save_status=SaveStatus.SAVED,
-        pinned_version_ref=pinned_version_ref,
-        trade_date=funding_scope.trade_date,
-        cutoff_at=funding_scope.cutoff_at,
-        read_semantics=funding_scope.read_semantics,
-        artifact_kind=funding_scope.artifact_kind,
-        artifact_status=ArtifactStatus(funding_scope.artifact_status.value),
-        verified_root_stock_map=root_map,
-        diagnostics=funding_scope.diagnostics,
-    )
+# 阶段2：自报 SAVED 的 M04 直跑投影已删除（不留 fallback）；正向只走真 M12 pinned 适配。
 
 
 class M12ReadUnavailableM07Port(M07M12ReadPort):
-    """Fail-closed M12 read port while M12 persistence store is not yet provisioned."""
+    """仅 Live/workshop/M03/历史 fail-closed 面；阶段2正向 M05/M04 不得走它（见 runtime.e2e_stage2_m07）。"""
 
     def read_pinned_m05_candidate_set(
         self,
@@ -417,5 +366,4 @@ class M12ReadUnavailableM07Port(M07M12ReadPort):
 __all__ = [
     "M01PostgresM07Bridge",
     "M12ReadUnavailableM07Port",
-    "project_real_m04_official_scope_for_m07",
 ]

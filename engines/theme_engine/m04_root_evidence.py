@@ -1092,6 +1092,9 @@ def build_m04_evidence_refs(
         if dir_quality in _LIMITED_SOURCE_QUALITIES
         else None
     )
+    if artifact.directory_view is None:
+        dir_note = "; ".join(x for x in (
+            dir_note, "directory_view unspecified; no stable snapshot ref") if x)
     ev_dir = EvidenceRef(
         evidence_id=f"ev:m04:{slug}:dir:{day_str}",
         source_system="M01_THEME_DIRECTORY",
@@ -1104,6 +1107,9 @@ def build_m04_evidence_refs(
             if dir_quality not in ("BLOCKED", "FAILED")
             else "UNAVAILABLE_SOURCE_AUDIT_NOTE"
         ),
+        # Stage 2: content identity of the bound dual snapshot, so a clean
+        # directory read still carries a stable ref into real M12.
+        snapshot_or_stable_ref=dir_orig if artifact.directory_view is not None else None,
         verification_limit_note=dir_note,
     )
 
@@ -1118,6 +1124,8 @@ def build_m04_evidence_refs(
         )
     if mem_quality in _LIMITED_SOURCE_QUALITIES and not mem_notes:
         mem_notes.append(f"M01_THEME_MEMBERS quality={mem_quality}")
+    if not mem_notes:
+        mem_notes.append("CURRENT_READ members; no stable snapshot ref")
     ev_mem = EvidenceRef(
         evidence_id=f"ev:m04:{slug}:mem:{day_str}",
         source_system="M01_THEME_MEMBERS",
@@ -1147,6 +1155,8 @@ def build_m04_evidence_refs(
             jyhf_note = "M04_JYHF_EVENT_PORT_UNAVAILABLE (OPEN-M04-01)"
         elif jyhf_quality in _LIMITED_SOURCE_QUALITIES:
             jyhf_note = f"M01_JYHF_MATCHED_EVENTS quality={jyhf_quality} (OPEN-M04-01)"
+        else:
+            jyhf_note = "CURRENT_READ JYHF events; no stable snapshot ref"
         ev_jyhf = EvidenceRef(
             evidence_id=f"ev:m04:{slug}:jyhf:{day_str}",
             source_system="M01_JYHF_MATCHED_EVENTS",
@@ -1206,6 +1216,7 @@ def build_m04_evidence_refs(
                 else "INTERNAL_READONLY_M01_FACT"
             ),
             input_batch_or_revision=jiuyan_prep.batch_id,
+            snapshot_or_stable_ref=jiuyan_prep.batch_id,
             event_time=event_time,
             visible_or_imported_at=imported_val,
             content_hash=jiuyan_prep.source_sha256,
@@ -1218,7 +1229,7 @@ def build_m04_evidence_refs(
     return tuple(sorted(refs, key=lambda r: r.evidence_id))
 
 
-def _derive_limitations_and_disclosures(
+def derive_m04_limitations_and_disclosures(
     artifact: M04ArtifactUnion,
 ) -> tuple[str, ...]:
     items = {d.code for d in artifact.diagnostics if d.code.strip() != ""}
@@ -1233,7 +1244,26 @@ def _derive_limitations_and_disclosures(
     ):
         if artifact.producer_authority.authority_kind is ProducerAuthorityKind.NOT_ENABLED:
             items.add("OPEN-M04-06")
+        elif artifact.producer_authority.authority_kind is ProducerAuthorityKind.RESEARCH_AGENT:
+            # 13-item ruling item 6: research isolation stays explicit;
+            # OPEN-M04-06/07 are not closed by the research path.
+            items.update({"RESEARCH_ISOLATED", "OPEN-M04-06", "OPEN-M04-07",
+                          "GOLD_PENDING"})
     return tuple(sorted(items))
+
+
+_derive_limitations_and_disclosures = derive_m04_limitations_and_disclosures
+
+
+def derive_m04_parameter_version(artifact: M04ArtifactUnion) -> str | None:
+    """One derivation shared by shadow mapping, real adapter and verifier."""
+    if isinstance(
+        artifact, (JiuyanEventEvidenceArtifact, JiuyanIndustryLogicEvidenceArtifact)
+    ):
+        pa = artifact.producer_authority
+        if pa.authority_kind is not ProducerAuthorityKind.NOT_ENABLED:
+            return f"{pa.authority_kind.value}:{pa.authority_id}:{pa.authority_version or ''}"
+    return None
 
 
 def build_m12_artifact_save_request(
@@ -1259,15 +1289,7 @@ def build_m12_artifact_save_request(
                 f"invalid parent_version_ref: {parent_version_ref!r}"
             )
 
-    parameter_version: str | None = None
-    if isinstance(
-        artifact, (JiuyanEventEvidenceArtifact, JiuyanIndustryLogicEvidenceArtifact)
-    ):
-        pa = artifact.producer_authority
-        if pa.authority_kind is not ProducerAuthorityKind.NOT_ENABLED:
-            parameter_version = (
-                f"{pa.authority_kind.value}:{pa.authority_id}:{pa.authority_version or ''}"
-            )
+    parameter_version = derive_m04_parameter_version(artifact)
 
     return ArtifactSaveRequest(
         context=m12_context,
@@ -2125,6 +2147,55 @@ def _evaluate_jiuyan_prep(
     )
 
 
+_M04_BINDING_EXCHANGES = frozenset({"SZ", "SH", "BJ"})
+
+
+def normalize_m04_binding_stock_keys(
+    membership_stock_ids: Sequence[str],
+    claim_stock_ids: Sequence[str],
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """M04 三方绑定层唯一股票键规范化真源。
+
+    官方成员 manifest 实测为裸 6 位码，claims 为带市场后缀的 stock_id；
+    两边只在此处对齐，原始资产与 claims 均不改写。同一裸码在本次绑定
+    输入中只许出现一个市场后缀；出现多个后缀即返回碰撞码，由调用方整腿
+    BLOCKED。绝不按代码前缀猜市场：无后缀证据时裸码仍为裸码。非 A 股
+    6 位码形状的既有身份保持原样精确匹配。
+    """
+    originals = tuple(dict.fromkeys(
+        value.strip()
+        for value in (*membership_stock_ids, *claim_stock_ids)
+        if isinstance(value, str) and value.strip()
+    ))
+    suffixes_by_code: dict[str, set[str]] = {}
+    parsed: dict[str, tuple[str, str | None] | None] = {}
+    for original in originals:
+        code, dot, suffix = original.partition(".")
+        suffix = suffix.upper()
+        if len(code) == 6 and code.isdigit() and (
+            not dot or suffix in _M04_BINDING_EXCHANGES
+        ):
+            parsed[original] = (code, suffix if dot else None)
+            if dot:
+                suffixes_by_code.setdefault(code, set()).add(suffix)
+        else:
+            parsed[original] = None
+    collisions = tuple(sorted(
+        code for code, suffixes in suffixes_by_code.items() if len(suffixes) > 1
+    ))
+    if collisions:
+        return {}, collisions
+    normalized: dict[str, str] = {}
+    for original, item in parsed.items():
+        if item is None:
+            normalized[original] = original
+            continue
+        code, _suffix = item
+        suffixes = suffixes_by_code.get(code, set())
+        normalized[original] = f"{code}.{next(iter(suffixes))}" if suffixes else code
+    return normalized, ()
+
+
 def _evaluate_s_leg_and_sort(
     *,
     request: M04EvidenceRunRequest,
@@ -2253,6 +2324,44 @@ def _evaluate_s_leg_and_sort(
                 Diagnostic(
                     code="M04_S_LEG_CONTRACT_VIOLATION",
                     message="enabled S-leg producer_authority missing non-empty authority_id",
+                )
+            )
+            return (
+                ArtifactStatus.FAILED,
+                pa,
+                (),
+                (),
+                (),
+                _dedup_sort_diagnostics(out_diags),
+            )
+
+    # Stage-2 research cap (13-item ruling item 6): RESEARCH_AGENT is a
+    # candidate/research authority only.  Any ATTRIBUTED claim is a whole-
+    # leg contract violation -- never silently downgraded -- so confirmed
+    # queues stay empty and OPEN-M04-06 stays open.
+    if pa.authority_kind is ProducerAuthorityKind.RESEARCH_AGENT:
+        if pa.authority_version is None or pa.authority_version.strip() == "":
+            out_diags.append(
+                Diagnostic(
+                    code="M04_S_LEG_CONTRACT_VIOLATION",
+                    message="RESEARCH_AGENT producer_authority missing non-empty authority_version",
+                )
+            )
+            return (
+                ArtifactStatus.FAILED,
+                pa,
+                (),
+                (),
+                (),
+                _dedup_sort_diagnostics(out_diags),
+            )
+        if any(c.attribution_state is AttributionState.ATTRIBUTED
+               for c in leg_output.claims):
+            out_diags.append(
+                Diagnostic(
+                    code="M04_S_LEG_CONTRACT_VIOLATION",
+                    message="RESEARCH_AGENT leg returned ATTRIBUTED; formal S-leg "
+                            "is NOT_ENABLED (OPEN-M04-06/07, GOLD_PENDING)",
                 )
             )
             return (
@@ -2410,18 +2519,51 @@ def _evaluate_s_leg_and_sort(
             _dedup_sort_diagnostics(out_diags),
         )
 
+    # 绑定层唯一键口径：manifest 裸 6 位码与 claims 带后缀 stock_id 在此
+    # 规范化；同一裸码多市场后缀 = 身份碰撞，整腿 BLOCKED，不猜市场。
+    t_day_memberships = tuple(
+        m for m in manifest.memberships if m.member_date == request.trade_date
+    )
+    binding_keys, stock_key_collisions = normalize_m04_binding_stock_keys(
+        tuple(m.stock_id for m in t_day_memberships),
+        tuple(c.stock_id for c in effective_claims
+              if isinstance(c.stock_id, str)),
+    )
+    if stock_key_collisions:
+        out_diags.append(
+            Diagnostic(
+                code="M04_STOCK_KEY_COLLISION_BLOCKED",
+                message=(
+                    "同一裸 6 位码在成员/claims 中出现多个市场后缀，"
+                    "绑定身份不唯一，整腿 BLOCKED；不按前缀猜市场: "
+                    + ",".join(stock_key_collisions)
+                ),
+                field="stock_id",
+                key=stock_key_collisions,
+            )
+        )
+        return (
+            ArtifactStatus.BLOCKED,
+            pa,
+            (),
+            (),
+            (),
+            _dedup_sort_diagnostics(out_diags),
+        )
+
     # Build M_T(stock_id) from manifest.memberships (same M01 T-day truth source)
     stock_to_subjects: dict[str, set[str]] = {}
-    for m in manifest.memberships:
-        if m.member_date == request.trade_date:
-            stock_to_subjects.setdefault(m.stock_id, set()).add(m.subject_key)
+    for m in t_day_memberships:
+        stock_to_subjects.setdefault(
+            binding_keys[m.stock_id.strip()], set()
+        ).add(m.subject_key)
 
     # Collect all subjects and candidate_l1_root_ids to resolve in one deterministic RC-01(M) pass
     keys_to_resolve: set[str] = set()
     for c in effective_claims:
         sid = c.stock_id.strip() if isinstance(c.stock_id, str) else ""
         if sid:
-            keys_to_resolve.update(stock_to_subjects.get(sid, ()))
+            keys_to_resolve.update(stock_to_subjects.get(binding_keys[sid], ()))
         if c.candidate_l1_root_id is not None and c.candidate_l1_root_id.strip() != "":
             keys_to_resolve.add(c.candidate_l1_root_id.strip())
 
@@ -2502,7 +2644,7 @@ def _evaluate_s_leg_and_sort(
     def _stock_binding_sets(
         sid: str,
     ) -> tuple[set[str], dict[str, list[str]], set[str], tuple[str, ...]]:
-        m_t = stock_to_subjects.get(sid, set())
+        m_t = stock_to_subjects.get(binding_keys[sid], set())
         proof: dict[str, list[str]] = {}
         u_t: set[str] = set()
         for subj in sorted(m_t):

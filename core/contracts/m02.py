@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Protocol, TypeAlias
 
 from core.contracts.m01 import Diagnostic, ReadResult, Scope
+from core.contracts.m05 import ArtifactStatus
 from source_adapters.market.m01_postgres import (
     CalendarRow,
     EquityDailyRow,
@@ -26,6 +27,16 @@ M03DeferredRef: TypeAlias = object
 DIGEST_SCHEMA_VERSION = "M02-DIGEST-v2"
 M01_CONTRACT_VERSION = "M01-v0.3"
 DEFAULT_RULE_VERSION = "M02-v0.3"
+
+# 阶段2内部验收个股日线硬锚载体（Mira 2026-12-13 预审打回第2项：补资产
+# 载体/生产面，硬锚须能从落库资产读出、禁 SQL 顶替）。归属 M02 第二 kind：
+# M12 CORE_PRODUCER 字面为 M02-M11（core/contracts/m12.py CallerKind），
+# M01 是只读事实层、非核心生产者，故不以 M01 落资产；M02 本就消费 M01
+# read_equity_daily 全市场日线。以下 kind/schema/rule 字面为阶段2工程定形，
+# 交付明文登记，不冒充 Owner/合同冻结字面（同 M06 研究 DTO 口径）。
+M02_EQUITY_ANCHOR_ARTIFACT_KIND = "EQUITY_DAILY_ANCHOR_SNAPSHOT"
+M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION = "M02-EQUITY-ANCHOR-DIGEST-v1"
+M02_EQUITY_ANCHOR_RULE_VERSION = "M02-EQUITY-ANCHOR-v0.1"
 
 CORE_GATE_CAPABILITY_IDS: frozenset[str] = frozenset(
     {
@@ -459,3 +470,90 @@ PHASE1A_STANDARD_DEFERRED_GAPS: tuple[DeferredGapRecord, ...] = (
         disclosure_note="Phase 1A deferred",
     ),
 )
+
+
+@dataclass(frozen=True)
+class EquityDailyAnchorSnapshot:
+    """阶段2内部验收个股日线硬锚资产：一股一日、经 M01 真读口的原值快照。
+
+    只承载调用方显式指定的一只股票一日的 ``read_equity_daily`` 真读结果
+    （装配根当前只为合同 §11.1 硬锚指定 000001.SZ；本 DTO 与生产函数对
+    股票代码无写死，但也不宣称全市场日线资产工程）。价格为源
+    ``stock_daily_snapshot`` numeric(12,4) 原值 Decimal，不改精度；
+    缺行/多行/必填字段缺失在组装层 fail-closed、不造资产，故本 DTO
+    只存在 COMPLETE（无诊断）/PARTIAL（带读口诊断，如 UNKNOWN_NAME）
+    两形。恒 WITHHELD，内部验收资产，不进正式消费与发布。
+    """
+
+    artifact_kind: str
+    trade_date: date
+    cutoff_at: datetime
+    stock_id: str
+    stock_name: str | None
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    pre_close: Decimal
+    pct_chg: Decimal
+    volume_shou: Decimal | None
+    amount_yuan: Decimal | None
+    source: str
+    read_source: str
+    read_quality: str
+    read_semantics: str
+    source_created_at: datetime | None
+    source_updated_at: datetime | None
+    contract_version: str
+    rule_version: str
+    artifact_status: ArtifactStatus
+    digest_publish_eligibility: PublishEligibility
+    publish_eligibility: PublishEligibility
+    diagnostics: tuple[Diagnostic, ...]
+    content_digest: str
+    digest_schema_version: str = M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.artifact_kind != M02_EQUITY_ANCHOR_ARTIFACT_KIND:
+            raise ValueError(
+                f"artifact_kind must be {M02_EQUITY_ANCHOR_ARTIFACT_KIND!r}")
+        if self.read_semantics != "CURRENT_READ":
+            raise ValueError("equity anchor read_semantics must be CURRENT_READ")
+        if self.read_quality not in ("OK", "PARTIAL"):
+            raise ValueError("equity anchor read_quality must be OK or PARTIAL")
+        if self.contract_version != DEFAULT_RULE_VERSION:
+            raise ValueError(f"equity anchor contract_version must be {DEFAULT_RULE_VERSION!r}")
+        if self.rule_version != M02_EQUITY_ANCHOR_RULE_VERSION:
+            raise ValueError("equity anchor rule_version mismatch")
+        if self.digest_schema_version != M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION:
+            raise ValueError("equity anchor digest_schema_version mismatch")
+        if len(self.stock_id) != 9 or not self.stock_id[:6].isdigit() \
+                or self.stock_id[6] != "." or self.stock_id[7:] not in ("SZ", "SH", "BJ"):
+            raise ValueError(f"stock_id must be fully qualified: {self.stock_id!r}")
+        for label in ("open", "high", "low", "close", "pre_close"):
+            value = getattr(self, label)
+            if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+                raise ValueError(f"{label} must be a positive finite Decimal")
+        if not isinstance(self.pct_chg, Decimal) or not self.pct_chg.is_finite():
+            raise ValueError("pct_chg must be a finite Decimal")
+        for label in ("volume_shou", "amount_yuan"):
+            value = getattr(self, label)
+            if value is not None and (not isinstance(value, Decimal)
+                                      or not value.is_finite()):
+                raise ValueError(f"{label} must be a finite Decimal or None")
+        if not self.source.strip() or not self.read_source.strip():
+            raise ValueError("source / read_source must be non-blank")
+        for label in ("cutoff_at", "source_created_at", "source_updated_at"):
+            value = getattr(self, label)
+            if value is not None and (value.tzinfo is None
+                                      or value.utcoffset() is None):
+                raise ValueError(f"{label} must be timezone-aware")
+        expected_status = (ArtifactStatus.PARTIAL if self.diagnostics
+                           else ArtifactStatus.COMPLETE)
+        if self.artifact_status is not expected_status:
+            raise ValueError(
+                "equity anchor artifact_status is PARTIAL with read diagnostics, "
+                "COMPLETE without")
+        if self.digest_publish_eligibility is not PublishEligibility.WITHHELD \
+                or self.publish_eligibility is not PublishEligibility.WITHHELD:
+            raise ValueError("equity anchor is always WITHHELD; internal acceptance only")

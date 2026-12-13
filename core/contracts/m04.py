@@ -133,6 +133,10 @@ class CoverageScope(str, Enum):
 
 class ProducerAuthorityKind(str, Enum):
     NOT_ENABLED = "NOT_ENABLED"
+    # Stage-2 erratum (13-item ruling item 6): research-agent candidate /
+    # research path only.  Not a production authority; OPEN-M04-06 stays
+    # open, ATTRIBUTED and confirmed queues stay forbidden for this kind.
+    RESEARCH_AGENT = "RESEARCH_AGENT"
     DETERMINISTIC_RULE = "DETERMINISTIC_RULE"
     APPROVED_MODEL = "APPROVED_MODEL"
     HUMAN_AUTHORITY = "HUMAN_AUTHORITY"

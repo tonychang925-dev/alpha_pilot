@@ -184,3 +184,15 @@ class M01PostgresM04Bridge(M04M01ReadPort):
             ),
             read_semantics="CURRENT_READ",
         )
+
+    # Stage-2 read-only ports, delegated unchanged (zero SQL here).
+    def discover_jiuyan_committed_batch(self, *, trade_date, purpose):
+        return self._m01.discover_jiuyan_committed_batch(
+            trade_date=trade_date, purpose=purpose)
+
+    def read_df07_limit_facts(self, *, trade_date, purpose):
+        return self._m01.read_df07_limit_facts(trade_date=trade_date, purpose=purpose)
+
+    def read_ths_hot_reasons(self, *, trade_date, stock_codes, purpose):
+        return self._m01.read_ths_hot_reasons(
+            trade_date=trade_date, stock_codes=stock_codes, purpose=purpose)

@@ -941,8 +941,443 @@ class _FrozenModuleVerifier:
         return out
 
 
+
+def _stage2_check(out: list[tuple[str, str]], field: str, actual: Any,
+                  expected: Any) -> None:
+    if actual != expected:
+        out.append((field, f"{field}: {actual!r} != {expected!r}"))
+
+
+def _rw_common_problems(req: ArtifactSaveRequest, module: str) -> list[tuple[str, str]]:
+    """阶段2 RW 共同门；业务归属仍由各模块专属清单核对。"""
+    out: list[tuple[str, str]] = []
+    _stage2_check(out, "producer_module", req.producer_module, module)
+    _stage2_check(out, "operation_channel", req.operation_channel,
+                  OperationChannel.RW_SAVE)
+    _stage2_check(out, "target_write_port", req.target_write_port, WritePortKind.RW)
+    _stage2_check(out, "asset_category", req.asset_category,
+                  AssetCategory.CORE_AUTHORITATIVE)
+    _stage2_check(out, "authority_class", req.authority_class,
+                  AuthorityClass.CORE_AUTHORITATIVE_RESEARCH)
+    _stage2_check(out, "read_semantics", req.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "context.trade_date", req.context.trade_date, req.trade_date)
+    _stage2_check(out, "context.cutoff_at", req.context.cutoff_at, req.cutoff_at)
+    _stage2_check(out, "context.read_semantics", req.context.read_semantics,
+                  "CURRENT_READ")
+    if not is_aware(req.cutoff_at):
+        out.append(("cutoff_at", "cutoff_at 必须 timezone-aware"))
+    if is_blank(req.target_scope_key):
+        out.append(("target_scope_key", "target_scope_key 不得为空"))
+    if req.plan_id is not None or req.plan_version is not None \
+            or req.context.plan_id is not None \
+            or req.context.plan_version is not None:
+        out.append(("plan_id", "RW 核心产物 plan 恒 None"))
+    if (req.scope_tag, req.filter_rationale_refs, req.pool_change_refs,
+            req.report_type, req.template_version,
+            req.referenced_pinned_versions, req.approval_state, req.stale_flag,
+            req.human_confirmation_refs) != (None, (), (), None, None, (), None,
+                                             None, ()):
+        out.append(("extensions", "RW 请求不得携带 CW/WR 扩展字段"))
+    if req.contains_formal_state_mutation_intent is not False:
+        out.append(("contains_formal_state_mutation_intent",
+                    "contains_formal_state_mutation_intent 必须 False"))
+    if req.digest_publish_eligibility is PublishEligibility.NOT_PUBLISHED:
+        out.append(("digest_publish_eligibility",
+                    "保存前 digest_publish_eligibility 不得 NOT_PUBLISHED"))
+    if not req.evidence_refs:
+        out.append(("evidence_refs", "evidence_refs 不得为空"))
+    evidence_ids = [e.evidence_id for e in req.evidence_refs]
+    if len(evidence_ids) != len(set(evidence_ids)):
+        out.append(("evidence_refs", "evidence_id 不得重复"))
+    for e in req.evidence_refs:
+        if e.cutoff_at != req.cutoff_at or not is_aware(e.cutoff_at):
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} cutoff_at 与请求不符/naive"))
+        if e.event_time is not None and not is_aware(e.event_time):
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} event_time naive"))
+        if e.visible_or_imported_at is not None \
+                and not is_aware(e.visible_or_imported_at):
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} visible_or_imported_at naive"))
+    if len(req.upstream_pinned_refs) != len(set(req.upstream_pinned_refs)):
+        out.append(("upstream_pinned_refs", "upstream_pinned_refs 不得重复"))
+    return out
+
+
+class _Stage2Verifier:
+    """精确类型 + 真实摘要重算 + RW 共同门 + 模块专属归属。
+
+    摘要先重算，专属归属收到重算值；自然键不得拿请求或 payload 自报摘要
+    自证。注册只走精确 kind 路由，不设 kind=None 兜底。
+    """
+
+    def __init__(self, module: str, payload_type: type,
+                 compute: Callable[[Any], str],
+                 attribution: Callable[[ArtifactSaveRequest, Any, str],
+                                       list[tuple[str, str]]]) -> None:
+        self._module = module
+        self._payload_type = payload_type
+        self._compute = compute
+        self._attribution = attribution
+
+    def verify_payload_and_metadata(self, *, request: ArtifactSaveRequest
+                                    ) -> PayloadIntegrityCheckResult:
+        payload = request.payload_envelope
+        if type(payload) is not self._payload_type:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_METADATA_PAYLOAD_MISMATCH,
+                (_diag(M12_METADATA_PAYLOAD_MISMATCH,
+                       f"payload 精确类型 {type(payload).__name__} 非 "
+                       f"{self._payload_type.__name__}", "payload_envelope"),))
+        try:
+            verified = self._compute(payload)
+        except (TypeError, ValueError, AttributeError, KeyError) as exc:
+            return PayloadIntegrityCheckResult(
+                False, None, M12_DIGEST_PAYLOAD_MISMATCH,
+                (_diag(M12_DIGEST_PAYLOAD_MISMATCH,
+                       f"源模块摘要重算失败: {type(exc).__name__}: {exc}",
+                       "content_digest"),))
+        if verified != request.content_digest or verified != payload.content_digest:
+            return PayloadIntegrityCheckResult(
+                False, verified, M12_DIGEST_PAYLOAD_MISMATCH,
+                (_diag(M12_DIGEST_PAYLOAD_MISMATCH,
+                       "重算摘要与请求或 payload content_digest 不符",
+                       "content_digest"),))
+        try:
+            problems = _rw_common_problems(request, self._module)
+            problems += self._attribution(request, payload, verified)
+        except (TypeError, ValueError, AttributeError, KeyError) as exc:
+            return PayloadIntegrityCheckResult(
+                False, verified, M12_METADATA_PAYLOAD_MISMATCH,
+                (_diag(M12_METADATA_PAYLOAD_MISMATCH,
+                       f"归属派生失败: {type(exc).__name__}: {exc}",
+                       "payload_envelope"),))
+        if problems:
+            return PayloadIntegrityCheckResult(
+                False, verified, M12_METADATA_PAYLOAD_MISMATCH,
+                tuple(_diag(M12_METADATA_PAYLOAD_MISMATCH, m, f)
+                      for f, m in problems))
+        return PayloadIntegrityCheckResult(True, verified)
+
+
+def _m02_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                              verified: str) -> list[tuple[str, str]]:
+    # 证据与披露直接复用装配面唯一派生函数。懒 import 是层级纪律：
+    # runtime 适配面不进本文件顶层，且已核它不回 import 本模块。
+    from core.contracts.m02 import PHASE1A_STANDARD_DEFERRED_GAPS
+    from runtime.e2e_stage2_m02m04 import (
+        M02_CONTRACT_VERSION, M02_DIGEST_SCHEMA, M02_INDEX_IDS, M02_KIND,
+        M02_SUBJECT_REF, m02_evidence_refs, m02_limitations,
+    )
+
+    out: list[tuple[str, str]] = []
+    _stage2_check(out, "artifact_kind", req.artifact_kind, M02_KIND)
+    _stage2_check(out, "subject_ref", req.subject_ref, M02_SUBJECT_REF)
+    _stage2_check(out, "target_scope_key", req.target_scope_key, "MARKET_WIDE")
+    _stage2_check(out, "contract_version", req.contract_version,
+                  M02_CONTRACT_VERSION)
+    _stage2_check(out, "rule_version", req.rule_version, M02_CONTRACT_VERSION)
+    _stage2_check(out, "payload.rule_version", p.rule_version,
+                  M02_CONTRACT_VERSION)
+    _stage2_check(out, "digest_schema_version", req.digest_schema_version,
+                  M02_DIGEST_SCHEMA)
+    _stage2_check(out, "trade_date", req.trade_date, p.trade_date)
+    _stage2_check(out, "cutoff_at", req.cutoff_at, p.cutoff_at)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    _stage2_check(out, "artifact_status", req.artifact_status.value,
+                  p.composite_status.value)
+    _stage2_check(out, "digest_publish_eligibility",
+                  req.digest_publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    _stage2_check(out, "natural_version_key", req.natural_version_key,
+                  f"m02-{p.trade_date:%Y%m%d}-{verified}")
+    _stage2_check(out, "upstream_pinned_refs", tuple(req.upstream_pinned_refs), ())
+    _stage2_check(out, "handover_edges", tuple(req.handover_edges), ())
+    _stage2_check(out, "scope_version", req.scope_version, None)
+    _stage2_check(out, "parameter_version", req.parameter_version, None)
+    _stage2_check(out, "parent_version_ref", req.parent_version_ref, None)
+    if p.provenance.strict_pit is not False:
+        out.append(("provenance.strict_pit",
+                    "阶段2 CURRENT_READ 要求 strict_pit=False"))
+    capabilities = tuple(s.capability_id for s in p.provenance.input_sources)
+    _stage2_check(out, "provenance.input_sources", frozenset(capabilities),
+                  frozenset({"M02.CALENDAR", "M02.E01.BASE",
+                             "M02.E02.BREADTH", "M02.E05.BIG_LOSS",
+                             "M02.E08.TUSHARE_FLOW"}))
+    if len(capabilities) != 5:
+        out.append(("provenance.input_sources", "M02 provenance 必须恰五源"))
+    if any(s.read_semantics != "CURRENT_READ"
+           for s in p.provenance.input_sources):
+        out.append(("provenance.input_sources",
+                    "M02 五源 read_semantics 必须 CURRENT_READ"))
+    _stage2_check(
+        out, "provenance.input_qualities", tuple(p.provenance.input_qualities),
+        (("M02.E01.BASE", p.e01.input_quality),
+         ("M02.E02.BREADTH", p.e02.input_quality),
+         ("M02.E05.BIG_LOSS", p.e05.input_quality),
+         ("M02.E08.TUSHARE_FLOW", p.e08.input_quality)))
+    index_ids = frozenset(f.index_id for f in p.e01.f01_fields)
+    # E01 整腿 BLOCKED/FAILED 时引擎如实给空 fields；该受限产物仍须能
+    # 原状态落库。除此一形外，七指集合精确，不缩集、不补指。
+    if not (not p.e01.f01_fields
+            and p.e01.status.value in ("BLOCKED", "FAILED")):
+        _stage2_check(out, "e01.f01_fields", index_ids, frozenset(M02_INDEX_IDS))
+    _stage2_check(out, "deferred_gaps", tuple(p.deferred_gaps),
+                  PHASE1A_STANDARD_DEFERRED_GAPS)
+    if p.provenance.scope_evidence_authority is not None \
+            or p.provenance.scope_evidence_version is not None \
+            or p.provenance.scope_complete is not False \
+            or p.e02.scope_complete is not False \
+            or p.e05.scope_complete is not False \
+            or p.e08.scope_complete is not False:
+        out.append(("provenance.scope_complete",
+                    "阶段2 market_scope=None：范围证据须为空且 scope_complete=False"))
+    _stage2_check(out, "evidence_refs", tuple(req.evidence_refs),
+                  m02_evidence_refs(p))
+    for item in m02_limitations(p):
+        if item not in req.limitations_and_open_disclosures:
+            out.append(("limitations_and_open_disclosures", f"缺披露 {item!r}"))
+    return out
+
+
+def _m02_equity_anchor_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                                            verified: str) -> list[tuple[str, str]]:
+    from core.contracts.m02 import (
+        M02_EQUITY_ANCHOR_ARTIFACT_KIND,
+        M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        M02_EQUITY_ANCHOR_RULE_VERSION,
+    )
+    from engines.market_state_engine.m02_equity_anchor import (
+        derive_equity_anchor_natural_version_key,
+    )
+    from runtime.e2e_stage2_m02m04 import (
+        M02_CONTRACT_VERSION, equity_anchor_evidence_refs,
+        equity_anchor_limitations,
+    )
+
+    out: list[tuple[str, str]] = []
+    _stage2_check(out, "artifact_kind", req.artifact_kind,
+                  M02_EQUITY_ANCHOR_ARTIFACT_KIND)
+    _stage2_check(out, "payload.artifact_kind", p.artifact_kind,
+                  M02_EQUITY_ANCHOR_ARTIFACT_KIND)
+    _stage2_check(out, "subject_ref", req.subject_ref, f"equity:{p.stock_id}")
+    _stage2_check(out, "target_scope_key", req.target_scope_key, p.stock_id)
+    _stage2_check(out, "contract_version", req.contract_version,
+                  M02_CONTRACT_VERSION)
+    _stage2_check(out, "payload.contract_version", p.contract_version,
+                  M02_CONTRACT_VERSION)
+    _stage2_check(out, "rule_version", req.rule_version,
+                  M02_EQUITY_ANCHOR_RULE_VERSION)
+    _stage2_check(out, "payload.rule_version", p.rule_version,
+                  M02_EQUITY_ANCHOR_RULE_VERSION)
+    _stage2_check(out, "digest_schema_version", req.digest_schema_version,
+                  M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "payload.digest_schema_version", p.digest_schema_version,
+                  M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "trade_date", req.trade_date, p.trade_date)
+    _stage2_check(out, "cutoff_at", req.cutoff_at, p.cutoff_at)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    _stage2_check(out, "payload.read_semantics", p.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "artifact_status", req.artifact_status.value,
+                  p.artifact_status.value)
+    _stage2_check(out, "digest_publish_eligibility",
+                  req.digest_publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "payload.digest_publish_eligibility",
+                  p.digest_publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "natural_version_key", req.natural_version_key,
+                  derive_equity_anchor_natural_version_key(
+                      p, verified_digest=verified))
+    _stage2_check(out, "upstream_pinned_refs", tuple(req.upstream_pinned_refs), ())
+    _stage2_check(out, "handover_edges", tuple(req.handover_edges), ())
+    _stage2_check(out, "scope_version", req.scope_version, None)
+    _stage2_check(out, "parameter_version", req.parameter_version, None)
+    _stage2_check(out, "parent_version_ref", req.parent_version_ref, None)
+    _stage2_check(out, "evidence_refs", tuple(req.evidence_refs),
+                  equity_anchor_evidence_refs(p))
+    for item in equity_anchor_limitations(p):
+        if item not in req.limitations_and_open_disclosures:
+            out.append(("limitations_and_open_disclosures", f"缺披露 {item!r}"))
+    return out
+
+
+def _m04_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                              verified: str) -> list[tuple[str, str]]:
+    from core.contracts.m04 import (
+        CANONICAL_ARTIFACT_ORDER, CONTRACT_VERSION_FROZEN,
+        DIGEST_SCHEMA_VERSION, M04_ARTIFACT_SUBJECT_REFS, M04_RULE_VERSION,
+        JiuyanEventEvidenceArtifact, JiuyanIndustryLogicEvidenceArtifact,
+        JyhfEventEvidenceArtifact,
+    )
+    from engines.theme_engine.m04_root_evidence import (
+        derive_digest_publish_eligibility,
+        derive_m04_limitations_and_disclosures,
+        derive_m04_natural_version_key, derive_m04_parameter_version,
+        derive_scope_version,
+    )
+    from runtime.e2e_stage2_m02m04 import M04_TARGET_SCOPE_KEY
+
+    out: list[tuple[str, str]] = []
+    if p.artifact_kind not in CANONICAL_ARTIFACT_ORDER:
+        out.append(("artifact_kind", f"未知 M04 kind {p.artifact_kind!r}"))
+        return out
+    _stage2_check(out, "artifact_kind", req.artifact_kind, p.artifact_kind)
+    _stage2_check(out, "subject_ref", req.subject_ref,
+                  M04_ARTIFACT_SUBJECT_REFS[p.artifact_kind])
+    _stage2_check(out, "target_scope_key", req.target_scope_key,
+                  M04_TARGET_SCOPE_KEY)
+    _stage2_check(out, "contract_version", req.contract_version,
+                  CONTRACT_VERSION_FROZEN)
+    _stage2_check(out, "payload.contract_version", p.contract_version,
+                  CONTRACT_VERSION_FROZEN)
+    _stage2_check(out, "rule_version", req.rule_version, M04_RULE_VERSION)
+    _stage2_check(out, "digest_schema_version", req.digest_schema_version,
+                  DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "payload.digest_schema_version", p.digest_schema_version,
+                  DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "trade_date", req.trade_date, p.trade_date)
+    _stage2_check(out, "cutoff_at", req.cutoff_at, p.cutoff_at)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    _stage2_check(out, "payload.read_semantics", p.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "artifact_status", req.artifact_status.value,
+                  p.artifact_status.value)
+    _stage2_check(out, "digest_publish_eligibility",
+                  req.digest_publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    _stage2_check(out, "payload.digest_publish_eligibility",
+                  p.digest_publish_eligibility.value,
+                  derive_digest_publish_eligibility(p.artifact_status).value)
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    if p.directory_view is None:
+        out.append(("directory_view", "阶段2 M04 必须绑定双快照 directory_view"))
+    _stage2_check(out, "scope_version", req.scope_version,
+                  derive_scope_version(p.directory_view))
+    # payload 摘要已先与重算值核等，故引擎自然键派生不采信未核自报值。
+    _stage2_check(out, "natural_version_key", req.natural_version_key,
+                  derive_m04_natural_version_key(p))
+    _stage2_check(out, "parameter_version", req.parameter_version,
+                  derive_m04_parameter_version(p))
+    _stage2_check(out, "upstream_pinned_refs", tuple(req.upstream_pinned_refs), ())
+    _stage2_check(out, "handover_edges", tuple(req.handover_edges), ())
+    _stage2_check(out, "limitations_and_open_disclosures",
+                  tuple(req.limitations_and_open_disclosures),
+                  derive_m04_limitations_and_disclosures(p))
+    limited = {"BLOCKED", "FAILED", "UNKNOWN", "NOT_EVALUABLE", "PARTIAL"}
+    for e in req.evidence_refs:
+        if (e.source_quality in limited
+                or e.license_and_retention_class == "UNAVAILABLE_SOURCE_AUDIT_NOTE") \
+                and is_blank(e.verification_limit_note):
+            out.append(("evidence_refs",
+                        f"受限 EvidenceRef {e.evidence_id!r} 缺 verification_limit_note"))
+    if p.artifact_status.value in ("BLOCKED", "FAILED") and not p.diagnostics:
+        out.append(("diagnostics", "BLOCKED/FAILED M04 产物诊断不得为空"))
+    if isinstance(p, JyhfEventEvidenceArtifact) \
+            and p.artifact_status.value == "BLOCKED" and p.records:
+        out.append(("records", "BLOCKED JYHF 产物不得携带事件记录"))
+    if isinstance(p, (JiuyanEventEvidenceArtifact,
+                      JiuyanIndustryLogicEvidenceArtifact)):
+        confirmed = (p.confirmed_queue
+                     if isinstance(p, JiuyanEventEvidenceArtifact)
+                     else p.confirmed_dataset)
+        candidate = (p.candidate_queue
+                     if isinstance(p, JiuyanEventEvidenceArtifact)
+                     else p.candidate_dataset)
+        authority = p.producer_authority
+        kind = authority.authority_kind.value
+        if kind == "RESEARCH_AGENT":
+            if is_blank(authority.authority_id) \
+                    or is_blank(authority.authority_version):
+                out.append(("producer_authority",
+                            "RESEARCH_AGENT authority_id/version 不得为空"))
+            if confirmed:
+                out.append(("confirmed_queue", "研究腿 confirmed 恒空"))
+            records = (*confirmed, *candidate, *p.rejected_diagnostics)
+            if any(r.attribution_state.value == "ATTRIBUTED" for r in records):
+                out.append(("attribution_state", "研究腿硬拒 ATTRIBUTED"))
+            if any(r.producer_authority != authority for r in records):
+                out.append(("producer_authority",
+                            "研究记录权威与产物权威不符"))
+        elif kind == "NOT_ENABLED":
+            if confirmed or candidate:
+                out.append(("producer_authority",
+                            "NOT_ENABLED 不得携带 confirmed/candidate 记录"))
+        else:
+            out.append(("producer_authority",
+                        f"阶段2未启用正式 S 腿权威 {kind!r}"))
+    return out
+
+
+def _m06_formal_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                                     verified: str) -> list[tuple[str, str]]:
+    from runtime.e2e_stage2_m06 import m06_formal_attribution_problems
+
+    out = list(m06_formal_attribution_problems(req, p))
+    _stage2_check(out, "payload.artifact_kind", p.artifact_kind,
+                  "INDUSTRY_LOGIC_EVALUATION")
+    _stage2_check(out, "payload.read_semantics", p.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "payload.digest_schema_version", p.digest_schema_version,
+                  req.digest_schema_version)
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    authority = p.s_leg_producer_authority
+    if authority.authority_kind.value != "NOT_ENABLED":
+        _stage2_check(
+            out, "parameter_version", req.parameter_version,
+            f"{authority.authority_kind.value}:{authority.authority_id}:"
+            f"{authority.authority_version}:"
+            f"{authority.owner_authorization_record_ref}")
+    if p.scope_ref.scope_source_type.value == "M05_CANDIDATE" \
+            and is_blank(p.scope_ref.m05_pinned_version_ref):
+        out.append(("scope_ref", "M05_CANDIDATE 缺 m05_pinned_version_ref"))
+    return out
+
+
+def _m06_research_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                                       verified: str) -> list[tuple[str, str]]:
+    from runtime.e2e_stage2_m06 import m06_research_attribution_problems
+
+    out = list(m06_research_attribution_problems(req, p))
+    _stage2_check(out, "payload.artifact_kind", p.artifact_kind,
+                  "INDUSTRY_LOGIC_RESEARCH_EVALUATION")
+    _stage2_check(out, "payload.contract_version", p.contract_version,
+                  req.contract_version)
+    _stage2_check(out, "payload.read_semantics", p.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "payload.digest_schema_version", p.digest_schema_version,
+                  req.digest_schema_version)
+    _stage2_check(out, "payload.digest_publish_eligibility",
+                  p.digest_publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value, "WITHHELD")
+    _stage2_check(out, "parameter_version", req.parameter_version,
+                  f"RESEARCH_AGENT:{p.judge_id}:{p.judge_rule_version}")
+    _stage2_check(out, "parent_version_ref", req.parent_version_ref, None)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    if is_blank(p.scope_ref.m05_pinned_version_ref):
+        out.append(("scope_ref", "研究产物缺 m05_pinned_version_ref"))
+    return out
+
+
 def default_digest_verifiers() -> DigestVerifierRegistry:
-    """只注册 Contract §5.1 已冻结：M03/M05/M08/M09/M10（真实摘要函数）。"""
+    """注册已冻结 M03/M05/M08/M09/M10 与阶段2精确 kind 路由。
+
+    阶段2只注册 M02 复合/个股硬锚、M04 五 kind、M06 正式/研究、M07 的精确
+    ``(module, schema, kind)``，不设 kind=None 兜底。runtime 归属函数在
+    核验时懒 import，避免 support engine 顶层反向依赖装配面。
+    """
     from core.contracts.m03 import M03ObjectResult
     from core.contracts.m05 import FixedCandidateSet
     from core.contracts.m08 import MainlineAdjudicationBatchResult
@@ -958,6 +1393,36 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
         compute_content_digest as m05_digest)
     from engines.theme_engine.m09_mainline_cycle import compute_content_digest as m09_digest
     from engines.theme_engine.m10_role_research import compute_content_digest as m10_digest
+    from core.contracts.m02 import (
+        M02_EQUITY_ANCHOR_ARTIFACT_KIND,
+        M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        EquityDailyAnchorSnapshot, MarketEnvironmentComposite,
+    )
+    from core.contracts.m04 import (
+        CANONICAL_ARTIFACT_ORDER as M04_KINDS,
+        DIGEST_SCHEMA_VERSION as M04_DIGEST_SCHEMA,
+        JiuyanEventEvidenceArtifact, JiuyanIndustryLogicEvidenceArtifact,
+        JyhfEventEvidenceArtifact, OfficialRootFundingScope,
+        SubjectMembershipCoverageManifest,
+    )
+    from core.contracts.m06 import (
+        DIGEST_SCHEMA_VERSION as M06_DIGEST_SCHEMA, M06_ARTIFACT_KIND,
+        M06_RESEARCH_ARTIFACT_KIND, M06_RESEARCH_DIGEST_SCHEMA_VERSION,
+        IndustryLogicEvaluationResult, IndustryLogicResearchEvaluation,
+    )
+    from core.contracts.m07 import ARTIFACT_KIND_M07
+    from core.contracts.m07 import DIGEST_SCHEMA_VERSION as M07_DIGEST_SCHEMA
+    from engines.market_state_engine.m02_equity_anchor import (
+        compute_equity_anchor_content_digest)
+    from engines.market_state_engine.m02_market_env import (
+        compute_content_digest as m02_digest)
+    from engines.theme_engine.m04_root_evidence import (
+        compute_content_digest as m04_digest)
+    from engines.theme_engine.m06_industry_logic import (
+        compute_content_digest as m06_digest)
+    from engines.theme_engine.m06_research import compute_research_content_digest
+    from engines.theme_engine.m07_market_recognition import M07DigestVerifier
+    from runtime.e2e_stage2_m02m04 import M02_DIGEST_SCHEMA, M02_KIND
 
     registry = DigestVerifierRegistry()
     registry._register("M03", "M03-DIGEST-v1",
@@ -971,6 +1436,47 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
         FadeR2SentimentResult, MainlinePersistenceResult), m09_digest))
     registry._register("M10", "M10-DIGEST-v1", _FrozenModuleVerifier(
         "M10", (PreCycleRoleFactsResult, PostCycleRoleStudyResult), m10_digest))
+    registry._register(
+        "M02", M02_DIGEST_SCHEMA,
+        _Stage2Verifier("M02", MarketEnvironmentComposite, m02_digest,
+                        _m02_attribution_problems),
+        artifact_kind=M02_KIND)
+    registry._register(
+        "M02", M02_EQUITY_ANCHOR_DIGEST_SCHEMA_VERSION,
+        _Stage2Verifier("M02", EquityDailyAnchorSnapshot,
+                        compute_equity_anchor_content_digest,
+                        _m02_equity_anchor_attribution_problems),
+        artifact_kind=M02_EQUITY_ANCHOR_ARTIFACT_KIND)
+    m04_types = {
+        "SUBJECT_MEMBERSHIP_COVERAGE_MANIFEST": SubjectMembershipCoverageManifest,
+        "OFFICIAL_ROOT_FUNDING_SCOPE": OfficialRootFundingScope,
+        "JYHF_EVENT_EVIDENCE": JyhfEventEvidenceArtifact,
+        "JIUYAN_EVENT_EVIDENCE": JiuyanEventEvidenceArtifact,
+        "JIUYAN_INDUSTRY_LOGIC_EVIDENCE": JiuyanIndustryLogicEvidenceArtifact,
+    }
+    if tuple(m04_types) != M04_KINDS:
+        raise RuntimeError("M04 精确注册表与 CANONICAL_ARTIFACT_ORDER 不符")
+    for kind, payload_type in m04_types.items():
+        registry._register(
+            "M04", M04_DIGEST_SCHEMA,
+            _Stage2Verifier("M04", payload_type, m04_digest,
+                            _m04_attribution_problems),
+            artifact_kind=kind)
+    registry._register(
+        "M06", M06_DIGEST_SCHEMA,
+        _Stage2Verifier("M06", IndustryLogicEvaluationResult, m06_digest,
+                        _m06_formal_attribution_problems),
+        artifact_kind=M06_ARTIFACT_KIND)
+    registry._register(
+        "M06", M06_RESEARCH_DIGEST_SCHEMA_VERSION,
+        _Stage2Verifier("M06", IndustryLogicResearchEvaluation,
+                        compute_research_content_digest,
+                        _m06_research_attribution_problems),
+        artifact_kind=M06_RESEARCH_ARTIFACT_KIND)
+    # M07 引擎 verifier 的 route_key 字段序为 (module, kind, schema)；
+    # M12 registry 固定为 (module, schema, kind)，此处显式按 registry 序注册。
+    registry._register("M07", M07_DIGEST_SCHEMA, M07DigestVerifier(),
+                       artifact_kind=ARTIFACT_KIND_M07)
     return registry._freeze()
 
 

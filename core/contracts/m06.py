@@ -14,9 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
+import re
 from typing import Any, Mapping, Protocol, Sequence
 
-from core.contracts.m01 import Diagnostic
+from core.contracts.m01 import Diagnostic, DirectorySnapshotView
 from core.contracts.m04 import (
     ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND,
     READONLY_EXECUTION_MODES,
@@ -40,6 +41,7 @@ from core.contracts.m04 import (
     M12DigestVerifierProtocol,
     OperationChannel,
     PayloadIntegrityCheckResult,
+    ProducerAuthorityRef,
     RootMapEntry,
     SaveHandoverReceipt,
     SnapshotDomain,
@@ -74,6 +76,14 @@ M06_M_LEG_RULE_VERSION = "M06-RULES-v0.1"
 DIGEST_SCHEMA_VERSION = "M06-DIGEST-v1"
 READ_SEMANTICS_PHASE1A = "CURRENT_READ"
 READ_SEMANTICS_PIT_REJECTED = "PIT_REJECTED"
+
+# 阶段2研究隔离产物（13项批复第9/10项定 kind/自然键/四绑定；以下
+# schema/rule 字面为工程定形，交付明文登记，不冒充 Owner 冻结判据）。
+M06_RESEARCH_ARTIFACT_KIND = "INDUSTRY_LOGIC_RESEARCH_EVALUATION"
+M06_RESEARCH_DIGEST_SCHEMA_VERSION = "M06-RESEARCH-DIGEST-v1"
+M06_RESEARCH_EVIDENCE_SET_SCHEMA = "M06-RESEARCH-EVIDENCE-SET-v1"
+M06_RESEARCH_RULE_VERSION = "M06-RESEARCH-RULES-v0.1"
+M06_RESEARCH_DRAFT_ENVELOPE_SCHEMA = "M06-RESEARCH-DRAFT-ENVELOPE-v1"
 
 # OPEN-M06-04: logic_type enum unfrozen -> non-terminal outputs strictly require "UNKNOWN"
 LOGIC_TYPE_ENUM_FROZEN = False
@@ -412,7 +422,7 @@ class WorkshopL1ProofReadResult:
     """Source 3 (WORKSHOP_SPECIFIED) M04 RC-01(M) official L1 eligibility proof projection."""
 
     read_status: ArtifactStatus
-    directory_view: tuple[str, str, str] | None
+    directory_view: DirectorySnapshotView | None
     entries: tuple[RootMapEntry, ...]
     diagnostics: tuple[Diagnostic, ...] = ()
 
@@ -973,6 +983,182 @@ class IndustryLogicEvaluationResult:
                     )
 
 
+# ---------------------------------------------------------------------------
+# 阶段2研究隔离产物 DTO（与正式确认池分命名空间，永不进 M08 正式消费）
+# ---------------------------------------------------------------------------
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class ResearchEvidenceRef:
+    """可引证研究证据：仅 root 命中、span COMPLETE、带 claim_text 的
+    UNIQUE_CANDIDATE 候选记录。claim_text 本体不重复落研究产物，靠
+    M04 pinned ref + claim_id + span 回读复核；claim_text_sha256 绑内容。"""
+
+    evidence_ref_id: str  # research: 命名空间
+    source_track: M04EvidenceTrack
+    trade_date: date
+    m04_pinned_version_ref: str
+    m04_content_digest: str
+    claim_id: str
+    batch_id: str
+    group_index: int
+    member_index: int
+    stock_id: str
+    verified_l1_root_id: str
+    match_role: RootMatchRole
+    attribution_state: AttributionState
+    official_member_subject_keys: tuple[str, ...]
+    claim_text_sha256: str
+    span_start: int | None
+    span_end: int | None
+    span_matched_text: str | None
+    timestamps: TripartiteTimestamps
+    producer_authority: ProducerAuthorityRef
+
+    def __post_init__(self) -> None:
+        if not self.evidence_ref_id.startswith("research:"):
+            raise ValueError("ResearchEvidenceRef.evidence_ref_id must use research: namespace")
+        if self.attribution_state is not AttributionState.UNIQUE_CANDIDATE:
+            raise ValueError(
+                "citable research evidence is UNIQUE_CANDIDATE only; "
+                "ATTRIBUTED belongs to the formal pool, other states are audit-only"
+            )
+        if not _SHA256_HEX_RE.fullmatch(self.claim_text_sha256 or ""):
+            raise ValueError("claim_text_sha256 must be lowercase SHA-256 hex")
+
+
+@dataclass(frozen=True)
+class ResearchAuditRef:
+    """研究审计目录项（拒识/未确认），draft 不可引证。"""
+
+    audit_ref_id: str  # research-audit: 命名空间
+    source_track: M04EvidenceTrack
+    trade_date: date
+    m04_pinned_version_ref: str
+    source_record_id: str
+    attribution_state: AttributionState | None
+    reason_code: str | None
+    not_citable_in_research_judgment: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.audit_ref_id.startswith("research-audit:"):
+            raise ValueError("ResearchAuditRef.audit_ref_id must use research-audit: namespace")
+        if self.not_citable_in_research_judgment is not True:
+            raise ValueError("ResearchAuditRef.not_citable_in_research_judgment must always be True")
+
+
+@dataclass(frozen=True)
+class JiuyanSourceShaVerification:
+    """受控原文口复核记录（批复第7项口径：prep.source_sha256 与重读批头
+    精确相等 + 头计数=组/成员行数 + batch/日期/committed 三绑定；
+    jsonb 已失原字节形，不宣称源文件字节级复算）。"""
+
+    trade_date: date
+    batch_id: str
+    prep_source_sha256: str
+    reread_batch_source_sha256: str
+    declared_group_count: int
+    actual_group_count: int
+    declared_member_count: int
+    actual_member_count: int
+    committed: bool
+
+    def __post_init__(self) -> None:
+        if self.prep_source_sha256 != self.reread_batch_source_sha256:
+            raise ValueError("Jiuyan source SHA mismatch: prep != reread batch head")
+        if self.declared_group_count != self.actual_group_count:
+            raise ValueError("CONFLICT_DECLARED_COUNTS: group count")
+        if self.declared_member_count != self.actual_member_count:
+            raise ValueError("CONFLICT_DECLARED_COUNTS: member count")
+        if self.committed is not True:
+            raise ValueError("Jiuyan batch must be committed")
+
+
+@dataclass(frozen=True)
+class IndustryLogicResearchEvaluation:
+    """阶段2研究判定独立隔离产物（批复第9项）。
+
+    同 CORE_AUTHORITATIVE 存储类别 + 独立 kind/自然键命名空间；类别是
+    存储面，不代表正式确认。恒 WITHHELD，永不进 M08 正式消费。draft
+    唯一形状 SlegSemanticDraft，四绑定（文件 SHA-256 + 证据 ref 集摘要
+    + 窗口 + scope）在本 DTO 与载入层承载。正式未保存（如 F5）时
+    formal_pinned_version_ref=None，不造正式 ref。
+    """
+
+    artifact_kind: str
+    trade_date: date
+    cutoff_at: datetime
+    evaluation_window: EvaluationWindow
+    scope_ref: LegalResearchScopeRef
+    m04_pinned_refs: tuple[str, ...]
+    formal_evaluation_version: str | None
+    formal_artifact_status: ArtifactStatus
+    formal_pinned_version_ref: str | None
+    research_evidence_catalog: tuple[ResearchEvidenceRef, ...]
+    research_audit_catalog: tuple[ResearchAuditRef, ...]
+    evidence_ref_set_digest: str
+    evidence_ref_set_schema: str
+    draft: SlegSemanticDraft
+    draft_file_sha256: str
+    judge_id: str
+    judge_rule_version: str
+    source_sha_verifications: tuple[JiuyanSourceShaVerification, ...]
+    read_semantics: str
+    contract_version: str
+    rule_version: str
+    artifact_status: ArtifactStatus
+    digest_publish_eligibility: PublishEligibility
+    publish_eligibility: PublishEligibility
+    diagnostics: tuple[Diagnostic, ...]
+    content_digest: str
+    digest_schema_version: str = M06_RESEARCH_DIGEST_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.artifact_kind != M06_RESEARCH_ARTIFACT_KIND:
+            raise ValueError(f"artifact_kind must be {M06_RESEARCH_ARTIFACT_KIND!r}")
+        if self.read_semantics != READ_SEMANTICS_PHASE1A:
+            raise ValueError("research read_semantics must be CURRENT_READ")
+        if self.contract_version != CONTRACT_VERSION_FROZEN:
+            raise ValueError(
+                f"research contract_version must be frozen {CONTRACT_VERSION_FROZEN!r}; "
+                "DRAFT rejected (stage-2 registration)"
+            )
+        if self.digest_schema_version != M06_RESEARCH_DIGEST_SCHEMA_VERSION:
+            raise ValueError("research digest_schema_version mismatch")
+        if self.evidence_ref_set_schema != M06_RESEARCH_EVIDENCE_SET_SCHEMA:
+            raise ValueError("research evidence_ref_set_schema mismatch")
+        if self.scope_ref.scope_source_type is not ScopeSourceType.M05_CANDIDATE:
+            raise ValueError("stage-2 research scope is M05_CANDIDATE only; Live/workshop not touched")
+        if type(self.draft) is not SlegSemanticDraft:
+            raise ValueError("draft must be exactly SlegSemanticDraft")
+        if self.artifact_status not in (ArtifactStatus.PARTIAL, ArtifactStatus.UNKNOWN):
+            raise ValueError("research artifact_status is PARTIAL (draft COMPLETE) or UNKNOWN only")
+        if (
+            self.digest_publish_eligibility is not PublishEligibility.WITHHELD
+            or self.publish_eligibility is not PublishEligibility.WITHHELD
+        ):
+            raise ValueError("research product is always WITHHELD; never publishable")
+        for label, value in (
+            ("draft_file_sha256", self.draft_file_sha256),
+            ("evidence_ref_set_digest", self.evidence_ref_set_digest),
+        ):
+            if not _SHA256_HEX_RE.fullmatch(value or ""):
+                raise ValueError(f"{label} must be lowercase SHA-256 hex")
+        if not (self.judge_id or "").strip() or not (self.judge_rule_version or "").strip():
+            raise ValueError("judge_id / judge_rule_version must be non-blank")
+        citable = {r.evidence_ref_id for r in self.research_evidence_catalog}
+        audit = {r.audit_ref_id for r in self.research_audit_catalog}
+        if len(citable) != len(self.research_evidence_catalog):
+            raise ValueError("duplicate research evidence_ref_id")
+        if citable & audit:
+            raise ValueError("research citable/audit namespaces overlap")
+        for ref in (*self.draft.supporting_evidence_refs, *self.draft.counter_evidence_refs):
+            if ref not in citable:
+                raise ValueError(f"draft cites non-citable research ref {ref!r}")
+
+
 @dataclass(frozen=True)
 class M06HandoverReceipt:
     """100% isomorphic to M12 Contract v0.1 SaveHandoverReceipt."""
@@ -1059,6 +1245,17 @@ class ControlledM06Evaluator(Protocol):
 
 
 __all__ = [
+    "ResearchEvidenceRef",
+    "ResearchAuditRef",
+    "ProducerAuthorityRef",
+    "M06_RESEARCH_RULE_VERSION",
+    "M06_RESEARCH_EVIDENCE_SET_SCHEMA",
+    "M06_RESEARCH_DRAFT_ENVELOPE_SCHEMA",
+    "M06_RESEARCH_DIGEST_SCHEMA_VERSION",
+    "M06_RESEARCH_ARTIFACT_KIND",
+    "JiuyanSourceShaVerification",
+    "IndustryLogicResearchEvaluation",
+    "DirectorySnapshotView",
     "ALLOWED_WRITE_PORTS_UPPER_BOUND_BY_CALLER_KIND",
     "ArtifactSaveRequest",
     "ArtifactStatus",
