@@ -3,8 +3,8 @@
 定位写清：本件只验「M12 真口拒识 + M13 前置拒识零写资产行查账」，
 绝不冒充层 2 PASS。层 2（M14 AP-R26 真实结果集 → 生成 → WR 落库 →
 批准/发布全链正向）NOT_RUN：M14 无、OPEN-M13-01/02/04/05 未裁、
-OPEN-M13-10③ 最小元数据/历史/固化序/原子口全缺、OPEN-10④
-M13-DIGEST-v1 未注册（且 M12 typed-JSON 白名单无 M13 DTO/bytes）。
+阶段4对齐期：minimal/余七法与白名单/bytes 已落，WR 生产路由仍未注册
+（B4-01 硬门 + B4-14 限长未冻），正式正向 NOT_RUN。
 故真实 M12Service 写口对 GV-01 合成 Draft 载荷的 UNFROZEN 拒识是
 如实终态，不自造获准模板、不灌 SQL 假资产、不造假端口凑正向。
 
@@ -65,6 +65,7 @@ from core.contracts.m13 import (
 from engines.support_engine.m12_collaboration import M12Service
 from engines.support_engine.m13_report import M13ReportService, compute_content_digest
 from source_adapters.market.m12_postgres import DEFAULT_PGPASSFILE, PostgresM12Repository
+from runtime import e2e_stage4_registry as REG
 from tests.unit.test_m13_contract import CUTOFF, DAY, ROOT, ctx, gen_request, gv_draft
 
 RUN_REAL = os.environ.get("M13_REAL_DB") == "1"
@@ -118,9 +119,11 @@ class M13RealDbRejection(unittest.TestCase):
         self.m13 = M13ReportService(
             pinned_read_port=self.m12, formal_history_port=self.m12,
             handover_port=self.m12, write_port=self.m12,
-            stale_port=None, commit_guard_port=None,  # OPEN-02/10③ 如实缺失
-            m12_principal=m12_principal(), approved_templates=(),
-            slot_policy=None, ap_r26_artifact_kind=None)
+            stale_port=None,  # 阶段4恒 STALE_CHECK_UNKNOWN
+            commit_guard_port=self.m12,  # 五端口同一真实 M12Service
+            m12_principal=REG.M13_M12_PRINCIPAL,
+            approved_templates=(REG.TEMPLATE,), slot_policy=REG.SLOT_POLICY,
+            ap_r26_artifact_kind=REG.CW_ARTIFACT_KIND)
 
     def tearDown(self):
         conn = _connect()
@@ -233,14 +236,27 @@ class M13RealDbRejection(unittest.TestCase):
         self.assertEqual(ReportGateStatus.BLOCKED_OR_INCOMPLETE, r.report_gate_status)
         self.assertEqual((SaveStatus.NOT_ATTEMPTED, (DC.TEMPLATE_UNAPPROVED_OR_MISMATCH,)),
                          (r.wr_save_status, r.error_codes))
-        # 最小元数据口缺失（OPEN-10③）：授权前绝不改读正文，真读口零调用
+        # minimal 真口已接（包 C）：不存在回 None→R2，落一条审计，零正文
         v = self.m13.read_report_view(ReportViewReadRequest(
             ctx(), M13OperationKind.READ_REPORT_VIEW, WrRecordNamespace.REPORT_DRAFT,
             "m12:REPORT:M13:M13_REPORT_DRAFT:不存在:v1"))
         self.assertEqual(ReadViewOutcome.REPORT_FAILED, v.display_outcome)
         self.assertIsNone(v.rendered_html_bytes)
         self.assertEqual(0, self._count("m12_assets"))
-        self.assertEqual(0, self._count("m12_audit_records"))
+        self.assertEqual(1, self._count("m12_audit_records"))  # minimal 审计
+
+    def test_same_instance_contract(self):
+        # 五端口任一换实例/缺失、stale 非 None 构造即拒（规格 §3.3）
+        other = M12Service(self.repo)
+        with self.assertRaises(ValueError):
+            M13ReportService(pinned_read_port=self.m12,
+                             formal_history_port=self.m12,
+                             handover_port=self.m12, write_port=self.m12,
+                             commit_guard_port=other)
+        with self.assertRaises(ValueError):
+            M13ReportService(pinned_read_port=self.m12)
+        with self.assertRaises(ValueError):
+            M13ReportService(stale_port=self.m12)
 
 
 if __name__ == "__main__":

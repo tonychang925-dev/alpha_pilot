@@ -730,6 +730,38 @@ class Rs05InternalAnchorAuditRecord:
     live_count: int
 
 
+# --- 阶段4 DEV-M14-01 subject universe attestation（规格 §3.3，
+# Mira #15 7686719373 确认合同形状）---
+
+@dataclass(frozen=True)
+class SubjectUniverseAttestation:
+    """M12Service 同一实例签发的对象全集完整性凭证（进程内登记为准）。
+
+    本 DTO 本身不是证明：verify 必须命中同一 M12Service 实例登记并逐
+    字段全等，伪造 DTO、换实例、过期、换主体/correlation/path 全拒。
+    """
+    attestation_id: str
+    principal_id: str
+    correlation_id: str
+    pinned_version_ref: str
+    content_digest: str
+    predicate_id: str
+    predicate_version: str
+    predicate_digest: str
+    subject_id_field_path: str
+    universe_digest: str
+    partition_digest: str
+
+
+@dataclass(frozen=True)
+class VerifiedSubjectUniverse:
+    """attestation 复核通过后回的完整全集与分区（原序由谓词求值定）。"""
+    attestation: SubjectUniverseAttestation
+    universe_ids: tuple[str, ...]
+    eligible_ids: tuple[str, ...]
+    skipped_live_existing_ids: tuple[str, ...]
+
+
 # --- §3.3 规范错误与诊断码表 (contract.md L813-L844) ---
 
 M12_INVALID_EXECUTION_CONTEXT = "M12_INVALID_EXECUTION_CONTEXT"

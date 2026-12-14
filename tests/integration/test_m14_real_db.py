@@ -96,42 +96,42 @@ class M14RealDbRejection(unittest.TestCase):
     def _assembled(self):
         svc = M14WorkshopAssemblyService(pinned_read_port=self.m12,
                                          formal_history_port=self.m12,
-                                         write_port=self.m12)
-        rec = recipe()
+                                         handover_port=self.m12,
+                                         write_port=self.m12)  # 四端口同实例
+        rec = recipe(slot_criticality_list_approved=True)
         return svc.assemble_post_market_review(
             request=request(rec, persist_to_cw=True), approved_recipe=rec)
 
     def test_service_real_ports_wa1_zero_asset_rows(self):
-        r = self._assembled()   # 真 RS-05 读口（不存在=BLOCKED 锚）+ OPEN-05 WA1
-        self.assertEqual((SaveStatus.SAVE_FAILED, PublishEligibility.NOT_PUBLISHED,
-                          ArtifactStatus.FAILED),
-                         (r.cw_save_status, r.publish_eligibility, r.job_status))
+        r = self._assembled()   # B4-01 硬门在读上游前：零读、零 CW
+        self.assertEqual((SaveStatus.NOT_ATTEMPTED, PublishEligibility.WITHHELD,
+                          ArtifactStatus.BLOCKED, None),
+                         (r.cw_save_status, r.publish_eligibility, r.job_status,
+                          r.result_set))
+        self.assertEqual(0, self._count("m12_audit_records"))
         self.assertIn(DC.M12_DIGEST_VERIFIER_UNFROZEN, r.error_codes)
         self.assertFalse(r.delivery_ref.m13_handoff_ready)
         self.assertEqual(0, self._count("m12_assets"))
 
     def test_real_cw_write_unfrozen_zero_asset_rows(self):
-        rs = self._assembled().result_set
-        receipt = self.m12.save_artifact(ArtifactSaveRequest(
-            context=context(), operation_channel=OperationChannel.CW_SAVE,
-            target_write_port=WritePortKind.CW,
-            asset_category=AssetCategory.APPLICATION_WORKSHOP,
-            authority_class=AuthorityClass.WORKSHOP_APPLICATION_STUDY,
-            producer_module="M14", artifact_kind=M14_CW_ARTIFACT_KIND_AP_R26,
-            natural_version_key="DEFAULT_POST_MARKET:1.0.0:2026-12-03:r26-v1",
-            subject_ref="MARKET_WIDE", target_scope_key="MARKET_WIDE", trade_date=DAY, cutoff_at=CUTOFF,
-            read_semantics="CURRENT_READ", contract_version=CONTRACT_VERSION_M14,
-            rule_version=CONTRACT_VERSION_M14,
-            digest_schema_version=DIGEST_SCHEMA_VERSION_M14,
-            content_digest=rs.content_digest, artifact_status=rs.assembly_status,
-            digest_publish_eligibility=rs.digest_publish_eligibility,
-            payload_envelope=rs, evidence_refs=(),
-            plan_id="DEFAULT_POST_MARKET", plan_version="1.0.0",
-            scope_tag="DEFAULT_POST_MARKET_RECIPE"))
+        # 直调 M12 save 亦被 CW verifier 五硬门合取拒（不绕 M14）
+        from tests.unit.test_m12_contract import TestStage4PackageC
+        receipt = self.m12.save_artifact(TestStage4PackageC()._cw())
         self.assertEqual(SaveStatus.SAVE_FAILED, receipt.save_status)
         self.assertEqual(M12_DIGEST_VERIFIER_UNFROZEN, receipt.error_code)
         self.assertIsNone(receipt.pinned_version_ref)
         self.assertEqual(0, self._count("m12_assets"))
+
+    def test_same_instance_contract(self):
+        other = M12Service(self.repo)
+        with self.assertRaises(ValueError):
+            M14WorkshopAssemblyService(pinned_read_port=self.m12,
+                                       formal_history_port=self.m12,
+                                       handover_port=self.m12, write_port=other)
+        with self.assertRaises(ValueError):
+            M14WorkshopAssemblyService(pinned_read_port=self.m12)
+        with self.assertRaises(ValueError):
+            M14WorkshopAssemblyService(delegated_port=self.m12)
 
 
 if __name__ == "__main__":

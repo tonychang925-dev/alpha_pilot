@@ -534,7 +534,8 @@ class TestGoldenVectors(unittest.TestCase):
             ("M06", "M06-DIGEST-v1", "INDUSTRY_LOGIC_EVALUATION"),
             ("M06", "M06-RESEARCH-DIGEST-v1", "INDUSTRY_LOGIC_RESEARCH_EVALUATION"),
             ("M07", "M07-DIGEST-v2", "MARKET_RECOGNITION_RESULT"),
-        }, set(registry.registered_routes()))  # 阶段2/3 新路由全精确 kind，无 None 兜底
+            ("M14", "M14-DIGEST-v1", "AP_R26_POST_MARKET_RESULT_SET"),
+        }, set(registry.registered_routes()))  # 阶段2/3/4 新路由全精确 kind；WR/批准/发布未注册
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))
@@ -819,7 +820,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
             registry._register("M02", "M02-DIGEST-v2", object())
         with self.assertRaises(RuntimeError):
             registry._register("M05", "M05-DIGEST-v2", object())
-        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10"},
+        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M14"},
                          {m for m, _, _ in registry.registered_routes()})
         params = inspect.signature(M12Service.__init__).parameters
         self.assertEqual({"self", "repository", "read_port_id", "coordinator_id",
@@ -911,7 +912,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         from source_adapters.market.m12_postgres import (
             FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
 
-        self.assertEqual(244, len(FROZEN_TYPED_JSON_CLASSES))  # 144 + 阶段2精确闭包 99 + 个股硬锚 1
+        self.assertEqual(288, len(FROZEN_TYPED_JSON_CLASSES))  # 244 + 阶段4 CW 24 + WR 20
         payload = golden_m05()  # 白名单内真实载荷全等往返
         self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
         with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）
@@ -1056,6 +1057,474 @@ class TestAuditFixPureRegression(unittest.TestCase):
             is_verified_legal_empty=True))[0])  # True 但覆盖不可证不升 ST2
         self.assertEqual("ST2", truth(snapshot_row(
             records=(), is_verified_legal_empty=True))[0])
+
+
+
+class TestStage4PackageC(unittest.TestCase):
+    """阶段4包 C 纯面：真实 DTO/函数/摘要，零替身、零 DB。
+
+    attestation 真签发/换实例/过期、minimal 逐格与 CW 保存前 M05
+    重读须真实 PostgreSQL，归包 E 临时真库探针；本文件不以替身
+    repository 冒充。硬门全 False 时 verifier 只回硬门诊断即证明
+    其余面无问题，不 monkeypatch 常量、不宣称正式正向。
+    """
+
+    def _cw(self):
+        import hashlib
+
+        from core.contracts.m12 import HandoverEdgeKind
+        from core.contracts.m14 import (
+            AssemblyEdgeClass, AssemblyNodeExecutionRecord,
+            AssemblySafetyGuardrails, AuditOnlyPinnedRefEntry,
+            DeclaredNodeRole, ExplicitGapDisclosureEntry,
+            FormalHistoryAnchorBundle, FullMarketLiveAnchorProjection,
+            LiveAnchorVerdict, M14DiagnosticCode as DC,
+            NodeAssemblyDisposition as ND, PinnedModuleRefEntry,
+            PostMarketReviewResultSet, SemanticHandoverEdgeProjection)
+        from engines.support_engine.m14_assembly import compute_result_set_digest
+        from engines.support_engine.stage4_identity import (
+            result_set_version_from_payload)
+        from runtime import e2e_stage4_registry as R
+
+        digest = lambda ref: hashlib.sha256(ref.encode()).hexdigest()  # noqa: E731
+        specs = {n.node_id: n for n in R.CORE_NODES}
+        shapes = {
+            "M02_MARKET_ENVIRONMENT": (S.COMPLETE, P.PUBLISHABLE,
+                                       ND.NODE_REUSED_PINNED_VALID, True,
+                                       DC.M14_REUSED_PINNED_VALID),
+            "M05_FIXED_CANDIDATES": (S.PARTIAL, P.PUBLISHABLE_WITH_LIMITS,
+                                     ND.NODE_REUSED_PINNED_VALID, True,
+                                     DC.M14_REUSED_PINNED_VALID),
+            "M06_INDUSTRY_LOGIC": (S.NOT_EVALUABLE, P.WITHHELD,
+                                   ND.NODE_REUSED_PINNED_UNKNOWN_OR_NE, True,
+                                   DC.M14_REUSED_PINNED_UNKNOWN_OR_NE),
+            "M07_MARKET_RECOGNITION": (S.UNKNOWN, P.WITHHELD,
+                                       ND.NODE_REUSED_PINNED_UNKNOWN_OR_NE, True,
+                                       DC.M14_REUSED_PINNED_UNKNOWN_OR_NE),
+            "M08_MAINLINE_ADJUDICATION": (S.BLOCKED, P.WITHHELD,
+                                          ND.NODE_REUSED_PINNED_BLOCKED_AUDIT,
+                                          False, DC.M14_REUSED_PINNED_BLOCKED_AUDIT),
+        }
+        records = []
+        for node_id, node in specs.items():
+            cap = R.CAPABILITY_VERSION_BY_MODULE[node.producer_module]
+            targets = ("1", "129") if node_id in (
+                "M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION") else ("MARKET_WIDE",)
+            for target in targets:
+                common = (node.node_id, node.slot_id, node.track_id,
+                          node.producer_module, node.entry_kind, target,
+                          DeclaredNodeRole.REQUIRED_IN_RECIPE)
+                if target == "129":
+                    records.append(AssemblyNodeExecutionRecord(
+                        *common, S.NOT_EVALUABLE,
+                        ND.SKIPPED_LIVE_EXISTING_AUTHORITATIVE, False,
+                        SaveStatus.NOT_ATTEMPTED, None, None, None, None, None,
+                        cap.contract_version, cap.rule_version, (),
+                        (DC.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,), ()))
+                    continue
+                status, eligibility, disposition, forward, code = shapes[node_id]
+                ref = f"m12:CORE_AUTHORITATIVE:{node.producer_module}:" \
+                      f"{node.artifact_kind}:stage4-{target}"
+                records.append(AssemblyNodeExecutionRecord(
+                    *common, status, disposition, forward, SaveStatus.SAVED,
+                    ref, status, eligibility, False, digest(ref),
+                    cap.contract_version, cap.rule_version,
+                    (f"{node_id}:WHOLE_NODE_PREREQUISITE:{ref}",),
+                    (code,), ()))
+        records = tuple(sorted(records, key=lambda r: (r.node_id,
+                                                       r.target_scope_key)))
+        saved = [r for r in records if r.pinned_version_ref]
+        pinned = tuple(PinnedModuleRefEntry(
+            r.slot_id, r.node_id, r.target_scope_key, r.producer_module,
+            specs[r.node_id].artifact_kind, r.pinned_version_ref,
+            r.upstream_content_digest, None, r.capability_contract_version,
+            r.capability_rule_version, r.upstream_artifact_status,
+            r.upstream_publish_eligibility,
+            r.upstream_has_coexisting_not_evaluable)
+            for r in saved if r.forward_consumable)
+        hard_ref = ("m12:CORE_AUTHORITATIVE:M02:EQUITY_DAILY_ANCHOR_SNAPSHOT:"
+                    "stage4-hard")
+        audit = tuple(AuditOnlyPinnedRefEntry(
+            r.slot_id, r.node_id, r.target_scope_key, r.producer_module,
+            specs[r.node_id].artifact_kind, r.declared_role,
+            r.node_assembly_disposition, r.pinned_version_ref,
+            r.upstream_content_digest)
+            for r in saved if not r.forward_consumable) + (
+            AuditOnlyPinnedRefEntry(
+                R.HARD_ANCHOR_SLOT_ID, R.HARD_ANCHOR_NODE_ID,
+                R.HARD_ANCHOR_STOCK_ID, "M02", "EQUITY_DAILY_ANCHOR_SNAPSHOT",
+                DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY,
+                ND.RESTRICTED_PINNED_DISCLOSURE_AUDIT, hard_ref,
+                digest(hard_ref)),)
+        gap_keys = {(r.diagnostic_codes[0], r.node_id, r.target_scope_key)
+                    for r in records if r.diagnostic_codes[0] in (
+                        DC.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,
+                        DC.M14_REUSED_PINNED_BLOCKED_AUDIT,
+                        DC.M14_REUSED_PINNED_UNKNOWN_OR_NE)}
+        gap_keys.add((DC.M14_RESTRICTED_PINNED_DISCLOSURE,
+                      R.HARD_ANCHOR_NODE_ID, R.HARD_ANCHOR_STOCK_ID))
+        gap_keys |= {(DC.M14_OPTIONAL_MODULE_NOT_SUPPLIED, n, t)
+                     for _, n, t in R.OPTIONAL_MODULE_DISCLOSURES}
+        gap_keys.add((DC.M14_NO_SUPPLY_PORT_DISCLOSURE,
+                      R.DRAGON_TIGER_DISCLOSURE_NODE_ID, "MARKET_WIDE"))
+        gaps = tuple(ExplicitGapDisclosureEntry(
+            code, node, target, R.DIAGNOSTIC_REASON_TEXT[code], ())
+            for code, node, target in sorted(
+                gap_keys, key=lambda x: (x[0].value, x[1], x[2])))
+        unpublished = ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)
+        cap_code = ("M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP",)
+        verdicts = {
+            "M06_INDUSTRY_LOGIC": (V.HANDOVER_PASS_NOT_EVALUABLE, True, cap_code),
+            "M07_MARKET_RECOGNITION": (V.HANDOVER_REJECT_BLOCKED, False, unpublished),
+            "M08_MAINLINE_ADJUDICATION": (V.HANDOVER_REJECT_BLOCKED, False, unpublished),
+        }
+        semantic, true_edges = [], []
+
+        def edge(consumer, ref, verdict, ne, codes, *, digest_value,
+                 channel="PINNED_ASSET", producer="M05", kind="K",
+                 category=AssetCategory.CORE_AUTHORITATIVE,
+                 authority=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH):
+            return HandoverEdgeRecord(
+                f"edge-{len(true_edges)}", "m12-coordinator-1", consumer,
+                "M14", "corr-stage4", HandoverEdgeKind.REQUIRED, None,
+                channel, category, authority, producer, kind, ref, ref,
+                digest_value, S.COMPLETE, None, None, None, ne, codes,
+                verdict, codes, ())
+
+        rs05_key = f"rs05:REGISTRY_LIVE_IDENTITY:{R.RS05_SNAPSHOT_VERSION}"
+        semantic.append(SemanticHandoverEdgeProjection(
+            R.RS05_CONSUMER_NODE_ID, AssemblyEdgeClass.DOMAIN_LOCAL, rs05_key,
+            V.HANDOVER_ALLOW_DEFINITIVE.value, False, ()))
+        true_edges.append(edge(
+            R.RS05_CONSUMER_NODE_ID, R.RS05_SNAPSHOT_VERSION,
+            V.HANDOVER_ALLOW_DEFINITIVE, False, (), digest_value=None,
+            channel="RS05_SNAPSHOT", producer="M12_RS05",
+            kind="REGISTRY_LIVE_IDENTITY", category=None, authority=None))
+        for r in saved:
+            verdict, ne, codes = verdicts.get(
+                r.node_id, (V.HANDOVER_ALLOW_DEFINITIVE, False, ()))
+            semantic.append(SemanticHandoverEdgeProjection(
+                r.node_id, AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE,
+                r.pinned_version_ref, verdict.value, ne, codes))
+            true_edges.append(edge(
+                r.node_id, r.pinned_version_ref, verdict, ne, codes,
+                digest_value=r.upstream_content_digest,
+                producer=r.producer_module,
+                kind=specs[r.node_id].artifact_kind))
+        semantic.append(SemanticHandoverEdgeProjection(
+            R.HARD_ANCHOR_NODE_ID, AssemblyEdgeClass.DOMAIN_LOCAL, hard_ref,
+            V.HANDOVER_REJECT_BLOCKED.value, False, unpublished))
+        true_edges.append(edge(
+            R.HARD_ANCHOR_NODE_ID, hard_ref, V.HANDOVER_REJECT_BLOCKED,
+            False, unpublished, digest_value=digest(hard_ref), producer="M02",
+            kind="EQUITY_DAILY_ANCHOR_SNAPSHOT"))
+        payload = PostMarketReviewResultSet(
+            DAY, CUTOFF, "CURRENT_READ", AssetCategory.APPLICATION_WORKSHOP,
+            AuthorityClass.WORKSHOP_APPLICATION_STUDY, R.PLAN_ID,
+            R.PLAN_VERSION, R.RECIPE_KIND, R.SCOPE_TAG, "placeholder", None,
+            R.CAPABILITY_VERSIONS, {"recipe_digest": R.RECIPE_DIGEST},
+            R.FILTER_RATIONALE_REFS,
+            FormalHistoryAnchorBundle(FullMarketLiveAnchorProjection(
+                SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                "FULL_MARKET_UNFILTERED", R.RS05_SNAPSHOT_VERSION,
+                R.RS05_SNAPSHOT_VERSION, DAY, DAY, None, None, CUTOFF,
+                "CURRENT_READ", S.COMPLETE, False, ("ML-1",), True,
+                LiveAnchorVerdict.VERIFIED_HAS_LIVE, ()), ()),
+            records, pinned, audit, gaps, tuple(semantic), S.BLOCKED, False,
+            P.WITHHELD, R.CW_DIGEST_SCHEMA_VERSION, "", None,
+            AssemblySafetyGuardrails())
+        payload = replace(payload,
+                          result_set_version=result_set_version_from_payload(payload))
+        payload = replace(payload, content_digest=compute_result_set_digest(payload))
+        evidence = tuple(EvidenceRef(
+            evidence_id=f"stage4:{ref}", source_system="M12_PINNED_ASSET",
+            source_original_id=ref, cutoff_at=CUTOFF, source_quality=quality,
+            adapter_or_rule_version="E2E-STAGE4-v0.1",
+            license_and_retention_class="INTERNAL_PINNED_ASSET",
+            snapshot_or_stable_ref=ref, content_hash=digest(ref))
+            for ref, quality in [
+                *[(r.pinned_version_ref, r.upstream_artifact_status.value)
+                  for r in saved], (hard_ref, "PARTIAL")]) + (EvidenceRef(
+            evidence_id=f"stage4:{rs05_key}", source_system="M12_RS05",
+            source_original_id=rs05_key, cutoff_at=CUTOFF,
+            source_quality="COMPLETE", adapter_or_rule_version="E2E-STAGE4-v0.1",
+            license_and_retention_class="INTERNAL_PINNED_ASSET",
+            snapshot_or_stable_ref=rs05_key,
+            verification_limit_note="envelope 未暴露 content digest"),)
+        ctx = ExecutionContext(
+            "run-stage4", "corr-stage4", R.M14_M12_PRINCIPAL, "M14",
+            R.M14_M12_PRINCIPAL.caller_kind, R.EXECUTION_MODE, DAY, CUTOFF,
+            "CURRENT_READ", "M14 stage4", R.PLAN_ID, R.PLAN_VERSION)
+        return ArtifactSaveRequest(
+            ctx, OperationChannel.CW_SAVE, WritePortKind.CW,
+            AssetCategory.APPLICATION_WORKSHOP,
+            AuthorityClass.WORKSHOP_APPLICATION_STUDY, "M14",
+            R.CW_ARTIFACT_KIND, payload.result_set_version, R.CW_SUBJECT_REF,
+            DAY, CUTOFF, "CURRENT_READ", R.CW_CONTRACT_VERSION,
+            R.CW_RULE_VERSION, R.CW_DIGEST_SCHEMA_VERSION,
+            payload.content_digest, S.BLOCKED, P.WITHHELD, payload, evidence,
+            tuple(sorted({*[r.pinned_version_ref for r in saved], hard_ref,
+                          rs05_key})), tuple(true_edges),
+            plan_id=R.PLAN_ID, plan_version=R.PLAN_VERSION,
+            scope_tag=R.SCOPE_TAG.value,
+            filter_rationale_refs=R.FILTER_RATIONALE_REFS,
+            target_scope_key="MARKET_WIDE")
+
+    def _wr(self):
+        import hashlib
+
+        from core.contracts.m12 import HandoverEdgeKind
+        from core.contracts.m13 import (
+            ApprovalState, AssetDeliveryMode, AudienceView, DisclosureTier,
+            EpistemicLayer, GenerationMode, PinnedRefDigestAnchor,
+            PublishState, ReportDocumentModel, ReportDraftSavePayload,
+            ReportGateStatus, ReportSectionBlock, ReportType, SectionDomain,
+            StatementCategory, WrRecordNamespace)
+        from engines.support_engine.m13_report import (
+            compute_content_digest, compute_full_model_digest,
+            compute_pm_digest)
+        from engines.support_engine.stage4_identity import derive_report_version
+        from runtime import e2e_stage4_registry as R
+
+        digest = lambda ref: hashlib.sha256(ref.encode()).hexdigest()  # noqa: E731
+        anchor_specs = [(R.ROOT_SLOT_ID, "MARKET_WIDE", "m12:cw:root"),
+                        (R.HARD_ANCHOR_SLOT_ID, R.HARD_ANCHOR_STOCK_ID,
+                         "m12:core:hard")]
+        anchor_specs += [(n.slot_id,
+                          "1" if n.scope_cardinality.value == "PER_SUBJECT_OBJECT"
+                          else "MARKET_WIDE", f"m12:core:{n.slot_id}")
+                         for n in R.CORE_NODES]
+        anchors = tuple(PinnedRefDigestAnchor(slot, target, ref, digest(ref))
+                        for slot, target, ref in anchor_specs)
+        model = ReportDocumentModel(
+            ReportType.POST_MARKET_REVIEW, AudienceView.INTERNAL_PREVIEW,
+            DAY, CUTOFF, "CURRENT_READ", (ReportSectionBlock(
+                SectionDomain.DATA_QUALITY_AND_LIMITS, R.QUALITY_SLOT_ID,
+                EpistemicLayer.SYNTHESIS_AND_DISCLOSURE,
+                StatementCategory.UNKNOWN_MISSING_CONFLICT_OR_LIMIT,
+                DisclosureTier.T1_BODY_CRITICAL, ("m12:cw:root",), None,
+                {"template_digest": R.TEMPLATE_DIGEST,
+                 "policy_version": R.POLICY_VERSION,
+                 "policy_digest": R.POLICY_DIGEST,
+                 "recipe_digest": R.RECIPE_DIGEST,
+                 "stale_status": "STALE_CHECK_UNKNOWN"}),),
+            (), (), GenerationMode.DETERMINISTIC_TEMPLATE, None, None,
+            R.FIXED_DISCLOSURES)
+        html = b"<!doctype html><html><body>stage4</body></html>"
+        version = derive_report_version(
+            ap_r26_ref="m12:cw:root", ap_r26_digest=digest("m12:cw:root"),
+            template_id=R.TEMPLATE_ID, template_version=R.TEMPLATE_VERSION,
+            schema_version=R.TEMPLATE_SCHEMA_VERSION,
+            template_digest=R.TEMPLATE_DIGEST, policy_version=R.POLICY_VERSION,
+            audience_view=AudienceView.INTERNAL_PREVIEW, trade_date=DAY,
+            cutoff_at=CUTOFF, anchors=anchors)
+        codes = lambda tier: tuple(sorted({  # noqa: E731
+            d.disclosure_code for d in R.FIXED_DISCLOSURES if d.tier is tier}))
+        payload = ReportDraftSavePayload(
+            WrRecordNamespace.REPORT_DRAFT, ReportType.POST_MARKET_REVIEW,
+            AudienceView.INTERNAL_PREVIEW, DAY, CUTOFF, "CURRENT_READ",
+            version, None, ReportGateStatus.PARTIAL_WITH_DISCLOSURE,
+            ApprovalState.NOT_APPROVED, PublishState.NOT_PUBLISHED, True, "",
+            compute_pm_digest(model), compute_full_model_digest(model), model,
+            html, AssetDeliveryMode.INLINE_ONLY, True, (),
+            hashlib.sha256(html).hexdigest(), R.TEMPLATE_ID,
+            R.TEMPLATE_VERSION, R.TEMPLATE_SCHEMA_VERSION, "m12:cw:root",
+            tuple(sorted(a.pinned_version_ref for a in anchors)), anchors,
+            codes(DisclosureTier.T1_BODY_CRITICAL),
+            codes(DisclosureTier.T2_APPENDIX_GENERAL), (),
+            GenerationMode.DETERMINISTIC_TEMPLATE)
+        payload = replace(payload,
+                          report_content_digest=compute_content_digest(payload))
+        unpublished = ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)
+        edges = []
+        for a in anchors:
+            edges.append(HandoverEdgeRecord(
+                f"wr-edge-{len(edges)}", "m12-coordinator-1", "M13", "M13",
+                "corr-stage4", HandoverEdgeKind.REQUIRED, None,
+                "PINNED_ASSET", AssetCategory.CORE_AUTHORITATIVE,
+                AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, "M14", "K",
+                a.pinned_version_ref, a.pinned_version_ref, a.content_digest,
+                S.COMPLETE, None, None, None, False, unpublished,
+                V.HANDOVER_REJECT_BLOCKED, unpublished, ()))
+        edges.append(HandoverEdgeRecord(
+            "wr-edge-rs05", "m12-coordinator-1", "M13", "M13", "corr-stage4",
+            HandoverEdgeKind.REQUIRED, None, "RS05_SNAPSHOT", None, None,
+            "M12_RS05", "REGISTRY_LIVE_IDENTITY", R.RS05_SNAPSHOT_VERSION,
+            R.RS05_SNAPSHOT_VERSION, None, S.COMPLETE, None, None, None,
+            False, (), V.HANDOVER_ALLOW_DEFINITIVE, (), ()))
+        ctx = ExecutionContext(
+            "run-stage4", "corr-stage4", R.M13_M12_PRINCIPAL, "M13",
+            R.M13_M12_PRINCIPAL.caller_kind, R.EXECUTION_MODE, DAY, CUTOFF,
+            "CURRENT_READ", "M13 generate", R.PLAN_ID, R.PLAN_VERSION)
+        natural = ":".join(("REPORT_DRAFT", "POST_MARKET_REVIEW",
+                            "INTERNAL_PREVIEW", DAY.isoformat(), version))
+        return ArtifactSaveRequest(
+            ctx, OperationChannel.WR_SAVE, WritePortKind.WR,
+            AssetCategory.REPORT, AuthorityClass.REPORT_DOCUMENT, "M13",
+            R.WR_ARTIFACT_KIND, natural, "MARKET_WIDE", DAY, CUTOFF,
+            "CURRENT_READ", R.WR_CONTRACT_VERSION, R.WR_RULE_VERSION,
+            R.WR_DIGEST_SCHEMA_VERSION, payload.report_content_digest,
+            S.PARTIAL, P.WITHHELD, payload, (),
+            payload.referenced_pinned_versions, tuple(edges),
+            report_type="POST_MARKET_REVIEW",
+            template_version=R.TEMPLATE_VERSION,
+            referenced_pinned_versions=payload.referenced_pinned_versions,
+            approval_state="NOT_APPROVED", target_scope_key="MARKET_WIDE")
+
+    def test_cw_exact_route_gates_and_strict_faces(self):
+        from engines.support_engine.m12_collaboration import (
+            _m14_result_set_problems)
+
+        req = self._cw()
+        result = default_digest_verifiers().verify(req)
+        self.assertFalse(result.is_valid)   # 五硬门仍 False，结构性不可达
+        self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN", result.error_code)
+        self.assertEqual(5, len(result.diagnostics), result.diagnostics)
+        self.assertEqual([], _m14_result_set_problems(req, req.payload_envelope))
+        for bad in (replace(req, plan_id="OTHER"),
+                    replace(req, upstream_pinned_refs=()),
+                    replace(req, handover_edges=()),
+                    replace(req, evidence_refs=()),
+                    replace(req, natural_version_key="v1"),
+                    replace(req, stale_flag=False),
+                    replace(req, context=replace(req.context, plan_id=None))):
+            with self.subTest(field=bad):
+                self.assertTrue(_m14_result_set_problems(
+                    bad, bad.payload_envelope))
+        p = req.payload_envelope
+        for bad_payload in (
+                replace(p, recipe_parameters={
+                    "recipe_digest": p.recipe_parameters["recipe_digest"],
+                    "dto": golden_m05()}),
+                replace(p, audit_only_pinned_refs=p.audit_only_pinned_refs[:-1]),
+                replace(p, handover_edges=()),
+                replace(p, explicit_gaps_and_disclosures=()),
+                replace(p, safety_guardrails=replace(
+                    p.safety_guardrails, formal_cmd_triggered=True))):
+            self.assertTrue(_m14_result_set_problems(req, bad_payload))
+        self.assertFalse(default_digest_verifiers().verify(
+            replace(req, payload_envelope={})).is_valid)
+
+    def test_wr_pure_class_gate_limit_and_unregistered(self):
+        from engines.support_engine.m12_collaboration import (
+            _M13DraftVerifier, _m13_draft_problems)
+
+        req = self._wr()
+        size = len(req.payload_envelope.final_html_bytes)
+        result = _M13DraftVerifier(max_html_bytes=size).verify_payload_and_metadata(
+            request=req)
+        self.assertFalse(result.is_valid)   # AP_R26 硬门仍 False
+        self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN", result.error_code)
+        self.assertEqual(1, len(result.diagnostics), result.diagnostics)
+        self.assertEqual([], _m13_draft_problems(
+            req, req.payload_envelope, max_html_bytes=size))
+        self.assertTrue(_m13_draft_problems(
+            req, req.payload_envelope, max_html_bytes=size - 1))
+        for bad in (replace(req, plan_id="DEFAULT_POST_MARKET"),
+                    replace(req, handover_edges=()),
+                    replace(req, evidence_refs=save_request().evidence_refs),
+                    replace(req, natural_version_key="v1")):
+            self.assertTrue(_m13_draft_problems(
+                bad, bad.payload_envelope, max_html_bytes=size))
+        p = req.payload_envelope
+        self.assertTrue(_m13_draft_problems(
+            req, replace(p, final_html_bytes=bytearray(p.final_html_bytes)),
+            max_html_bytes=size))
+        with self.assertRaises(ValueError):
+            _M13DraftVerifier(max_html_bytes=True)
+        routes = default_digest_verifiers().registered_routes()
+        self.assertFalse([r for r in routes if r[0] == "M13"])
+        for kind in ("M13_REPORT_DRAFT", "M13_APPROVAL_SNAPSHOT",
+                     "M13_PUBLISH_AUTHORIZATION"):
+            self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN",
+                             default_digest_verifiers().verify(
+                                 replace(req, artifact_kind=kind)).error_code)
+
+    def test_conflict_attestation_identity_and_protocol(self):
+        from core.contracts.m13 import (
+            AudienceView, M13M12WrCommitGuardPort, ReportType,
+            WrRecordNamespace)
+        from engines.support_engine import m12_collaboration as M12
+        from engines.support_engine import subject_universe
+        from source_adapters.market.m12_postgres import PostgresM12Repository
+
+        conflict = M12.authoritative_internal_scope_conflict
+        self.assertIs(False, conflict(golden_m05(), producer_module="M05"))
+        self.assertIsNone(conflict(golden_m05(), producer_module="M07"))
+        self.assertIsNone(conflict({}, producer_module="M05"))
+
+        class Sub(FixedCandidateSet):
+            pass
+
+        self.assertIsNone(conflict(Sub(**vars(golden_m05())),
+                                   producer_module="M05"))
+        self.assertIs(M12.evaluate_m05_candidate_universe,
+                      subject_universe.evaluate_m05_candidate_universe)
+        for name in ("issue_subject_universe_attestation",
+                     "verify_subject_universe_attestation"):
+            self.assertTrue(callable(getattr(M12.M12Service, name)))
+        self.assertEqual(
+            ["self", "repository", "read_port_id", "coordinator_id",
+             "registry_max_entries", "registry_ttl_seconds"],
+            list(inspect.signature(M12.M12Service.__init__).parameters))
+        protocol = [n for n in vars(M13M12WrCommitGuardPort)
+                    if not n.startswith("_")]
+        self.assertEqual(8, len(protocol), protocol)
+        for name in protocol:
+            self.assertEqual(
+                list(inspect.signature(
+                    getattr(M13M12WrCommitGuardPort, name)).parameters),
+                list(inspect.signature(
+                    getattr(M12.M12Service, name)).parameters), name)
+        # 真实 repository 对象；余七法零 DB 调用/零写库，故不连库。
+        service = M12.M12Service(PostgresM12Repository(
+            schema="e2e_stage4_unit_no_db"))
+        ctx = self._wr().context
+        self.assertIs(False, service.verify_approval_commit_guard_capable())
+        self.assertIs(False, service.verify_publish_commit_guard_capable())
+        history = service.query_draft_approval_history(
+            m12_context=ctx, source_draft_pinned_ref="m12:draft")
+        self.assertEqual((S.BLOCKED, "m12:draft",
+                          WrRecordNamespace.APPROVAL_SNAPSHOT, False, None, ()),
+                         (history.read_status, history.queried_target_ref,
+                          history.queried_namespace,
+                          history.complete_history_verified,
+                          history.is_verified_empty_history, history.records))
+        self.assertEqual(WrRecordNamespace.PUBLISH_AUTHORIZATION,
+                         service.query_snapshot_publish_history(
+                             m12_context=ctx,
+                             approved_snapshot_pinned_ref="m12:snap"
+                         ).queried_namespace)
+        for receipt in (
+                service.save_approval_snapshot_atomic(
+                    m12_context=ctx, source_draft_pinned_ref="m12:draft",
+                    payload=None, content_digest="0" * 64),
+                service.save_publish_authorization_atomic(
+                    m12_context=ctx, approved_snapshot_pinned_ref="m12:snap",
+                    dimension_key=(ReportType.POST_MARKET_REVIEW,
+                                   AudienceView.INTERNAL_PREVIEW, DAY),
+                    payload=None, content_digest="0" * 64)):
+            self.assertEqual((SaveStatus.SAVE_FAILED, None, None, False,
+                              "M12_DIGEST_VERIFIER_UNFROZEN", None, None,
+                              False, None),
+                             (receipt.save_receipt.save_status,
+                              receipt.save_receipt.pinned_version_ref,
+                              receipt.save_receipt.echoed_content_digest,
+                              receipt.save_receipt.idempotent_reused,
+                              receipt.save_receipt.error_code,
+                              receipt.wr_persisted_at, receipt.wr_commit_seq,
+                              receipt.commit_guard_verified,
+                              receipt.conflict_kind))
+        order = service.list_dimension_approved_snapshots_order(
+            m12_context=ctx, report_type=ReportType.POST_MARKET_REVIEW,
+            audience_view=AudienceView.INTERNAL_PREVIEW, trade_date=DAY)
+        self.assertEqual(("M12_WR_SNAPSHOT_ORDER_PROJECTION", False, False,
+                          None, ()),
+                         (order.source_projection_provider,
+                          order.order_verifiable,
+                          order.complete_dimension_set_verified,
+                          order.latest_snapshot_pinned_ref, order.entries))
+        self.assertFalse(hasattr(service, "check_stale_projection"))
 
 
 if __name__ == "__main__":
