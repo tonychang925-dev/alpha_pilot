@@ -500,3 +500,182 @@ PHASE1A_STANDARD_DEFERRED_GAPS: tuple[DeferredGapRecord, ...] = (
         disclosure_note="Phase 1A deferred; breakout/pullback/breakdown thresholds TBD",
     ),
 )
+
+
+# ---------------------------------------------------------------------------
+# Stage 5a v2 (integration appendix M03 + Mira 7694194962 items 1-11).
+# Separate DTO classes are deliberate: typed-JSON decoding requires the
+# exact stored field set, so mutating the v1 classes would break old v1
+# payloads, which must keep decoding through the old route only (item 7).
+# ---------------------------------------------------------------------------
+
+CONTRACT_VERSION_V2 = "M03-v0.1.7"
+PARAMETER_VERSION_V2 = "M03-PARAMS-v1.0"
+DIGEST_SCHEMA_VERSION_V2 = "M03-DIGEST-v2"
+RS_FORMULA_VERSION = "rs-v1.0-20261201"
+M03_ARTIFACT_KIND = "M03_OBJECT_RESULT"
+
+
+class StrictComparison(str, Enum):
+    STRICT_NO_TOLERANCE = "STRICT_NO_TOLERANCE"
+
+
+@dataclass(frozen=True)
+class M03ParameterSetV2:
+    """Typed stage-5a parameters: no benchmark, no high-volume multiplier."""
+
+    parameter_version: str = PARAMETER_VERSION_V2
+    ma_periods: tuple[int, ...] = (5, 10, 20, 30, 60, 120)
+    moving_average_method: str = "SMA"
+    rs_formula_version: str = RS_FORMULA_VERSION
+    rs_roc_periods: tuple[int, ...] = (50, 63, 120, 126, 189, 250, 252)
+    rs_weights: tuple[tuple[int, Decimal], ...] = (
+        (63, Decimal("0.4")), (126, Decimal("0.2")),
+        (189, Decimal("0.2")), (252, Decimal("0.2")),
+    )
+    rps_periods: tuple[int, ...] = (50, 120, 250)
+    rs_minimum_bars: int = 253
+    trend_ma_periods: tuple[int, ...] = (50, 150, 200)
+    trend_ma200_change_bars: int = 20
+    trend_segment_bars: int = 250
+    high_volume_window: int = 20
+    high_volume_segment_bars: int = 250
+    high_volume_break_streak: int = 3
+    volume_relative_short: int = 5
+    volume_relative_prior: int = 20
+    strict_comparison: StrictComparison = StrictComparison.STRICT_NO_TOLERANCE
+    series_semantics_version: str = "CORE_SSE_CALENDAR_TAIL+USABLE_BAR-v1"
+
+
+@dataclass(frozen=True)
+class RelativeStrengthEvidence:
+    cross_section_digest: str
+    window_start: date
+    universe_count: int
+    rated_count: int
+    rps_eligible_counts: tuple[tuple[int, int], ...]
+    bars: MetricValue[int]
+    roc_values: tuple[tuple[int, MetricValue[Decimal]], ...]
+    rs_raw: MetricValue[Decimal]
+    rs_rating: MetricValue[int]
+    rps_values: tuple[tuple[int, MetricValue[Decimal]], ...]
+
+
+@dataclass(frozen=True)
+class TrendTemplateEvidence:
+    template_status: MetricValue[str]
+    usable_bars: int
+    segment_bars: int
+    stack_price_ma50_ma150_ma200: MetricValue[bool]
+    ma200_rising_1m: MetricValue[bool]
+    above_52w_low_ge_25pct: MetricValue[bool]
+    within_25pct_of_52w_high: MetricValue[bool]
+    ma50: MetricValue[Decimal]
+    ma150: MetricValue[Decimal]
+    ma200: MetricValue[Decimal]
+    ma200_change_20d_ratio: MetricValue[Decimal]
+    ratio_above_52w_low: MetricValue[Decimal]
+    ratio_vs_52w_high: MetricValue[Decimal]
+
+
+@dataclass(frozen=True)
+class HighVolumeColumnEvidence:
+    column_status: MetricValue[str]
+    usable_bars: int
+    segment_bars: int
+    column_date: MetricValue[date]
+    days_since_column: MetricValue[int]
+    column_volume: MetricValue[Decimal]
+    volume_vs_prior20_avg: MetricValue[Decimal]
+    shidi: MetricValue[Decimal]
+    xudi: MetricValue[Decimal]
+    shiding: MetricValue[Decimal]
+    xuding: MetricValue[Decimal]
+    column_close_pos_in_52w: MetricValue[Decimal]
+    intraday_breach_shidi: MetricValue[bool]
+    xudi_breached: MetricValue[bool]
+    resumed_over_shiding: MetricValue[bool]
+    max_close_breach_streak: MetricValue[int]
+    last_close_vs_shidi: MetricValue[Decimal]
+
+
+@dataclass(frozen=True)
+class RC031FactualMetricsV2:
+    close_value: MetricValue[Decimal]
+    ma_values: tuple[tuple[int, MetricValue[Decimal]], ...]
+    rc5_below_ma10: MetricValue[bool]
+    index_period_return: MetricValue[Decimal]
+    ma20_position: MetricValue[str]
+    relative_strength: RelativeStrengthEvidence
+    trend_template: TrendTemplateEvidence
+    slope_metric: MetricValue[Decimal]
+
+
+@dataclass(frozen=True)
+class RC031MaTrendSubResultV2:
+    status: SubResultStatus
+    input_quality: InputQuality
+    price_basis: str
+    completeness_evidences: tuple[CompletenessEvidence, ...]
+    factual_metrics: RC031FactualMetricsV2
+    semantic_assessment: SemanticAssessment
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class RC032FactualMetricsV2:
+    volume_value: MetricValue[Decimal]
+    amount_yuan: MetricValue[Decimal]
+    turnover_rate_pct: MetricValue[Decimal]
+    turnover_rate_f_pct: MetricValue[Decimal]
+    volume_ratio: MetricValue[Decimal]
+    volume_relative_ma: MetricValue[Decimal]
+    high_volume_column: HighVolumeColumnEvidence
+
+
+@dataclass(frozen=True)
+class RC032VolumePriceSubResultV2:
+    status: SubResultStatus
+    input_quality: InputQuality
+    volume_unit: str
+    turnover_applicability: str
+    completeness_evidences: tuple[CompletenessEvidence, ...]
+    factual_metrics: RC032FactualMetricsV2
+    semantic_assessment: SemanticAssessment
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class M03ObjectResultV2:
+    analysis_date: date
+    cutoff_at: datetime
+    object_id: str
+    object_type: ObjectType
+    exchange: str
+    price_basis: str
+    contract_version: str
+    parameter_version: str
+    digest_schema_version: str
+    content_digest: str
+    composite_status: CompositeStatus
+    digest_publish_eligibility: PublishEligibility
+    publish_eligibility: PublishEligibility
+    result_usage: ResultUsage
+    rc03_1: RC031MaTrendSubResultV2
+    rc03_2: RC032VolumePriceSubResultV2
+    deferred_gaps: tuple[DeferredGapRecord, ...]
+    provenance: M03ProvenanceRecord
+    diagnostics: tuple[Diagnostic, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.digest_schema_version != DIGEST_SCHEMA_VERSION_V2:
+            raise ValueError("digest_schema_version must be M03-DIGEST-v2")
+        if self.digest_publish_eligibility is PublishEligibility.NOT_PUBLISHED:
+            raise ValueError("digest_publish_eligibility cannot be NOT_PUBLISHED")
+        if (
+            self.publish_eligibility is not PublishEligibility.NOT_PUBLISHED
+            and self.publish_eligibility is not self.digest_publish_eligibility
+        ):
+            raise ValueError(
+                "publish_eligibility must equal digest_publish_eligibility unless NOT_PUBLISHED"
+            )

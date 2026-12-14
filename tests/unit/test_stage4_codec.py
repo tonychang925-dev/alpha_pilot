@@ -109,7 +109,7 @@ class WhitelistClosureTest(unittest.TestCase):
         self.assertLessEqual(WR_NEW, FROZEN_TYPED_JSON_CLASSES)
 
     def test_total_288_and_no_prefix_admission(self):
-        self.assertEqual(288, len(FROZEN_TYPED_JSON_CLASSES))  # 244 + 24 + 20
+        self.assertEqual(313, len(FROZEN_TYPED_JSON_CLASSES))  # 288+8+17（288 = 244 + 24 + 20；阶段5a M03 8 + M11 17）
         self.assertFalse(CW_NEW & WR_NEW)
         # 同模块但不在闭包内的真实类不因前缀放行
         self.assertNotIn(("core.contracts.m14", "NodeScopeCardinality"),

@@ -2462,6 +2462,34 @@ class _M13DraftVerifier:
         return PayloadIntegrityCheckResult(True, verified)
 
 
+
+def _m03_stage5a_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                                       verified: str) -> list[tuple[str, str]]:
+    """Stage-5a M03 v2: exact sample literals plus the M03 closed list.
+
+    The module list (runtime.e2e_stage5a_m03.m03_attribution_problems)
+    checks kind/subject/scope/natural key from the recomputed digest,
+    contract/parameter/digest versions, SSE-or-index identity, status,
+    empty edges/upstream, scope_version, WITHHELD AUDIT_RECORD_ONLY and
+    exact evidence/limitations.  The approved sample date and cutoff are
+    pinned here so the v2 route cannot carry another day.
+    """
+    from runtime.e2e_stage5a_m03 import m03_attribution_problems
+    out = list(m03_attribution_problems(req, p, verified))
+    _stage2_check(out, "trade_date", req.trade_date, date(2026, 12, 3))
+    _stage2_check(out, "cutoff_at", req.cutoff_at,
+                  datetime(2026, 12, 3, 23, 59, 59,
+                           tzinfo=timezone(timedelta(hours=8))))
+    return out
+
+
+def _m11_stage5a_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                                       verified: str) -> list[tuple[str, str]]:
+    """Stage-5a M11 E2 closed attribution (runtime close-out list)."""
+    from runtime.e2e_stage5a_closeout import m11_attribution_problems
+    return list(m11_attribution_problems(req, p, verified))
+
+
 def default_digest_verifiers() -> DigestVerifierRegistry:
     """注册已冻结 M03/M05/M08/M09/M10、阶段2精确 kind 与阶段4 CW 路由。
 
@@ -2520,8 +2548,29 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
     from runtime.e2e_stage2_m02m04 import M02_DIGEST_SCHEMA, M02_KIND
 
     registry = DigestVerifierRegistry()
+    # Stage 5a (Mira #15 7694938599): v1 kind is made exact and its
+    # verifier/attribution surface is frozen unchanged; the closed
+    # stage-5a attribution lives only on the v2 route.  M05/M09/M10
+    # routes are untouched this package.
     registry._register("M03", "M03-DIGEST-v1",
-                      _FrozenModuleVerifier("M03", (M03ObjectResult,), m03_digest))
+                      _FrozenModuleVerifier("M03", (M03ObjectResult,), m03_digest),
+                      artifact_kind="M03_OBJECT_RESULT")
+    from core.contracts.m03 import M03ObjectResultV2
+    from core.contracts.m11 import IndependentTwoBoardObservationResult
+    from engines.market_state_engine.m03_stage5a import (
+        compute_content_digest_v2 as m03_digest_v2)
+    from engines.theme_engine.m11_strong_stock import (
+        compute_content_digest as m11_digest)
+    registry._register(
+        "M03", "M03-DIGEST-v2",
+        _Stage2Verifier("M03", M03ObjectResultV2, m03_digest_v2,
+                        _m03_stage5a_attribution_problems),
+        artifact_kind="M03_OBJECT_RESULT")
+    registry._register(
+        "M11", "M11-DIGEST-v1",
+        _Stage2Verifier("M11", IndependentTwoBoardObservationResult,
+                        m11_digest, _m11_stage5a_attribution_problems),
+        artifact_kind="INDEPENDENT_TWO_BOARD_OBSERVATION")
     registry._register("M05", "M05-DIGEST-v2",  # minimal stage-1 sync
                       _FrozenModuleVerifier("M05", (FixedCandidateSet,), m05_digest))
     # Stage 3: exact-kind route only (the former kind=None M08 route is
@@ -2951,6 +3000,54 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
         if wanted is not None:
             filtered = tuple(r for r in filtered if r.get(field) == wanted)
     return "ST1", None, filtered, ()
+
+
+def _determine_snapshot_truth_configured(
+        req: FormalHistorySnapshotRequest, row: dict | None,
+        schema: Any) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
+    """Snapshot truth with the stage-5a legal-empty narrow branch.
+
+    ``determine_snapshot_truth`` keeps its frozen (req, row) signature;
+    schema binding must come from service configuration (Mira #15
+    7694194962 item 7), never from an in-row self-report, so the service
+    passes its repository schema here.  Identity hit on the authorised
+    legal-empty domain+version takes only this branch: every approved
+    key exact (runtime.e2e_stage5a_m11.validate_legal_empty_row),
+    isolated schema only, principal M11 only, no filters, no snapshot
+    digest literal (the approved row carries none).  Any violation --
+    including the same literals in public or any other schema -- is
+    ST5 with zero carry-over, never a fall-through to the CMD branch.
+    """
+    from runtime.e2e_stage5a_m11 import (
+        LEGAL_EMPTY_DOMAIN, LEGAL_EMPTY_VERSION, validate_legal_empty_row)
+    if (row is not None
+            and row.get("snapshot_domain") == LEGAL_EMPTY_DOMAIN
+            and row.get("snapshot_version") == LEGAL_EMPTY_VERSION
+            and req.snapshot_domain.value == LEGAL_EMPTY_DOMAIN
+            and req.snapshot_version == LEGAL_EMPTY_VERSION):
+        def st5(message):
+            return ("ST5", M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, (),
+                    (_diag(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, message),))
+        if row.get("trade_date") != req.trade_date:
+            return st5("stage5a legal-empty trade_date echo mismatch")
+        if (req.mainline_id_filter, req.root_id_filter,
+                req.domain_filter) != (None, None, None):
+            return st5("stage5a legal-empty branch accepts no filters")
+        if (req.expected_as_of_basis is not None
+                and row.get("snapshot_as_of_basis") != req.expected_as_of_basis):
+            return st5("stage5a legal-empty basis expectation mismatch")
+        if row.get("content_digest") is not None:
+            return st5("stage5a legal-empty row carries an unapproved digest")
+        principal = req.context.verified_caller_principal
+        violation = validate_legal_empty_row(
+            row, schema=schema if isinstance(schema, str) else "",
+            principal_id=principal.principal_id if principal else "")
+        if violation is not None:
+            return st5("stage5a legal-empty closed predicate violation: "
+                       f"{violation}")
+        return "ST2", None, (), ()
+    return determine_snapshot_truth(req, row)
+
 
 def project_snapshot(req: FormalHistorySnapshotRequest, h_store: str, s_truth: str,
                      row: dict | None = None, records: tuple = (),
@@ -3753,7 +3850,8 @@ class M12Service:
         try:
             row = self._repo.get_snapshot(snapshot_domain=request.snapshot_domain.value,
                                           snapshot_version=request.snapshot_version)
-            truth, code, records, diags = determine_snapshot_truth(request, row)
+            truth, code, records, diags = _determine_snapshot_truth_configured(
+                request, row, getattr(self._repo, "schema", None))
             result = project_snapshot(request, "HS1", truth, row, records, code, diags)
         except M12CorruptedRecord as exc:
             result = project_snapshot(request, "HS1", "ST6", diagnostics=(

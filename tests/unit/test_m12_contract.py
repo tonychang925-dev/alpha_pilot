@@ -521,7 +521,10 @@ class TestGoldenVectors(unittest.TestCase):
         self.assertEqual("M12_METADATA_PAYLOAD_MISMATCH",
                          registry.verify(save_request(payload, payload_envelope={"x": 1})).error_code)
         self.assertEqual({
-            ("M03", "M03-DIGEST-v1", None), ("M05", "M05-DIGEST-v2", None),
+            ("M03", "M03-DIGEST-v1", "M03_OBJECT_RESULT"),
+            ("M03", "M03-DIGEST-v2", "M03_OBJECT_RESULT"),
+            ("M11", "M11-DIGEST-v1", "INDEPENDENT_TWO_BOARD_OBSERVATION"),
+            ("M05", "M05-DIGEST-v2", None),
             ("M08", "M08-DIGEST-v1", "MAINLINE_ESTABLISHMENT_ADJUDICATION"), ("M09", "M09-DIGEST-v1", None),
             ("M10", "M10-DIGEST-v1", None),
             ("M02", "M02-DIGEST-v2", "MARKET_ENVIRONMENT_COMPOSITE"),
@@ -536,7 +539,7 @@ class TestGoldenVectors(unittest.TestCase):
             ("M07", "M07-DIGEST-v2", "MARKET_RECOGNITION_RESULT"),
             ("M14", "M14-DIGEST-v1", "AP_R26_POST_MARKET_RESULT_SET"),
             ("M13", "M13-DIGEST-v1", "M13_REPORT_DRAFT"),
-        }, set(registry.registered_routes()))  # 阶段4只加草稿路由；批准/发布未注册
+        }, set(registry.registered_routes()))  # 阶段5a加M03 v2与M11精确路由、M03 v1精确kind；批准/发布未注册
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))
@@ -821,7 +824,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
             registry._register("M02", "M02-DIGEST-v2", object())
         with self.assertRaises(RuntimeError):
             registry._register("M05", "M05-DIGEST-v2", object())
-        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M13", "M14"},
+        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M11", "M13", "M14"},
                          {m for m, _, _ in registry.registered_routes()})
         params = inspect.signature(M12Service.__init__).parameters
         self.assertEqual({"self", "repository", "read_port_id", "coordinator_id",
@@ -913,7 +916,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
         from source_adapters.market.m12_postgres import (
             FROZEN_TYPED_JSON_CLASSES, decode_typed_json, encode_typed_json)
 
-        self.assertEqual(288, len(FROZEN_TYPED_JSON_CLASSES))  # 244 + 阶段4 CW 24 + WR 20
+        self.assertEqual(313, len(FROZEN_TYPED_JSON_CLASSES))  # 288+8+17（288 = 244 + 阶段4 CW 24 + WR 20；阶段5a M03 8 + M11 17）
         payload = golden_m05()  # 白名单内真实载荷全等往返
         self.assertEqual(payload, decode_typed_json(encode_typed_json(payload)))
         with self.assertRaises(TypeError):  # 白名单外枚举（同模块亦拒，无前缀放行）
