@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -19,7 +20,7 @@ from runtime import e2e_stage4_registry as REG
 from runtime.e2e_stage4 import hard_gate_state, run_stage4
 from runtime.e2e_stage4_adapters import (
     Stage4Bindings, Stage4Blocked, assert_payload_roundtrip, check_double_run,
-    check_side_effects, cw_anchors, reused_bindings,
+    _section, check_side_effects, cw_anchors, reused_bindings,
 )
 from source_adapters.market.m12_postgres import decode_typed_json, encode_typed_json
 from tests.unit import test_m12_contract as _m12_fixtures
@@ -88,6 +89,36 @@ class Stage4RoundtripTest(unittest.TestCase):
         self.assertFalse([a for a in anchors if a.target_scope_key == "129"])
         self.assertEqual({REG.ROOT_SLOT_ID, REG.HARD_ANCHOR_SLOT_ID},
                          {a.slot_id for a in anchors} - set(REG.CORE_SLOT_IDS))
+    def test_wr_readback_digests_and_section_real_dto(self):
+        # 7688658331：真实 ReportDraftSavePayload 经 codec 解码成回读形，
+        # 三 digest 现场重算全等，_section 恰一区块；冻结 DTO 无
+        # document_model 字段，适配层只认 projected_document_model。
+        from core.contracts.m13 import ReportDraftSavePayload
+        from engines.support_engine.m13_report import (
+            compute_content_digest, compute_full_model_digest,
+            compute_pm_digest)
+
+        wr = _m12_fixtures.TestStage4PackageC()._wr().payload_envelope
+        p = decode_typed_json(json.loads(json.dumps(
+            encode_typed_json(wr), ensure_ascii=False)))
+        self.assertIsInstance(p, ReportDraftSavePayload)
+        self.assertFalse(hasattr(p, "document_model"))
+        self.assertEqual(compute_content_digest(p), p.report_content_digest)
+        self.assertEqual(compute_pm_digest(p.projected_document_model),
+                         p.projected_document_model_digest)
+        self.assertEqual(compute_full_model_digest(p.projected_document_model),
+                         p.full_document_model_digest)
+        self.assertEqual(hashlib.sha256(p.final_html_bytes).hexdigest(),
+                         p.html_integrity_hash)
+        block = _section(p, REG.QUALITY_SLOT_ID)
+        self.assertEqual("STALE_CHECK_UNKNOWN", block["stale_status"])
+        with self.assertRaises(Stage4Blocked):  # 缺区块
+            _section(p, "NO_SUCH_SLOT")
+        model = p.projected_document_model
+        duplicated = replace(p, projected_document_model=replace(
+            model, sections=model.sections * 2))
+        with self.assertRaises(Stage4Blocked):  # 同槽两区块
+            _section(duplicated, REG.QUALITY_SLOT_ID)
 
 
 class Stage4CriteriaTest(unittest.TestCase):

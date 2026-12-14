@@ -610,9 +610,9 @@ def readback_wr(service: Any, context: ExecutionContext, wr_ref: str, *,
         p.audience_view.value, p.trade_date.isoformat(), p.report_version)),
         "WR 自然键不符")
     _require(compute_content_digest(p) == p.report_content_digest
-             and compute_pm_digest(p.document_model)
+             and compute_pm_digest(p.projected_document_model)
              == p.projected_document_model_digest
-             and compute_full_model_digest(p.document_model)
+             and compute_full_model_digest(p.projected_document_model)
              == p.full_document_model_digest
              and hashlib.sha256(p.final_html_bytes).hexdigest()
              == p.html_integrity_hash, "WR digest/HTML hash 重算不符")
@@ -691,7 +691,7 @@ def check_double_run(first: Mapping[str, Any],
 
 
 def _section(payload: Any, slot_id: str) -> Mapping[str, Any]:
-    blocks = [b for b in payload.document_model.sections
+    blocks = [b for b in payload.projected_document_model.sections
               if b.slot_id == slot_id]
     _require(len(blocks) == 1, f"WR 区块 {slot_id} 须恰一")
     return blocks[0].structured_payload
