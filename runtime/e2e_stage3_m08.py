@@ -9,6 +9,10 @@
   ``core.contracts.m08`` 视图；行值、descriptor、payload digest/outer
   全交叉核等，枚举按 ``.value``，None 如实透传或拒识，
   ``has_internal_scope_conflict`` 缺失/非 exact bool 绝不默认 False。
+  该字段的持久化损坏可能先被 M12 typed-JSON 解码/M07 DTO 不变式以
+  FAILED 截下、根本到不了 RI3；按 Mira 预审裁定 7684013169，仅诊断
+  精确点名该字段缺失/None/非 exact bool 的形状对齐为候选级 BLOCKED
+  并保留原诊断，其他损坏/IO 仍 FAILED，不泛化吞错、不扩正常读口。
 * 业务 BLOCKED/UNKNOWN/NOT_EVALUABLE 只要真 SAVED 且绑定完整，读状态
   仍为 COMPLETE 并交 M08 引擎准入裁定；适配层不改写状态、不重算
   effective market state、不放宽 C4。成功读零信息性诊断，载荷诊断
@@ -81,6 +85,8 @@ from core.contracts.m08 import (
     ScopeCoverageState,
 )
 from core.contracts.m12 import (
+    M12_MISSING_REQUIRED_AUTH_META,
+    M12_STORE_IO_OR_TX_FAILED,
     ArtifactSaveRequest,
     AssetCategory,
     AuthorityClass,
@@ -124,6 +130,20 @@ SAVE_BINDING_CODE = "STAGE3_M08_SAVE_BINDING_MISMATCH"
 READBACK_MISMATCH_CODE = "STAGE3_M08_READBACK_MISMATCH"
 SAVE_EXCEPTION_CODE = "STAGE3_M08_SAVE_EXCEPTION"
 M12_VERSION_CONFLICT_CODE = "M12_VERSION_CONFLICT"
+
+# Mira 预审裁定 7684013169 的窄形状：M12 读口对 M07 冲突字段损坏的
+# 实际诊断字面（2026-12-14 临时库探针实测），逐字相等才对齐 BLOCKED。
+# 缺失形是 typed-JSON 字段集不符（只缺该字段、零多余）；None/非 exact
+# bool 形是 M07 DTO 不变式拒识。任何其他字段、其他消息、附加诊断或
+# IO 故障都不命中，仍按 M12 原状态 FAILED 传播。
+_M07_CONFLICT_CORRUPTION_MESSAGES = frozenset({
+    "记录损坏: corrupted M12 typed JSON record: "
+    "MarketRecognitionResult field set mismatch: "
+    "missing=['has_internal_scope_conflict'] extra=[]",
+    "记录损坏: corrupted M12 typed JSON record: "
+    "MarketRecognitionResult rejected stored fields: ValueError: "
+    "Stage B result must have exact bool has_internal_scope_conflict",
+})
 M08_VERSION_CONFLICT_CODE = "M08_ADJUDICATION_VERSION_CONFLICT"
 
 # 批复第 4 项固定七项；保存时确定性排序去重，run/时间永不入字面。
@@ -368,6 +388,10 @@ class M12M08ReadAdapter:
         # evidence.source_quality 只许取这里的已核 artifact_status。
         self._verified_status: dict[str, ArtifactStatus] = {}
         self._verified_descriptors: dict[str, Any] = {}
+        # 仅登记冲突字段窄形状 BLOCKED 的绑定 M07（ref -> M12 原诊断）。
+        # 这不是已核 artifact_status：M12 对损坏行不暴露 descriptor/行
+        # 状态，写面只能如实记已核读结论 BLOCKED，绝不冒充行状态。
+        self._conflict_blocked: dict[str, tuple[Diagnostic, ...]] = {}
 
     @property
     def context(self) -> ExecutionContext:
@@ -384,6 +408,35 @@ class M12M08ReadAdapter:
     @property
     def verified_descriptors(self) -> Mapping[str, Any]:
         return dict(self._verified_descriptors)
+
+    @property
+    def conflict_blocked_inputs(self) -> Mapping[str, tuple[Diagnostic, ...]]:
+        return dict(self._conflict_blocked)
+
+    @staticmethod
+    def _m07_conflict_blocked_diagnostics(
+            result: Any) -> tuple[Diagnostic, ...] | None:
+        """冲突字段窄形状判定；不命中回 None，调用方保持原状态。
+
+        只认单条诊断、零 descriptor/payload 的两类实测形状：typed-JSON
+        解码/M07 DTO 截下的 FAILED 损坏形（消息逐字相等），以及行能
+        解码时 M12 RI3 的缺必备权威字段 BLOCKED 形（字段与消息精确）。
+        """
+        diagnostics = tuple(result.diagnostics or ())
+        if len(diagnostics) != 1 or result.descriptor is not None \
+                or result.payload_view is not None:
+            return None
+        diag = diagnostics[0]
+        if result.read_status is ArtifactStatus.FAILED \
+                and diag.code == M12_STORE_IO_OR_TX_FAILED \
+                and diag.message in _M07_CONFLICT_CORRUPTION_MESSAGES:
+            return diagnostics
+        if result.read_status is ArtifactStatus.BLOCKED \
+                and diag.code == M12_MISSING_REQUIRED_AUTH_META \
+                and diag.field == "has_internal_scope_conflict" \
+                and diag.message == "缺必备权威字段 has_internal_scope_conflict":
+            return diagnostics
+        return None
 
     # -- 共同真读门 -----------------------------------------------------
     def _service_read(self, module: str, ref: str) -> tuple[Any, Diagnostic | None]:
@@ -732,8 +785,17 @@ class M12M08ReadAdapter:
             out = PinnedM07ReadResult(ArtifactStatus.FAILED, None, (failure,))
             self._cache[key] = out
             return out
-        # conflict None/非 bool 可能先被 M12 RI3 截下；批复接受 RI3 诊断，
-        # 不扩读口、不假装拿到 payload。_common 会保留原诊断并 BLOCKED。
+        # 冲突字段损坏窄对齐（Mira 7684013169）：typed-JSON/DTO 先截下
+        # 的 FAILED 形与 RI3 形都只认精确诊断，保留 M12 原诊断、不造
+        # payload、不默认 False；候选由引擎隔离为 ROW_12，健康候选与
+        # 整批不误升 FAILED。其他损坏继续走 _common 原状态传播。
+        conflict_blocked = self._m07_conflict_blocked_diagnostics(result)
+        if conflict_blocked is not None:
+            self._conflict_blocked[bound.pinned_version_ref] = conflict_blocked
+            out = PinnedM07ReadResult(
+                ArtifactStatus.BLOCKED, None, conflict_blocked)
+            self._cache[key] = out
+            return out
         problems = self._common(result, module="M07", bound=bound,
                                 payload_type=MarketRecognitionResult,
                                 digest_fn=m07_digest)
@@ -966,15 +1028,25 @@ class M12M08SaveAdapter:
 
     def _evidence_refs(self) -> tuple[EvidenceRef, ...]:
         statuses = self._reader.verified_artifact_statuses
+        conflict_blocked = self._reader.conflict_blocked_inputs
         refs = []
         for module, _rep, bound in self._bindings.bound_inputs():
             ref = bound.pinned_version_ref
+            if ref in statuses:
+                source_quality = statuses[ref].value
+            elif ref in conflict_blocked:
+                # 窄形状损坏件无已核行 artifact_status 可取（M12 不暴露
+                # descriptor）；只记已核读结论 BLOCKED，原诊断随批次
+                # decision 落库，不冒充行状态、不编造正常状态。
+                source_quality = ArtifactStatus.BLOCKED.value
+            else:
+                raise ValueError(f"绑定输入未核验，拒绝组装 evidence: {ref}")
             refs.append(EvidenceRef(
                 evidence_id=f"m08-ev:{module.lower()}:{ref}",
                 source_system=f"M12_PINNED_{module}",
                 source_original_id=ref,
                 cutoff_at=self._context.cutoff_at,
-                source_quality=statuses[ref].value,
+                source_quality=source_quality,
                 adapter_or_rule_version=RULE_VERSION_DEFAULT,
                 license_and_retention_class="INTERNAL_CORE_RESEARCH",
                 snapshot_or_stable_ref=ref,
@@ -1029,11 +1101,15 @@ class M12M08SaveAdapter:
                 SAVE_BINDING_CODE, "; ".join(problems.items), field="m08_batch",
                 key=(str(getattr(batch_result, "adjudication_version", None)),)),))
         # evidence.source_quality 只许已核状态：引擎短路未读件在此补真读；
-        # 任一件不可核即 fail-closed，绝不给未核资产编造状态字面。
+        # 任一件不可核即 fail-closed，绝不给未核资产编造状态字面。唯一
+        # 例外是冲突字段窄形状 BLOCKED 件（Mira 7684013169：批次 BLOCKED
+        # 可保存），其 source_quality 只记已核读结论 BLOCKED。
         unverified = self._reader.verify_all_bound_inputs()
         statuses = self._reader.verified_artifact_statuses
+        conflict_blocked = self._reader.conflict_blocked_inputs
         missing = [b.pinned_version_ref for _, _, b in self._bindings.bound_inputs()
-                   if b.pinned_version_ref not in statuses]
+                   if b.pinned_version_ref not in statuses
+                   and b.pinned_version_ref not in conflict_blocked]
         if missing:
             return self._failure(SAVE_BINDING_CODE, (
                 *unverified,

@@ -180,6 +180,15 @@ class Stage3TempDbProbes(unittest.TestCase):
         self.assertIn("has_internal_scope_conflict", fields)
         if mode == "none":
             fields["has_internal_scope_conflict"] = None
+        elif mode == "nonbool":
+            fields["has_internal_scope_conflict"] = 0  # int 非 exact bool
+        elif mode == "ri3":
+            # 行能解码的 Stage A 形：冲突 None 由 M12 RI3 截下
+            fields["has_internal_scope_conflict"] = None
+            fields["scope_coverage_state"] = None
+            fields["resolved_scope"] = None
+        elif mode == "other":
+            del fields["scope_version"]  # 其他字段损坏反例
         else:
             del fields["has_internal_scope_conflict"]
         row.update(pinned_version_ref=ref, natural_version_key=key,
@@ -318,6 +327,36 @@ class Stage3TempDbProbes(unittest.TestCase):
         result = evaluate_market_recognition_from_inputs(req, bundle).result
         context = make_m07_context(
             run_id=req.run_id, correlation_id="stage3-temp-m07",
+            trade_date=TRADE_DATE, purpose=PURPOSE)
+        receipt = self.service.save_artifact(build_m12_artifact_save_request(
+            result=result, m12_context=context, request=req))
+        self.assertEqual(SaveStatus.SAVED, receipt.save_status, receipt.diagnostics)
+        return result, BoundPinnedAsset(receipt.pinned_version_ref,
+                                        result.content_digest)
+
+    def _save_m07_rep3(self, candidate_set, m05_bound):
+        """真实 M07 引擎产物（rep 3），作冲突三形的绑定健康候选。"""
+        req, bundle = m07_fixtures._engine_case(("1",))
+        req = replace(req, run_id="run-3", target_scope_ref=replace(
+            req.target_scope_ref, scope_id="m05-candidate:3:3",
+            representative_root_id="3", member_root_ids=("3",),
+            scope_version=candidate_set.candidate_set_version,
+            m05_pinned_version_ref=m05_bound.pinned_version_ref))
+        m04 = bundle.m04_official_scope_view
+        bundle = replace(
+            bundle,
+            m05_candidate_set_view=replace(
+                bundle.m05_candidate_set_view,
+                pinned_version_ref=m05_bound.pinned_version_ref,
+                candidate_set=candidate_set),
+            m04_official_scope_view=replace(
+                m04,
+                verified_root_stock_map=m04.verified_root_stock_map
+                + (("3", ("300004.SZ",)),),
+                root_name_map=m04.root_name_map + (("3", "根3"),)))
+        result = evaluate_market_recognition_from_inputs(req, bundle).result
+        context = make_m07_context(
+            run_id=req.run_id, correlation_id="stage3-temp-m07-3",
             trade_date=TRADE_DATE, purpose=PURPOSE)
         receipt = self.service.save_artifact(build_m12_artifact_save_request(
             result=result, m12_context=context, request=req))
@@ -645,15 +684,109 @@ class Stage3TempDbProbes(unittest.TestCase):
         record("旧版绑定集外ref", read_m07(
             full_v2, m07_v1.pinned_version_ref, "stage3-temp-neg-old"))
 
+        # 8. Mira 预审定点项 7684013169：冲突字段三形贯通适配层到引擎
+        #    到保存。候选隔离 ROW_12/BLOCKED、原诊断保留，健康候选
+        #    （3 真绑定健康 M07、129 Live）与基线同态，整批 BLOCKED 不误升
+        #    FAILED 且真保存回读；其他字段损坏仍 FAILED。
+        conflict_probes = {}
+        m07_3_result, m07_3 = self._save_m07_rep3(candidate_set, m05)
+        healthy = Stage3InputBindings(m05, (
+            CandidateInputBinding("1", m07=m07_v1),
+            CandidateInputBinding("3", m07=m07_3)))
+        healthy_read = read_m07(healthy, m07_3.pinned_version_ref,
+                                "stage3-temp-conflict-healthy-read")
+        self.assertEqual(ArtifactStatus.COMPLETE, healthy_read.read_status,
+                         healthy_read.diagnostics)
+        out_base, _, saver_base = self._adapter_run(
+            "stage3-temp-conflict-baseline", healthy)
+        self.assertEqual(SaveStatus.SAVED, out_base.save_status,
+                         out_base.handover_diagnostics)
+        baseline = {rep: _decision_state(_decision(out_base.batch_result, rep))
+                    for rep in ("3", "129")}
+        conflict_probes["健康基线"] = {
+            "m07_3_ref": m07_3.pinned_version_ref,
+            "m07_3_read_status": _v(healthy_read.read_status),
+            "m07_3_state": [_v(m07_3_result.artifact_status),
+                            _v(m07_3_result.effective_market_state),
+                            m07_3_result.has_internal_scope_conflict],
+            "批次": _batch_state(saver_base.last_readback.payload_view,
+                                 saver_base.last_receipt.pinned_version_ref),
+        }
         for mode, name in (("none", "conflict_None"),
-                           ("missing", "conflict_缺失")):
+                           ("missing", "conflict_缺失"),
+                           ("nonbool", "conflict_非exact_bool"),
+                           ("ri3", "conflict_RI3_None")):
             ref = f"m12:stage3-temp:conflict-{mode}:m07:1"
             self._clone_m07_conflict(
                 m07_v1.pinned_version_ref, ref, f"stage3-temp-conflict-{mode}", mode)
             bound = BoundPinnedAsset(ref, m07_v1.expected_content_digest)
-            record(name, read_m07(
-                Stage3InputBindings(m05, (CandidateInputBinding("1", m07=bound),)),
-                ref, f"stage3-temp-neg-{mode}"))
+            bindings = Stage3InputBindings(m05, (
+                CandidateInputBinding("1", m07=bound),
+                CandidateInputBinding("3", m07=m07_3)))
+            read = read_m07(bindings, ref, f"stage3-temp-neg-{mode}")
+            record(name, read)
+            self.assertEqual(ArtifactStatus.BLOCKED, read.read_status, name)
+            self.assertEqual(1, len(read.diagnostics), name)
+            self.assertIn("has_internal_scope_conflict",
+                          read.diagnostics[0].message, name)
+            out, _, saver = self._adapter_run(
+                f"stage3-temp-conflict-{mode}-run", bindings)
+            self.assertEqual(SaveStatus.SAVED, out.save_status,
+                             out.handover_diagnostics)
+            batch = out.batch_result
+            self.assertEqual(ArtifactStatus.BLOCKED, batch.artifact_status, name)
+            bad = _decision(batch, "1")
+            self.assertEqual(MatrixRowId.ROW_12, bad.matched_matrix_row, name)
+            self.assertEqual(ArtifactStatus.BLOCKED, bad.candidate_status, name)
+            self.assertIn(read.diagnostics[0], bad.diagnostics, name)
+            for rep in ("3", "129"):
+                self.assertEqual(baseline[rep],
+                                 _decision_state(_decision(batch, rep)),
+                                 (name, rep))
+            self.assertEqual(batch, saver.last_readback.payload_view, name)
+            evidence = {e.source_original_id: e.source_quality
+                        for e in saver.last_save_request.evidence_refs}
+            self.assertEqual("BLOCKED", evidence[ref], name)
+            self.assertIn(ref, saver.last_save_request.upstream_pinned_refs)
+            conflict_probes[name] = {
+                "state": "PASS", "read_status": _v(read.read_status),
+                "原诊断": [{"code": d.code, "message": d.message}
+                           for d in read.diagnostics],
+                "候选": _decision_state(bad),
+                "健康候选与基线同态": ["3", "129"],
+                "批次": _batch_state(saver.last_readback.payload_view,
+                                     saver.last_receipt.pinned_version_ref),
+                "evidence_source_quality": evidence[ref],
+                "保存回读整DTO一致": True,
+            }
+        other_ref = "m12:stage3-temp:conflict-other:m07:1"
+        self._clone_m07_conflict(m07_v1.pinned_version_ref, other_ref,
+                                 "stage3-temp-conflict-other", "other")
+        other_bound = BoundPinnedAsset(other_ref, m07_v1.expected_content_digest)
+        other_bindings = Stage3InputBindings(m05, (
+            CandidateInputBinding("1", m07=other_bound),
+            CandidateInputBinding("3", m07=m07_3)))
+        other_read = read_m07(other_bindings, other_ref, "stage3-temp-neg-other")
+        record("其他字段损坏", other_read)
+        self.assertEqual(ArtifactStatus.FAILED, other_read.read_status)
+        out_other, _, saver_other = self._adapter_run(
+            "stage3-temp-conflict-other-run", other_bindings)
+        self.assertEqual(ArtifactStatus.FAILED,
+                         out_other.batch_result.artifact_status)
+        self.assertEqual("FAILED_TECHNICAL",
+                         _v(_decision(out_other.batch_result, "1")
+                            .adjudication_disposition))
+        self.assertEqual(SaveStatus.SAVE_FAILED, out_other.save_status)
+        self.assertIsNone(saver_other.last_save_request)
+        conflict_probes["其他字段损坏仍FAILED"] = {
+            "state": "PASS", "read_status": _v(other_read.read_status),
+            "diagnostics": [d.message for d in other_read.diagnostics],
+            "候选": _decision_state(_decision(out_other.batch_result, "1")),
+            "batch_status": _v(out_other.batch_result.artifact_status),
+            "save_status": _v(out_other.save_status),
+            "save_request组装": False,
+        }
+        probe["8_conflict三形定点"] = conflict_probes
 
         # 绑定件完全不可核：保存 SAVE_FAILED，且根本不组装保存请求，
         # 不编造 evidence.source_quality 字面。
@@ -684,7 +817,7 @@ class Stage3TempDbProbes(unittest.TestCase):
         probe["own_row_counts"] = self._counts()
         probe["逐项"] = {name: "PASS" for name in (
             "1_C4", "2_队列", "3_幂等", "4_版本冲突", "5_负向", "6_重评",
-            "7_BLOCKED_WITHHELD空队列")}
+            "7_BLOCKED_WITHHELD空队列", "8_conflict三形定点")}
         probe["NOT_RUN"] = []
         print("STAGE3_TEMP_PROBE=" + json.dumps(
             probe, ensure_ascii=False, sort_keys=True, default=str))
