@@ -22,9 +22,9 @@ STALE_CHECK_UNKNOWN）→ WR 回读/三处一致/副作用。只 INTERNAL_PREVIE
 PGPASSFILE 引用不读值；run_id 只进上下文与运行记录，恒不进自然键、
 摘要或 idempotency meta。CURRENT_READ，不宣称 PIT。
 
-bytes 限长（B4-14）：翻门后先以 ``persist_to_wr=False`` 真实生成测
-``final_html_bytes`` 报 Mira，限长确认并注册 WR 路由前，正式 WR
-保存由未注册路由结构性拒绝；本入口不先冻任何限长字面。
+bytes 限长（B4-14）：真实 ``final_html_bytes`` 实测后，Mira #15
+7688397123 确认登记表 16 MiB 工程硬限并注册唯一 M13 草稿路由；
+本入口不写第二份限长字面，``persist_to_wr=False`` 仍只测算。
 """
 
 from __future__ import annotations
@@ -180,7 +180,7 @@ def run_stage4(*, run_id: str, output_path: Path,
                 {"item": "formal_m13_generate", "state": "NOT_RUN",
                  "reason": "AP_R26_PAYLOAD_SHAPE_FROZEN=False，C2-C6 不可达"},
                 {"item": "formal_wr", "state": "NOT_RUN",
-                 "reason": "翻门与 bytes 限长确认前 WR 路由未注册"},
+                 "reason": "B4-01 正式硬门未全开，正式 WR 不可达"},
                 {"item": "bytes_measurement", "state": "NOT_RUN",
                  "reason": "persist_to_wr=False 只许翻门后测算，不绕门"},
             ],
@@ -308,7 +308,7 @@ def run_stage4(*, run_id: str, output_path: Path,
             expected_new_assets=0 if assembled.execution_metadata
             .idempotent_reused else 1)
         document["not_run"] = [{"item": "formal_wr", "state": "NOT_RUN",
-            "reason": "bytes 限长未确认，persist_to_wr=False 只测算"}]
+            "reason": "persist_to_wr=False 只测算，不保存 WR"}]
     elif generated.wr_save_status is SaveStatus.SAVED \
             and generated.report_version_record is not None:
         wr_ref = generated.report_version_record.report_pinned_version_ref

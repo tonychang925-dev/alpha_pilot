@@ -29,9 +29,9 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
 - OPEN-M13-07：龙虎榜无供应口，只披露缺失，不伪造槽位数据。
 - OPEN-M13-08：44 诊断码按合同草案封闭集使用，不扩码、不改边界。
 - OPEN-M13-09：单模块/盘前/延期类型 GA1 硬拒，AP-R26 绑定必填。
-- OPEN-M13-10：阶段4 AP-R26 dataclass、登记 kind、minimal 与 WR 纯类
-  verifier 已对齐；B4-01 硬门已于 Mira 预审后翻开，bytes 限长确认前生产 WR 路由
-  不可达，批准/发布/固化序仍不伪造正向。
+- OPEN-M13-10：阶段4 AP-R26 dataclass、登记 kind、minimal 与 WR 草稿
+  verifier 已对齐；B4-01 硬门已翻开，Mira #15 7688397123 确认
+  16 MiB 工程硬限后只注册 M13 草稿路由，批准/发布仍不伪造正向。
 
 合同未定/冲突选择（原文未给唯一定义处，fail-closed 并在此登记）：
 1. 文件头争议：Contract 自标 DRAFT/NOT_FROZEN「不授权代码开发」，与
@@ -48,7 +48,7 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    全绑定/闭合/真摘要/自然键/装配格、真根边与受限谓词，再进
    C2-C6。唯一载荷真源是 M14 dataclass 与逐槽 pinned DTO，旧 dict
    自报面已删除；descriptor target/scope（含 None）手工精确核。
-   bytes 限长确认并注册 WR 路由前，正式 WR 保存仍不可达。
+   WR 只认登记表 16 MiB 工程硬限与唯一草稿路由。
 4. RS-05 只认登记固定 snapshot version：M13 直读后立即核真边，
    records 每条 is_live 认 exact bool、只取 True，并与 M14 投影的
    ids/version/basis/date/cutoff/legal-empty 双核。records>0 且
@@ -79,7 +79,7 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    §3.2「M12 返回 aware UTC persisted_at」冲突），SAVED 后经
    READ_PINNED 回读 descriptor.persisted_at 并复核回显/摘要，
    回读失败按 SAVE_FAILED（已调用，不声称零写）。M13-DIGEST-v1
-   未注册时 M12 写口自返 M12_DIGEST_VERIFIER_UNFROZEN，本文件只
+   路由缺失时 M12 写口自返 M12_DIGEST_VERIFIER_UNFROZEN，本文件只
    透传映射、不造注册回执。写口 error_code 映射：只读/未冻结/
    冲突/越权四类精确识别，其余 M13_WR_SAVE_FAILED。
 9. 目标载体形状：M12 payload_view 须为对应保存前载荷
@@ -1512,7 +1512,7 @@ def gate_decision(status: ReportGateStatus, codes: tuple[DC, ...],
 # ---------------------------------------------------------------------------
 # 阶段4 dataclass 对齐纯层（包 D）：登记表为唯一字面真源，M14 dataclass
 # 为唯一载荷真源。Mira 预审后硬门已翻开；正式 C2-C6 只经服务入口，
-# 不直调私有冒充入口，WR 路由仍待 bytes 限长确认后注册。
+# 不直调私有冒充入口；WR 唯一草稿路由已按登记表硬限注册。
 # conflict 唯一认包 C 的 M12 authoritative_internal_scope_conflict，
 # M12 交接边与本层受限谓词共用同一函数对象，不维护第二份类型表。
 # ---------------------------------------------------------------------------

@@ -3,9 +3,9 @@
 定位写清：本件只验「M12 真口拒识 + M13 前置拒识零写资产行查账」，
 绝不冒充层 2 PASS。层 2（M14 AP-R26 真实结果集 → 生成 → WR 落库 →
 批准/发布全链正向）NOT_RUN：M14 无、OPEN-M13-01/02/04/05 未裁、
-阶段4对齐期：minimal/余七法与白名单/bytes 已落，WR 生产路由仍未注册
-（B4-14 限长未确认）；正式链由阶段4入口承担。
-故真实 M12Service 写口对 GV-01 合成 Draft 载荷的 UNFROZEN 拒识是
+阶段4：minimal/余七法与白名单/bytes 已落，Mira #15 7688397123
+确认 16 MiB 工程硬限后只注册 M13 草稿路由；正式链由阶段4入口承担。
+故真实 M12Service 写口对 GV-01 合成 Draft 载荷的归属拒识是
 如实终态，不自造获准模板、不灌 SQL 假资产、不造假端口凑正向。
 
 零替身：真实 M12Service（同实例读+写+协调）+ 真实
@@ -215,9 +215,9 @@ class M13RealDbRejection(unittest.TestCase):
             approval_state="NOT_APPROVED")
         return self.m12.save_artifact(ArtifactSaveRequest(**{**base, **over}))
 
-    def test_wr_unfrozen_and_guard_rejections_zero_asset_rows(self):
-        cases = ((self._save(), M12_DIGEST_VERIFIER_UNFROZEN),  # OPEN-10④ 如实终态
-                 # 保存前 NOT_PUBLISHED 在核验器入口先拒，码不是 UNFROZEN
+    def test_wr_attribution_and_guard_rejections_zero_asset_rows(self):
+        cases = ((self._save(), M12_METADATA_PAYLOAD_MISMATCH),  # 草稿路由已注册，GV 归属拒
+                 # 保存前 NOT_PUBLISHED 同样归属拒
                  (self._save(digest_publish_eligibility=PublishEligibility.NOT_PUBLISHED),
                   M12_METADATA_PAYLOAD_MISMATCH),
                  (self._save(report_type=None), M12_INVALID_EXECUTION_CONTEXT),

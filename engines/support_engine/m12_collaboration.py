@@ -101,8 +101,9 @@
     UPDATE/DELETE/TRUNCATE 改写，重读核的是行仍在且摘要未变，
     owner 级 DDL（DROP）不在触发器可达面。若 Mira 不认此读法，唯一
     替代是另批 repository 只读事务方法。CW 路由合取 M14 五硬门；
-    WR verifier 只作纯类（合取 AP_R26 硬门），bytes 限长确认前不
-    注册生产路由、不写限长；批准/发布 kind 恒不注册。Protocol 8 法
+    WR verifier 合取 AP_R26 硬门，Mira #15 7688397123 确认登记表
+    16 MiB 工程硬限后只注册 M13 草稿生产路由；批准/发布 kind 恒不
+    注册。Protocol 8 法
     中 minimal 只认 REPORT_DRAFT，余七法 fail-closed 且零写库；
     stale 端口不注入，恒由 M13 披露 STALE_CHECK_UNKNOWN。
 """
@@ -2398,12 +2399,13 @@ def _m13_draft_problems(req: ArtifactSaveRequest, p: ReportDraftSavePayload,
 
 
 class _M13DraftVerifier:
-    """WR 纯类 verifier（规格包 C）。
+    """WR 草稿 verifier（规格包 C）。
 
-    bytes 限长经真实 ``final_html_bytes`` 实测报 Mira 确认前，本类不进
-    ``default_digest_verifiers``、登记表不写限长；纯探针以探针值直接
-    构造核其余面，不得宣称生产正向。合取 ``AP_R26_PAYLOAD_SHAPE_
-    FROZEN``，False 即拒；批准/发布 kind 无路由、无 kind=None 兜底。
+    生产路由以登记表唯一真源 ``WR_MAX_FINAL_HTML_BYTES`` 构造
+    （Mira #15 7688397123 确认 16 MiB 工程硬限，非 Owner 冻结业务
+    阈值）；超限 fail-closed，不截断、不压缩绕过、不临时抬限。
+    合取 ``AP_R26_PAYLOAD_SHAPE_FROZEN``，False 即拒；批准/发布
+    kind 无路由、无 kind=None 兜底。codec 本身不冻限长。
     """
 
     def __init__(self, *, max_html_bytes: int) -> None:
@@ -2463,9 +2465,9 @@ class _M13DraftVerifier:
 def default_digest_verifiers() -> DigestVerifierRegistry:
     """注册已冻结 M03/M05/M08/M09/M10、阶段2精确 kind 与阶段4 CW 路由。
 
-    阶段4只注册精确 ``("M14","M14-DIGEST-v1",
-    "AP_R26_POST_MARKET_RESULT_SET")``（verifier 合取 M14 五硬门）；
-    WR 路由待 bytes 限长实测确认，批准/发布 kind 恒不注册。
+    阶段4只注册精确 CW 路由与 ``("M13","M13-DIGEST-v1",
+    "M13_REPORT_DRAFT")``（WR verifier 以登记表 16 MiB 工程硬限
+    构造，Mira #15 7688397123）；批准/发布 kind 恒不注册。
 
     阶段2只注册 M02 复合/个股硬锚、M04 五 kind、M06 正式/研究、M07 的精确
     ``(module, schema, kind)``，不设 kind=None 兜底。runtime 归属函数在
@@ -2578,9 +2580,14 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
     registry._register("M07", M07_DIGEST_SCHEMA, M07DigestVerifier(),
                        artifact_kind=ARTIFACT_KIND_M07)
     from runtime.e2e_stage4_registry import (
-        CW_ARTIFACT_KIND, CW_DIGEST_SCHEMA_VERSION)
+        CW_ARTIFACT_KIND, CW_DIGEST_SCHEMA_VERSION, WR_ARTIFACT_KIND,
+        WR_DIGEST_SCHEMA_VERSION, WR_MAX_FINAL_HTML_BYTES)
     registry._register("M14", CW_DIGEST_SCHEMA_VERSION,
                        _M14ResultSetVerifier(), artifact_kind=CW_ARTIFACT_KIND)
+    registry._register(
+        "M13", WR_DIGEST_SCHEMA_VERSION,
+        _M13DraftVerifier(max_html_bytes=WR_MAX_FINAL_HTML_BYTES),
+        artifact_kind=WR_ARTIFACT_KIND)
     return registry._freeze()
 
 

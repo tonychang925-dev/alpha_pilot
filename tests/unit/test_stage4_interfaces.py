@@ -338,7 +338,9 @@ class RegistryTest(unittest.TestCase):
                           if n.split(".")[0] == "engines"])
         self.assertFalse([n for n in ast.parse(reg).body
                           if isinstance(n, (ast.FunctionDef, ast.ClassDef))])
-        self.assertNotRegex(reg, r"MAX_.*BYTES|8388608|8 \* 1024")
+        self.assertEqual(16_777_216, registry.WR_MAX_FINAL_HTML_BYTES)
+        self.assertEqual(1, reg.count("16_777_216"))  # 登记表单一真源
+        self.assertNotRegex(reg, r"8388608|8 \* 1024")
         self.assertFalse([n for n in imported(ident) if n.split(".")[0]
                           in ("runtime", "source_adapters")])
         for source in (reg, ident):  # 样本三数不写成判据、772 与 778 不混

@@ -6,8 +6,9 @@ stage4-interface-confirmation-20261214.md §3.1-§3.3。
 
 本模块只含常量与由 contracts/stdlib 静态构造的冻结 DTO 常量：不
 import engines、不读环境变量、不接受请求自报、无函数、无样本计数
-判据。bytes 限长未冻（B4-14：真实 final_html_bytes 实测报 Mira 确认
-后才入本表），本模块绝不写限长。predicate/recipe/policy/template
+判据。bytes 限长已由 Mira #15 7688397123 按真实 final_html_bytes
+实测确认并入本表（B4-14 工程硬限，非 Owner 冻结业务阈值）。
+predicate/recipe/policy/template
 digest 均由规范文本/前镜像实算后写死，测试独立重算全等。
 """
 
@@ -80,6 +81,7 @@ WR_ARTIFACT_KIND = "M13_REPORT_DRAFT"
 WR_CONTRACT_VERSION = "M13-v0.1"
 WR_RULE_VERSION = "M13-v0.1"
 WR_DIGEST_SCHEMA_VERSION = "M13-DIGEST-v1"
+WR_MAX_FINAL_HTML_BYTES = 16_777_216  # 16 MiB；Mira 7688397123 确认的工程硬限
 ROOT_SLOT_ID = "M14_AP_R26_ROOT"
 RS05_CONSUMER_NODE_ID = "M14_RS05_REGISTRY_LIVE_ANCHOR"
 RS05_SLOT_ID = RS05_CONSUMER_NODE_ID

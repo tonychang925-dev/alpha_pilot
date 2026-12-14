@@ -535,7 +535,8 @@ class TestGoldenVectors(unittest.TestCase):
             ("M06", "M06-RESEARCH-DIGEST-v1", "INDUSTRY_LOGIC_RESEARCH_EVALUATION"),
             ("M07", "M07-DIGEST-v2", "MARKET_RECOGNITION_RESULT"),
             ("M14", "M14-DIGEST-v1", "AP_R26_POST_MARKET_RESULT_SET"),
-        }, set(registry.registered_routes()))  # 阶段2/3/4 新路由全精确 kind；WR/批准/发布未注册
+            ("M13", "M13-DIGEST-v1", "M13_REPORT_DRAFT"),
+        }, set(registry.registered_routes()))  # 阶段4只加草稿路由；批准/发布未注册
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))
@@ -820,7 +821,7 @@ class TestAuditFixPureRegression(unittest.TestCase):
             registry._register("M02", "M02-DIGEST-v2", object())
         with self.assertRaises(RuntimeError):
             registry._register("M05", "M05-DIGEST-v2", object())
-        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M14"},
+        self.assertEqual({"M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09", "M10", "M13", "M14"},
                          {m for m, _, _ in registry.registered_routes()})
         params = inspect.signature(M12Service.__init__).parameters
         self.assertEqual({"self", "repository", "read_port_id", "coordinator_id",
@@ -1405,15 +1406,19 @@ class TestStage4PackageC(unittest.TestCase):
         self.assertFalse(default_digest_verifiers().verify(
             replace(req, payload_envelope={})).is_valid)
 
-    def test_wr_pure_class_gate_limit_and_unregistered(self):
+    def test_wr_registered_route_hard_limit_boundary(self):
+        import hashlib
+
         from engines.support_engine.m12_collaboration import (
             _M13DraftVerifier, _m13_draft_problems)
+        from engines.support_engine.m13_report import compute_content_digest
+        from runtime import e2e_stage4_registry as R
 
         req = self._wr()
         size = len(req.payload_envelope.final_html_bytes)
         result = _M13DraftVerifier(max_html_bytes=size).verify_payload_and_metadata(
             request=req)
-        self.assertTrue(result.is_valid)   # 纯类可达；生产路由仍未注册
+        self.assertTrue(result.is_valid)
         self.assertIsNone(result.error_code)
         self.assertEqual((), result.diagnostics)
         self.assertEqual([], _m13_draft_problems(
@@ -1432,12 +1437,31 @@ class TestStage4PackageC(unittest.TestCase):
             max_html_bytes=size))
         with self.assertRaises(ValueError):
             _M13DraftVerifier(max_html_bytes=True)
-        routes = default_digest_verifiers().registered_routes()
-        self.assertFalse([r for r in routes if r[0] == "M13"])
-        for kind in ("M13_REPORT_DRAFT", "M13_APPROVAL_SNAPSHOT",
-                     "M13_PUBLISH_AUTHORIZATION"):
+        registry = default_digest_verifiers()
+        self.assertEqual([("M13", "M13-DIGEST-v1", "M13_REPORT_DRAFT")],
+                         [r for r in registry.registered_routes()
+                          if r[0] == "M13"])
+        self.assertTrue(registry.verify(req).is_valid)
+        # Mira 7688397123 边界：真实 DTO/摘要，等限不拒、超 1 字节必拒。
+        self.assertEqual(16_777_216, R.WR_MAX_FINAL_HTML_BYTES)
+        for length, valid in ((R.WR_MAX_FINAL_HTML_BYTES, True),
+                              (R.WR_MAX_FINAL_HTML_BYTES + 1, False)):
+            html = b"x" * length
+            payload = replace(
+                p, final_html_bytes=html,
+                html_integrity_hash=hashlib.sha256(html).hexdigest())
+            payload = replace(
+                payload, report_content_digest=compute_content_digest(payload))
+            got = registry.verify(replace(
+                req, payload_envelope=payload,
+                content_digest=payload.report_content_digest))
+            self.assertEqual(valid, got.is_valid, length)
+            if not valid:
+                self.assertIn("final_html_bytes",
+                              {d.field for d in got.diagnostics})
+        for kind in ("M13_APPROVAL_SNAPSHOT", "M13_PUBLISH_AUTHORIZATION"):
             self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN",
-                             default_digest_verifiers().verify(
+                             registry.verify(
                                  replace(req, artifact_kind=kind)).error_code)
 
     def test_conflict_attestation_identity_and_protocol(self):

@@ -12,7 +12,7 @@ PGPASSFILE 引用不读值。
 一致、minimal COMPLETE 与真实 final_html_bytes 由正式入口及验收
 原件承担。本件只证临时面：attestation 真签发/同实例/
 换实例/伪造/过期/淘汰、逐槽真边与登记顺序（容量只许调小，默认
-1024 先断言）、CW verifier 可达但构造行保存前 M05 复核拒、WR 纯类可达且路由未注册、minimal 可达格、
+1024 先断言）、CW verifier 可达但构造行保存前 M05 复核拒、WR 草稿路由已注册且批准/发布仍拒、minimal 可达格、
 余七法 fail-closed、codec 真库往返、负向清单临时可达者。
 构造行沿原件测试形态（真实 DTO + 真摘要），不是 2026-12-03 真实
 正向，正式 S 腿仍 NOT_ENABLED。
@@ -269,7 +269,7 @@ class Stage4TempDbProbes(unittest.TestCase):
             "per_slot_then_aggregate": "6/6 ALLOW + 2 节点聚合",
             "read_all_first": "最旧 projection 淘汰，来源拒"}
 
-    # -- CW/WR verifier 硬门拒且其他面 + 批准/发布未注册 ------------------
+    # -- CW/WR verifier + 草稿路由 + 批准/发布未注册 ------------------
     def test_03_cw_wr_verifier_gates_and_unregistered(self):
         fixture = _m12_fixtures.TestStage4PackageC()
         cw, wr = fixture._cw(), fixture._wr()
@@ -293,7 +293,7 @@ class Stage4TempDbProbes(unittest.TestCase):
         size = len(wr.payload_envelope.final_html_bytes)
         result = _M13DraftVerifier(max_html_bytes=size) \
             .verify_payload_and_metadata(request=wr)
-        self.assertTrue(result.is_valid)  # 纯类可达，生产路由未注册
+        self.assertTrue(result.is_valid)
         self.assertEqual([], _m13_draft_problems(
             wr, wr.payload_envelope, max_html_bytes=size))
         self.assertTrue(_m13_draft_problems(
@@ -303,18 +303,21 @@ class Stage4TempDbProbes(unittest.TestCase):
                         final_html_bytes=bytearray(
                             wr.payload_envelope.final_html_bytes)),
             max_html_bytes=size))
-        for kind in ("M13_REPORT_DRAFT", "M13_APPROVAL_SNAPSHOT",
-                     "M13_PUBLISH_AUTHORIZATION"):
+        registry = default_digest_verifiers()
+        self.assertEqual([("M13", "M13-DIGEST-v1", "M13_REPORT_DRAFT")],
+                         [r for r in registry.registered_routes()
+                          if r[0] == "M13"])
+        self.assertEqual(16_777_216, REG.WR_MAX_FINAL_HTML_BYTES)
+        self.assertTrue(registry.verify(wr).is_valid)
+        for kind in ("M13_APPROVAL_SNAPSHOT", "M13_PUBLISH_AUTHORIZATION"):
             got = self.service.save_artifact(replace(wr, artifact_kind=kind))
             self.assertEqual(SaveStatus.SAVE_FAILED, got.save_status, kind)
-        self.assertFalse([r for r in default_digest_verifiers()
-                          .registered_routes() if r[0] == "M13"])
         self.assertEqual(before["m12_assets"], self._counts()["m12_assets"])
         self.summary["verifiers"] = {
             "cw": "verifier problems=[]；构造行保存前 M05 复核拒",
-            "wr": "纯类可达、problems=[]、生产路由未注册",
+            "wr": "草稿路由在册、problems=[]、批准/发布仍拒",
             "probe_html_bytes": size,
-            "note": "探针限长只用构造 bytes 长，不入登记表"}
+            "max_final_html_bytes": REG.WR_MAX_FINAL_HTML_BYTES}
 
     # -- minimal 可达格 + 余七法 -------------------------------------------
     def test_04_minimal_reachable_and_seven_methods(self):
