@@ -3,11 +3,15 @@
 Strictly uses 2026-12-03 anchor day (2026-12-04 strictly forbidden) via the real baseline
 M01 -> M04 -> M05 path (PostgresM01Adapter SELECT-only, M01PostgresM05HotspotBridge,
 M04ToM05RootMapBridge, M12HistoryIdentityUnavailablePort, run_m05_candidate_discovery)
-wrapped by M12AdjudicationFailClosedReadBridge and M12AdjudicationFailClosedHandoverBridge.
+fed to M08 through the sanctioned M08PureInputBundle shape.
 
-Real M06/M07/M12 producers are not yet merged on baseline ce2e65b; these tests honestly
-exercise the real fail-closed BLOCKED / zero-fabrication / deterministic-rerun / zero-side-effect
-paths without fabricating M06/M07 results or SAVED receipts.
+Stage 3 deleted the old fail-closed bridge: the real M12 pinned read/write
+adapters live in runtime.e2e_stage3_m08 and are exercised against real
+PostgreSQL by the stage-3 integration probes, not by this 5432 SELECT-only
+file.  Here the real baseline M05 output is genuinely NOT_ATTEMPTED (never
+saved to M12), so these tests honestly exercise the BLOCKED /
+zero-fabrication / deterministic-rerun / zero-side-effect paths without
+fabricating M06/M07 results or SAVED receipts.
 """
 
 from __future__ import annotations
@@ -29,31 +33,29 @@ from core.contracts.m05 import (
 )
 from core.contracts.m08 import (
     READ_SEMANTICS_PHASE1A,
+    M08PureInputBundle,
     M12AdjudicationHandoverPort,
     MainlineAdjudicationRequest,
+    PinnedM05ReadResult,
 )
 import core.contracts.m08 as m08_contracts_mod
 import engines.decision_engine.m08_mainline_adjudication as m08_engine_mod
 from engines.decision_engine.m08_mainline_adjudication import (
     compute_content_digest,
-    run_m08_mainline_adjudication,
+    evaluate_mainline_adjudication_from_inputs,
     verify_m08_digest,
 )
 from engines.theme_engine.m05_hotspot_discovery import (
     evaluate_candidate_discovery_from_inputs,
     run_m05_candidate_discovery,
 )
-import source_adapters.jyhf.m08_m12_bridge as m08_bridge_mod
+import runtime.e2e_stage3_m08 as m08_adapter_mod
 from engines.support_engine.rs05_internal_anchor import ANCHOR_SNAPSHOT_VERSION
 from tests.integration.stage1_directory import absent_numeric_key, load_directory_snapshots
 from source_adapters.jyhf.m05_m01_bridge import (
     M01PostgresM05HotspotBridge,
     M04ToM05RootMapBridge,
     M12HistoryIdentityUnavailablePort,
-)
-from source_adapters.jyhf.m08_m12_bridge import (
-    M12AdjudicationFailClosedHandoverBridge,
-    M12AdjudicationFailClosedReadBridge,
 )
 from source_adapters.market.m01_postgres import (
     PostgresM01Adapter,
@@ -72,7 +74,30 @@ TZ_SHANGHAI = timezone(timedelta(hours=8))
 CUTOFF_M05 = datetime(2026, 12, 3, 16, 0, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_M08_SH = datetime(2026, 12, 3, 16, 30, 0, tzinfo=TZ_SHANGHAI)
 CUTOFF_M08_UTC = datetime(2026, 12, 3, 8, 30, 0, tzinfo=timezone.utc)
-M05_PIN_REF = "m12:m05:20261203:real-baseline"
+M05_PIN_REF = "m12:m05:20261203:real-baseline"  # requested ref; never saved
+
+
+def _pure_bundle(real_m05_output=None) -> M08PureInputBundle:
+    """Real, unsaved M05 output as an honest BLOCKED pinned read.
+
+    No SAVED status, pinned ref or diagnostic is fabricated: diagnostics are
+    exactly the real handover + candidate-set diagnostics, and a missing
+    output stays a missing read result.
+    """
+    if real_m05_output is None:
+        return M08PureInputBundle()
+    diagnostics = list(real_m05_output.handover_diagnostics)
+    if real_m05_output.candidate_set is not None:
+        diagnostics.extend(real_m05_output.candidate_set.diagnostics)
+    failed = real_m05_output.job_status is ArtifactStatus.FAILED or (
+        real_m05_output.candidate_set is not None
+        and real_m05_output.candidate_set.artifact_status is ArtifactStatus.FAILED)
+    return M08PureInputBundle(m05_read_result=PinnedM05ReadResult(
+        read_status=ArtifactStatus.FAILED if failed else ArtifactStatus.BLOCKED,
+        save_status=real_m05_output.save_status,
+        pinned_version_ref=real_m05_output.pinned_version_ref,
+        candidate_set=real_m05_output.candidate_set,
+        diagnostics=tuple(diagnostics)))
 
 
 @unittest.skipUnless(
@@ -141,14 +166,9 @@ class M08RealDataAcceptance(unittest.TestCase):
                 verified_l1_catalog_roots=roots,
             ),
         )
-        cls.m12_read_bridge = M12AdjudicationFailClosedReadBridge(
-            real_m05_output=cls.real_m05_output
-        )
-        cls.m12_unknown_m05_read_bridge = M12AdjudicationFailClosedReadBridge(
-            real_m05_output=cls.real_m05_unknown_output
-        )
-        cls.m12_unprovisioned_read_bridge = M12AdjudicationFailClosedReadBridge()
-        cls.m12_handover_bridge = M12AdjudicationFailClosedHandoverBridge()
+        cls.real_bundle = _pure_bundle(cls.real_m05_output)
+        cls.unknown_bundle = _pure_bundle(cls.real_m05_unknown_output)
+        cls.missing_bundle = _pure_bundle()
         cls.actual: dict[str, object] = {}
 
     @classmethod
@@ -168,7 +188,7 @@ class M08RealDataAcceptance(unittest.TestCase):
         self.assertEqual(ArtifactStatus.BLOCKED, self.real_m05_output.candidate_set.artifact_status)
         self.assertEqual(SaveStatus.NOT_ATTEMPTED, self.real_m05_output.save_status)
 
-        # Path A: M08 consumes real M05 baseline output through fail-closed M12 read bridge
+        # Path A: M08 consumes the real, unsaved M05 baseline output (BLOCKED read)
         req_a = MainlineAdjudicationRequest(
             trade_date=DAY,
             cutoff_at=CUTOFF_M08_SH,
@@ -177,9 +197,9 @@ class M08RealDataAcceptance(unittest.TestCase):
             m05_pinned_version_ref=M05_PIN_REF,
             persist_to_m12=False,
         )
-        out_a = run_m08_mainline_adjudication(
+        out_a = evaluate_mainline_adjudication_from_inputs(
             req_a,
-            m12_read_port=self.m12_read_bridge,
+            self.real_bundle,
         )
         assert out_a.batch_result is not None
         batch_a = out_a.batch_result
@@ -195,11 +215,10 @@ class M08RealDataAcceptance(unittest.TestCase):
         diag_codes_a = {d.code for d in batch_a.diagnostics}
         self.assertIn("M08_M05_BATCH_BLOCKED", diag_codes_a)
         self.assertIn("M05_IDENTITY_SOURCE_UNAVAILABLE", diag_codes_a)
-        self.assertIn("M12_M05_NOT_PINNED_OR_UNPROVISIONED", diag_codes_a)
         self.assertTrue(verify_m08_digest(batch_a))
 
-        # Path B: Completely unprovisioned M12 read bridge (M05/M06/M07 all unprovisioned)
-        out_b = run_m08_mainline_adjudication(
+        # Path B: Missing M05 read result stays missing (no fabricated payload)
+        out_b = evaluate_mainline_adjudication_from_inputs(
             MainlineAdjudicationRequest(
                 trade_date=DAY,
                 cutoff_at=CUTOFF_M08_SH,
@@ -208,7 +227,7 @@ class M08RealDataAcceptance(unittest.TestCase):
                 m05_pinned_version_ref=M05_PIN_REF,
                 persist_to_m12=False,
             ),
-            m12_read_port=self.m12_unprovisioned_read_bridge,
+            self.missing_bundle,
         )
         assert out_b.batch_result is not None
         self.assertEqual(ArtifactStatus.BLOCKED, out_b.batch_result.artifact_status)
@@ -217,17 +236,8 @@ class M08RealDataAcceptance(unittest.TestCase):
         self.assertEqual((), out_b.batch_result.review_queue_proposals)
         self.assertTrue(verify_m08_digest(out_b.batch_result))
 
-        # Verify M06 and M07 read ports on fail-closed bridge also fail closed with zero fabrication
-        m06_r = self.m12_read_bridge.read_pinned_m06_logic_result(
-            pinned_version_ref="m12:m06:20261203:root1:v1", purpose=M08_PURPOSE
-        )
-        m07_r = self.m12_read_bridge.read_pinned_m07_market_result(
-            pinned_version_ref="m12:m07:20261203:root1:v1", purpose=M08_PURPOSE
-        )
-        self.assertEqual(ArtifactStatus.BLOCKED, m06_r.read_status)
-        self.assertIsNone(m06_r.result)
-        self.assertEqual(ArtifactStatus.BLOCKED, m07_r.read_status)
-        self.assertIsNone(m07_r.result)
+        # M06/M07 true pinned reads are covered by the stage-3 real-PG probes;
+        # this SELECT-only file fabricates no M06/M07 payload.
 
         # Path C: Real-directory absent-key UNKNOWN M05 output fed into M08 -> also fail-closed BLOCKED
         assert self.real_m05_unknown_output.candidate_set is not None
@@ -235,7 +245,7 @@ class M08RealDataAcceptance(unittest.TestCase):
             ArtifactStatus.UNKNOWN,
             self.real_m05_unknown_output.candidate_set.artifact_status,
         )
-        out_c = run_m08_mainline_adjudication(
+        out_c = evaluate_mainline_adjudication_from_inputs(
             MainlineAdjudicationRequest(
                 trade_date=DAY,
                 cutoff_at=CUTOFF_M08_SH,
@@ -244,7 +254,7 @@ class M08RealDataAcceptance(unittest.TestCase):
                 m05_pinned_version_ref=M05_PIN_REF,
                 persist_to_m12=False,
             ),
-            m12_read_port=self.m12_unknown_m05_read_bridge,
+            self.unknown_bundle,
         )
         assert out_c.batch_result is not None
         self.assertEqual(ArtifactStatus.BLOCKED, out_c.batch_result.artifact_status)
@@ -268,7 +278,7 @@ class M08RealDataAcceptance(unittest.TestCase):
     # T-M08-02: Deterministic rerun across run_id & equivalent +08:00 / UTC cutoffs
     # ------------------------------------------------------------------
     def test_t_m08_02_deterministic_rerun_same_real_snapshot(self) -> None:
-        out_sh = run_m08_mainline_adjudication(
+        out_sh = evaluate_mainline_adjudication_from_inputs(
             MainlineAdjudicationRequest(
                 trade_date=DAY,
                 cutoff_at=CUTOFF_M08_SH,
@@ -277,9 +287,9 @@ class M08RealDataAcceptance(unittest.TestCase):
                 m05_pinned_version_ref=M05_PIN_REF,
                 persist_to_m12=False,
             ),
-            m12_read_port=self.m12_read_bridge,
+            self.real_bundle,
         )
-        out_utc = run_m08_mainline_adjudication(
+        out_utc = evaluate_mainline_adjudication_from_inputs(
             MainlineAdjudicationRequest(
                 trade_date=DAY,
                 cutoff_at=CUTOFF_M08_UTC,
@@ -288,7 +298,7 @@ class M08RealDataAcceptance(unittest.TestCase):
                 m05_pinned_version_ref=M05_PIN_REF,
                 persist_to_m12=False,
             ),
-            m12_read_port=self.m12_read_bridge,
+            self.real_bundle,
         )
         assert out_sh.batch_result is not None and out_utc.batch_result is not None
         self.assertEqual(
@@ -318,7 +328,7 @@ class M08RealDataAcceptance(unittest.TestCase):
     # T-M08-03: Zero formal ledger write side effects & fail-closed handover propagation
     # ------------------------------------------------------------------
     def test_t_m08_03_zero_formal_ledger_write_side_effects(self) -> None:
-        out_persist = run_m08_mainline_adjudication(
+        out_persist = evaluate_mainline_adjudication_from_inputs(
             MainlineAdjudicationRequest(
                 trade_date=DAY,
                 cutoff_at=CUTOFF_M08_SH,
@@ -327,12 +337,11 @@ class M08RealDataAcceptance(unittest.TestCase):
                 m05_pinned_version_ref=M05_PIN_REF,
                 persist_to_m12=True,
             ),
-            m12_read_port=self.m12_read_bridge,
-            m12_handover_port=self.m12_handover_bridge,
+            self.real_bundle,
         )
         assert out_persist.batch_result is not None
         batch = out_persist.batch_result
-        # Fail-closed handover propagates SAVE_FAILED / NOT_PUBLISHED / job_status=FAILED
+        # Persistence requested with no handover receipt propagates SAVE_FAILED / NOT_PUBLISHED / job_status=FAILED
         # without tampering with computed artifact_status, digest_publish_eligibility, or content_digest
         self.assertEqual(SaveStatus.SAVE_FAILED, out_persist.save_status)
         self.assertIsNone(out_persist.pinned_version_ref)
@@ -348,7 +357,7 @@ class M08RealDataAcceptance(unittest.TestCase):
         )
 
         # Verify M08 modules contain zero direct DB/SQL drivers and handover port is append-only
-        for mod in (m08_contracts_mod, m08_engine_mod, m08_bridge_mod):
+        for mod in (m08_contracts_mod, m08_engine_mod, m08_adapter_mod):
             src = inspect.getsource(mod)
             self.assertNotIn("psycopg2", src)
             self.assertNotIn("sqlalchemy", src)
