@@ -93,6 +93,7 @@ from zoneinfo import ZoneInfo
 
 from core.contracts.m01 import Diagnostic
 from core.contracts.m02 import (
+    CompositeStatus as _M02CompositeStatus,
     EquityDailyAnchorSnapshot, InputSourceProvenance,
     MarketEnvironmentComposite, ProvenanceRecord,
     PublishEligibility as _M02PE)
@@ -1165,7 +1166,15 @@ def _payload_facts(payload: Any,
             and all(type(source) is InputSourceProvenance
                     and source.read_semantics == READ_SEMANTICS_PHASE1A
                     for source in provenance.input_sources)) else None
-        return dict(status=payload.composite_status, contract=None,
+        raw_status = payload.composite_status
+        if type(raw_status) is _M02CompositeStatus:
+            try:
+                status = AS(raw_status.value)
+            except ValueError:
+                status = None
+        else:
+            status = None
+        return dict(status=status, contract=None,
                     rule=payload.rule_version, schema=None,
                     semantics=semantics,
                     identity=MARKET_WIDE_SCOPE_KEY, conflict=False)

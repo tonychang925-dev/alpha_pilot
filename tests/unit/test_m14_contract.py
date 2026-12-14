@@ -1017,7 +1017,7 @@ class Stage4PackageB(unittest.TestCase):
 
         self.assertEqual("CURRENT_READ",
                          _payload_facts(body, "CURRENT_READ")["semantics"])
-        self.assertNotIn("read_semantics", problems())
+        self.assertEqual((), problems())
         sources = body.provenance.input_sources
         variants = (
             replace(body, provenance=replace(
@@ -1041,6 +1041,19 @@ class Stage4PackageB(unittest.TestCase):
         self.assertIsNone(_payload_facts(body, "STRICT_PIT")["semantics"])
         self.assertIn("read_semantics", problems(
             desc=replace(descriptor, read_semantics="STRICT_PIT")))
+        # Mira #15 7688098687：exact M02 CompositeStatus 才按值归一；
+        # 状态不一致、裸字符串、同值 M05 与 M03 同名枚举均拒识。
+        from core.contracts.m03 import CompositeStatus as M03CompositeStatus
+        self.assertIs(AS.PARTIAL,
+                      _payload_facts(body, "CURRENT_READ")["status"])
+        self.assertIn("artifact_status", problems(
+            desc=replace(descriptor, artifact_status=AS.COMPLETE)))
+        for wrong in ("PARTIAL", AS.PARTIAL, M03CompositeStatus.PARTIAL):
+            variant = replace(body, composite_status=wrong)
+            self.assertIsNone(
+                _payload_facts(variant, "CURRENT_READ")["status"])
+            self.assertIn("artifact_status", problems(
+                variant))
 
     def _hard_anchor_descriptor(self):
         from core.contracts.m01 import Diagnostic as Diag
