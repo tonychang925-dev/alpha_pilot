@@ -963,7 +963,7 @@ class TestAuditFixesB1B3H1H4M1(unittest.TestCase):
             "principal-publisher-stub", CUTOFF)
 
     def test_b1_hard_gate_constant_not_injectable(self):
-        self.assertIs(False, AP_R26_PAYLOAD_SHAPE_FROZEN)
+        self.assertIs(True, AP_R26_PAYLOAD_SHAPE_FROZEN)
         params = set(inspect.signature(M13ReportService.__init__).parameters)
         self.assertFalse(any("frozen" in p or "shape" in p for p in params), params)
         import engines.support_engine.m13_report as m
@@ -974,7 +974,7 @@ class TestAuditFixesB1B3H1H4M1(unittest.TestCase):
         # 根交接核验后、解释自定载荷字段的 _generate_c2_c6 前阻断
         self.assertLess(gen.index("_verify_edge"), gen.index("AP_R26_PAYLOAD_SHAPE_FROZEN"))
         self.assertLess(gen.index("AP_R26_PAYLOAD_SHAPE_FROZEN"), gen.index("_generate_c2_c6("))
-        self.assertEqual(1, src.count("AP_R26_PAYLOAD_SHAPE_FROZEN = False"))
+        self.assertEqual(1, src.count("AP_R26_PAYLOAD_SHAPE_FROZEN = True"))
 
     def test_b2_slot_scope_binding(self):
         e = {"subject_ref": "ML-01", "target_scope_key": "ML-01", "scope_version": "v1"}
@@ -1367,7 +1367,7 @@ class TestStage4PackageD(unittest.TestCase):
             cutoff_at=CUTOFF)[2])
 
     def test_same_instance_stale_and_hard_gate(self):
-        self.assertFalse(AP_R26_PAYLOAD_SHAPE_FROZEN)
+        self.assertTrue(AP_R26_PAYLOAD_SHAPE_FROZEN)
         from engines.support_engine.m12_collaboration import M12Service
         from source_adapters.market.m12_postgres import PostgresM12Repository
         one = M12Service(PostgresM12Repository(schema="stage4_unit_no_connect"))

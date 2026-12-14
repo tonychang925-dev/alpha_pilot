@@ -7,27 +7,16 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
 不改正式状态、零调用 M13、CURRENT_READ；零 SQL、零 fallback/mock/
 默认值填充、零隐式 latest。
 
-结构性硬门（常量 False，无构造器/载荷/环境/注册表注入开关；DTO 内
-同名布尔字段即使被填 True 也只与常量合取，绝不解锁，同 M13 B1 先例）：
-- DEV-M14-01（F-02 r3，Tony 带入开发修正）：FIELD_COMPLETENESS_
-  ATTESTATION 与 CLOSED_COMPLETENESS_PREDICATE 缺可信签发主体/源
-  Schema 授权/谓词注册治理——同载荷自报 complete=True 或仅已注册+
-  digest 匹配绝不能准入对象全集 U。两条证明路径恒 fail-closed，
-  NC2 零调用零正向；§2.4.1 六项源绑定/路径解析/重复与截断拒绝/
-  哨兵断言全部保留（顺序：结构/绑定/路径校验先行留痕，准入恒拒）。
-- OPEN-M14-01：m13_handoff_ready 恒 False，不宣称 M13 可消费（M13
-  AP_R26_PAYLOAD_SHAPE_FROZEN=False 与 OPEN-M13-10 仍在，本文件不改
-  M13、不发明其未冻结载荷形状/投影字段）。
-- OPEN-M14-02：槽位清单未冻结，无 NC1 时恒 NC2，COMPLETE 不可达。
-- OPEN-M14-03：A12 白名单未冻结，A12 恒止于 MA3/AC3，零基准读取；
-  封闭值域纯校验保留供冻结后与反例机械核验（版本化 Schema 校验器
-  未注册恒不可判定）。
-- OPEN-M14-04：委派策略未冻结，新执行恒 N2b 零调用零 RW，委派端口
-  即使注入也绝不调用；零跨主体边重放（本文件不签发交接边）。
-- OPEN-M14-05：M14-DIGEST-v1 未注册 M12，CW 写恒 WA1 SAVE_FAILED
-  （M12_DIGEST_VERIFIER_UNFROZEN），不调用写口造回执、不放宽 WITHHELD。
-- OPEN-M14-06：多版本生效规则未定，只认显式 result_set_version，
-  不覆写、不取 latest。OPEN-M14-07：上游未就绪局部隔离 fail-closed。
+结构性硬门（无构造器/载荷/环境/注册表注入开关；DTO 内同名布尔
+字段只与常量合取，绝不单独解锁）：
+- 阶段4已批六门于 Mira #15 7687629041 预审 PASS 后单独翻开，依据
+  集成合同 §8 D1 授权与派单闭合口径；这不表示 Owner 已冻结
+  OPEN-M14-01。DEV-M14-01 只开封闭谓词通道 B-②，B-① 保持 False，
+  同载荷自报 complete=True 仍不能准入对象全集 U。
+- m13_handoff_ready 只按真实 CW 状态与资格派生，WITHHELD 恒 False。
+- OPEN-M14-03/04/06 与 A12 保持 False：A12 零基准读取、新执行委派
+  零调用、多版本只认显式 result_set_version。OPEN-M14-07 上游未就绪
+  局部隔离 fail-closed。
 
 合同未定/冲突选择（原文未给唯一定义处，fail-closed 并在此登记）：
 1. 文件头争议：设计与 Contract 均自标 DRAFT/NOT_FROZEN「不授权代码
@@ -36,12 +25,9 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
 2. 文件落点合同未明文：照 M12/M13 先例 core/contracts/m14.py +
    engines/support_engine/m14_assembly.py。服务构造面未定：M12 读/
    历史/写口与委派口构造注入，缺失不造假实现（历史口缺失=锚读故障
-   FAILED，固定读口缺失=R1 FAILED，写口受 OPEN-05 硬门不调用）。
-3. 冻结 M12 AssetDescriptor 无 target_scope_key（scope_tag 是 CW 隔离
-   标签不等价）：复用绑定谓词合取结构性常量
-   M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN=False（无注入开关），服务层
-   恒 RB2 并返回完整 NodeCell（即使载体自带同名字段亦不放行、不崩溃），
-   不冒充、不改 M12；故服务层 REUSED 正向不可达，纯分类器保留 R4-R7.
+   FAILED，固定读口缺失=R1 FAILED，写口缺失不造假回执）。
+3. M12 AssetDescriptor 的 target_scope_key 已必填并进入复用全绑定；
+   B4-01 预审后结构性常量已翻开，无注入开关，错配仍 fail-closed。
 4. RS-05 截面 records 载体形状未冻结：Live 主线 id 只认记录的
    mainline_id 字段（Mapping 键或 DTO 属性，缺/重/非法即 ANCHOR_
    BLOCKED）；PER_SUBJECT 的 IMPLICATED_RS05_SNAPSHOT 路径对
@@ -50,8 +36,7 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
    不因 0 Live 省略）。expected_as_of_basis 按 M12 合同注释配给。
 5. 合法空对象全集（非 S1/S2）合同明言不擅增 19 态表外枚举、未指定
    disposition：硬锁 NOT_EVALUABLE 哨兵断言，disposition 暂记
-   UPSTREAM_DEPENDENCY_UNKNOWN_UNINVOKED 并在此登记待裁（OPEN-02
-   下整集恒 NC2，不影响终态）。
+   UPSTREAM_DEPENDENCY_UNKNOWN_UNINVOKED 并在此登记待裁（不自创终态）。
 6. 核心规则覆写无冻结参数登记表：MA1 只检禁入 token/时刻字面与
    A12 mutates_layer_b_core_rule 显式标记，不自创核心参数清单。
    A12 unit 无值侧单位字段：只核 unit 非空非空白（同单位声明）。
@@ -59,9 +44,9 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
    涉案 RS-05 锚与 Live 守卫归约，跨节点交接须 OPEN-04 消费者主体
    协议冻结后才可做；未冻结前新执行恒 N2b，不发明依赖边/交接边
    （handover_edges 如实为空）。阶段内多项违约只报首命中码。
-8. CW 写口：OPEN-05 未注册前不发起真实 CW_SAVE（零正式库副作用
-   优先，终态 WA1 与 A.3 一致）；真库测试另以真实 M12 写口实证
-   UNFROZEN 拒识。只读模式 persist=True 在 MA2 拦截，WA2 仅分类器。
+8. CW 写口：摘要 verifier 已注册且 B4-01 预审后翻门；只在全绑定、
+   真边与保存前复核通过后真实保存。只读模式 persist=True 在 MA2
+   拦截，WA2 仅分类器。
 9. §2.4.1 total_count 合同只言「声明总条数与实际数组长度矛盾」，
    未定同层无数组/多数组时指哪一数组：fail-closed 一律拒识（无法
    证明唯一同层数组一致），不放行。truncated/has_more/is_subset
@@ -82,10 +67,9 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
 形状确认 7686719373、接口规格 §3/包 B）：M05 全集唯一真源移至
 subject_universe；本文件落 reused 全绑定、同一 M12Service 的
 attestation 消费、逐槽真边、1024 分节点聚合、skipped/硬锚 audit/
-optional gaps、自然键复核与 CW 真实保存面。对齐期五硬门保持 False：
-正式入口 MA1/MA2/MA3 后任一为 False 即 BLOCKED、零读上游、零 CW，
-persist_to_cw=False 亦不绕门；纯绑定/全集/attestation 消费/真边/
-摘要/装配核心函数可探针，但不冒充正式正向。腿一不宣称 REPEATABLE
+optional gaps、自然键复核与 CW 真实保存面。Mira 预审后五门已翻开；
+正式入口仍在 MA1/MA2/MA3 后核常量，任一非 True 即 BLOCKED，
+persist_to_cw=False 亦不绕门。腿一不宣称 REPEATABLE
 READ：单 SELECT 原子行快照+不可变触发器+签发全核+保存前 M05
 ref/digest 再核（本文件保存前重读 M05 只核 ref/digest/绑定，不重签边）。
 """
@@ -187,17 +171,18 @@ AS = ArtifactStatus
 PE = PublishEligibility
 ND = NodeAssemblyDisposition
 
-# --- 结构性硬门（解冻只能 Owner 冻结后改代码常量） ---
+# --- 结构性硬门（阶段4翻门：Mira #15 7687629041 预审 PASS 后单独提交；
+# 依据集成合同 §8 D1 授权与派单闭合口径，不表示 Owner 已冻结 OPEN-M14-01） ---
 FIELD_COMPLETENESS_TRUSTED_AUTHORITY_FROZEN = False   # DEV-M14-01 通道 B-①
-CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN = False   # DEV-M14-01 通道 B-②
-OPEN_M14_01_ALIGNMENT_FROZEN = False
-OPEN_M14_02_SLOT_LIST_FROZEN = False
+CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN = True   # DEV-M14-01 通道 B-②
+OPEN_M14_01_ALIGNMENT_FROZEN = True
+OPEN_M14_02_SLOT_LIST_FROZEN = True
 OPEN_M14_03_A12_WHITELIST_FROZEN = False
 OPEN_M14_04_DELEGATION_POLICY_FROZEN = False
-OPEN_M14_05_DIGEST_REGISTERED_M12 = False
+OPEN_M14_05_DIGEST_REGISTERED_M12 = True
 OPEN_M14_06_MULTI_VERSION_RULE_FROZEN = False
 A12_SCHEMA_VALIDATOR_REGISTRY_FROZEN = False
-M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN = False  # descriptor 已必填，仍按 B4-01 时序翻
+M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN = True  # descriptor 已必填，B4-01 预审后翻门
 
 READONLY_MODES = frozenset({ExecutionMode.READONLY_REPLAY,
                             ExecutionMode.A04_FILE_VERIFICATION})

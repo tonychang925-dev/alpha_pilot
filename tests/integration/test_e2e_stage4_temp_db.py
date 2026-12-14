@@ -1,4 +1,4 @@
-"""阶段4独立临时 schema 真 PostgreSQL 探针（包 E，对齐期可达面）。
+"""阶段4独立临时 schema 真 PostgreSQL 探针（包 E，翻门后可达面）。
 
 真实 PostgreSQL（5434 自有唯一临时 schema，跑完保留不删、名字打印
 留档）+ 真实 repository/M12Service/M13/M14 引擎/verifier/codec；
@@ -8,13 +8,12 @@
 正式隔离 schema 与 public 零服务读（服务读会落审计）；凭证只经
 PGPASSFILE 引用不读值。
 
-对齐期不可达、明示 NOT_RUN（不记 PASS）：正式 CW 保存、正式 M13
-generate 正向（C2-C6）、生产 WR 保存/双跑/三处一致实测、minimal
-COMPLETE 格（WR 路由未注册，库内无合法 WR 行可读）、真实
-final_html_bytes 测算。本件只证可达面：attestation 真签发/同实例/
+本临时探针不冒充正式链：正式 CW、正式 M13、生产 WR/双跑/三处
+一致、minimal COMPLETE 与真实 final_html_bytes 由正式入口及验收
+原件承担。本件只证临时面：attestation 真签发/同实例/
 换实例/伪造/过期/淘汰、逐槽真边与登记顺序（容量只许调小，默认
-1024 先断言）、CW/WR verifier 硬门拒且其他面、minimal 可达格、
-余七法 fail-closed、codec 真库往返、负向清单对齐期可达者。
+1024 先断言）、CW verifier 可达但构造行保存前 M05 复核拒、WR 纯类可达且路由未注册、minimal 可达格、
+余七法 fail-closed、codec 真库往返、负向清单临时可达者。
 构造行沿原件测试形态（真实 DTO + 真摘要），不是 2026-12-03 真实
 正向，正式 S 腿仍 NOT_ENABLED。
 
@@ -277,7 +276,7 @@ class Stage4TempDbProbes(unittest.TestCase):
         before = self._counts()
         receipt = self.service.save_artifact(cw)
         self.assertEqual((SaveStatus.SAVE_FAILED,
-                          "M12_DIGEST_VERIFIER_UNFROZEN"),
+                          "M12_METADATA_PAYLOAD_MISMATCH"),
                          (receipt.save_status, receipt.error_code))
         self.assertEqual([], _m14_result_set_problems(cw, cw.payload_envelope))
         for bad in (replace(cw, plan_id="OTHER"),
@@ -294,7 +293,7 @@ class Stage4TempDbProbes(unittest.TestCase):
         size = len(wr.payload_envelope.final_html_bytes)
         result = _M13DraftVerifier(max_html_bytes=size) \
             .verify_payload_and_metadata(request=wr)
-        self.assertFalse(result.is_valid)  # AP_R26 硬门 False
+        self.assertTrue(result.is_valid)  # 纯类可达，生产路由未注册
         self.assertEqual([], _m13_draft_problems(
             wr, wr.payload_envelope, max_html_bytes=size))
         self.assertTrue(_m13_draft_problems(
@@ -312,8 +311,8 @@ class Stage4TempDbProbes(unittest.TestCase):
                           .registered_routes() if r[0] == "M13"])
         self.assertEqual(before["m12_assets"], self._counts()["m12_assets"])
         self.summary["verifiers"] = {
-            "cw": "硬门拒 UNFROZEN，其他面 problems=[]",
-            "wr": "纯类硬门拒、其他面 problems=[]、生产路由未注册",
+            "cw": "verifier problems=[]；构造行保存前 M05 复核拒",
+            "wr": "纯类可达、problems=[]、生产路由未注册",
             "probe_html_bytes": size,
             "note": "探针限长只用构造 bytes 长，不入登记表"}
 
@@ -425,7 +424,7 @@ class Stage4TempDbProbes(unittest.TestCase):
             '"length": %d' % (len(wr.final_html_bytes) + 1), 1))
         with self.assertRaises(Exception):
             decode_typed_json(tampered)
-        # M14 引擎硬门：登记形请求，零读上游（审计不变）、零 CW
+        # M14 登记形缺失上游请求：审计不变、零 CW
         before = self._counts()
         m14 = M14WorkshopAssemblyService(
             pinned_read_port=self.service, formal_history_port=self.service,
@@ -488,7 +487,7 @@ class Stage4TempDbProbes(unittest.TestCase):
             limitations_and_open_disclosures=("stage4 conflict probe",)))
         self.assertEqual(SaveStatus.SAVE_FAILED, conflict.save_status)
         self.summary.update(codec="CW/WR DTO jsonb 真库逐字段往返，篡改拒",
-                            engine_gates="M14 零读零 CW；M13 根缺失 BLOCKED",
+                            engine_gates="M14 缺失上游零 CW；M13 根缺失 BLOCKED",
                             conflict=conflict.error_code,
                             counts=self._counts())
 

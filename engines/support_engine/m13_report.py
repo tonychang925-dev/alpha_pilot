@@ -30,7 +30,7 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
 - OPEN-M13-08：44 诊断码按合同草案封闭集使用，不扩码、不改边界。
 - OPEN-M13-09：单模块/盘前/延期类型 GA1 硬拒，AP-R26 绑定必填。
 - OPEN-M13-10：阶段4 AP-R26 dataclass、登记 kind、minimal 与 WR 纯类
-  verifier 已对齐；B4-01 硬门仍 False，bytes 限长确认前生产 WR 路由
+  verifier 已对齐；B4-01 硬门已于 Mira 预审后翻开，bytes 限长确认前生产 WR 路由
   不可达，批准/发布/固化序仍不伪造正向。
 
 合同未定/冲突选择（原文未给唯一定义处，fail-closed 并在此登记）：
@@ -41,13 +41,14 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    None。内部预览只认登记模板、槽位政策、M13 主体与政策版本，M12
    主体 artifact kinds 精确为 {M13_REPORT_DRAFT}，零客户/批准/发布/
    编辑权限。缺失不造假实现。
-3. B4-01 硬门：AP_R26_PAYLOAD_SHAPE_FROZEN=False 为结构性常量，无
-   构造器/载荷/运行环境注入开关。生成链先读根、核 exact
-   PostMarketReviewResultSet、全绑定/闭合/真摘要/自然键/装配格、真根
-   边与受限谓词，随后恒 BLOCKED_OR_INCOMPLETE；正式 C2-C6、
-   persist_to_wr=False 试渲染与 WR 保存翻门前均不可达。翻门后唯一
-   载荷真源是 M14 dataclass 与逐槽 pinned DTO，旧 dict 自报面已删除；
-   descriptor target/scope（含 None）手工精确核。
+3. B4-01 硬门：AP_R26_PAYLOAD_SHAPE_FROZEN 已于 Mira #15
+   7687629041 预审 PASS 后单独翻开，依据集成合同 §8 D1 授权与派单
+   闭合口径，不表示 Owner 已冻结 OPEN-M14-01；无构造器/载荷/运行
+   环境注入开关。生成链先读根、核 exact PostMarketReviewResultSet、
+   全绑定/闭合/真摘要/自然键/装配格、真根边与受限谓词，再进
+   C2-C6。唯一载荷真源是 M14 dataclass 与逐槽 pinned DTO，旧 dict
+   自报面已删除；descriptor target/scope（含 None）手工精确核。
+   bytes 限长确认并注册 WR 路由前，正式 WR 保存仍不可达。
 4. RS-05 只认登记固定 snapshot version：M13 直读后立即核真边，
    records 每条 is_live 认 exact bool、只取 True，并与 M14 投影的
    ids/version/basis/date/cutoff/legal-empty 双核。records>0 且
@@ -270,9 +271,10 @@ from engines.support_engine.stage4_identity import (
 from runtime import e2e_stage4_registry as registry
 
 DC = M13DiagnosticCode
-# B4-01：dataclass 对齐实现已落，Mira 预审对齐证明后才单独提交翻门。
+# B4-01：Mira #15 7687629041 预审 PASS 后单独提交翻门；依据集成合同
+# §8 D1 授权与派单闭合口径，不表示 Owner 已冻结 OPEN-M14-01。
 # 结构性硬门常量，无构造器/载荷/运行环境注入开关，绝不运行时置位。
-AP_R26_PAYLOAD_SHAPE_FROZEN = False
+AP_R26_PAYLOAD_SHAPE_FROZEN = True
 READONLY_MODES = frozenset({ExecutionMode.READONLY_REPLAY,
                             ExecutionMode.A04_FILE_VERIFICATION})
 VALID_GATES = frozenset({ReportGateStatus.GENERATED,
@@ -1509,8 +1511,8 @@ def gate_decision(status: ReportGateStatus, codes: tuple[DC, ...],
 
 # ---------------------------------------------------------------------------
 # 阶段4 dataclass 对齐纯层（包 D）：登记表为唯一字面真源，M14 dataclass
-# 为唯一载荷真源。翻门前只测本层纯绑定/谓词/抽取/渲染；正式 C2-C6 仍
-# 由 AP_R26_PAYLOAD_SHAPE_FROZEN=False 结构性阻断，不直调私有冒充入口。
+# 为唯一载荷真源。Mira 预审后硬门已翻开；正式 C2-C6 只经服务入口，
+# 不直调私有冒充入口，WR 路由仍待 bytes 限长确认后注册。
 # conflict 唯一认包 C 的 M12 authoritative_internal_scope_conflict，
 # M12 交接边与本层受限谓词共用同一函数对象，不维护第二份类型表。
 # ---------------------------------------------------------------------------

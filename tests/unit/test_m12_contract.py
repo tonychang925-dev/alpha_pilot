@@ -1377,9 +1377,9 @@ class TestStage4PackageC(unittest.TestCase):
 
         req = self._cw()
         result = default_digest_verifiers().verify(req)
-        self.assertFalse(result.is_valid)   # 五硬门仍 False，结构性不可达
-        self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN", result.error_code)
-        self.assertEqual(5, len(result.diagnostics), result.diagnostics)
+        self.assertTrue(result.is_valid)   # B4-01 预审后五门已翻
+        self.assertIsNone(result.error_code)
+        self.assertEqual((), result.diagnostics)
         self.assertEqual([], _m14_result_set_problems(req, req.payload_envelope))
         for bad in (replace(req, plan_id="OTHER"),
                     replace(req, upstream_pinned_refs=()),
@@ -1413,9 +1413,9 @@ class TestStage4PackageC(unittest.TestCase):
         size = len(req.payload_envelope.final_html_bytes)
         result = _M13DraftVerifier(max_html_bytes=size).verify_payload_and_metadata(
             request=req)
-        self.assertFalse(result.is_valid)   # AP_R26 硬门仍 False
-        self.assertEqual("M12_DIGEST_VERIFIER_UNFROZEN", result.error_code)
-        self.assertEqual(1, len(result.diagnostics), result.diagnostics)
+        self.assertTrue(result.is_valid)   # 纯类可达；生产路由仍未注册
+        self.assertIsNone(result.error_code)
+        self.assertEqual((), result.diagnostics)
         self.assertEqual([], _m13_draft_problems(
             req, req.payload_envelope, max_html_bytes=size))
         self.assertTrue(_m13_draft_problems(

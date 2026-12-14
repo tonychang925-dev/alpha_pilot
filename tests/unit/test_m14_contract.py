@@ -290,7 +290,11 @@ class StateSpace(unittest.TestCase):
                                               ("RC1", "RC2"))]
         self.assertEqual(15, len(cells))
         self.assertEqual(2, sum(c.cw_save_status is SaveStatus.SAVED for c in cells))
-        self.assertFalse(any(c.m13_handoff_ready for c in cells))  # OPEN-01
+        self.assertEqual(2, sum(c.m13_handoff_ready for c in cells))
+        self.assertFalse(classify_cw(
+            "W-B", h_store="HS1", k_ver="KV1", r_check="RC1",
+            **{**kw, "assembly_status": AS.BLOCKED,
+               "digest_eligibility": PE.WITHHELD}).m13_handoff_ready)
         self.assertTrue(cells[5].idempotent_reused)
         self.assertEqual(PE.NOT_PUBLISHED, cells[0].publish_eligibility)
         self.assertEqual(PE.WITHHELD, classify_cw(
@@ -404,7 +408,7 @@ class SubjectUniverse(unittest.TestCase):
             self.assertEqual(("BLOCKED", (), True),
                              (out.branch, out.universe, out.nc2_violation))
         self.assertFalse(FIELD_COMPLETENESS_TRUSTED_AUTHORITY_FROZEN)
-        self.assertFalse(CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN)
+        self.assertTrue(CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN)
         ok = admit_subject_universe(subject_spec(), subject_facts(), src)
         self.assertEqual(("NONEMPTY", ("000001.SZ", "600519.SH")), (ok.branch, ok.universe))
         for st, branch in ((AS.FAILED, "FAILED"), (AS.UNKNOWN, "UNKNOWN"),
@@ -534,14 +538,12 @@ class ServiceGates(unittest.TestCase):
                       delegation_authorized_modules=frozenset({"M02"}),
                       open_m14_01_alignment_frozen=True)
         r = run(rec, verified_caller_principal=p, persist_to_cw=True)
-        # B4-01：MA 后硬门立即停，零读上游、零 CW、result_set None
+        # B4-01 翻门后进入真实读面；无端口如实 BLOCKED、零 CW
         self.assertEqual((AS.BLOCKED, SaveStatus.NOT_ATTEMPTED, PE.WITHHELD,
                           AS.BLOCKED, None),
                          (r.assembly_status, r.cw_save_status,
                           r.publish_eligibility, r.job_status, r.result_set))
-        self.assertIn(DC.M14_SLOT_CRITICALITY_LIST_UNAPPROVED, r.error_codes)
-        self.assertIn(DC.M12_DIGEST_VERIFIER_UNFROZEN, r.error_codes)
-        self.assertIn(DC.M14_M13_HANDOFF_GATED_OPEN_M14_01, r.error_codes)
+        self.assertEqual((DC.M14_REUSED_PINNED_READ_FAILED,), r.error_codes)
         self.assertEqual((False, False, False),
                          (r.delivery_ref.cw_saved_readable,
                           r.delivery_ref.m13_handoff_ready,
@@ -853,11 +855,10 @@ class MiraPreReviewF1F2F3(unittest.TestCase):
                              type(payload).__name__)
 
     def test_f2_reused_binding_structurally_rb2(self):
-        # 纯谓词：含 target_scope_key 且其余全对亦恒 False（不造假端口；
-        # 真实上游 RR1 服务级正向/绑定路径不可达，如实未覆盖）
+        # 翻门后纯谓词认完整 target_scope_key 绑定；不造假端口
         n = node()
-        self.assertFalse(M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN)
-        self.assertFalse(reused_binding_ok(
+        self.assertTrue(M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN)
+        self.assertTrue(reused_binding_ok(
             producer_module=n.producer_module, artifact_kind=n.artifact_kind,
             target_scope_key="MARKET_WIDE", trade_date=DAY,
             artifact_status=AS.COMPLETE, digest_publish_eligibility=PE.PUBLISHABLE,
@@ -866,7 +867,7 @@ class MiraPreReviewF1F2F3(unittest.TestCase):
         self.assertEqual(("R3", ND.NODE_REUSED_PINNED_REJECTED, AS.BLOCKED, False),
                          (cell.cell, cell.disposition, cell.node_status,
                           cell.forward_consumable))
-        # 服务层硬门在读上游前：BLOCKED、零 CW、不崩溃
+        # 服务层无真实端口：BLOCKED、零 CW、不崩溃
         r = run(reused_pinned_refs=(ExplicitReusedPinnedRefBinding(
             "M02_MARKET", "MARKET_WIDE", "rw:M02:v1"),))
         self.assertEqual((AS.BLOCKED, SaveStatus.NOT_ATTEMPTED, None),

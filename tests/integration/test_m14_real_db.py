@@ -1,9 +1,9 @@
 """M14 真库拒识集成（独立 PG 127.0.0.1:5434 alphapilot_m12）——非层 2。
 
 层2（tests/integration/test_m14_real_cw_and_handoff.py，真实 CW 正向+
-A12+M13 独立消费）按 Contract §6.1 为 NOT_RUN：OPEN-M14-01~05 未闭合、
-M14-DIGEST-v1 未注册、真实样本未按 R-a4 绑定。本件只验真实 M12Service
-+ 真实 PostgreSQL 的拒识/隔离：CW 写 UNFROZEN、读不存在、RS-05 不存在、
+A12+M13 独立消费）按 Contract §6.1 为 NOT_RUN：正式链由阶段4入口与验收原件承担，
+本件构造请求不冒充真实样本。本件只验真实 M12Service
++ 真实 PostgreSQL 的拒识/隔离：构造 CW 保存前 M05 复核拒、读不存在、RS-05 不存在、
 M14 服务真口装配零资产行。零替身；每测试独立 schema，tearDown DROP；
 凭证只经 PGPASSFILE 不读值；5432 不动。
 运行：M14_REAL_DB=1 python3 -m unittest tests.integration.test_m14_real_db
@@ -17,7 +17,7 @@ import unittest
 
 from core.contracts.m05 import ArtifactStatus, PublishEligibility, SaveStatus
 from core.contracts.m12 import (
-    M12_ASSET_NOT_FOUND, M12_DIGEST_VERIFIER_UNFROZEN, M12_RS05_SNAPSHOT_NOT_FOUND,
+    M12_ASSET_NOT_FOUND, M12_METADATA_PAYLOAD_MISMATCH, M12_RS05_SNAPSHOT_NOT_FOUND,
     ArtifactSaveRequest, AssetCategory, AuthorityClass, CallerKind, ExecutionContext,
     ExecutionMode, FormalHistorySnapshotRequest, OperationChannel,
     PinnedAssetReadRequest, SnapshotDomain, WritePortKind,
@@ -103,22 +103,22 @@ class M14RealDbRejection(unittest.TestCase):
             request=request(rec, persist_to_cw=True), approved_recipe=rec)
 
     def test_service_real_ports_wa1_zero_asset_rows(self):
-        r = self._assembled()   # B4-01 硬门在读上游前：零读、零 CW
+        r = self._assembled()   # 翻门后构造请求上下文不合登记：零审计、零 CW
         self.assertEqual((SaveStatus.NOT_ATTEMPTED, PublishEligibility.WITHHELD,
                           ArtifactStatus.BLOCKED, None),
                          (r.cw_save_status, r.publish_eligibility, r.job_status,
                           r.result_set))
         self.assertEqual(0, self._count("m12_audit_records"))
-        self.assertIn(DC.M12_DIGEST_VERIFIER_UNFROZEN, r.error_codes)
+        self.assertEqual((DC.M14_INVALID_REQUEST_OR_CONTEXT,), r.error_codes)
         self.assertFalse(r.delivery_ref.m13_handoff_ready)
         self.assertEqual(0, self._count("m12_assets"))
 
-    def test_real_cw_write_unfrozen_zero_asset_rows(self):
-        # 直调 M12 save 亦被 CW verifier 五硬门合取拒（不绕 M14）
+    def test_real_cw_write_precheck_zero_asset_rows(self):
+        # 直调 M12 save：verifier 可达，构造行保存前 M05 复核拒
         from tests.unit.test_m12_contract import TestStage4PackageC
         receipt = self.m12.save_artifact(TestStage4PackageC()._cw())
         self.assertEqual(SaveStatus.SAVE_FAILED, receipt.save_status)
-        self.assertEqual(M12_DIGEST_VERIFIER_UNFROZEN, receipt.error_code)
+        self.assertEqual(M12_METADATA_PAYLOAD_MISMATCH, receipt.error_code)
         self.assertIsNone(receipt.pinned_version_ref)
         self.assertEqual(0, self._count("m12_assets"))
 

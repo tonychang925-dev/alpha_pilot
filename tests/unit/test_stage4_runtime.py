@@ -1,7 +1,7 @@
 """阶段4包 E 纯面：硬门前置阻断、逐字段回读、双跑/副作用判据。
 
 零替身：真实 DTO（包 C 构造行）、真摘要、真实 run_stage4 入口。
-硬门 False 时入口连库之前阻断，故本文件零 DB；不 monkeypatch 常量。
+翻门后本文件只核常量与纯判据、零 DB；不 monkeypatch 常量。
 """
 
 from __future__ import annotations
@@ -26,22 +26,12 @@ from tests.unit import test_m12_contract as _m12_fixtures
 
 
 class Stage4RuntimeGateTest(unittest.TestCase):
-    def test_gates_false_block_before_db_and_no_persist_bypass(self):
+    def test_approved_gates_true_and_held_gates_false(self):
         state = hard_gate_state()
-        self.assertFalse(state["all_formal_true"])
+        self.assertTrue(state["all_formal_true"])
+        self.assertEqual({True}, set(state["formal"].values()))
         self.assertEqual({False}, set(state["held_false"].values()))
-        with tempfile.TemporaryDirectory() as tmp:
-            for persist in (True, False):
-                out = run_stage4(run_id="unit-gate",
-                                 output_path=Path(tmp) / f"{persist}.json",
-                                 persist_to_wr=persist)
-                self.assertEqual(("BLOCKED", "NOT_ATTEMPTED", "NOT_ATTEMPTED"),
-                                 (out["status"], out["cw_save_status"],
-                                  out["wr_save_status"]))
-                self.assertEqual({"formal_cw", "formal_m13_generate",
-                                  "formal_wr", "bytes_measurement"},
-                                 {x["item"] for x in out["not_run"]})
-                self.assertNotIn("bindings", out)  # 零取版/零上游读
+        # 翻门后 run_stage4 是真实 DB 入口，单元测试不调用、不替身。
 
     def test_public_and_shape_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
