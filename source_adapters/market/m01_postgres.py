@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
@@ -39,6 +40,7 @@ from core.contracts.m01 import (
 from engines.market_state_engine.m01_facts import (
     DF07_CALENDAR_BASIS,
     DF07_SOURCE_ORDER,
+    Board,
     classify_board,
     df07_is_new_listing,
     df07_lu_status,
@@ -89,6 +91,33 @@ SELECT host(inet_server_addr()) AS host,
 
 ConnectionFactory = Callable[[], Any]
 _EQUITY_ID = re.compile(r"^[0-9]{6}\.(?:SZ|SH|BJ)$")
+# Stage-5a M03 only (Mira #15 7695241765): the closed two-value daily
+# source set, entered solely through read_equity_daily's explicit
+# ``daily_sources`` parameter.  Default (no parameter) stays exact
+# ``tushare`` for M01/M02/DF-07 and stage 1-4 callers, hash and behaviour
+# unchanged.  No other source_name is ever read through this path.
+STAGE5A_M03_DAILY_SOURCES = ("tushare", "tushare_local_backfill")
+STAGE5A_M03_DAILY_SOURCE_IDENTITY = "stock_daily_snapshot:tushare+tushare_local_backfill"
+# Measured 2026-12-14, 5432 read-only, window 2025-09-29..2026-12-03:
+# backfill 51,245 rows / 13 dates; the ten open days below plus one row
+# each on 2026-03-27/03-30/03-31.  Same-stock same-day overlap with
+# tushare is 0 (complementary partition, not a dual-source conflict);
+# both sources for the ten days were written in one batch on
+# 2026-04-17 20:35-20:36 +08:00; backfill close/volume/pre_close are
+# fully populated and the price chain is continuous (000001.SZ
+# 2026-03-31 close 11.0800 = 04-01 backfill pre_close; 04-15 backfill
+# close 11.2100 = 04-16 tushare pre_close).  Disclosure only, never a
+# criterion or a pass threshold.
+STAGE5A_M03_BACKFILL_LIMITATION = (
+    "DAILY_SOURCE=stock_daily_snapshot:tushare+tushare_local_backfill;"
+    "BACKFILL_TEN_OPEN_DAYS=2026-04-01:5120,2026-04-02:5120,2026-04-03:5121,"
+    "2026-04-07:5120,2026-04-08:5124,2026-04-09:5126,2026-04-10:5127,"
+    "2026-04-13:5128,2026-04-14:5130,2026-04-15:5126;"
+    "BACKFILL_ALSO_2026-03-27:1,2026-03-30:1,2026-03-31:1;"
+    "COMPLEMENTARY_PARTITION_SAME_STOCK_SAME_DAY_OVERLAP_0;"
+    "SAME_BATCH_2026-04-17T20:35+08:00;"
+    "OVERLAP_IF_ANY_DUPLICATE_KEY_FAIL_CLOSED_NO_PRIORITY"
+)
 _INDEX_ID = re.compile(r"^[^:]+:[^:]+$")
 
 
@@ -334,6 +363,49 @@ class JyhfRawCaptureRow:
     parse_status: str | None
 
 
+@dataclass(frozen=True)
+class BoardCodeTableEntry:
+    """One explicit approved code-table row supplied to the DF-07 read port.
+
+    ``board`` is the caller's contract literal (``MAIN`` / ``STAR_688``);
+    the adapter maps only those two closed values and never guesses.
+    """
+    exchange: str
+    suffix: str
+    prefix3: str
+    board: str
+    effective_from: date
+    effective_to: date | None
+
+
+@dataclass(frozen=True)
+class BoardCodeTableBinding:
+    """Explicit code table plus its versioned content-hash reference."""
+    ref: str
+    rows: tuple[BoardCodeTableEntry, ...]
+
+
+@dataclass(frozen=True)
+class Df07HighRow:
+    """T-day raw high from exactly the DF-07 price-row selection."""
+    stock_id: str
+    close: Decimal | None
+    high: Decimal | None
+    source_name: str
+
+
+def _board_from_code_table(stock_id: str, trade_date: date,
+                           table: BoardCodeTableBinding) -> Board | None:
+    boards = {"MAIN": Board.MAIN, "STAR_688": Board.STAR}
+    for row in table.rows:
+        if (row.exchange, row.suffix, row.prefix3) == ("SSE", ".SH", stock_id[:3]) \
+                and stock_id[6:] == ".SH" \
+                and row.effective_from <= trade_date \
+                and (row.effective_to is None or trade_date <= row.effective_to):
+            return boards.get(row.board)
+    return None
+
+
 def psycopg2_connection_factory(dsn: str) -> ConnectionFactory:
     """Build a factory without importing psycopg2 until a real read occurs."""
 
@@ -365,9 +437,14 @@ def _stage2_canonical(value: Any) -> Any:
     return value
 
 
-def _stage2_content_hash(kind: str, trade_date: date, rows: Sequence[dict[str, Any]]) -> str:
+def _stage2_content_hash(kind: str, trade_date: date, rows: Sequence[dict[str, Any]],
+                         *, board_code_table_ref: str | None = None) -> str:
     payload = {"kind": kind, "trade_date": trade_date.isoformat(),
                "rows": [_stage2_canonical(r) for r in rows]}
+    if board_code_table_ref is not None:
+        # Explicit stage-5a table only; the default preimage (and therefore
+        # every stage-2 hash) is byte-identical when no table is supplied.
+        payload["board_code_table_ref"] = board_code_table_ref
     return hashlib.sha256(json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8")).hexdigest()
@@ -584,14 +661,36 @@ class PostgresM01Adapter:
         )
         return None, None, None, diagnostics
 
-    def _query(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+    @contextmanager
+    def read_only_transaction(self):
+        """One REPEATABLE READ READ ONLY connection for several read-port calls.
+
+        Callers pass the yielded connection back into read methods; it is
+        rolled back and closed here, never by the individual reads.
+        """
+        from psycopg2.extensions import ISOLATION_LEVEL_REPEATABLE_READ
+        connection = self._connection_factory()
+        try:
+            connection.set_session(
+                isolation_level=ISOLATION_LEVEL_REPEATABLE_READ,
+                readonly=True, autocommit=False)
+            yield connection
+        finally:
+            connection.rollback()
+            connection.close()
+
+    def _query(self, sql: str, params: Sequence[Any],
+               connection: Any | None = None) -> list[dict[str, Any]]:
         normalized = sql.lstrip().upper()
         if not (normalized.startswith("SELECT") or normalized.startswith("WITH")):
             raise RuntimeError("M01 adapter rejected non-SELECT SQL")
-        connection = self._connection_factory()
+        own_connection = connection is None
+        if own_connection:
+            connection = self._connection_factory()
         cursor = None
         try:
-            connection.set_session(readonly=True, autocommit=False)
+            if own_connection:
+                connection.set_session(readonly=True, autocommit=False)
             cursor = connection.cursor()
             cursor.execute(sql, tuple(params))
             raw_rows = cursor.fetchall()
@@ -604,8 +703,9 @@ class PostgresM01Adapter:
         finally:
             if cursor is not None:
                 cursor.close()
-            connection.rollback()
-            connection.close()
+            if own_connection:
+                connection.rollback()
+                connection.close()
 
     @staticmethod
     def _scope_sql(scope: Scope, column: str) -> tuple[str, list[Any]]:
@@ -642,6 +742,7 @@ class PostgresM01Adapter:
         start_date: date,
         end_date: date,
         purpose: str,
+        connection: Any | None = None,
     ) -> ReadResult[CalendarRow]:
         scope = Scope.ids(exchange)
         invalid = self._validate_request(
@@ -671,6 +772,7 @@ class PostgresM01Adapter:
                 ORDER BY c.cal_date
                 """,
                 (exchange, start_date, end_date),
+                connection=connection,
             )
         except Exception as error:
             return self._failed("trade_calendar", scope, error)
@@ -702,6 +804,19 @@ class PostgresM01Adapter:
             diagnostics=diagnostics,
         )
 
+    @classmethod
+    def _equity_daily_unique_rows(cls, rows, *, dual_source: bool):
+        """Default key keeps source_name (exact-tushare behaviour unchanged).
+
+        Stage-5a dual source keys on (trade_date, stock_id) alone, so a
+        same-stock same-day overlap across sources -- or a duplicate
+        within one source -- yields CONFLICT_DUPLICATE_KEY and no row:
+        no priority, neither row is taken (Mira 7695241765 item 2).
+        """
+        if dual_source:
+            return cls._unique_rows(rows, ("trade_date", "stock_id"))
+        return cls._unique_rows(rows, ("trade_date", "stock_id", "source_name"))
+
     def read_equity_daily(
         self,
         *,
@@ -710,8 +825,20 @@ class PostgresM01Adapter:
         scope: Scope,
         purpose: str,
         strict_pit: bool = False,
+        daily_sources: tuple[str, ...] | None = None,
     ) -> ReadResult[EquityDailyRow]:
-        source = "stock_daily_snapshot:tushare"
+        # daily_sources=None is the frozen default: exact tushare, same
+        # SQL, source identity, keys and hashes as before stage 5a.  The
+        # only other accepted value is the closed stage-5a M03 pair.
+        dual_source = daily_sources is not None
+        source = (STAGE5A_M03_DAILY_SOURCE_IDENTITY if dual_source
+                  else "stock_daily_snapshot:tushare")
+        if dual_source and tuple(daily_sources) != STAGE5A_M03_DAILY_SOURCES:
+            return self._blocked(
+                source, scope,
+                Diagnostic("BLOCKED_SOURCE_PERMISSION",
+                           "daily_sources must be exactly "
+                           "('tushare', 'tushare_local_backfill')"))
         invalid = self._validate_request(
             start_date=start_date,
             end_date=end_date,
@@ -741,13 +868,15 @@ class PostgresM01Adapter:
                        source_name, created_at, updated_at
                 FROM stock_daily_snapshot
                 WHERE trade_date BETWEEN %s AND %s
-                  AND source_name = 'tushare'
+                  AND """ + ("source_name IN ('tushare', 'tushare_local_backfill')"
+                              if dual_source else "source_name = 'tushare'") + """
                 """ + clause + " ORDER BY trade_date, stock_id, updated_at NULLS LAST",
                 (start_date, end_date, *scope_params),
             )
         except Exception as error:
             return self._failed(source, scope, error)
-        unique, conflicts = self._unique_rows(rows, ("trade_date", "stock_id", "source_name"))
+        unique, conflicts = self._equity_daily_unique_rows(
+            rows, dual_source=dual_source)
         diagnostics = list(conflicts)
         typed: list[EquityDailyRow] = []
         for row in unique:
@@ -1465,7 +1594,9 @@ class PostgresM01Adapter:
                                  [asdict(t) for t in typed]), ())
 
     def read_df07_limit_facts(
-        self, *, trade_date: date, purpose: str
+        self, *, trade_date: date, purpose: str,
+        connection: Any | None = None,
+        board_code_table: BoardCodeTableBinding | None = None,
     ) -> Df07LimitFactsSnapshot:
         """DF-07 per-stock limit facts for one SSE trading day.
 
@@ -1480,8 +1611,13 @@ class PostgresM01Adapter:
         same-day bars UNION stock_listing list_status='L', so a listed
         stock with no bar is UNKNOWN/NO_BAR (never a halt claim) instead
         of absent.  Calendar basis is SSE only and disclosed as such;
-        SZSE/BSE calendars are not proven.  No proven-main supply exists,
-        so code-pattern ELSE boards stay UNKNOWN.
+        SZSE/BSE calendars are not proven.  By default no proven-main supply
+        exists, so code-pattern ELSE boards stay UNKNOWN.  Only an explicit
+        ``board_code_table`` classifies ``.SH`` rows (closed table, effective
+        range checked, outside-table UNKNOWN) and enters the content-hash
+        preimage; default callers keep identical rows and hashes.  An explicit
+        ``connection`` (from :meth:`read_only_transaction`) keeps several days
+        in one read-only transaction.
         """
         from zoneinfo import ZoneInfo
 
@@ -1493,6 +1629,18 @@ class PostgresM01Adapter:
             start_date=trade_date, end_date=trade_date, scope=Scope.all(), purpose=purpose)
         if invalid:
             return blocked(invalid)
+        if board_code_table is not None and (
+                not board_code_table.ref.strip() or not board_code_table.rows
+                or any(r.board not in ("MAIN", "STAR_688")
+                       or r.exchange != "SSE" or r.suffix != ".SH"
+                       or len(r.prefix3) != 3 or not r.prefix3.isdigit()
+                       or (r.effective_to is not None
+                           and r.effective_to < r.effective_from)
+                       for r in board_code_table.rows)
+                or len({(r.exchange, r.suffix, r.prefix3)
+                        for r in board_code_table.rows}) != len(board_code_table.rows)):
+            return blocked(Diagnostic("DF07_BOARD_CODE_TABLE_INVALID",
+                                      "explicit board code table is not closed/valid"))
         try:
             cal_rows = self._query(
                 """SELECT c.cal_date, c.is_open, c.pretrade_date,
@@ -1505,6 +1653,7 @@ class PostgresM01Adapter:
                    FROM trade_calendar c
                    WHERE c.exchange = 'SSE' AND c.cal_date = %s::date""",
                 (trade_date,),
+                connection=connection,
             )
         except Exception as error:
             return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
@@ -1524,7 +1673,7 @@ class PostgresM01Adapter:
         st_cutoff = datetime.combine(cal["next_open"], time(9, 0),
                                      tzinfo=ZoneInfo("Asia/Shanghai"))
         try:
-            rows = self._query(_DF07_FACT_INPUTS_SQL, (trade_date,) * 8)
+            rows = self._query(_DF07_FACT_INPUTS_SQL, (trade_date,) * 8, connection=connection)
         except Exception as error:
             return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
                                           DF07_CALENDAR_BASIS, (
@@ -1558,7 +1707,9 @@ class PostgresM01Adapter:
                 for src in DF07_SOURCE_ORDER if r[f"{src}_names"] is not None
             }
             is_st, st_problem = df07_resolve_st(name_change, sources, st_cutoff)
-            board = classify_board(stock_id)
+            board = (_board_from_code_table(stock_id, trade_date, board_code_table)
+                     if board_code_table is not None and stock_id.endswith(".SH")
+                     else classify_board(stock_id))
             if board is None:
                 new_listing, listing_problem = None, "MAIN_BOARD_IDENTITY_UNPROVEN"
             else:
@@ -1581,12 +1732,41 @@ class PostgresM01Adapter:
         typed.sort(key=lambda t: t.stock_id)
         return Df07LimitFactsSnapshot(
             "COMPLETE", trade_date, tuple(typed),
-            _stage2_content_hash("DF07_LIMIT_FACTS", trade_date,
-                                 [asdict(t) for t in typed]),
+            _stage2_content_hash(
+                "DF07_LIMIT_FACTS", trade_date, [asdict(t) for t in typed],
+                board_code_table_ref=(board_code_table.ref
+                                      if board_code_table is not None else None)),
             DF07_CALENDAR_BASIS,
             (Diagnostic("SSE_ONLY_UNPROVEN_FOR_SZSE_BSE",
                         "next_open and listing open days use the SSE calendar; "
                         "SZSE/BSE calendars are empty and unproven"),))
+
+    def read_df07_high_rows(
+        self, *, trade_date: date, purpose: str,
+        connection: Any | None = None,
+    ) -> tuple[Df07HighRow, ...]:
+        """T-day raw highs using exactly the DF-07 ``px`` row selection.
+
+        Same table, same ``tushare%`` set, same DISTINCT ON priority, so a
+        caller can require close equality before computing broken-board.
+        """
+        invalid = self._validate_request(
+            start_date=trade_date, end_date=trade_date,
+            scope=Scope.all(), purpose=purpose)
+        if invalid:
+            raise ValueError(f"DF-07 high read refused: {invalid.code}")
+        rows = self._query(
+            """SELECT DISTINCT ON (stock_id) stock_id, close_price,
+                      high_price, source_name
+               FROM stock_daily_snapshot
+               WHERE trade_date = %s::date AND source_name LIKE 'tushare%%'
+               ORDER BY stock_id,
+                        CASE WHEN source_name = 'tushare' THEN 0 ELSE 1 END,
+                        updated_at DESC NULLS LAST""",
+            (trade_date,), connection=connection)
+        return tuple(Df07HighRow(str(r["stock_id"]), r["close_price"],
+                                 r["high_price"], str(r["source_name"]))
+                     for r in rows)
 
 
 # mf SQL_FACT_INPUTS (see read_df07_limit_facts docstring for source/SHA);
