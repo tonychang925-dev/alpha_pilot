@@ -1,7 +1,7 @@
 """M14 层1 离线合同验收（Contract §6.1/§6.2+附表 A）。
 
-逐格 166 真实可达终态（99+39+15+13）+92 don't-care 单列、19 态
-NodeAssemblyDisposition、全量 43 M14DiagnosticCode 1:1、GV-01..03
+逐格 166 真实可达终态（99+39+15+13）+92 don't-care 单列、21 态
+NodeAssemblyDisposition（原19+阶段4两态）、全量 50 M14DiagnosticCode 1:1、GV-01..03
 独立重算（本文件独立 hashlib 前镜像，不调用被测函数自证）、
 M14-T01..T15（不可达正向如实标注门禁，不造假端口）。零 mock/stub/
 fake/fallback/测试替身：纯分类器用真实轴值，服务层用真实 DTO 且
@@ -32,6 +32,7 @@ from core.contracts.m12 import (
 from core.contracts.m14 import *
 from core.contracts.m14 import M14DiagnosticCode as DC, NodeAssemblyDisposition as ND
 from engines.support_engine.m14_assembly import *
+from runtime import e2e_stage4_registry as REG
 
 DAY = date(2026, 12, 3)
 CUTOFF = datetime(2026, 12, 3, 16, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -43,7 +44,7 @@ GV_RAW = (
     '{"a12_comparison_binding":null,"assembly_status":"UNKNOWN","asset_category":"APPLICATION_WORKSHOP","audit_only_pinned_refs":[],"authority_class":"WORKSHOP_APPLICATION_STUDY","capability_versions":{"M05":{"contract_version":"M05-v0.1.2","rule_version":"M05-v0.1"},"M09":{"contract_version":"M09-v0.1.1","rule_version":"M09-v0.1"}},"cutoff_at":"2026-12-03T08:00:00.000000Z","digest_publish_eligibility":"PUBLISHABLE_WITH_LIMITS","digest_schema_version":"M14-DIGEST-v1","explicit_gaps_and_disclosures":[{"affected_downstream_nodes":["M09_E1","M10_E1","M10_E2","M11_E1"],"gap_code":"M14_LIVE_SNAPSHOT_UNKNOWN_UNINVOKED","node_id":"M09_E1","reason_text":"全市场RS-05 Live锚规范UNKNOWN，在位入口节点零调用零RW落UPSTREAM_DEPENDENCY_UNKNOWN_UNINVOKED","target_scope_key":"LIVE_MAINLINES_ALL"}],"filter_rationale_refs":["AP-R25a:DEFAULT_POST_MARKET_RECIPE:v1"],"formal_history_anchors":{"full_market_live_anchor":{"cutoff_at":"2026-12-03T08:00:00.000000Z","echoed_as_of_basis":null,"echoed_snapshot_version":"rs05-live-20261203-unk","echoed_trade_date":"2026-12-03","expected_as_of_basis":null,"expected_trade_date":"2026-12-03","filter_scope":"FULL_MARKET_UNFILTERED","is_verified_legal_empty":null,"live_anchor_verdict":"LIVE_SNAPSHOT_UNKNOWN","read_semantics":"CURRENT_READ","read_status":"UNKNOWN","requested_snapshot_version":"rs05-live-20261203-unk","snapshot_domain":"REGISTRY_LIVE_IDENTITY","verified_live_mainline_ids":[],"version_and_date_binding_verified":true},"implicated_rs05_anchors":[]},"handover_edges":[],"has_coexisting_not_evaluable":false,"parent_result_set_version_ref":null,"pinned_module_refs":[{"artifact_kind":"FIXED_CANDIDATE_SET","capability_contract_version":"M05-v0.1.2","capability_rule_version":"M05-v0.1","content_digest":"826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9","node_id":"M05_CANDIDATE","pinned_version_ref":"rw:M05:FIXED_CANDIDATE_SET:2026-12-03:m05-20261203-v1","producer_module":"M05","scope_version":"cand-v1","slot_id":"M05_CANDIDATE","target_scope_key":"MARKET_WIDE","upstream_artifact_status":"COMPLETE","upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":"PUBLISHABLE"}],"plan_id":"DEFAULT_POST_MARKET","plan_version":"1.0.0","read_semantics":"CURRENT_READ","recipe_kind":"DEFAULT_POST_MARKET_RECIPE","recipe_parameters":{},"result_set_manifest":[{"capability_contract_version":"M05-v0.1.2","capability_rule_version":"M05-v0.1","declared_role":"REQUIRED_IN_RECIPE","diagnostic_codes":[],"entry_kind":"HOTSPOT_CANDIDATE_DISCOVERY","forward_consumable":true,"node_assembly_disposition":"NODE_EXECUTED_VALID_SAVED","node_id":"M05_CANDIDATE","node_status":"COMPLETE","pinned_version_ref":"rw:M05:FIXED_CANDIDATE_SET:2026-12-03:m05-20261203-v1","producer_module":"M05","rw_save_status":"SAVED","slot_id":"M05_CANDIDATE","target_scope_key":"MARKET_WIDE","track_id":"TRACK_3_THEME","upstream_artifact_status":"COMPLETE","upstream_content_digest":"826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9","upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":"PUBLISHABLE"},{"capability_contract_version":"M09-v0.1.1","capability_rule_version":"M09-v0.1","declared_role":"REQUIRED_IN_RECIPE","diagnostic_codes":["M14_LIVE_SNAPSHOT_UNKNOWN_UNINVOKED"],"entry_kind":"M09_E1_SINGLE_MAINLINE_CYCLE","forward_consumable":false,"node_assembly_disposition":"UPSTREAM_DEPENDENCY_UNKNOWN_UNINVOKED","node_id":"M09_E1","node_status":"UNKNOWN","pinned_version_ref":null,"producer_module":"M09","rw_save_status":"NOT_ATTEMPTED","slot_id":"M09_CYCLE","target_scope_key":"LIVE_MAINLINES_ALL","track_id":"TRACK_4_LIVE","upstream_artifact_status":null,"upstream_content_digest":null,"upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":null}],"result_set_version":"r26-20261203-unklive-v1","safety_guardrails":{"business_calculation_performed":false,"formal_cmd_triggered":false,"formal_state_mutated":false,"m13_auto_triggered":false,"rw_write_attempted":false},"scope_tag":"DEFAULT_POST_MARKET_RECIPE","trade_date":"2026-12-03"}',
     '{"a12_comparison_binding":{"baseline_param_value":"SYNTHETIC_PARAM_BASELINE","baseline_pinned_result_set_ref":"cw:M14:AP_R26_POST_MARKET_RESULT_SET:DEFAULT_POST_MARKET:1.0.0:2026-12-03:r26-20261203-v1","baseline_plan_id":"DEFAULT_POST_MARKET","baseline_plan_version":"1.0.0","baseline_verified_saved_digest":"9bec94fc3f880939b24f410b2b0eeb28b26ae33571a28d9f4d4be6e4258450e7","core_and_baseline_unmutated_verified":true,"experiment_param_value":"SYNTHETIC_PARAM_VARIANT","experiment_plan_id":"A12_COMPARE_EXP_SYNTHETIC","experiment_plan_version":"1.0.0","shared_capability_versions_verified":true,"shared_pinned_refs_exact_match_verified":true,"single_varied_param_name":"synthetic_app_filter_param_placeholder","zero_new_rw_execution_verified":true},"assembly_status":"PARTIAL","asset_category":"APPLICATION_WORKSHOP","audit_only_pinned_refs":[],"authority_class":"WORKSHOP_APPLICATION_STUDY","capability_versions":{"M03":{"contract_version":"M03-v0.1.6","rule_version":"M03-v0.1.6"},"M05":{"contract_version":"M05-v0.1.2","rule_version":"M05-v0.1"},"M09":{"contract_version":"M09-v0.1.1","rule_version":"M09-v0.1"}},"cutoff_at":"2026-12-03T08:00:00.000000Z","digest_publish_eligibility":"PUBLISHABLE_WITH_LIMITS","digest_schema_version":"M14-DIGEST-v1","explicit_gaps_and_disclosures":[{"affected_downstream_nodes":["M09_E1","M10_E1","M10_E2","M11_E1"],"gap_code":"M14_VERIFIED_ZERO_LIVE_SKIP","node_id":"M09_E1","reason_text":"全市场无过滤RS-05确证0 Live合法空日，在位主线节点按S1合法跳过","target_scope_key":"LIVE_MAINLINES_ALL"}],"filter_rationale_refs":["A12:SYNTHETIC_SINGLE_PARAM_COMPARE:v1"],"formal_history_anchors":{"full_market_live_anchor":{"cutoff_at":"2026-12-03T08:00:00.000000Z","echoed_as_of_basis":null,"echoed_snapshot_version":"rs05-live-20261203-v1","echoed_trade_date":"2026-12-03","expected_as_of_basis":null,"expected_trade_date":"2026-12-03","filter_scope":"FULL_MARKET_UNFILTERED","is_verified_legal_empty":true,"live_anchor_verdict":"VERIFIED_ZERO_LIVE","read_semantics":"CURRENT_READ","read_status":"COMPLETE","requested_snapshot_version":"rs05-live-20261203-v1","snapshot_domain":"REGISTRY_LIVE_IDENTITY","verified_live_mainline_ids":[],"version_and_date_binding_verified":true},"implicated_rs05_anchors":[{"anchor_verdict":"ANCHOR_COMPLETE","cutoff_at":"2026-12-03T08:00:00.000000Z","echoed_as_of_basis":"T_MINUS_1_POOL_BASELINE","echoed_snapshot_version":"rs05-obspool-20261203-v1","echoed_trade_date":"2026-12-03","expected_as_of_basis":"T_MINUS_1_POOL_BASELINE","expected_trade_date":"2026-12-03","is_verified_legal_empty":true,"read_semantics":"CURRENT_READ","read_status":"COMPLETE","requested_snapshot_version":"rs05-obspool-20261203-v1","snapshot_domain":"OBSERVATION_POOL_T_MINUS_1","version_and_date_binding_verified":true}]},"handover_edges":[{"coexisting_ne_present":false,"consumer_node_id":"M05_CANDIDATE","edge_class":"WHOLE_NODE_PREREQUISITE","semantic_reason_codes":[],"upstream_ref_or_rs05_key":"rs05:REGISTRY_LIVE_IDENTITY:rs05-live-20261203-v1","verdict":"HANDOVER_ALLOW_DEFINITIVE"}],"has_coexisting_not_evaluable":false,"parent_result_set_version_ref":null,"pinned_module_refs":[{"artifact_kind":"M03_OBJECT_RESULT","capability_contract_version":"M03-v0.1.6","capability_rule_version":"M03-v0.1.6","content_digest":"4dbde01ed94f8cc07614255875f6ff8d190895f00124a341943b31340645f399","node_id":"M03_CAND_EQUITY","pinned_version_ref":"rw:M03:M03_OBJECT_RESULT:600519.SH:2026-12-03:v1","producer_module":"M03","scope_version":null,"slot_id":"M03_TECH","target_scope_key":"600519.SH","upstream_artifact_status":"COMPLETE","upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":"PUBLISHABLE"},{"artifact_kind":"FIXED_CANDIDATE_SET","capability_contract_version":"M05-v0.1.2","capability_rule_version":"M05-v0.1","content_digest":"826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9","node_id":"M05_CANDIDATE","pinned_version_ref":"rw:M05:FIXED_CANDIDATE_SET:2026-12-03:m05-20261203-v1","producer_module":"M05","scope_version":"cand-v1","slot_id":"M05_CANDIDATE","target_scope_key":"MARKET_WIDE","upstream_artifact_status":"PARTIAL","upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":"PUBLISHABLE_WITH_LIMITS"}],"plan_id":"A12_COMPARE_EXP_SYNTHETIC","plan_version":"1.0.0","read_semantics":"CURRENT_READ","recipe_kind":"A12_PARAM_COMPARE","recipe_parameters":{"synthetic_app_filter_param_placeholder":"SYNTHETIC_PARAM_VARIANT"},"result_set_manifest":[{"capability_contract_version":"M03-v0.1.6","capability_rule_version":"M03-v0.1.6","declared_role":"REQUIRED_IN_RECIPE","diagnostic_codes":[],"entry_kind":"CANDIDATE_EQUITY_TECH","forward_consumable":true,"node_assembly_disposition":"NODE_REUSED_PINNED_VALID","node_id":"M03_CAND_EQUITY","node_status":"COMPLETE","pinned_version_ref":"rw:M03:M03_OBJECT_RESULT:600519.SH:2026-12-03:v1","producer_module":"M03","rw_save_status":"SAVED","slot_id":"M03_TECH","target_scope_key":"600519.SH","track_id":"TRACK_3_THEME","upstream_artifact_status":"COMPLETE","upstream_content_digest":"4dbde01ed94f8cc07614255875f6ff8d190895f00124a341943b31340645f399","upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":"PUBLISHABLE"},{"capability_contract_version":"M05-v0.1.2","capability_rule_version":"M05-v0.1","declared_role":"REQUIRED_IN_RECIPE","diagnostic_codes":[],"entry_kind":"HOTSPOT_CANDIDATE_DISCOVERY","forward_consumable":true,"node_assembly_disposition":"NODE_REUSED_PINNED_VALID","node_id":"M05_CANDIDATE","node_status":"PARTIAL","pinned_version_ref":"rw:M05:FIXED_CANDIDATE_SET:2026-12-03:m05-20261203-v1","producer_module":"M05","rw_save_status":"SAVED","slot_id":"M05_CANDIDATE","target_scope_key":"MARKET_WIDE","track_id":"TRACK_3_THEME","upstream_artifact_status":"PARTIAL","upstream_content_digest":"826a9b9fdc59fbd6a7e54db05070186faf12a9c00e21e3be6196a0e53b36e9f9","upstream_has_coexisting_not_evaluable":false,"upstream_publish_eligibility":"PUBLISHABLE_WITH_LIMITS"},{"capability_contract_version":"M09-v0.1.1","capability_rule_version":"M09-v0.1","declared_role":"REQUIRED_IN_RECIPE","diagnostic_codes":["M14_VERIFIED_ZERO_LIVE_SKIP"],"entry_kind":"M09_E1_SINGLE_MAINLINE_CYCLE","forward_consumable":false,"node_assembly_disposition":"SKIPPED_VERIFIED_ZERO_LIVE","node_id":"M09_E1","node_status":"NOT_EVALUABLE","pinned_version_ref":null,"producer_module":"M09","rw_save_status":"NOT_ATTEMPTED","slot_id":"M09_CYCLE","target_scope_key":"LIVE_MAINLINES_ALL","track_id":"TRACK_4_LIVE","upstream_artifact_status":null,"upstream_content_digest":null,"upstream_has_coexisting_not_evaluable":null,"upstream_publish_eligibility":null}],"result_set_version":"a12-20261203-exp-v1","safety_guardrails":{"business_calculation_performed":false,"formal_cmd_triggered":false,"formal_state_mutated":false,"m13_auto_triggered":false,"rw_write_attempted":false},"scope_tag":"A12_PARAM_COMPARE_EXPERIMENT","trade_date":"2026-12-03"}',
 )
-DIAGNOSTIC_TABLE = ('M14_INVALID_REQUEST_OR_CONTEXT', 'M14_INVALID_CUTOFF', 'M14_INVALID_READ_SEMANTICS', 'M14_IMPLICIT_LATEST_OR_TMP_FORBIDDEN', 'M14_FORBIDDEN_SCHEDULE_OR_BACKFILL_GATE', 'M14_DEFERRED_STRATEGY_OR_PHASE1B_FORBIDDEN', 'M14_CORE_RULE_OVERRIDE_FORBIDDEN', 'M14_PERMISSION_DENIED', 'M14_READONLY_MODE_WRITE_DENIED', 'M14_FORMAL_CMD_BOUNDARY_VIOLATION', 'M14_DELEGATION_UNAUTHORIZED', 'M14_CROSS_PRINCIPAL_EDGE_REPLAY_DENIED', 'M14_RECIPE_UNAPPROVED_OR_UNKNOWN', 'M14_SCOPE_TAG_RECIPE_MISMATCH', 'M14_CW_ISOLATION_OR_BOUNDARY_VIOLATION', 'M14_INVALID_A12_PARAM_SPEC', 'M14_A12_BASELINE_READ_FAILED', 'M14_A12_BASELINE_UNSAVED_OR_INVALID', 'M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH', 'M14_RS05_ANCHOR_READ_FAILED', 'M14_RS05_ANCHOR_BLOCKED_OR_INVALID_SHAPE', 'M14_RS05_LIVE_FILTER_SCOPE_VIOLATION', 'M14_VERIFIED_ZERO_LIVE_SKIP', 'M14_OPTIONAL_NODE_NOT_ENABLED', 'M14_LIVE_SNAPSHOT_UNKNOWN_UNINVOKED', 'M14_UPSTREAM_DEPENDENCY_FAILED', 'M14_UPSTREAM_DEPENDENCY_BLOCKED', 'M14_NODE_CAP_VIOLATION_BLOCKED', 'M14_NODE_UNSAVED_NOT_PUBLISHED', 'M14_NODE_EXECUTION_FAILED_UNSAVED', 'M14_NODE_RW_SAVE_FAILED', 'M14_REUSED_PINNED_READ_FAILED', 'M14_REUSED_PINNED_REJECTED', 'M14_SLOT_SCOPE_UNIQUENESS_VIOLATION', 'M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION', 'M14_SUBJECT_UNIVERSE_SOURCE_INCOMPLETE_OR_INVALID', 'M14_SLOT_CRITICALITY_LIST_UNAPPROVED', 'M14_DIGEST_CANONICALIZATION_FAILED', 'M12_DIGEST_VERIFIER_UNFROZEN', 'M12_VERSION_CONFLICT', 'M12_DIGEST_PAYLOAD_MISMATCH', 'M14_CW_SAVE_FAILED', 'M14_M13_HANDOFF_GATED_OPEN_M14_01')
+DIAGNOSTIC_TABLE = ('M14_INVALID_REQUEST_OR_CONTEXT', 'M14_INVALID_CUTOFF', 'M14_INVALID_READ_SEMANTICS', 'M14_IMPLICIT_LATEST_OR_TMP_FORBIDDEN', 'M14_FORBIDDEN_SCHEDULE_OR_BACKFILL_GATE', 'M14_DEFERRED_STRATEGY_OR_PHASE1B_FORBIDDEN', 'M14_CORE_RULE_OVERRIDE_FORBIDDEN', 'M14_PERMISSION_DENIED', 'M14_READONLY_MODE_WRITE_DENIED', 'M14_FORMAL_CMD_BOUNDARY_VIOLATION', 'M14_DELEGATION_UNAUTHORIZED', 'M14_CROSS_PRINCIPAL_EDGE_REPLAY_DENIED', 'M14_RECIPE_UNAPPROVED_OR_UNKNOWN', 'M14_SCOPE_TAG_RECIPE_MISMATCH', 'M14_CW_ISOLATION_OR_BOUNDARY_VIOLATION', 'M14_INVALID_A12_PARAM_SPEC', 'M14_A12_BASELINE_READ_FAILED', 'M14_A12_BASELINE_UNSAVED_OR_INVALID', 'M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH', 'M14_RS05_ANCHOR_READ_FAILED', 'M14_RS05_ANCHOR_BLOCKED_OR_INVALID_SHAPE', 'M14_RS05_LIVE_FILTER_SCOPE_VIOLATION', 'M14_VERIFIED_ZERO_LIVE_SKIP', 'M14_OPTIONAL_NODE_NOT_ENABLED', 'M14_LIVE_SNAPSHOT_UNKNOWN_UNINVOKED', 'M14_UPSTREAM_DEPENDENCY_FAILED', 'M14_UPSTREAM_DEPENDENCY_BLOCKED', 'M14_NODE_CAP_VIOLATION_BLOCKED', 'M14_NODE_UNSAVED_NOT_PUBLISHED', 'M14_NODE_EXECUTION_FAILED_UNSAVED', 'M14_NODE_RW_SAVE_FAILED', 'M14_REUSED_PINNED_READ_FAILED', 'M14_REUSED_PINNED_REJECTED', 'M14_SLOT_SCOPE_UNIQUENESS_VIOLATION', 'M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION', 'M14_SUBJECT_UNIVERSE_SOURCE_INCOMPLETE_OR_INVALID', 'M14_SLOT_CRITICALITY_LIST_UNAPPROVED', 'M14_DIGEST_CANONICALIZATION_FAILED', 'M12_DIGEST_VERIFIER_UNFROZEN', 'M12_VERSION_CONFLICT', 'M12_DIGEST_PAYLOAD_MISMATCH', 'M14_CW_SAVE_FAILED', 'M14_M13_HANDOFF_GATED_OPEN_M14_01', 'M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE', 'M14_REUSED_PINNED_BLOCKED_AUDIT', 'M14_REUSED_PINNED_UNKNOWN_OR_NE', 'M14_REUSED_PINNED_VALID', 'M14_RESTRICTED_PINNED_DISCLOSURE', 'M14_OPTIONAL_MODULE_NOT_SUPPLIED', 'M14_NO_SUPPLY_PORT_DISCLOSURE')
 
 GV_DIGESTS = ("9bec94fc3f880939b24f410b2b0eeb28b26ae33571a28d9f4d4be6e4258450e7",
               "00ac22ac5377c97bd59b56e19aef7eecf91f23738f5a3a530ed48de2f773cb47",
@@ -271,8 +272,10 @@ class StateSpace(unittest.TestCase):
         for c in a2 + a3 + reused:
             terms.append(c.cell); disps.add(c.disposition)
         self.assertEqual(39, len(terms))
-        self.assertEqual(set(ND), disps)          # 19 态 1:1 闭合
-        self.assertEqual(19, len(ND))
+        self.assertEqual(set(ND) - {ND.SKIPPED_LIVE_EXISTING_AUTHORITATIVE,
+                                    ND.RESTRICTED_PINNED_DISCLOSURE_AUDIT},
+                         disps)          # 附表原 19 态；阶段4两态不在分类器
+        self.assertEqual(21, len(ND))
         self.assertEqual(92, 12 + 12 + 24 + 24 + 8 + 8 + 4)  # don't-care 单列
         cap = a3[3]
         self.assertEqual((AS.BLOCKED, False), (cap.node_status, cap.forward_consumable))
@@ -287,7 +290,11 @@ class StateSpace(unittest.TestCase):
                                               ("RC1", "RC2"))]
         self.assertEqual(15, len(cells))
         self.assertEqual(2, sum(c.cw_save_status is SaveStatus.SAVED for c in cells))
-        self.assertFalse(any(c.m13_handoff_ready for c in cells))  # OPEN-01
+        self.assertEqual(2, sum(c.m13_handoff_ready for c in cells))
+        self.assertFalse(classify_cw(
+            "W-B", h_store="HS1", k_ver="KV1", r_check="RC1",
+            **{**kw, "assembly_status": AS.BLOCKED,
+               "digest_eligibility": PE.WITHHELD}).m13_handoff_ready)
         self.assertTrue(cells[5].idempotent_reused)
         self.assertEqual(PE.NOT_PUBLISHED, cells[0].publish_eligibility)
         self.assertEqual(PE.WITHHELD, classify_cw(
@@ -303,7 +310,7 @@ class StateSpace(unittest.TestCase):
         self.assertEqual(166, 99 + 39 + 15 + 13)
 
     def test_diagnostic_codes_1_to_1(self):
-        self.assertEqual(43, len(DC))
+        self.assertEqual(50, len(DC))
         self.assertEqual(list(DIAGNOSTIC_TABLE), [c.value for c in DC])
 
     def test_axes(self):
@@ -401,7 +408,7 @@ class SubjectUniverse(unittest.TestCase):
             self.assertEqual(("BLOCKED", (), True),
                              (out.branch, out.universe, out.nc2_violation))
         self.assertFalse(FIELD_COMPLETENESS_TRUSTED_AUTHORITY_FROZEN)
-        self.assertFalse(CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN)
+        self.assertTrue(CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN)
         ok = admit_subject_universe(subject_spec(), subject_facts(), src)
         self.assertEqual(("NONEMPTY", ("000001.SZ", "600519.SH")), (ok.branch, ok.universe))
         for st, branch in ((AS.FAILED, "FAILED"), (AS.UNKNOWN, "UNKNOWN"),
@@ -509,8 +516,8 @@ class ServiceGates(unittest.TestCase):
         self.assertIn(DC.M14_READONLY_MODE_WRITE_DENIED, r.error_codes)
         r = run(verified_caller_principal=ro,
                 execution_mode=ExecutionMode.READONLY_REPLAY)
-        self.assertIn(DC.M14_READONLY_MODE_WRITE_DENIED,
-                      r.result_set.result_set_manifest[0].diagnostic_codes)
+        self.assertEqual((AS.BLOCKED, SaveStatus.NOT_ATTEMPTED, None),
+                         (r.assembly_status, r.cw_save_status, r.result_set))
         self.assertIn(DC.M14_RECIPE_UNAPPROVED_OR_UNKNOWN,
                       run(recipe(approval_status=RecipeApprovalStatus.UNAPPROVED)).error_codes)
         self.assertIn(DC.M14_SCOPE_TAG_RECIPE_MISMATCH,
@@ -531,23 +538,20 @@ class ServiceGates(unittest.TestCase):
                       delegation_authorized_modules=frozenset({"M02"}),
                       open_m14_01_alignment_frozen=True)
         r = run(rec, verified_caller_principal=p, persist_to_cw=True)
-        self.assertEqual(ND.UPSTREAM_DEPENDENCY_BLOCKED,
-                         r.result_set.result_set_manifest[0].node_assembly_disposition)
-        self.assertIn(DC.M14_DELEGATION_UNAUTHORIZED, r.error_codes)
-        self.assertIn(DC.M14_SLOT_CRITICALITY_LIST_UNAPPROVED, r.error_codes)
-        self.assertEqual((SaveStatus.SAVE_FAILED, PE.NOT_PUBLISHED, AS.FAILED),
-                         (r.cw_save_status, r.publish_eligibility, r.job_status))
-        self.assertIn(DC.M12_DIGEST_VERIFIER_UNFROZEN, r.error_codes)
+        # B4-01 翻门后进入真实读面；无端口如实 BLOCKED、零 CW
+        self.assertEqual((AS.BLOCKED, SaveStatus.NOT_ATTEMPTED, PE.WITHHELD,
+                          AS.BLOCKED, None),
+                         (r.assembly_status, r.cw_save_status,
+                          r.publish_eligibility, r.job_status, r.result_set))
+        self.assertEqual((DC.M14_REUSED_PINNED_READ_FAILED,), r.error_codes)
         self.assertEqual((False, False, False),
                          (r.delivery_ref.cw_saved_readable,
                           r.delivery_ref.m13_handoff_ready,
                           r.delivery_ref.m13_auto_triggered))
-        self.assertFalse(any(vars(r.result_set.safety_guardrails).values()))
-        self.assertEqual(r.result_set.content_digest,
-                         compute_result_set_digest(r.result_set))
-        r2 = run(rec, verified_caller_principal=p)  # WA0
-        self.assertEqual((SaveStatus.NOT_ATTEMPTED, PE.WITHHELD),
-                         (r2.cw_save_status, r2.publish_eligibility))
+        r2 = run(rec, verified_caller_principal=p)  # persist=False 不绕门
+        self.assertEqual((SaveStatus.NOT_ATTEMPTED, PE.WITHHELD, None),
+                         (r2.cw_save_status, r2.publish_eligibility,
+                          r2.result_set))
 
     def test_anchor_failure_isolation_and_reused(self):  # T03/T04/T08 服务层
         # 历史口如实 None：主锚 FAILED(FA4)，M02 零 RS-05 仍独立留痕 N2b
@@ -556,19 +560,12 @@ class ServiceGates(unittest.TestCase):
                  node("M11_E2", "M11", "M11",
                       implicated_rs05_domains=(SnapshotDomain.OBSERVATION_POOL_T_MINUS_1,)))
         r = run(recipe(nodes))
-        by = {x.node_id: x for x in r.result_set.result_set_manifest}
-        self.assertEqual(AS.FAILED, r.assembly_status)
-        self.assertEqual(ND.UPSTREAM_DEPENDENCY_BLOCKED,
-                         by["M02_MARKET"].node_assembly_disposition)
-        self.assertEqual((ND.UPSTREAM_DEPENDENCY_FAILED, "LIVE_MAINLINES_ALL"),
-                         (by["M09_E1"].node_assembly_disposition,
-                          by["M09_E1"].target_scope_key))
-        self.assertEqual(ND.UPSTREAM_DEPENDENCY_FAILED,
-                         by["M11_E2"].node_assembly_disposition)
+        # 硬门在读锚前：服务层零读；锚失败形由纯投影测试承担
+        self.assertEqual((AS.BLOCKED, SaveStatus.NOT_ATTEMPTED, None),
+                         (r.assembly_status, r.cw_save_status, r.result_set))
         r = run(reused_pinned_refs=(ExplicitReusedPinnedRefBinding(
             "M02_MARKET", "MARKET_WIDE", "rw:M02:v1"),))
-        self.assertEqual(ND.NODE_REUSED_PINNED_READ_FAILED,
-                         r.result_set.result_set_manifest[0].node_assembly_disposition)
+        self.assertIsNone(r.result_set)
 
     def test_anchor_projection_complement(self):  # T02/T03 纯投影
         from core.contracts.m12 import FormalHistorySnapshotEnvelope
@@ -620,14 +617,12 @@ class ServiceGates(unittest.TestCase):
                                      {"a": 1, "b": 1}, "a"))
         # F-04：校验后改原 dict/嵌套零影响，快照不可变
         original = {"a": {"b": [1, 2]}, "s": {3, 1}}
-        r = run(recipe_parameters=original)
+        frozen = freeze_parameters(original)  # 硬门下纯函数探针
         original["a"]["b"].append(99); original["s"].add(99); original["new"] = 1
-        self.assertEqual((1, 2), r.result_set.recipe_parameters["a"]["b"])
-        self.assertNotIn("new", r.result_set.recipe_parameters)
-        self.assertEqual(r.result_set.content_digest,
-                         compute_result_set_digest(r.result_set))
+        self.assertEqual((1, 2), frozen["a"]["b"])
+        self.assertNotIn("new", frozen)
         with self.assertRaises(TypeError):
-            r.result_set.recipe_parameters["x"] = 1
+            frozen["x"] = 1
         # OPEN-03：白名单自标 frozen 亦 AC3，零基准读取（端口 None 亦不触读）
         rec = recipe(kind=RecipeKind.A12_PARAM_COMPARE, plan_id="A12_EXP",
                      a12_baseline_plan_id="DEFAULT_POST_MARKET",
@@ -860,11 +855,10 @@ class MiraPreReviewF1F2F3(unittest.TestCase):
                              type(payload).__name__)
 
     def test_f2_reused_binding_structurally_rb2(self):
-        # 纯谓词：含 target_scope_key 且其余全对亦恒 False（不造假端口；
-        # 真实上游 RR1 服务级正向/绑定路径不可达，如实未覆盖）
+        # 翻门后纯谓词认完整 target_scope_key 绑定；不造假端口
         n = node()
-        self.assertFalse(M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN)
-        self.assertFalse(reused_binding_ok(
+        self.assertTrue(M12_DESCRIPTOR_TARGET_SCOPE_KEY_FROZEN)
+        self.assertTrue(reused_binding_ok(
             producer_module=n.producer_module, artifact_kind=n.artifact_kind,
             target_scope_key="MARKET_WIDE", trade_date=DAY,
             artifact_status=AS.COMPLETE, digest_publish_eligibility=PE.PUBLISHABLE,
@@ -873,11 +867,11 @@ class MiraPreReviewF1F2F3(unittest.TestCase):
         self.assertEqual(("R3", ND.NODE_REUSED_PINNED_REJECTED, AS.BLOCKED, False),
                          (cell.cell, cell.disposition, cell.node_status,
                           cell.forward_consumable))
-        # 服务层真实 DTO+端口如实缺失：完整终态不崩溃
+        # 服务层无真实端口：BLOCKED、零 CW、不崩溃
         r = run(reused_pinned_refs=(ExplicitReusedPinnedRefBinding(
             "M02_MARKET", "MARKET_WIDE", "rw:M02:v1"),))
-        self.assertEqual(ND.NODE_REUSED_PINNED_READ_FAILED,
-                         r.result_set.result_set_manifest[0].node_assembly_disposition)
+        self.assertEqual((AS.BLOCKED, SaveStatus.NOT_ATTEMPTED, None),
+                         (r.assembly_status, r.cw_save_status, r.result_set))
 
     def test_f3_malformed_collections_blocked_no_exception(self):
         rec, req = recipe(), None
@@ -918,6 +912,390 @@ class MiraPreReviewF1F2F3(unittest.TestCase):
                              (r.assembly_status, r.publish_eligibility,
                               r.cw_save_status, r.result_set), (rcp, rq))
             self.assertIn(code, r.error_codes)
+
+
+class Stage4PackageB(unittest.TestCase):
+    """阶段4包 B 纯探针：真实 DTO/真哈希，零替身；正式正向 NOT_RUN。"""
+
+    def _edge(self, consumer, ref, digest, status=AS.PARTIAL,
+              eligibility=PE.PUBLISHABLE_WITH_LIMITS, verdict=None, codes=()):
+        from core.contracts.m12 import (
+            DependencyHandoverVerdict as V, HandoverEdgeKind,
+            HandoverEdgeRecord)
+        return HandoverEdgeRecord(
+            edge_id=f"edge-{consumer}-{ref}", issued_by_coordinator_id="m12-1",
+            bound_consumer_node_id=consumer, bound_principal_id="M14",
+            bound_correlation_id="c-stage4",
+            edge_kind=HandoverEdgeKind.REQUIRED, opt_fail_policy=None,
+            source_channel="PINNED_ASSET",
+            asset_category=AssetCategory.CORE_AUTHORITATIVE,
+            authority_class=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH,
+            producer_module="M05", artifact_kind="X", requested_ref=ref,
+            echoed_ref=ref, upstream_content_digest=digest,
+            read_status=AS.COMPLETE, upstream_artifact_status=status,
+            upstream_publish_eligibility=eligibility,
+            upstream_has_coexisting_not_evaluable=None,
+            coexisting_ne_present=status is AS.NOT_EVALUABLE,
+            consumption_cap_reasons=codes,
+            verdict=verdict or V.HANDOVER_ALLOW_DEFINITIVE,
+            reason_codes=codes)
+
+    def _descriptor(self, node, target, status, eligibility, scope=None):
+        from core.contracts.m12 import AssetDescriptor
+        ref = f"m12:CORE_AUTHORITATIVE:{node.producer_module}:{node.artifact_kind}:{target}-v1"
+        cap = REG.CAPABILITY_VERSION_BY_MODULE[node.producer_module]
+        return AssetDescriptor(
+            AssetCategory.CORE_AUTHORITATIVE,
+            AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, WritePortKind.RW,
+            node.producer_module, node.artifact_kind, f"{target}-v1", ref,
+            f"subject:{target}", DAY, CUTOFF, "CURRENT_READ",
+            cap.contract_version, cap.rule_version, "X-DIGEST-v1",
+            hashlib.sha256(ref.encode()).hexdigest(), status, eligibility,
+            CUTOFF, scope_version=scope, target_scope_key=target)
+
+    def test_same_universe_function_and_m05_binding(self):
+        from core.contracts.m12 import PinnedAssetReadResult
+        from engines.support_engine import m14_assembly, subject_universe
+        from tests.unit.test_stage4_subject_universe import (
+            CUTOFF as UC, make_descriptor, make_payload)
+        self.assertIs(m14_assembly.evaluate_m05_candidate_universe,
+                      subject_universe.evaluate_m05_candidate_universe)
+        payload = make_payload()
+        d = make_descriptor(payload)
+        node = {n.node_id: n for n in REG.CORE_NODES}["M05_FIXED_CANDIDATES"]
+        def problems(desc=d, body=payload, ref=d.pinned_version_ref):
+            return reused_binding_problems(
+                node=node, target_scope_key="MARKET_WIDE", requested_ref=ref,
+                result=PinnedAssetReadResult(
+                    AS.COMPLETE, SaveStatus.SAVED, ref,
+                    desc.digest_publish_eligibility, desc.artifact_status,
+                    desc, body),
+                capability=REG.CAPABILITY_VERSION_BY_MODULE["M05"],
+                trade_date=DAY, cutoff_at=UC, read_semantics="CURRENT_READ")
+        self.assertEqual((), problems())
+        for desc in (replace(d, target_scope_key="ML-1"),
+                     replace(d, plan_id="DEFAULT_POST_MARKET"),
+                     replace(d, scope_version="x"),
+                     replace(d, content_digest="0" * 64),
+                     replace(d, producer_module="M06")):
+            self.assertTrue(problems(desc), desc)
+        self.assertTrue(problems(body={"candidates": []}))
+
+    def test_m02_current_read_requires_descriptor_and_all_five_sources(self):
+        # Mira #15 7687935739：真实 ProvenanceRecord/InputSourceProvenance，
+        # descriptor 与五源全核；任一不满足只落既有 read_semantics 拒识。
+        from core.contracts.m12 import AssetDescriptor, PinnedAssetReadResult
+        from engines.market_state_engine.m02_market_env import (
+            compute_content_digest)
+        from engines.support_engine.m14_assembly import _payload_facts
+        from tests.unit.test_e2e_stage2_m02m04 import _composite
+        body = replace(_composite(), cutoff_at=CUTOFF)
+        body = replace(body, content_digest=compute_content_digest(body))
+        node = {n.node_id: n for n in REG.CORE_NODES}[
+            "M02_MARKET_ENVIRONMENT"]
+        ref = ("m12:CORE_AUTHORITATIVE:M02:"
+               "MARKET_ENVIRONMENT_COMPOSITE:m02-v1")
+        descriptor = AssetDescriptor(
+            AssetCategory.CORE_AUTHORITATIVE,
+            AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, WritePortKind.RW,
+            "M02", "MARKET_ENVIRONMENT_COMPOSITE", "m02-v1", ref,
+            "market:m02_market_environment", DAY, CUTOFF, "CURRENT_READ",
+            "M02-v0.3", "M02-v0.3", "M02-DIGEST-v2", body.content_digest,
+            AS.PARTIAL, PE.PUBLISHABLE_WITH_LIMITS, CUTOFF,
+            target_scope_key="MARKET_WIDE")
+
+        def problems(payload=body, desc=descriptor):
+            return reused_binding_problems(
+                node=node, target_scope_key="MARKET_WIDE", requested_ref=ref,
+                result=PinnedAssetReadResult(
+                    AS.COMPLETE, SaveStatus.SAVED, ref,
+                    desc.digest_publish_eligibility, desc.artifact_status,
+                    desc, payload),
+                capability=REG.CAPABILITY_VERSION_BY_MODULE["M02"],
+                trade_date=DAY, cutoff_at=CUTOFF,
+                read_semantics="CURRENT_READ")
+
+        self.assertEqual("CURRENT_READ",
+                         _payload_facts(body, "CURRENT_READ")["semantics"])
+        self.assertEqual((), problems())
+        sources = body.provenance.input_sources
+        variants = (
+            replace(body, provenance=replace(
+                body.provenance, strict_pit=True)),
+            replace(body, provenance=replace(
+                body.provenance, input_sources=sources[:4])),
+            replace(body, provenance=replace(
+                body.provenance,
+                input_sources=(replace(sources[0],
+                                       read_semantics="STRICT_PIT"),)
+                + sources[1:])),
+        )
+        for variant in variants:
+            variant = replace(
+                variant, content_digest=compute_content_digest(variant))
+            self.assertIsNone(
+                _payload_facts(variant, "CURRENT_READ")["semantics"])
+            self.assertIn("read_semantics", problems(
+                variant, replace(descriptor,
+                                 content_digest=variant.content_digest)))
+        self.assertIsNone(_payload_facts(body, "STRICT_PIT")["semantics"])
+        self.assertIn("read_semantics", problems(
+            desc=replace(descriptor, read_semantics="STRICT_PIT")))
+        # Mira #15 7688098687：exact M02 CompositeStatus 才按值归一；
+        # 状态不一致、裸字符串、同值 M05 与 M03 同名枚举均拒识。
+        from core.contracts.m03 import CompositeStatus as M03CompositeStatus
+        self.assertIs(AS.PARTIAL,
+                      _payload_facts(body, "CURRENT_READ")["status"])
+        self.assertIn("artifact_status", problems(
+            desc=replace(descriptor, artifact_status=AS.COMPLETE)))
+        for wrong in ("PARTIAL", AS.PARTIAL, M03CompositeStatus.PARTIAL):
+            variant = replace(body, composite_status=wrong)
+            self.assertIsNone(
+                _payload_facts(variant, "CURRENT_READ")["status"])
+            self.assertIn("artifact_status", problems(
+                variant))
+
+    def _hard_anchor_descriptor(self):
+        from core.contracts.m01 import Diagnostic as Diag
+        from core.contracts.m02 import EquityDailyAnchorSnapshot, PublishEligibility as M02PE
+        from core.contracts.m12 import AssetDescriptor, PinnedAssetReadResult
+        from engines.market_state_engine.m02_equity_anchor import (
+            compute_equity_anchor_content_digest)
+        body = EquityDailyAnchorSnapshot(
+            "EQUITY_DAILY_ANCHOR_SNAPSHOT", DAY, CUTOFF, "000001.SZ", None,
+            Decimal("12.1800"), Decimal("12.2000"), Decimal("12.0200"),
+            Decimal("12.1000"), Decimal("12.1100"), Decimal("-0.0826"),
+            Decimal("1"), Decimal("2"), "src", "read", "PARTIAL",
+            "CURRENT_READ", None, None, "M02-v0.3",
+            "M02-EQUITY-ANCHOR-v0.1", AS.PARTIAL, M02PE.WITHHELD, M02PE.WITHHELD,
+            (Diag("UNKNOWN_NAME", "x"),), "0" * 64)
+        body = replace(body, content_digest=compute_equity_anchor_content_digest(body))
+        ref = "m12:CORE_AUTHORITATIVE:M02:EQUITY_DAILY_ANCHOR_SNAPSHOT:anchor-v1"
+        d = AssetDescriptor(
+            AssetCategory.CORE_AUTHORITATIVE,
+            AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, WritePortKind.RW,
+            "M02", "EQUITY_DAILY_ANCHOR_SNAPSHOT", "anchor-v1", ref,
+            "equity:000001.SZ", DAY, CUTOFF, "CURRENT_READ", "M02-v0.3",
+            "M02-EQUITY-ANCHOR-v0.1", "M02-EQUITY-ANCHOR-DIGEST-v1",
+            body.content_digest, AS.PARTIAL, PE.WITHHELD, CUTOFF,
+            limitations_and_open_disclosures=(
+                "WITHHELD internal acceptance asset; never formal "
+                "consumption or publication",),
+            target_scope_key="000001.SZ")
+        def problems(desc=d):
+            return hard_anchor_binding_problems(
+                requested_ref=ref, result=PinnedAssetReadResult(
+                    AS.COMPLETE, SaveStatus.SAVED, ref, PE.WITHHELD,
+                    AS.PARTIAL, desc, body),
+                trade_date=DAY, cutoff_at=CUTOFF,
+                read_semantics="CURRENT_READ")
+        self.assertEqual((), problems())
+        self.assertTrue(problems(replace(d, target_scope_key="000002.SZ")))
+        self.assertTrue(problems(replace(d, limitations_and_open_disclosures=())))
+        return d
+
+    def test_hard_anchor_narrow_binding(self):
+        self.assertEqual("000001.SZ", self._hard_anchor_descriptor().target_scope_key)
+
+    def test_attestation_consumption_and_edges(self):
+        from core.contracts.m12 import (
+            M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,
+            M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY,
+            DependencyHandoverVerdict as V, SubjectUniverseAttestation,
+            VerifiedSubjectUniverse, WholeNodeAggregationResult)
+        from tests.unit.test_stage4_subject_universe import (
+            CUTOFF as UC, make_descriptor, make_payload)
+        payload, source = make_payload(), REG.M05_CANDIDATE_UNIVERSE_SOURCE
+        d = make_descriptor(payload)
+        ev = evaluate_m05_candidate_universe(
+            payload=payload, descriptor=d, source=source, trade_date=DAY,
+            cutoff_at=UC, read_semantics="CURRENT_READ")
+        a = SubjectUniverseAttestation(
+            "att-1", "M14", "c-stage4", d.pinned_version_ref,
+            d.content_digest, REG.PREDICATE_ID, REG.PREDICATE_VERSION,
+            REG.PREDICATE_DIGEST, source.subject_id_field_path,
+            ev.universe_digest, ev.partition_digest)
+        v = VerifiedSubjectUniverse(a, ev.universe_ids, ev.eligible_ids,
+                                    ev.skipped_live_existing_ids)
+        kw = dict(attestation=a, m05_ref=d.pinned_version_ref,
+                  m05_digest=d.content_digest, source=source,
+                  principal_id="M14", correlation_id="c-stage4", evaluation=ev)
+        self.assertEqual((), verified_universe_problems(v, **kw))
+        self.assertTrue(verified_universe_problems(
+            replace(v, eligible_ids=v.eligible_ids[:-1]), **kw))
+        self.assertTrue(verified_universe_problems(v, **{**kw, "correlation_id": "x"}))
+        # PA7 状态性拒可披露且聚合 REJECT 不是装配失败；绑定码恒拒
+        code = M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY
+        edge = self._edge("M07_MARKET_RECOGNITION", "ref-1", D1, AS.UNKNOWN,
+                          PE.WITHHELD, V.HANDOVER_REJECT_BLOCKED, (code,))
+        self.assertEqual((), handover_edge_problems(
+            edge, consumer_node_id="M07_MARKET_RECOGNITION",
+            upstream_ref="ref-1", content_digest=D1, principal_id="M14",
+            correlation_id="c-stage4"))
+        bad = replace(edge, reason_codes=(M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH,))
+        self.assertTrue(handover_edge_problems(
+            bad, consumer_node_id="M07_MARKET_RECOGNITION",
+            upstream_ref="ref-1", content_digest=D1, principal_id="M14",
+            correlation_id="c-stage4"))
+        agg = WholeNodeAggregationResult(
+            "M07_MARKET_RECOGNITION", V.HANDOVER_REJECT_BLOCKED, False,
+            AS.BLOCKED, PE.WITHHELD, (edge,), (), ())
+        self.assertEqual((), whole_node_aggregation_problems(
+            agg, consumer_node_id="M07_MARKET_RECOGNITION", edges=(edge,)))
+        self.assertTrue(whole_node_aggregation_problems(
+            replace(agg, prerequisite_edge_records=()),
+            consumer_node_id="M07_MARKET_RECOGNITION", edges=(edge,)))
+        sem = semantic_edge_projection(
+            edge, edge_class=AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE,
+            upstream_ref_or_rs05_key="ref-1")
+        self.assertNotIn(edge.edge_id, str(sem))
+
+    def test_assembly_core_gaps_natural_key_and_cw_surface(self):
+        from core.contracts.m12 import (
+            DependencyHandoverVerdict as V, ExecutionContext,
+            FormalHistorySnapshotEnvelope, SubjectUniverseAttestation,
+            VerifiedSubjectUniverse)
+        from engines.support_engine.stage4_identity import (
+            derive_result_set_version)
+        nodes = {n.node_id: n for n in REG.CORE_NODES}
+        anchor_d = self._hard_anchor_descriptor()
+        specs = [("M02_MARKET_ENVIRONMENT", "MARKET_WIDE", AS.PARTIAL,
+                  PE.PUBLISHABLE_WITH_LIMITS, None),
+                 ("M05_FIXED_CANDIDATES", "MARKET_WIDE", AS.PARTIAL,
+                  PE.PUBLISHABLE_WITH_LIMITS, None),
+                 ("M06_INDUSTRY_LOGIC", "1001", AS.NOT_EVALUABLE,
+                  PE.WITHHELD, "m05-v1"),
+                 ("M07_MARKET_RECOGNITION", "1001", AS.UNKNOWN,
+                  PE.WITHHELD, "m05-v1"),
+                 ("M08_MAINLINE_ADJUDICATION", "MARKET_WIDE", AS.BLOCKED,
+                  PE.WITHHELD, "m05-v1")]
+        records, descriptors, edges, scopes = [], [], [], {}
+        for node_id, target, status, elig, scope in specs:
+            node = nodes[node_id]
+            d = self._descriptor(node, target, status, elig, scope)
+            codes = (("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)
+                     if status in (AS.BLOCKED, AS.UNKNOWN) else
+                     ("M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP",)
+                     if status is AS.NOT_EVALUABLE else ())
+            verdict = (V.HANDOVER_REJECT_BLOCKED if codes and status
+                       is not AS.NOT_EVALUABLE else
+                       V.HANDOVER_PASS_NOT_EVALUABLE
+                       if status is AS.NOT_EVALUABLE else
+                       V.HANDOVER_ALLOW_DEFINITIVE)
+            edge = self._edge(node_id, d.pinned_version_ref,
+                              d.content_digest, status, elig, verdict, codes)
+            records.append(reused_record(
+                node, target, d, edge,
+                REG.CAPABILITY_VERSION_BY_MODULE[node.producer_module]))
+            descriptors.append(d); edges.append(edge)
+            scopes[(node_id, target)] = scope
+        for node_id in ("M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION"):
+            node = nodes[node_id]
+            records.append(skipped_record(
+                node, "3003",
+                REG.CAPABILITY_VERSION_BY_MODULE[node.producer_module]))
+        a = SubjectUniverseAttestation(
+            "att-1", "M14", "c-stage4", descriptors[1].pinned_version_ref,
+            descriptors[1].content_digest, REG.PREDICATE_ID,
+            REG.PREDICATE_VERSION, REG.PREDICATE_DIGEST,
+            REG.M05_UNIVERSE_FIELD_PATH, D1, D1)
+        verified = VerifiedSubjectUniverse(a, ("1001", "3003"), ("1001",),
+                                           ("3003",))
+        env = FormalHistorySnapshotEnvelope(
+            AS.COMPLETE, SnapshotDomain.REGISTRY_LIVE_IDENTITY, "rs05-v1",
+            DAY, CUTOFF, "CURRENT_READ", "OWNER_ATTESTED", None, False,
+            records=({"mainline_id": "ML-1", "is_live": True},
+                     {"mainline_id": "ML-2", "is_live": False}))
+        base = dict(
+            run_id="r-stage4", correlation_id="c-stage4",
+            verified_caller_principal=REG.M14_PRINCIPAL,
+            declared_caller_id="M14",
+            execution_mode=ExecutionMode.PRODUCTION_LOCAL, trade_date=DAY,
+            cutoff_at=CUTOFF, read_semantics="CURRENT_READ", purpose="TEST",
+            plan_id=REG.PLAN_ID, plan_version=REG.PLAN_VERSION,
+            rs05_snapshot_versions=(
+                (SnapshotDomain.REGISTRY_LIVE_IDENTITY, "rs05-v1"),),
+            recipe_parameters={"recipe_digest": REG.RECIPE_DIGEST},
+            filter_rationale_refs=REG.FILTER_RATIONALE_REFS)
+        version = derive_result_set_version(
+            plan_id=REG.PLAN_ID, plan_version=REG.PLAN_VERSION,
+            recipe_kind=REG.RECIPE_KIND, scope_tag=REG.SCOPE_TAG,
+            trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+            recipe_digest=REG.RECIPE_DIGEST,
+            rs05_snapshot_versions=base["rs05_snapshot_versions"],
+            reused_refs=tuple((r.node_id, r.target_scope_key,
+                               r.pinned_version_ref, r.upstream_content_digest)
+                              for r in records if r.pinned_version_ref),
+            restricted_disclosure_refs=((
+                REG.HARD_ANCHOR_NODE_ID, "000001.SZ",
+                anchor_d.pinned_version_ref, anchor_d.content_digest),),
+            explicit_input_batches=(),
+            filter_rationale_refs=REG.FILTER_RATIONALE_REFS,
+            parent_result_set_version_ref=None)
+        req = PostMarketAssemblyRequest(
+            **base, result_set_version=version,
+            restricted_disclosure_refs=(ExplicitRestrictedDisclosureRefBinding(
+                REG.HARD_ANCHOR_DISCLOSURE_ID, "000001.SZ",
+                anchor_d.pinned_version_ref),))
+        live = project_live_anchor(env, "rs05-v1", req)
+        self.assertEqual(("ML-1",), live.verified_live_mainline_ids)
+        anchor_edge = self._edge(
+            REG.HARD_ANCHOR_NODE_ID, anchor_d.pinned_version_ref,
+            anchor_d.content_digest, AS.PARTIAL, PE.WITHHELD,
+            V.HANDOVER_REJECT_BLOCKED,
+            ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",))
+        rs = build_stage4_result_set(
+            request=req, recipe=REG.RECIPE, live=live,
+            records=tuple(records), scope_versions=scopes,
+            hard_anchor_audit=AuditOnlyPinnedRefEntry(
+                REG.HARD_ANCHOR_SLOT_ID, REG.HARD_ANCHOR_NODE_ID,
+                "000001.SZ", "M02", "EQUITY_DAILY_ANCHOR_SNAPSHOT",
+                DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY,
+                ND.RESTRICTED_PINNED_DISCLOSURE_AUDIT,
+                anchor_d.pinned_version_ref, anchor_d.content_digest),
+            semantic_edges=tuple(semantic_edge_projection(
+                e, edge_class=AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE,
+                upstream_ref_or_rs05_key=e.requested_ref) for e in edges),
+            attested_universes={"M06_INDUSTRY_LOGIC": verified,
+                                "M07_MARKET_RECOGNITION": verified})
+        self.assertEqual((AS.BLOCKED, PE.WITHHELD),
+                         (rs.assembly_status, rs.digest_publish_eligibility))
+        self.assertEqual(rs.content_digest, compute_result_set_digest(rs))
+        self.assertEqual(2, sum(r.node_assembly_disposition
+                                is ND.SKIPPED_LIVE_EXISTING_AUTHORITATIVE
+                                for r in rs.result_set_manifest))
+        self.assertEqual({None}, {e.scope_version for e in rs.pinned_module_refs
+                                  if e.node_id.startswith(("M02", "M05"))})
+        gap_codes = [g.gap_code for g in rs.explicit_gaps_and_disclosures]
+        self.assertNotIn(DC.M14_REUSED_PINNED_VALID, gap_codes)
+        self.assertEqual(4, gap_codes.count(DC.M14_OPTIONAL_MODULE_NOT_SUPPLIED))
+        self.assertEqual(1, gap_codes.count(DC.M14_NO_SUPPLY_PORT_DISCLOSURE))
+        self.assertEqual(1, gap_codes.count(DC.M14_RESTRICTED_PINNED_DISCLOSURE))
+        m = REG.M14_M12_PRINCIPAL
+        ctx = ExecutionContext("r-stage4", "c-stage4", m, "M14", m.caller_kind,
+                               m.execution_mode_bound, DAY, CUTOFF,
+                               "CURRENT_READ", "TEST", REG.PLAN_ID,
+                               REG.PLAN_VERSION)
+        save = build_cw_save_request(
+            context=ctx, request=req, recipe=REG.RECIPE, result_set=rs,
+            descriptors=tuple([*descriptors, anchor_d]),
+            hard_anchor_descriptor=anchor_d, live_envelope=env,
+            rs05_version="rs05-v1", edges=tuple([*edges, anchor_edge]))
+        self.assertEqual((REG.CW_SUBJECT_REF, version, None, None, False),
+                         (save.subject_ref, save.natural_version_key,
+                          save.scope_version, save.parent_version_ref,
+                          save.contains_formal_state_mutation_intent))
+        self.assertIn("rs05:REGISTRY_LIVE_IDENTITY:rs05-v1",
+                      save.upstream_pinned_refs)
+        self.assertEqual(len(descriptors) + 2, len(save.evidence_refs))
+        self.assertTrue(any(e.content_hash is None
+                            and e.verification_limit_note
+                            for e in save.evidence_refs))
+        self.assertIn(anchor_d.limitations_and_open_disclosures[0],
+                      save.limitations_and_open_disclosures)
+        # split 前断言：scope 键缺失明示失败，不回 None 回归
+        with self.assertRaises(ValueError):
+            split_refs(tuple(records), nodes, {})
 
 
 if __name__ == "__main__":

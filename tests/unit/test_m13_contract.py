@@ -537,30 +537,40 @@ def record(crit=SlotCriticality.REQUIRED_CORE, status=ArtifactStatus.COMPLETE,
 
 class TestSourceAndLive(unittest.TestCase):
     def test_source_state_p1_p5(self):
-        Z = ZeroLiveVerificationStatus
+        Z, V = ZeroLiveVerificationStatus, SlotVerificationVerdict
         f = lambda recs, live=Z.VERIFIED_HAS_LIVE, content=True: classify_source_state(
             recs, live, has_independent_effective_content=content)
-        self.assertEqual("A_FAIL", f((record(status=ArtifactStatus.FAILED),),
-                                     Z.REJECTED_INVALID))  # P1 先行
+        self.assertEqual("A_FAIL", f((record(
+            status=ArtifactStatus.FAILED,
+            verification_verdict=V.FAILED_CORE_UPSTREAM),),
+            Z.REJECTED_INVALID))  # P1 先行
         self.assertEqual("A_BLK", f((record(SlotCriticality.CRITICALITY_UNVERIFIED_OR_UNDECIDED),)))
-        self.assertEqual("A_BLK", f((record(), record(SlotCriticality.NON_CORE_OPTIONAL,
-                                                      handover_illegal_withheld=True))))
-        self.assertEqual("A_BLK", f((record(requested_ref=None, is_not_provided_in_ap_r26=True),)))
-        self.assertEqual("A_BLK", f((record(status=ArtifactStatus.BLOCKED),)))
-        self.assertEqual("A_BLK", f((record(status=ArtifactStatus.UNKNOWN,
-                                            elig=PublishEligibility.WITHHELD),)))  # OPEN-03
-        self.assertEqual("A_BLK", f((record(SlotCriticality.NON_CORE_OPTIONAL),)))  # 无核心
-        ne = record(status=ArtifactStatus.NOT_EVALUABLE,
-                    elig=PublishEligibility.PUBLISHABLE_WITH_LIMITS,
-                    verdict=DependencyHandoverVerdict.HANDOVER_PASS_NOT_EVALUABLE)
-        self.assertEqual("A_ALL_NE", f((ne,), content=False))
-        self.assertEqual("A_PART", f((ne,), content=True))
+        self.assertEqual("A_BLK", f((record(), record(
+            SlotCriticality.NON_CORE_OPTIONAL,
+            verification_verdict=V.BLOCKED_ILLEGAL_WITHHELD))))
+        self.assertEqual("A_BLK", f((record(
+            requested_ref=None, is_not_provided_in_ap_r26=True,
+            verification_verdict=V.BLOCKED_CORE_NOT_PROVIDED_OR_ABSENT),)))
+        # 阶段4：受限 BLOCKED/UNKNOWN 与权威 skipped 不再一刀切 A_BLK。
+        restricted = record(status=ArtifactStatus.BLOCKED,
+                            elig=PublishEligibility.WITHHELD,
+                            verdict=DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+                            verification_verdict=V.RESTRICTED_INTERNAL_DISCLOSURE)
+        self.assertEqual("A_PART", f((record(), restricted)))
+        self.assertEqual("A_ALL_NE", f((restricted,), content=False))
+        skipped = record(requested_ref=None, upstream_artifact_status=None,
+                         upstream_publish_eligibility=None,
+                         handover_edge_verdict=None,
+                         verification_verdict=V.AUTHORITATIVE_SKIPPED_LIVE_EXISTING)
+        self.assertEqual("A_PART", f((record(), skipped)))
+        self.assertEqual("A_BLK", f((record(SlotCriticality.NON_CORE_OPTIONAL),)))
         self.assertEqual("A_PART", f((record(),), Z.VERIFIED_ZERO_LIVE))
         self.assertEqual("A_PART", f((record(),), Z.LIVE_SNAPSHOT_UNKNOWN))
         self.assertEqual("A_PART", f((record(), record(
             SlotCriticality.NON_CORE_OPTIONAL, requested_ref=None,
             is_not_provided_in_ap_r26=True, upstream_artifact_status=None,
-            upstream_publish_eligibility=None, handover_edge_verdict=None))))
+            upstream_publish_eligibility=None, handover_edge_verdict=None,
+            verification_verdict=V.NOT_PROVIDED_NON_CORE))))
         self.assertEqual("A_FULL", f((record(),)))
 
     def test_criticality_and_zero_live_and_withheld(self):
@@ -953,7 +963,7 @@ class TestAuditFixesB1B3H1H4M1(unittest.TestCase):
             "principal-publisher-stub", CUTOFF)
 
     def test_b1_hard_gate_constant_not_injectable(self):
-        self.assertIs(False, AP_R26_PAYLOAD_SHAPE_FROZEN)
+        self.assertIs(True, AP_R26_PAYLOAD_SHAPE_FROZEN)
         params = set(inspect.signature(M13ReportService.__init__).parameters)
         self.assertFalse(any("frozen" in p or "shape" in p for p in params), params)
         import engines.support_engine.m13_report as m
@@ -964,7 +974,7 @@ class TestAuditFixesB1B3H1H4M1(unittest.TestCase):
         # 根交接核验后、解释自定载荷字段的 _generate_c2_c6 前阻断
         self.assertLess(gen.index("_verify_edge"), gen.index("AP_R26_PAYLOAD_SHAPE_FROZEN"))
         self.assertLess(gen.index("AP_R26_PAYLOAD_SHAPE_FROZEN"), gen.index("_generate_c2_c6("))
-        self.assertEqual(1, src.count("AP_R26_PAYLOAD_SHAPE_FROZEN = False"))
+        self.assertEqual(1, src.count("AP_R26_PAYLOAD_SHAPE_FROZEN = True"))
 
     def test_b2_slot_scope_binding(self):
         e = {"subject_ref": "ML-01", "target_scope_key": "ML-01", "scope_version": "v1"}
@@ -1068,6 +1078,435 @@ class TestAuditFixesB1B3H1H4M1(unittest.TestCase):
         for ok in (V.HANDOVER_ALLOW_DEFINITIVE, V.HANDOVER_ALLOW_OBSERVE_UNKNOWN,
                    V.HANDOVER_PASS_NOT_EVALUABLE):
             self.assertIsNone(root_handover_outcome(ok))
+
+
+# ---------------------------------------------------------------- 阶段4包D
+# 纯谓词/绑定探针：真实冻结 DTO + 真摘要/自然键，零替身；不直调私有
+# C2-C6，不翻硬门，不冒充正式入口。
+
+def _stage4_result_set():
+    import hashlib as _h
+    from core.contracts.m12 import SnapshotDomain as _SD
+    from core.contracts.m14 import (
+        AssemblyEdgeClass, AssemblyNodeExecutionRecord,
+        AssemblySafetyGuardrails, AuditOnlyPinnedRefEntry, DeclaredNodeRole,
+        ExplicitGapDisclosureEntry, FormalHistoryAnchorBundle,
+        FullMarketLiveAnchorProjection, LiveAnchorVerdict, M14DiagnosticCode,
+        NodeAssemblyDisposition, PinnedModuleRefEntry,
+        PostMarketReviewResultSet, SemanticHandoverEdgeProjection)
+    from engines.support_engine.m14_assembly import compute_result_set_digest
+    from engines.support_engine.stage4_identity import (
+        result_set_version_from_payload)
+    from runtime import e2e_stage4_registry as reg
+    dig = lambda x: _h.sha256(x.encode()).hexdigest()
+    # node -> (target,status,eligibility,disposition,forward,diag)
+    saved = [
+        ("M02_MARKET_ENVIRONMENT", "MARKET_WIDE", ArtifactStatus.PARTIAL,
+         PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+         NodeAssemblyDisposition.NODE_REUSED_PINNED_VALID, True,
+         M14DiagnosticCode.M14_REUSED_PINNED_VALID),
+        ("M05_FIXED_CANDIDATES", "MARKET_WIDE", ArtifactStatus.PARTIAL,
+         PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+         NodeAssemblyDisposition.NODE_REUSED_PINNED_VALID, True,
+         M14DiagnosticCode.M14_REUSED_PINNED_VALID),
+        ("M06_INDUSTRY_LOGIC", "root-a", ArtifactStatus.NOT_EVALUABLE,
+         PublishEligibility.WITHHELD,
+         NodeAssemblyDisposition.NODE_REUSED_PINNED_UNKNOWN_OR_NE, True,
+         M14DiagnosticCode.M14_REUSED_PINNED_UNKNOWN_OR_NE),
+        ("M07_MARKET_RECOGNITION", "root-a", ArtifactStatus.UNKNOWN,
+         PublishEligibility.WITHHELD,
+         NodeAssemblyDisposition.NODE_REUSED_PINNED_UNKNOWN_OR_NE, True,
+         M14DiagnosticCode.M14_REUSED_PINNED_UNKNOWN_OR_NE),
+        ("M08_MAINLINE_ADJUDICATION", "MARKET_WIDE", ArtifactStatus.BLOCKED,
+         PublishEligibility.WITHHELD,
+         NodeAssemblyDisposition.NODE_REUSED_PINNED_BLOCKED_AUDIT, False,
+         M14DiagnosticCode.M14_REUSED_PINNED_BLOCKED_AUDIT),
+    ]
+    nodes = {n.node_id: n for n in reg.CORE_NODES}
+    records, pinned, audit, gaps, edges = [], [], [], [], []
+    verdicts = {"M02_MARKET_ENVIRONMENT": ("HANDOVER_ALLOW_DEFINITIVE", ()),
+                "M05_FIXED_CANDIDATES": ("HANDOVER_ALLOW_DEFINITIVE", ()),
+                "M06_INDUSTRY_LOGIC": ("HANDOVER_PASS_NOT_EVALUABLE",
+                                       ("M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP",)),
+                "M07_MARKET_RECOGNITION": ("HANDOVER_REJECT_BLOCKED",
+                                           ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)),
+                "M08_MAINLINE_ADJUDICATION": ("HANDOVER_REJECT_BLOCKED",
+                                              ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",))}
+    for node_id, target, status, elig, disp, forward, diag in saved:
+        n = nodes[node_id]
+        cap = reg.CAPABILITY_VERSION_BY_MODULE[n.producer_module]
+        ref = f"m12:CORE_AUTHORITATIVE:{n.producer_module}:{n.artifact_kind}:{target}"
+        records.append(AssemblyNodeExecutionRecord(
+            node_id, n.slot_id, n.track_id, n.producer_module, n.entry_kind,
+            target, DeclaredNodeRole.REQUIRED_IN_RECIPE, status, disp, forward,
+            SaveStatus.SAVED, ref, status, elig, False, dig(ref),
+            cap.contract_version, cap.rule_version,
+            semantic_handover_edge_refs=(
+                f"{node_id}:"
+                f"{AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE.value}:{ref}",),
+            diagnostic_codes=(diag,)))
+        if forward:
+            pinned.append(PinnedModuleRefEntry(
+                n.slot_id, node_id, target, n.producer_module, n.artifact_kind,
+                ref, dig(ref),
+                None if node_id.startswith(("M02", "M05")) else "m05-v1",
+                cap.contract_version, cap.rule_version, status, elig, False))
+        else:
+            audit.append(AuditOnlyPinnedRefEntry(
+                n.slot_id, node_id, target, n.producer_module, n.artifact_kind,
+                DeclaredNodeRole.REQUIRED_IN_RECIPE, disp, ref, dig(ref)))
+        if diag is not M14DiagnosticCode.M14_REUSED_PINNED_VALID:
+            gaps.append(ExplicitGapDisclosureEntry(
+                diag, node_id, target, reg.DIAGNOSTIC_REASON_TEXT[diag], ()))
+        v, codes = verdicts[node_id]
+        edges.append(SemanticHandoverEdgeProjection(
+            node_id, AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE, ref, v,
+            node_id == "M06_INDUSTRY_LOGIC", codes))
+    for node_id in ("M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION"):
+        n = nodes[node_id]
+        cap = reg.CAPABILITY_VERSION_BY_MODULE[n.producer_module]
+        code = M14DiagnosticCode.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE
+        records.append(AssemblyNodeExecutionRecord(
+            node_id, n.slot_id, n.track_id, n.producer_module, n.entry_kind,
+            "root-skip", DeclaredNodeRole.REQUIRED_IN_RECIPE,
+            ArtifactStatus.NOT_EVALUABLE,
+            NodeAssemblyDisposition.SKIPPED_LIVE_EXISTING_AUTHORITATIVE,
+            False, SaveStatus.NOT_ATTEMPTED, None, None, None, None, None,
+            cap.contract_version, cap.rule_version, diagnostic_codes=(code,)))
+        gaps.append(ExplicitGapDisclosureEntry(
+            code, node_id, "root-skip", reg.DIAGNOSTIC_REASON_TEXT[code], ()))
+    hard_ref = "m12:CORE_AUTHORITATIVE:M02:EQUITY_DAILY_ANCHOR_SNAPSHOT:000001.SZ"
+    audit.append(AuditOnlyPinnedRefEntry(
+        reg.HARD_ANCHOR_SLOT_ID, reg.HARD_ANCHOR_NODE_ID, "000001.SZ", "M02",
+        "EQUITY_DAILY_ANCHOR_SNAPSHOT",
+        DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY,
+        NodeAssemblyDisposition.RESTRICTED_PINNED_DISCLOSURE_AUDIT,
+        hard_ref, dig(hard_ref)))
+    for code, node_id, target in (
+            (M14DiagnosticCode.M14_RESTRICTED_PINNED_DISCLOSURE,
+             reg.HARD_ANCHOR_NODE_ID, "000001.SZ"),
+            *((M14DiagnosticCode.M14_OPTIONAL_MODULE_NOT_SUPPLIED, n, t)
+              for _m, n, t in reg.OPTIONAL_MODULE_DISCLOSURES),
+            (M14DiagnosticCode.M14_NO_SUPPLY_PORT_DISCLOSURE,
+             reg.DRAGON_TIGER_DISCLOSURE_NODE_ID, "MARKET_WIDE")):
+        gaps.append(ExplicitGapDisclosureEntry(
+            code, node_id, target, reg.DIAGNOSTIC_REASON_TEXT[code], ()))
+    edges.append(SemanticHandoverEdgeProjection(
+        reg.HARD_ANCHOR_NODE_ID, AssemblyEdgeClass.DOMAIN_LOCAL, hard_ref,
+        "HANDOVER_REJECT_BLOCKED", False,
+        ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)))
+    proj = FullMarketLiveAnchorProjection(
+        _SD.REGISTRY_LIVE_IDENTITY, "FULL_MARKET_UNFILTERED",
+        reg.RS05_SNAPSHOT_VERSION, reg.RS05_SNAPSHOT_VERSION, DAY, DAY, None,
+        "OWNER_ATTESTED_DB_LIVE_001_CURRENT_READ", CUTOFF, "CURRENT_READ",
+        ArtifactStatus.COMPLETE, False, ("ml-1",), True,
+        LiveAnchorVerdict.VERIFIED_HAS_LIVE)
+    edges.append(SemanticHandoverEdgeProjection(
+        reg.RS05_CONSUMER_NODE_ID, AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE,
+        f"rs05:REGISTRY_LIVE_IDENTITY:{reg.RS05_SNAPSHOT_VERSION}",
+        "HANDOVER_ALLOW_DEFINITIVE", False, ()))
+    rs = PostMarketReviewResultSet(
+        DAY, CUTOFF, "CURRENT_READ", AssetCategory.APPLICATION_WORKSHOP,
+        AuthorityClass.WORKSHOP_APPLICATION_STUDY, reg.PLAN_ID,
+        reg.PLAN_VERSION, reg.RECIPE_KIND, reg.SCOPE_TAG, "placeholder",
+        None, reg.CAPABILITY_VERSIONS, {"recipe_digest": reg.RECIPE_DIGEST},
+        reg.FILTER_RATIONALE_REFS, FormalHistoryAnchorBundle(proj, ()),
+        tuple(records), tuple(pinned), tuple(audit), tuple(gaps), tuple(edges),
+        ArtifactStatus.BLOCKED, False, PublishEligibility.WITHHELD,
+        reg.CW_DIGEST_SCHEMA_VERSION, "0" * 64, None,
+        AssemblySafetyGuardrails(False, False, False, False, False))
+    rs = replace(rs, result_set_version=result_set_version_from_payload(rs))
+    return replace(rs, content_digest=compute_result_set_digest(rs))
+
+
+def _stage4_read(payload, *, status, elig, ref="m12:X:v1", producer="M14",
+                 kind="AP_R26_POST_MARKET_RESULT_SET", target="MARKET_WIDE",
+                 digest=None, **over):
+    from core.contracts.m02 import EquityDailyAnchorSnapshot
+    from core.contracts.m12 import (
+        AssetDescriptor, PinnedAssetReadResult, WritePortKind)
+    from core.contracts.m14 import PostMarketReviewResultSet
+    from engines.market_state_engine.m02_equity_anchor import (
+        derive_equity_anchor_natural_version_key)
+    from runtime import e2e_stage4_registry as reg
+    if type(payload) is PostMarketReviewResultSet:
+        content_digest = digest if digest is not None else payload.content_digest
+        natural_version_key = payload.result_set_version
+        proj = payload.formal_history_anchors.full_market_live_anchor
+        upstream_pinned_refs = tuple(sorted(
+            {r.pinned_version_ref for r in payload.result_set_manifest
+             if r.pinned_version_ref}
+            | {e.pinned_version_ref for e in payload.audit_only_pinned_refs
+               if e.declared_role.value == "RESTRICTED_DISCLOSURE_ONLY"}
+            | {f"rs05:REGISTRY_LIVE_IDENTITY:{proj.requested_snapshot_version}"}))
+    elif type(payload) is EquityDailyAnchorSnapshot:
+        content_digest = digest if digest is not None else payload.content_digest
+        natural_version_key = derive_equity_anchor_natural_version_key(
+            payload, verified_digest=content_digest)
+        upstream_pinned_refs = None
+    else:
+        raise TypeError(
+            f"_stage4_read payload must be exact PostMarketReviewResultSet "
+            f"or EquityDailyAnchorSnapshot, got {type(payload).__name__}")
+    base = dict(
+        asset_category=AssetCategory.APPLICATION_WORKSHOP,
+        authority_class=AuthorityClass.WORKSHOP_APPLICATION_STUDY,
+        write_port=WritePortKind.CW, producer_module=producer,
+        artifact_kind=kind,
+        natural_version_key=natural_version_key,
+        pinned_version_ref=ref, subject_ref=reg.CW_SUBJECT_REF,
+        trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+        contract_version=reg.CW_CONTRACT_VERSION,
+        rule_version=reg.CW_RULE_VERSION,
+        digest_schema_version=reg.CW_DIGEST_SCHEMA_VERSION,
+        content_digest=content_digest,
+        artifact_status=status, digest_publish_eligibility=elig,
+        persisted_at=CUTOFF, plan_id=reg.PLAN_ID,
+        plan_version=reg.PLAN_VERSION, scope_tag=reg.SCOPE_TAG.value,
+        target_scope_key=target)
+    if upstream_pinned_refs is not None:
+        base["upstream_pinned_refs"] = upstream_pinned_refs
+    d = AssetDescriptor(**{**base, **over})
+    return PinnedAssetReadResult(
+        ArtifactStatus.COMPLETE, SaveStatus.SAVED, ref, elig, status, d,
+        payload)
+
+
+def _stage4_edge(read, verdict, codes, *, ne=False, **over):
+    from core.contracts.m12 import HandoverEdgeKind, HandoverEdgeRecord
+    d = read.descriptor
+    base = dict(
+        edge_id="edge-1", issued_by_coordinator_id="m12-1",
+        bound_consumer_node_id="M13", bound_principal_id="M13",
+        bound_correlation_id="corr-1", edge_kind=HandoverEdgeKind.REQUIRED,
+        opt_fail_policy=None, source_channel="PINNED_ASSET",
+        asset_category=d.asset_category, authority_class=d.authority_class,
+        producer_module=d.producer_module, artifact_kind=d.artifact_kind,
+        requested_ref=d.pinned_version_ref, echoed_ref=d.pinned_version_ref,
+        upstream_content_digest=d.content_digest,
+        read_status=ArtifactStatus.COMPLETE,
+        upstream_artifact_status=d.artifact_status,
+        upstream_publish_eligibility=d.digest_publish_eligibility,
+        upstream_has_coexisting_not_evaluable=False,
+        coexisting_ne_present=ne, consumption_cap_reasons=codes,
+        verdict=verdict, reason_codes=codes)
+    return HandoverEdgeRecord(**{**base, **over})
+
+
+class TestStage4PackageD(unittest.TestCase):
+    def test_root_binding_true_digest_and_tamper(self):
+        from engines.support_engine.m13_report import root_binding_problems
+        from runtime import e2e_stage4_registry as reg
+        rs = _stage4_result_set()
+        read = _stage4_read(rs, status=ArtifactStatus.BLOCKED,
+                            elig=PublishEligibility.WITHHELD)
+        kw = dict(requested_ref="m12:X:v1", trade_date=DAY, cutoff_at=CUTOFF,
+                  expected_plan_id=reg.PLAN_ID,
+                  expected_plan_version=reg.PLAN_VERSION,
+                  ap_r26_artifact_kind=reg.CW_ARTIFACT_KIND)
+        self.assertEqual((), root_binding_problems(read_result=read, **kw))
+        for bad in (replace(rs, content_digest="1" * 64),
+                    replace(rs, safety_guardrails=replace(
+                        rs.safety_guardrails, formal_cmd_triggered=True)),
+                    replace(rs, handover_edges=rs.handover_edges[:-1]),
+                    replace(rs, explicit_gaps_and_disclosures=
+                            rs.explicit_gaps_and_disclosures[:-1])):
+            r = _stage4_read(bad, status=ArtifactStatus.BLOCKED,
+                             elig=PublishEligibility.WITHHELD,
+                             digest=rs.content_digest)
+            self.assertTrue(root_binding_problems(read_result=r, **kw))
+        self.assertTrue(root_binding_problems(
+            read_result=replace(read, payload_view={"dict": 1}), **kw))
+
+    def test_restricted_predicate_pa_and_boundaries(self):
+        from core.contracts.m14 import PostMarketReviewResultSet
+        from engines.support_engine.m13_report import (
+            restricted_internal_admission)
+        rs = _stage4_result_set()
+        read = _stage4_read(rs, status=ArtifactStatus.BLOCKED,
+                            elig=PublishEligibility.WITHHELD)
+        edge = _stage4_edge(
+            read, DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+            ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",))
+        f = lambda **kw: restricted_internal_admission(**{
+            "audience_view": AudienceView.INTERNAL_PREVIEW,
+            "read_result": read, "edge": edge,
+            "expected_type": PostMarketReviewResultSet,
+            "binding_verified": True, **kw})
+        self.assertTrue(f().admitted)
+        self.assertEqual("PA2", f().pa_class)
+        self.assertFalse(f(audience_view=AudienceView.CLIENT_FACING).admitted)
+        self.assertFalse(f(binding_verified=False).admitted)
+        self.assertFalse(f(read_result=replace(
+            read, save_status=SaveStatus.NOT_ATTEMPTED)).admitted)
+        self.assertFalse(f(edge=replace(
+            edge, reason_codes=("M12_HANDOVER_BINDING_OR_CAUSAL_MISMATCH",)
+        )).admitted)  # 来源拒
+        failed = _stage4_read(rs, status=ArtifactStatus.FAILED,
+                              elig=PublishEligibility.WITHHELD)
+        self.assertFalse(f(read_result=failed, edge=_stage4_edge(
+            failed, DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED,
+            ())).admitted)
+
+    def test_zero_live_records_without_live_and_rs05_dual(self):
+        from core.contracts.m12 import (
+            FormalHistorySnapshotEnvelope, SnapshotDomain)
+        from engines.support_engine.m13_report import verify_rs05_dual
+        Z = ZeroLiveVerificationStatus
+        self.assertEqual(Z.VERIFIED_ZERO_LIVE, classify_zero_live(
+            technical_failed=False, shape_ok=True, binding_ok=True,
+            read_status=ArtifactStatus.COMPLETE,
+            is_verified_legal_empty=False, record_count=33, live_count=0))
+        self.assertEqual(Z.REJECTED_INVALID, classify_zero_live(
+            technical_failed=False, shape_ok=True, binding_ok=True,
+            read_status=ArtifactStatus.COMPLETE,
+            is_verified_legal_empty=True, record_count=33, live_count=0))
+        rs = _stage4_result_set()
+        proj = rs.formal_history_anchors.full_market_live_anchor
+        env = FormalHistorySnapshotEnvelope(
+            ArtifactStatus.COMPLETE, SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+            proj.requested_snapshot_version, DAY, CUTOFF, "CURRENT_READ",
+            proj.echoed_as_of_basis, False, False,
+            records=({"mainline_id": "ml-1", "is_live": True},
+                     {"mainline_id": "ml-2", "is_live": False}))
+        read = _stage4_read(rs, status=ArtifactStatus.BLOCKED,
+                            elig=PublishEligibility.WITHHELD)
+        edge = _stage4_edge(
+            read, DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE, ())
+        live, ids, problems = verify_rs05_dual(
+            envelope=env, projection=proj, edge=edge, trade_date=DAY,
+            cutoff_at=CUTOFF)
+        self.assertEqual((Z.VERIFIED_HAS_LIVE, ("ml-1",), ()),
+                         (live.status, ids, problems))
+        bad = replace(env, records=({"mainline_id": "ml-1", "is_live": 1},))
+        self.assertTrue(verify_rs05_dual(
+            envelope=bad, projection=proj, edge=edge, trade_date=DAY,
+            cutoff_at=CUTOFF)[2])
+
+    def test_same_instance_stale_and_hard_gate(self):
+        self.assertTrue(AP_R26_PAYLOAD_SHAPE_FROZEN)
+        from engines.support_engine.m12_collaboration import M12Service
+        from source_adapters.market.m12_postgres import PostgresM12Repository
+        one = M12Service(PostgresM12Repository(schema="stage4_unit_no_connect"))
+        two = M12Service(PostgresM12Repository(schema="stage4_unit_no_connect"))
+        with self.assertRaises(ValueError):
+            M13ReportService(pinned_read_port=one)
+        with self.assertRaises(ValueError):
+            M13ReportService(pinned_read_port=one, formal_history_port=two,
+                             handover_port=one, write_port=one,
+                             commit_guard_port=one)
+        with self.assertRaises(ValueError):
+            M13ReportService(stale_port=one)
+        self.assertIsNotNone(M13ReportService(
+            pinned_read_port=one, formal_history_port=one, handover_port=one,
+            write_port=one, commit_guard_port=one))
+
+    def test_gate_cap_and_semantic_edge(self):
+        from engines.support_engine.m13_report import (
+            cap_stage4_gate, semantic_edge_matches)
+        self.assertEqual(ReportGateStatus.PARTIAL_WITH_DISCLOSURE,
+                         cap_stage4_gate(ReportGateStatus.GENERATED,
+                                         restricted_present=True))
+        rs = _stage4_result_set()
+        proj = next(e for e in rs.handover_edges
+                    if e.consumer_node_id == "M08_MAINLINE_ADJUDICATION")
+        read = _stage4_read(rs, status=ArtifactStatus.BLOCKED,
+                            elig=PublishEligibility.WITHHELD,
+                            ref=proj.upstream_ref_or_rs05_key)
+        edge = _stage4_edge(
+            read, DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+            proj.semantic_reason_codes)
+        self.assertTrue(semantic_edge_matches(
+            proj, edge, upstream_ref=proj.upstream_ref_or_rs05_key))
+        self.assertFalse(semantic_edge_matches(
+            replace(proj, verdict="HANDOVER_ALLOW_DEFINITIVE"), edge,
+            upstream_ref=proj.upstream_ref_or_rs05_key))
+
+
+    def test_hard_anchor_narrow_predicate(self):
+        from core.contracts.m01 import Diagnostic
+        from core.contracts.m02 import EquityDailyAnchorSnapshot
+        from core.contracts.m02 import PublishEligibility as M02Eligibility
+        from core.contracts.m12 import WritePortKind
+        from engines.support_engine.m13_report import (
+            restricted_hard_anchor_admission)
+        from runtime import e2e_stage4_registry as reg
+        rs = _stage4_result_set()
+        entry = next(e for e in rs.audit_only_pinned_refs
+                     if e.declared_role.value == "RESTRICTED_DISCLOSURE_ONLY")
+        def make(stock="000001.SZ"):
+            payload = EquityDailyAnchorSnapshot(
+                "EQUITY_DAILY_ANCHOR_SNAPSHOT", DAY, CUTOFF, stock, None,
+                Decimal("12.1800"), Decimal("12.2000"), Decimal("12.0200"),
+                Decimal("12.1000"), Decimal("12.1100"), Decimal("-0.0826"),
+                Decimal("966968.8400"), Decimal("1170803424.9000"),
+                "m01", "stock_daily_snapshot", "PARTIAL", "CURRENT_READ",
+                None, None, "M02-v0.3", "M02-EQUITY-ANCHOR-v0.1",
+                ArtifactStatus.PARTIAL, M02Eligibility.WITHHELD,
+                M02Eligibility.WITHHELD, (Diagnostic("UNKNOWN_NAME", "x"),), entry.content_digest,
+                "M02-EQUITY-ANCHOR-DIGEST-v1")
+            read = _stage4_read(
+                payload, status=ArtifactStatus.PARTIAL,
+                elig=PublishEligibility.WITHHELD,
+                ref=entry.pinned_version_ref, producer="M02",
+                kind="EQUITY_DAILY_ANCHOR_SNAPSHOT", target=stock,
+                asset_category=AssetCategory.CORE_AUTHORITATIVE,
+                authority_class=AuthorityClass.CORE_AUTHORITATIVE_RESEARCH,
+                write_port=WritePortKind.RW, subject_ref=f"equity:{stock}",
+                contract_version="M02-v0.3",
+                rule_version="M02-EQUITY-ANCHOR-v0.1",
+                digest_schema_version="M02-EQUITY-ANCHOR-DIGEST-v1",
+                plan_id=None, plan_version=None, scope_tag=None)
+            edge = _stage4_edge(
+                read, DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+                ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",))
+            return read, edge
+        read, edge = make()
+        f = lambda r=read, e=edge, **kw: restricted_hard_anchor_admission(**{
+            "audience_view": AudienceView.INTERNAL_PREVIEW, "read_result": r,
+            "edge": e, "audit_entry": entry, "binding_verified": True, **kw})
+        self.assertTrue(f().admitted, f().reason_codes)
+        self.assertEqual("PA4", f().pa_class)
+        self.assertFalse(f(audience_view=AudienceView.CLIENT_FACING).admitted)
+        other, other_edge = make("000002.SZ")
+        self.assertFalse(f(other, other_edge).admitted)
+        self.assertFalse(f(e=replace(
+            edge, reason_codes=("M12_PERMISSION_DENIED",))).admitted)
+
+
+    def test_conflict_exact_and_skipped_reread(self):
+        from engines.support_engine.m12_collaboration import (
+            authoritative_internal_scope_conflict as m12_conflict)
+        from engines.support_engine.m13_report import (
+            authoritative_internal_scope_conflict, skipped_verifications)
+        self.assertIs(m12_conflict, authoritative_internal_scope_conflict)
+        from tests.unit.test_stage4_content import _m05_asset, _m07_asset
+        payload = _m07_asset(0).payload
+        self.assertIs(False, authoritative_internal_scope_conflict(
+            payload, producer_module="M07"))
+        _u = _m07_asset(0, unknown=True).payload
+        conflicted = replace(
+            _u, has_internal_scope_conflict=True,
+            credibility_diagnostics=replace(
+                _u.credibility_diagnostics,
+                conflict_evidence_codes=("M07_CONFLICT_MEMBER_RELATION",)))
+        self.assertIs(True, authoritative_internal_scope_conflict(
+            conflicted, producer_module="M07"))
+        for bad in (None, 0):  # DTO 构造面已拒非 exact bool
+            with self.assertRaises(ValueError):
+                replace(payload, has_internal_scope_conflict=bad)
+        self.assertIsNone(authoritative_internal_scope_conflict(
+            {"has_internal_scope_conflict": False}, producer_module="M07"))
+        # CW skipped 文本与重读 M05 分区不符即拒（合成 CW 只有 root-a）。
+        records, problems = skipped_verifications(
+            result_set=_stage4_result_set(),
+            m05_payload=_m05_asset().payload,
+            criticality=SlotCriticality.REQUIRED_CORE)
+        self.assertTrue(problems)
+        self.assertTrue(all(
+            r.verification_verdict
+            is SlotVerificationVerdict.AUTHORITATIVE_SKIPPED_LIVE_EXISTING
+            for r in records))
 
 
 if __name__ == "__main__":

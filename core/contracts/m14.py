@@ -104,10 +104,20 @@ class RecipeApprovalStatus(str, Enum):
 
 
 class DeclaredNodeRole(str, Enum):
-    """方案节点声明角色封闭三态：REQUIRED_IN_RECIPE 与 CRITICALITY_UNDECIDED_OPEN 写死归 N_core；仅 OPTIONAL_IN_RECIPE 归 N_opt"""
+    """声明角色封闭四态（阶段4最小增补，Mira #15 7686719373 明文确认）。
+
+    REQUIRED_IN_RECIPE 与 CRITICALITY_UNDECIDED_OPEN 写死归 N_core；仅
+    OPTIONAL_IN_RECIPE 归 N_opt。RESTRICTED_DISCLOSURE_ONLY 只许 CW audit
+    披露引用（AuditOnlyPinnedRefEntry），永不进 ApprovedRecipeNodeSpec、
+    recipe、manifest（AssemblyNodeExecutionRecord）或 slot policy，不计入
+    N_core/N_opt；本模块构造面拒识 recipe 节点、recipe 与 manifest 误用。
+    slot policy DTO 无角色字段，其槽集拒识由登记同源构造与 M13/verifier
+    按登记核心槽集承担（后续包落点，合同层不可达）。
+    """
     REQUIRED_IN_RECIPE = "REQUIRED_IN_RECIPE"
     OPTIONAL_IN_RECIPE = "OPTIONAL_IN_RECIPE"
     CRITICALITY_UNDECIDED_OPEN = "CRITICALITY_UNDECIDED_OPEN"
+    RESTRICTED_DISCLOSURE_ONLY = "RESTRICTED_DISCLOSURE_ONLY"
 
 
 class NodeScopeCardinality(str, Enum):
@@ -179,7 +189,7 @@ class ImplicatedAnchorVerdict(str, Enum):
 
 
 class NodeAssemblyDisposition(str, Enum):
-    """单节点装配处置 19 态封闭集（与冻结设计 §3.2 及附表 A.2 100% 同构，零表外自由字符串）"""
+    """单节点装配处置 21 态封闭集（原 19 态 + 阶段4两态，Mira #15 7686719373）（与冻结设计 §3.2 及附表 A.2 100% 同构，零表外自由字符串）"""
     # 前置适用跳过（2 态，最高优先 S1 > S2）
     SKIPPED_VERIFIED_ZERO_LIVE = "SKIPPED_VERIFIED_ZERO_LIVE"
     SKIPPED_OPTIONAL_NOT_ENABLED = "SKIPPED_OPTIONAL_NOT_ENABLED"
@@ -203,6 +213,12 @@ class NodeAssemblyDisposition(str, Enum):
     NODE_REUSED_PINNED_FAILED_AUDIT = "NODE_REUSED_PINNED_FAILED_AUDIT"
     NODE_REUSED_PINNED_REJECTED = "NODE_REUSED_PINNED_REJECTED"
     NODE_REUSED_PINNED_READ_FAILED = "NODE_REUSED_PINNED_READ_FAILED"
+    # 阶段4（Mira #15 7686719373）：前者仅 attestation 已证明的
+    # SKIPPED_LIVE_EXISTING 分区（manifest 内、无 ref）；后者仅硬锚
+    # CW audit entry（永不进 manifest）。其他无 ref 核心记录仍阻断，
+    # 该校验在 M14 引擎 validate_manifest（后续包）。
+    SKIPPED_LIVE_EXISTING_AUTHORITATIVE = "SKIPPED_LIVE_EXISTING_AUTHORITATIVE"
+    RESTRICTED_PINNED_DISCLOSURE_AUDIT = "RESTRICTED_PINNED_DISCLOSURE_AUDIT"
 
 
 class M14DiagnosticCode(str, Enum):
@@ -256,6 +272,15 @@ class M14DiagnosticCode(str, Enum):
     M12_DIGEST_PAYLOAD_MISMATCH = "M12_DIGEST_PAYLOAD_MISMATCH"
     M14_CW_SAVE_FAILED = "M14_CW_SAVE_FAILED"
     M14_M13_HANDOFF_GATED_OPEN_M14_01 = "M14_M13_HANDOFF_GATED_OPEN_M14_01"
+    # 阶段4七码（Mira #15 7686719373）：reused 三码对应 R5/R6/R7，
+    # R7（M14_REUSED_PINNED_VALID）只进 record diagnostic、不进 gaps。
+    M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE = "M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE"
+    M14_REUSED_PINNED_BLOCKED_AUDIT = "M14_REUSED_PINNED_BLOCKED_AUDIT"
+    M14_REUSED_PINNED_UNKNOWN_OR_NE = "M14_REUSED_PINNED_UNKNOWN_OR_NE"
+    M14_REUSED_PINNED_VALID = "M14_REUSED_PINNED_VALID"
+    M14_RESTRICTED_PINNED_DISCLOSURE = "M14_RESTRICTED_PINNED_DISCLOSURE"
+    M14_OPTIONAL_MODULE_NOT_SUPPLIED = "M14_OPTIONAL_MODULE_NOT_SUPPLIED"
+    M14_NO_SUPPLY_PORT_DISCLOSURE = "M14_NO_SUPPLY_PORT_DISCLOSURE"
 
 
 @dataclass(frozen=True)
@@ -321,6 +346,12 @@ class ApprovedRecipeNodeSpec:
     implicated_rs05_domains: tuple[SnapshotDomain, ...] = () # 该节点真实依赖的 RS-05 域（如 M11-E2 必含 OBSERVATION_POOL_T_MINUS_1）
     subject_universe_source: SubjectUniverseSourceSpec | None = None  # 仅 PER_SUBJECT_OBJECT 必填；MARKET_WIDE / PER_LIVE_MAINLINE 恒 None
 
+    def __post_init__(self) -> None:
+        if self.declared_role is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY:
+            raise ValueError(
+                "RESTRICTED_DISCLOSURE_ONLY is CW audit only and must "
+                "never appear in ApprovedRecipeNodeSpec/recipe")
+
 
 @dataclass(frozen=True)
 class A12NumericRangeConstraint:
@@ -384,6 +415,18 @@ class ApprovedRecipeDescriptor:
     a12_baseline_plan_id: str | None = None                  # 仅 A12_PARAM_COMPARE 必填；DEFAULT 时恒 None
     a12_baseline_plan_version: str | None = None             # 仅 A12_PARAM_COMPARE 必填；DEFAULT 时恒 None
 
+    def __post_init__(self) -> None:
+        # 节点构造面已拒识；此处再核，防绕过构造的节点对象进入 recipe。
+        # 畸形集合（None/非元组）留引擎 MA3 以 BLOCKED 处置，合同不抛
+        # TypeError 冒充校验。
+        if not isinstance(self.declared_nodes, (tuple, list)):
+            return
+        for node in self.declared_nodes:
+            if getattr(node, "declared_role", None) is \
+                    DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY:
+                raise ValueError(
+                    "RESTRICTED_DISCLOSURE_ONLY must never appear in a recipe")
+
 
 @dataclass(frozen=True)
 class ExplicitInputBatchBinding:
@@ -397,6 +440,19 @@ class ExplicitReusedPinnedRefBinding:
     """显式复用既有 M12 固定成果的节点绑定条目（A12 全部共享能力节点必经本路径，零新写 RW）"""
     node_id: str                                             # 非空非空白
     target_scope_key: str                                    # 非空非空白对象/主线/全市场范围键
+    pinned_version_ref: str                                  # 非空非空白，严禁 latest / 通配符
+
+
+@dataclass(frozen=True)
+class ExplicitRestrictedDisclosureRefBinding:
+    """请求面显式受限披露固定引用绑定（阶段4，Mira #15 7686719373）。
+
+    只在请求面：不进结果集 typed-JSON 闭包、不塞 reused_pinned_refs、
+    不进核心槽。本阶段 M14 只认恰一条登记硬锚绑定；空、多条、其他
+    disclosure 全 BLOCKED 且零 CW（引擎面，后续包）。
+    """
+    disclosure_id: str                                       # 登记披露标识（如硬锚 node_id），非空非空白
+    target_scope_key: str                                    # 非空非空白对象范围键
     pinned_version_ref: str                                  # 非空非空白，严禁 latest / 通配符
 
 
@@ -425,6 +481,7 @@ class PostMarketAssemblyRequest:
     a12_declared_varied_param_name: str | None = None        # 仅 A12_PARAM_COMPARE 必填显式声明的唯一待变更白名单参数名（须在 recipe_parameters 中且命中已冻结白名单）；DEFAULT 时恒 None
     persist_to_cw: bool = True                               # True 时经 M12 CW 单向只增固定保存；False 时 WA0(NOT_ATTEMPTED)
     requested_forbidden_gates_or_strategies: tuple[str, ...] = ()  # 仅显式声明字段不可免检；任何夹带时刻门控/文件回填/延期策略/Phase 1B 一律 MA1 拒识
+    restricted_disclosure_refs: tuple[ExplicitRestrictedDisclosureRefBinding, ...] = ()  # 阶段4请求面受限披露绑定；只认恰一条登记硬锚（引擎核），不进结果集闭包
 
 
 @dataclass(frozen=True)
@@ -501,7 +558,7 @@ class AssemblyNodeExecutionRecord:
     target_scope_key: str                                    # 如 "MARKET_WIDE" / "ML-2026-001" / "600519.SH" / "LIVE_MAINLINES_ALL"
     declared_role: DeclaredNodeRole                          # REQUIRED_IN_RECIPE / OPTIONAL_IN_RECIPE / CRITICALITY_UNDECIDED_OPEN
     node_status: ArtifactStatus                              # 六态全序唯一值
-    node_assembly_disposition: NodeAssemblyDisposition       # 封闭 19 态唯一值
+    node_assembly_disposition: NodeAssemblyDisposition       # 封闭 21 态唯一值
     forward_consumable: bool                                 # 仅守顶通过且无 (slot_id, target_scope_key) 碰撞或基数越界的 VALID_SAVED / UNKNOWN_OR_NE_SAVED / REUSED_PINNED_VALID / REUSED_PINNED_UNKNOWN_OR_NE 为 True；越顶/冲突/审计/未保存/跳过/短路恒 False
     rw_save_status: SaveStatus                               # SAVED / SAVE_FAILED / NOT_ATTEMPTED
     pinned_version_ref: str | None                           # 仅 RW1 SAVED（含越顶与审计留存）或 REUSED_PINNED 已证 SAVED 且非 REJECTED/READ_FAILED 时非空；其余恒 None
@@ -514,6 +571,19 @@ class AssemblyNodeExecutionRecord:
     semantic_handover_edge_refs: tuple[str, ...] = ()        # 稳定语义边键（排除临时 edge_id）
     diagnostic_codes: tuple[M14DiagnosticCode, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+
+    def __post_init__(self) -> None:
+        # manifest 合同可达面拒识：受限披露永不进 manifest，故结构性
+        # 不计 N_core/N_opt（两轴只数 manifest 记录）。skipped 分区与
+        # 其他无 ref 核心记录的完整性校验在引擎 validate_manifest。
+        if self.declared_role is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY:
+            raise ValueError(
+                "RESTRICTED_DISCLOSURE_ONLY must never appear in the manifest")
+        if self.node_assembly_disposition is \
+                NodeAssemblyDisposition.RESTRICTED_PINNED_DISCLOSURE_AUDIT:
+            raise ValueError(
+                "RESTRICTED_PINNED_DISCLOSURE_AUDIT is CW audit only, "
+                "never a manifest record")
 
 
 @dataclass(frozen=True)
@@ -546,6 +616,20 @@ class AuditOnlyPinnedRefEntry:
     node_assembly_disposition: NodeAssemblyDisposition       # CAP_VIOLATION_BLOCKED / FAILED_SAVED_AUDIT / BLOCKED_SAVED / REUSED_PINNED_FAILED_AUDIT / REUSED_PINNED_BLOCKED_AUDIT，或因槽位/基数冲突剥离正向交付权的已保存记录
     pinned_version_ref: str                                  # 如实保留真实已保存固定引用（绝不伪称未保存）
     content_digest: str                                      # 64 位小写 SHA-256
+
+    def __post_init__(self) -> None:
+        # 受限披露角色与处置严格配对：任一单独出现即误用（7686719373：
+        # RESTRICTED_PINNED_DISCLOSURE_AUDIT 仅硬锚 audit entry）。
+        restricted_role = (
+            self.declared_role is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY)
+        restricted_disposition = (
+            self.node_assembly_disposition
+            is NodeAssemblyDisposition.RESTRICTED_PINNED_DISCLOSURE_AUDIT)
+        if restricted_role != restricted_disposition:
+            raise ValueError(
+                "RESTRICTED_DISCLOSURE_ONLY and "
+                "RESTRICTED_PINNED_DISCLOSURE_AUDIT must appear together "
+                "on a CW audit entry, or not at all")
 
 
 @dataclass(frozen=True)

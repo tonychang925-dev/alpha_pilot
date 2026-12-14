@@ -4,8 +4,8 @@
 附表 A（核心 221 态 = A.1 62 + A.2 15 + A.3 138 + A.4 6，另 A.5 辅助
 门控）与详细设计 v0.1 C1-C7。纯分类器 / 摘要 / 渲染 / 脱敏与
 M13ReportService 同居一文件；服务层真正调用同一套纯逻辑，不维护第二套、
-无测试专用旁路。唯一读写经注入的 M12 读口 / 交接协调器 / WR 写口 /
-过时投影口 / WR 生效点守卫口（Protocol）；本文件零 SQL、零直连存储或
+无测试专用旁路。唯一读写经同一 M12Service 实例的 pinned / RS-05 / 交接 / WR 写 /
+WR 守卫五能力面，stale 端口恒 None；本文件零 SQL、零直连存储或
 外部源、零重算重跑、零 latest、零 fallback/mock/默认值填充。首期仅
 POST_MARKET_REVIEW 且强制绑定 M14 AP-R26。
 
@@ -15,8 +15,10 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
   任何默认核心清单。
 - OPEN-M13-02（联动 OPEN-M12-06）：过时唯一消费 M12_STALE_PROJECTION，
   规则未 FROZEN/端口缺失/绑定错配恒 STALE_CHECK_UNKNOWN，FRESH 不可达。
-- OPEN-M13-03：非法 WITHHELD 任一槽位 A_BLK；核心合法 WITHHELD A_BLK
-  （无受限消费凭证开关，H8 仅认 M12 交接裁定本身）。
+- OPEN-M13-03：非法唯一认 M12 PA4；一般槽位 A_BLK，唯一例外是登记
+  000001.SZ 硬锚的 INTERNAL_PREVIEW 受限披露。已保存、全绑定、真边
+  状态性拒的 BLOCKED/NE/UNKNOWN WITHHELD 只按裁定 A 受限准入，报告
+  恒 WITHHELD、零批准/发布/客户面，无凭证或开关。
 - OPEN-M13-04：open_m13_04_policy_frozen 非 True 时内部视图/编辑/合格
   对象批准发布全拒；不自创主体（含 Owner）。CLIENT_FACING 生成/读取只
   核显式 can_generate/can_read_client_facing。
@@ -24,60 +26,44 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
   CONTROLLED_LLM_SYNTHESIS 生成入口恒拒（摘要条件键仍按 §4.6 实现，
   供冻结后与金向量重算）。渲染器是确定性结构渲染，不冒充获准视觉版式。
 - OPEN-M13-06：信念数值分键检出即 D2；不填 0/-2，不造每日强弱标签。
-- OPEN-M13-07：不纳入龙虎榜槽位/章节（清单与模板均无默认）。
+- OPEN-M13-07：龙虎榜无供应口，只披露缺失，不伪造槽位数据。
 - OPEN-M13-08：44 诊断码按合同草案封闭集使用，不扩码、不改边界。
 - OPEN-M13-09：单模块/盘前/延期类型 GA1 硬拒，AP-R26 绑定必填。
-- OPEN-M13-10：AP-R26 artifact_kind、pinned_module_refs 字段格式、WR
-  生效点/固化序/历史/最小元数据扩展、M13-DIGEST-v1 注册、内部视图
-  WITHHELD 资格均未收口——见未定选择 3/4/8/9，未就绪即不可达。
+- OPEN-M13-10：阶段4 AP-R26 dataclass、登记 kind、minimal 与 WR 草稿
+  verifier 已对齐；B4-01 硬门已翻开，Mira #15 7688397123 确认
+  16 MiB 工程硬限后只注册 M13 草稿路由，批准/发布仍不伪造正向。
 
 合同未定/冲突选择（原文未给唯一定义处，fail-closed 并在此登记）：
 1. 文件头争议：Contract 自标 DRAFT/NOT_FROZEN「不授权代码开发」，与
    Mira #15 7620007522 派单实现口径不一致；按派单实现，争议登记不自裁。
-2. 服务构造面合同未定：M12 五端口、M12 VerifiedCallerPrincipal、静态
-   获准模板清单、槽位清单、AP-R26 artifact_kind 均构造注入，缺失不
-   造假实现——读端口/主体缺失按技术故障（生成 R2、辅助 REPORT_FAILED、
-   批准发布 *_DENIED），模板/清单缺失按 GA2/A_BLK，过时口缺失折算
-   STALE_CHECK_UNKNOWN，生效点口缺失按前置不可核验。M12 主体须与
-   §2.2 绑定（REPORT_GENERATOR/仅 WR/M13 三 kind/三读类别/RS-05 域）
-   及请求 execution_mode 一致，否则技术故障拒识；allowed_plan_ids
-   §2.2 未列但 M12 CW 读口要求，须由受控入口配给，本文件不自授。
-3. M14 AP-R26 载荷形状未冻结（OPEN-M13-10，B1 硬门）：
-   AP_R26_PAYLOAD_SHAPE_FROZEN=False 为结构性常量，无构造器/载荷/
-   运行环境注入开关；生成链在根绑定+交接核验后、解释
-   pinned_module_refs/report_sections/探针/0 Live 固定投影前恒
-   BLOCKED_OR_INCOMPLETE。解冻只能 Owner 冻结形状后改代码常量。
-   下述形状仅登记解冻后的待核口径、未冻结前绝不被解释消费：
-   pinned_module_refs（逐条 slot_id/target_scope_key/subject_ref/
-   scope_version/pinned_version_ref 或 not_provided=True/
-   expected_content_digest/producer_module/artifact_kind；已钉死
-   槽位三项范围必填非空且与 descriptor 精确全等，B2）、
-   live_snapshot、report_sections、disclosures、必填声明的
-   raw_t3_symbol_probes/raw_t3_marker_probes（显式空元组才算全量
-   为空，B3）等。注：冻结 M12 AssetDescriptor 无 target_scope_key
-   字段（Contract L639 与 M12 形状冲突），比对以 getattr 缺失=None
-   fail-closed，待 OPEN-M13-10 收口字段后才可全等。纯分类器/摘要/
-   渲染保留；报告区块只透传上游已固化结构，不发明业务数值。
-4. 0 Live 固定投影（AP_R26_FIXED_PROJECTION）范围证明字段未冻结：
-   同受 B1 硬门阻断、未冻结前不解释；解冻后待核口径为显式
-   full_market_unfiltered_scope_verified=True 且三过滤均
-   None、身份/日期/口径/cutoff/版本齐全，缺一 R3/R4。M12 截面路径
-   走 read_formal_history_snapshot + verify_rs05_handover_edge（三
-   过滤 None），交接 REJECT 归 R4、PROPAGATE_FAILED 归 R2。
-5. 交接拒识分流：HANDOVER_REJECT_BLOCKED 原因码命中来源/主体/类别/
-   方案/回显/因果集（SOURCE_REJECTION_REASON_CODES）归 R4；其余按
-   槽位状态入 C3（非法 WITHHELD 以 M12 码含 ILLEGAL 或状态×资格
-   非法组合判定，见 is_illegal_withheld；S4 范围冲突认交接码含
-   SCOPE_CONFLICT）。根 AP-R26 交接（M1）：
-   HANDOVER_PROPAGATE_FAILED 归 REPORT_FAILED
-   （M13_CORE_SLOT_UPSTREAM_FAILED，Contract L642 核心 FAILED
-   P1 口径）；HANDOVER_REJECT_BLOCKED 及余非 ALLOW_DEFINITIVE/
-   OBSERVE/NE 一律 R4 阻断。
-6. A_src 细节：无核心槽位（清单为空/全非核心）A_BLK；VERIFIED_ZERO_
-   LIVE 与 LIVE_SNAPSHOT_UNKNOWN 恒最高 A_PART；核心 UNKNOWN 未触
-   WITHHELD 按 R-c7 入 A_PART；状态/裁定形状不可判 A_BLK。P3 的
-   「无可独立交付主内容」由 AP-R26 显式布尔
-   has_independent_effective_content 声明，缺失按 False 从严。
+2. 阶段4构造面：pinned、RS-05、交接、WR 写、WR 守卫五端口要么全
+   None，要么全非 None、两两同一对象且 exact M12Service；stale 必须
+   None。内部预览只认登记模板、槽位政策、M13 主体与政策版本，M12
+   主体 artifact kinds 精确为 {M13_REPORT_DRAFT}，零客户/批准/发布/
+   编辑权限。缺失不造假实现。
+3. B4-01 硬门：AP_R26_PAYLOAD_SHAPE_FROZEN 已于 Mira #15
+   7687629041 预审 PASS 后单独翻开，依据集成合同 §8 D1 授权与派单
+   闭合口径，不表示 Owner 已冻结 OPEN-M14-01；无构造器/载荷/运行
+   环境注入开关。生成链先读根、核 exact PostMarketReviewResultSet、
+   全绑定/闭合/真摘要/自然键/装配格、真根边与受限谓词，再进
+   C2-C6。唯一载荷真源是 M14 dataclass 与逐槽 pinned DTO，旧 dict
+   自报面已删除；descriptor target/scope（含 None）手工精确核。
+   WR 只认登记表 16 MiB 工程硬限与唯一草稿路由。
+4. RS-05 只认登记固定 snapshot version：M13 直读后立即核真边，
+   records 每条 is_live 认 exact bool、只取 True，并与 M14 投影的
+   ids/version/basis/date/cutoff/legal-empty 双核。records>0 且
+   0 Live 是 VERIFIED_ZERO_LIVE，不冒充合法空或 has-live。
+5. 交接状态码只许 M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY
+   与 M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP；echo、class/plan、
+   binding/causal、permission、store 码全是绑定/来源拒。conflict 与
+   M12 共用 authoritative_internal_scope_conflict，PA 独立重算
+   classify_pa；PA7 不置主体或 consumer coexisting 旗，边保持状态性
+   拒。根 FAILED 归 REPORT_FAILED，其余未准入整集 BLOCKED。
+6. A_src 只认已核 SlotVerificationRecord verdict、criticality、live
+   与 independent content：FAILED 核心 A_FAIL；真缺席/非法/绑定错/
+   criticality 未核 A_BLK；受限核心与权威 skipped 至少 A_PART；硬锚
+   不进核心集合、只单独封顶 gate。独立内容只认已核 SAVED 且
+   VERIFIED_OK 的 M02/M05 COMPLETE/PARTIAL，不信 CW 自报布尔。
 7. 渲染版式未冻结（OPEN-M13-05）：确定性结构 HTML，区块按
    (section_domain, slot_id) 排序、披露锚点 data-disclosure-code、
    内嵌图表只认载荷 inline_charts=[{chart_id, inline_format, svg}]
@@ -93,7 +79,7 @@ OPEN 落点（全部 fail-closed 保留，不自裁关闭）：
    §3.2「M12 返回 aware UTC persisted_at」冲突），SAVED 后经
    READ_PINNED 回读 descriptor.persisted_at 并复核回显/摘要，
    回读失败按 SAVE_FAILED（已调用，不声称零写）。M13-DIGEST-v1
-   未注册时 M12 写口自返 M12_DIGEST_VERIFIER_UNFROZEN，本文件只
+   路由缺失时 M12 写口自返 M12_DIGEST_VERIFIER_UNFROZEN，本文件只
    透传映射、不造注册回执。写口 error_code 映射：只读/未冻结/
    冲突/越权四类精确识别，其余 M13_WR_SAVE_FAILED。
 9. 目标载体形状：M12 payload_view 须为对应保存前载荷
@@ -130,7 +116,14 @@ from enum import Enum
 from typing import Any, Mapping
 
 from core.contracts.m01 import Diagnostic
-from core.contracts.m05 import ArtifactStatus, PublishEligibility, SaveStatus
+from core.contracts.m02 import EquityDailyAnchorSnapshot, MarketEnvironmentComposite
+from core.contracts.m05 import (
+    ArtifactStatus, DownstreamDispatchEligibility, FixedCandidateSet,
+    PublishEligibility, SaveStatus,
+)
+from core.contracts.m06 import IndustryLogicEvaluationResult
+from core.contracts.m07 import MarketRecognitionResult
+from core.contracts.m08 import MainlineAdjudicationBatchResult
 from core.contracts.m12 import (
     ArtifactSaveRequest,
     AssetCategory,
@@ -139,7 +132,9 @@ from core.contracts.m12 import (
     DependencyHandoverVerdict,
     ExecutionContext,
     ExecutionMode,
+    FormalHistorySnapshotEnvelope,
     FormalHistorySnapshotRequest,
+    HandoverEdgeRecord,
     HandoverBindingExpectation,
     HandoverEdgeKind,
     M12AssetWritePort,
@@ -149,6 +144,7 @@ from core.contracts.m12 import (
     OperationChannel,
     OptionalEdgeFailPolicy,
     PinnedAssetReadRequest,
+    PinnedAssetReadResult,
     PinnedHandoverVerifyRequest,
     Rs05HandoverKind,
     Rs05HandoverVerifyRequest,
@@ -244,11 +240,41 @@ from core.contracts.m13 import (
     ZeroLiveVerificationStatus,
 )
 
+from core.contracts.m14 import (
+    FULL_MARKET_UNFILTERED_SCOPE,
+    AssemblyEdgeClass,
+    AssemblyNodeExecutionRecord,
+    AuditOnlyPinnedRefEntry,
+    DeclaredNodeRole,
+    ExplicitGapDisclosureEntry,
+    FullMarketLiveAnchorProjection,
+    LiveAnchorVerdict,
+    M14DiagnosticCode,
+    NodeAssemblyDisposition,
+    PinnedModuleRefEntry,
+    PostMarketReviewResultSet,
+    SemanticHandoverEdgeProjection,
+)
+from engines.support_engine.m12_collaboration import (
+    M12Service, authoritative_internal_scope_conflict, classify_pa,
+)
+from engines.support_engine.m13_stage4_content import (
+    VerifiedSlotAsset, build_stage4_disclosures, build_stage4_sections,
+)
+from engines.support_engine.m14_assembly import (
+    anchor_axis, classify_assembly, compute_result_set_digest, core_axis,
+    opt_axis,
+)
+from engines.support_engine.stage4_identity import (
+    derive_report_version, result_set_version_from_payload, validate_plain_any,
+)
+from runtime import e2e_stage4_registry as registry
+
 DC = M13DiagnosticCode
-# B1（OPEN-M13-10）：AP-R26 载荷形状/report_sections/探针/0 Live 固定
-# 投影字段未冻结。结构性硬门常量，无构造器/载荷/运行环境注入开关；
-# 只能 Owner 冻结形状后改本行代码解冻，绝不运行时置位。
-AP_R26_PAYLOAD_SHAPE_FROZEN = False
+# B4-01：Mira #15 7687629041 预审 PASS 后单独提交翻门；依据集成合同
+# §8 D1 授权与派单闭合口径，不表示 Owner 已冻结 OPEN-M14-01。
+# 结构性硬门常量，无构造器/载荷/运行环境注入开关，绝不运行时置位。
+AP_R26_PAYLOAD_SHAPE_FROZEN = True
 READONLY_MODES = frozenset({ExecutionMode.READONLY_REPLAY,
                             ExecutionMode.A04_FILE_VERIFICATION})
 VALID_GATES = frozenset({ReportGateStatus.GENERATED,
@@ -421,60 +447,67 @@ def slot_criticality_for(entry: ApprovedSlotCriticalityEntry | None,
 def is_illegal_withheld(status: ArtifactStatus | None,
                         eligibility: PublishEligibility | None,
                         reason_codes: tuple[str, ...] = ()) -> bool:
-    """WITHHELD 仅 UNKNOWN/BLOCKED 类合法（M12 C3）；M12 明示 ILLEGAL 优先。"""
-    if any("ILLEGAL" in c and "WITHHELD" in c for c in reason_codes):
-        return True
-    return (eligibility is PublishEligibility.WITHHELD
-            and status not in (ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED))
+    """非法唯一认 M12 PA4（阶段4删 M13 第二口径；边码不作判据）。
+
+    本签名无 payload，故 conflict 以 False 入 PA；槽位/根准入另独立核
+    conflict exact False 并以真 conflict 重算 classify_pa。
+    """
+    del reason_codes
+    return (status is not None and eligibility is PublishEligibility.WITHHELD
+            and classify_pa(status, eligibility,
+                            has_internal_scope_conflict=False) == "PA4")
 
 
 def classify_source_state(records: tuple[SlotVerificationRecord, ...],
                           live: ZeroLiveVerificationStatus, *,
                           has_independent_effective_content: bool) -> str:
-    """C3 P1-P5：A_FAIL > A_BLK > A_ALL_NE > A_PART > A_FULL。"""
-    core = [r for r in records if r.slot_criticality is SlotCriticality.REQUIRED_CORE]
-    if any(r.upstream_artifact_status is ArtifactStatus.FAILED
-           or r.handover_edge_verdict is DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED
-           or r.verification_verdict is SlotVerificationVerdict.FAILED_CORE_UPSTREAM
-           for r in core):
+    """阶段4：只认已核 verdict/criticality/live/independent。
+
+    不再以 WITHHELD、BLOCKED 或 HANDOVER_REJECT_BLOCKED 一刀切；受限与
+    权威 skipped 不触发 A_BLK、至少 A_PART。硬锚记录不进核心集合，
+    由 gate 封顶面单独合取（调用方不传硬锚入本函数）。
+    """
+    V = SlotVerificationVerdict
+    core = [r for r in records
+            if r.slot_criticality is SlotCriticality.REQUIRED_CORE]
+    if any(r.verification_verdict in (V.FAILED_CORE_UPSTREAM,
+                                      V.FAILED_READ_TECHNICAL) for r in core):
         return "A_FAIL"
+    blocked = {V.BLOCKED_MISSING_OR_UNSAVED_OR_BAD_SHAPE,
+               V.BLOCKED_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+               V.BLOCKED_CRITICALITY_UNVERIFIED_OR_UNDECIDED,
+               V.BLOCKED_CORE_NOT_PROVIDED_OR_ABSENT,
+               V.BLOCKED_ILLEGAL_WITHHELD,
+               V.BLOCKED_CORE_STATUS_OR_LEGAL_WITHHELD,
+               V.NOT_PROVIDED_NON_CORE, V.RESTRICTED_HARD_ANCHOR_DISCLOSURE}
     if (live in (ZeroLiveVerificationStatus.REJECTED_INVALID,
                  ZeroLiveVerificationStatus.READ_FAILED)
             or not core
-            or any(r.slot_criticality is SlotCriticality.CRITICALITY_UNVERIFIED_OR_UNDECIDED
-                   or r.handover_illegal_withheld for r in records)):
+            or any(r.slot_criticality
+                   is SlotCriticality.CRITICALITY_UNVERIFIED_OR_UNDECIDED
+                   for r in records)
+            or any(r.verification_verdict in blocked for r in core)
+            or any(r.verification_verdict in blocked - {V.NOT_PROVIDED_NON_CORE}
+                   for r in records if r not in core)):
         return "A_BLK"
-    for r in core:
-        if (r.is_not_provided_in_ap_r26 or r.requested_ref is None
-                or r.upstream_artifact_status is ArtifactStatus.BLOCKED
-                or r.upstream_publish_eligibility in
-                (PublishEligibility.WITHHELD, PublishEligibility.NOT_PUBLISHED, None)
-                or r.handover_edge_verdict is
-                DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED
-                or any("SCOPE_CONFLICT" in c for c in r.handover_reason_codes)
-                or r.upstream_artifact_status is None
-                or r.handover_edge_verdict is None):
-            return "A_BLK"
-    if (all(r.upstream_artifact_status is ArtifactStatus.NOT_EVALUABLE for r in core)
+    if (not any(r.verification_verdict is V.VERIFIED_OK for r in core)
             and has_independent_effective_content is not True):
         return "A_ALL_NE"
     if live in (ZeroLiveVerificationStatus.VERIFIED_ZERO_LIVE,
                 ZeroLiveVerificationStatus.LIVE_SNAPSHOT_UNKNOWN):
         return "A_PART"
-    for r in records:
-        if (r.is_not_provided_in_ap_r26 or r.is_saved_failed_audit_only
-                or r.handover_coexisting_ne_present
-                or r.upstream_artifact_status is not ArtifactStatus.COMPLETE
-                or r.handover_edge_verdict is not
-                DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE):
-            return "A_PART"
+    if any(r.verification_verdict is not V.VERIFIED_OK for r in records):
+        return "A_PART"
     return "A_FULL"
 
 
 def classify_zero_live(*, technical_failed: bool, shape_ok: bool, binding_ok: bool,
                        read_status: ArtifactStatus | None,
-                       is_verified_legal_empty: Any) -> ZeroLiveVerificationStatus:
-    """C2 严格四分 + 技术先行（范围/身份/日期/版本由调用方核入两布尔）。"""
+                       is_verified_legal_empty: Any,
+                       record_count: int | None = None,
+                       live_count: int | None = None) -> ZeroLiveVerificationStatus:
+    """C2 严格四分 + 技术先行。给计数时 legal_empty 只认 records==0，
+    records>0 且 0 Live 为 VERIFIED_ZERO_LIVE，绝不误判 has-live。"""
     if technical_failed:
         return ZeroLiveVerificationStatus.READ_FAILED
     legal_shape = ((read_status is ArtifactStatus.COMPLETE
@@ -485,6 +518,14 @@ def classify_zero_live(*, technical_failed: bool, shape_ok: bool, binding_ok: bo
         return ZeroLiveVerificationStatus.REJECTED_INVALID
     if read_status is ArtifactStatus.UNKNOWN:
         return ZeroLiveVerificationStatus.LIVE_SNAPSHOT_UNKNOWN
+    if record_count is not None or live_count is not None:
+        if (type(record_count) is not int or type(live_count) is not int
+                or not 0 <= live_count <= record_count
+                or is_verified_legal_empty != (record_count == 0)):
+            return ZeroLiveVerificationStatus.REJECTED_INVALID
+        return (ZeroLiveVerificationStatus.VERIFIED_ZERO_LIVE
+                if live_count == 0
+                else ZeroLiveVerificationStatus.VERIFIED_HAS_LIVE)
     return (ZeroLiveVerificationStatus.VERIFIED_ZERO_LIVE if is_verified_legal_empty
             else ZeroLiveVerificationStatus.VERIFIED_HAS_LIVE)
 
@@ -1467,6 +1508,771 @@ def gate_decision(status: ReportGateStatus, codes: tuple[DC, ...],
         manifest, ("AUDIENCE_PROJECTION", "SLOT_SCOPED_ZERO_LEAK"))
 
 
+
+# ---------------------------------------------------------------------------
+# 阶段4 dataclass 对齐纯层（包 D）：登记表为唯一字面真源，M14 dataclass
+# 为唯一载荷真源。Mira 预审后硬门已翻开；正式 C2-C6 只经服务入口，
+# 不直调私有冒充入口；WR 唯一草稿路由已按登记表硬限注册。
+# conflict 唯一认包 C 的 M12 authoritative_internal_scope_conflict，
+# M12 交接边与本层受限谓词共用同一函数对象，不维护第二份类型表。
+# ---------------------------------------------------------------------------
+
+STATE_EDGE_REASON_CODES = frozenset({
+    "M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",
+    "M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP",
+})
+_CORE_TYPES = {
+    "M02_MARKET_ENVIRONMENT": MarketEnvironmentComposite,
+    "M05_FIXED_CANDIDATES": FixedCandidateSet,
+    "M06_INDUSTRY_LOGIC": IndustryLogicEvaluationResult,
+    "M07_MARKET_RECOGNITION": MarketRecognitionResult,
+    "M08_MAINLINE_ADJUDICATION": MainlineAdjudicationBatchResult,
+}
+_NODE = {n.node_id: n for n in registry.CORE_NODES}
+
+
+def _edge_source_rejected(edge: Any) -> bool:
+    return (type(edge) is not HandoverEdgeRecord
+            or bool(set(edge.reason_codes) - STATE_EDGE_REASON_CODES))
+
+
+@dataclass(frozen=True)
+class _RestrictedAdmission:
+    admitted: bool
+    pa_class: str | None
+    reason_codes: tuple[str, ...]
+
+
+def _admission_base(audience_view, read_result, edge, expected_type,
+                    binding_verified):
+    """回 (problems, descriptor, payload, pa)；PA 独立 classify_pa。"""
+    problems: list[str] = []
+    if audience_view is not AudienceView.INTERNAL_PREVIEW:
+        problems.append("AUDIENCE_NOT_INTERNAL_PREVIEW")
+    if binding_verified is not True:
+        problems.append("BINDING_NOT_VERIFIED")
+    if type(read_result) is not PinnedAssetReadResult:
+        return problems + ["READ_RESULT_SHAPE"], None, None, None
+    d, payload = read_result.descriptor, read_result.payload_view
+    if read_result.read_status is not ArtifactStatus.COMPLETE:
+        problems.append("READ_NOT_COMPLETE")
+    if read_result.save_status is not SaveStatus.SAVED:
+        problems.append("NOT_SAVED")
+    if type(payload) is not expected_type or d is None:
+        return problems + ["PAYLOAD_OR_DESCRIPTOR_SHAPE"], d, payload, None
+    if (read_result.pinned_version_ref != d.pinned_version_ref
+            or read_result.artifact_status is not d.artifact_status
+            or read_result.publish_eligibility
+            is not d.digest_publish_eligibility):
+        problems.append("READ_ECHO_MISMATCH")
+    if _edge_source_rejected(edge):
+        problems.append("EDGE_BINDING_OR_SOURCE_REJECTED")
+    elif (edge.requested_ref != d.pinned_version_ref
+          or edge.echoed_ref != d.pinned_version_ref
+          or edge.upstream_content_digest != d.content_digest
+          or edge.edge_kind is not HandoverEdgeKind.REQUIRED
+          or edge.upstream_artifact_status is not d.artifact_status
+          or edge.upstream_publish_eligibility
+          is not d.digest_publish_eligibility):
+        problems.append("EDGE_ECHO_MISMATCH")
+    conflict = authoritative_internal_scope_conflict(
+        payload, producer_module=d.producer_module)
+    if conflict is not False:
+        problems.append("INTERNAL_SCOPE_CONFLICT_NOT_EXACT_FALSE")
+    pa = classify_pa(
+        d.artifact_status, d.digest_publish_eligibility,
+        has_internal_scope_conflict=conflict,
+        upstream_has_coexisting_not_evaluable=(
+            payload.has_coexisting_not_evaluable
+            if type(payload) is PostMarketReviewResultSet
+            else edge.upstream_has_coexisting_not_evaluable
+            if type(edge) is HandoverEdgeRecord else None))
+    return problems, d, payload, pa
+
+
+def restricted_internal_admission(
+    *, audience_view: AudienceView, read_result: PinnedAssetReadResult,
+    edge: HandoverEdgeRecord, expected_type: type,
+    binding_verified: bool,
+) -> _RestrictedAdmission:
+    """裁定 A 单一封闭谓词（根与核心槽共用；无开关/凭证/自报）。
+
+    PA7：登记 M13 主体 coexisting 旗恒 False、阶段4交接绑定
+    consumer_allows 恒 False（见 _verify_edge），故三条件不能齐备，
+    边必须保持状态性拒；不为放行边置旗。非法唯一认独立 PA4。
+    """
+    problems, d, _payload, pa = _admission_base(
+        audience_view, read_result, edge, expected_type, binding_verified)
+    if d is None or pa is None:
+        return _RestrictedAdmission(False, pa, tuple(problems))
+    if d.artifact_status not in (ArtifactStatus.BLOCKED,
+                                 ArtifactStatus.NOT_EVALUABLE,
+                                 ArtifactStatus.UNKNOWN):
+        problems.append("STATUS_OUTSIDE_RESTRICTED_SET")
+    if d.digest_publish_eligibility is not PublishEligibility.WITHHELD:
+        problems.append("ELIGIBILITY_NOT_WITHHELD")
+    if pa not in ("PA2", "PA5", "PA7"):
+        problems.append(f"PA_NOT_RESTRICTED:{pa}")
+    expected = {
+        "PA2": (DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+                ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)),
+        "PA5": (DependencyHandoverVerdict.HANDOVER_PASS_NOT_EVALUABLE,
+                ("M12_HANDOVER_COEXISTING_NE_WITHHELD_CAP",)),
+        "PA7": (DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED,
+                ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",)),
+    }.get(pa)
+    if expected and type(edge) is HandoverEdgeRecord and (
+            edge.verdict is not expected[0]
+            or tuple(edge.reason_codes) != expected[1]):
+        problems.append("EDGE_STATE_VERDICT_MISMATCH")
+    if pa == "PA5" and type(edge) is HandoverEdgeRecord \
+            and edge.coexisting_ne_present is not True:
+        problems.append("PA5_COEXISTING_NE_MISSING")
+    if pa == "PA7" and (
+            registry.M13_M12_PRINCIPAL.allowed_coexisting_ne_withheld_observe
+            is not False):
+        problems.append("PA7_PRINCIPAL_FLAG_UNEXPECTEDLY_SET")
+    return _RestrictedAdmission(not problems, pa, tuple(problems))
+
+
+def restricted_hard_anchor_admission(
+    *, audience_view: AudienceView, read_result: PinnedAssetReadResult,
+    edge: HandoverEdgeRecord, audit_entry: AuditOnlyPinnedRefEntry,
+    binding_verified: bool,
+) -> _RestrictedAdmission:
+    """B4-05 窄谓词：仅登记硬锚一格 PA4 受限披露，不放宽通用谓词。"""
+    problems, d, payload, pa = _admission_base(
+        audience_view, read_result, edge, EquityDailyAnchorSnapshot,
+        binding_verified)
+    e = registry.HARD_ANCHOR_EXPECTATIONS
+    if d is None or pa is None or type(payload) is not EquityDailyAnchorSnapshot:
+        return _RestrictedAdmission(False, pa, tuple(problems))
+    checks = (
+        (type(audit_entry) is AuditOnlyPinnedRefEntry
+         and audit_entry.node_id == e["node_id"]
+         and audit_entry.slot_id == e["slot_id"]
+         and audit_entry.target_scope_key == e["target_scope_key"]
+         and audit_entry.producer_module == e["producer_module"]
+         and audit_entry.artifact_kind == e["artifact_kind"]
+         and audit_entry.declared_role
+         is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY
+         and audit_entry.node_assembly_disposition
+         is NodeAssemblyDisposition.RESTRICTED_PINNED_DISCLOSURE_AUDIT
+         and audit_entry.pinned_version_ref == d.pinned_version_ref
+         and audit_entry.content_digest == d.content_digest,
+         "AUDIT_ENTRY_MISMATCH"),
+        (d.producer_module == e["producer_module"]
+         and d.artifact_kind == e["artifact_kind"]
+         and d.subject_ref == e["subject_ref"]
+         and d.target_scope_key == e["target_scope_key"]
+         and d.scope_version is None
+         and d.contract_version == e["contract_version"]
+         and d.rule_version == e["rule_version"]
+         and d.digest_schema_version == e["digest_schema_version"]
+         and d.asset_category is e["asset_category"]
+         and d.artifact_status is e["artifact_status"]
+         and d.digest_publish_eligibility is e["publish_eligibility"],
+         "HARD_ANCHOR_DESCRIPTOR_MISMATCH"),
+        (payload.stock_id == e["stock_id"]
+         and payload.artifact_kind == e["artifact_kind"]
+         and payload.contract_version == e["contract_version"]
+         and payload.rule_version == e["rule_version"]
+         and payload.digest_schema_version == e["digest_schema_version"]
+         and payload.content_digest == d.content_digest,
+         "HARD_ANCHOR_PAYLOAD_MISMATCH"),
+        (pa == "PA4", f"PA_NOT_HARD_ANCHOR_PA4:{pa}"),
+        (type(edge) is HandoverEdgeRecord
+         and edge.verdict is DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED
+         and tuple(edge.reason_codes)
+         == ("M12_HANDOVER_UNPUBLISHED_OR_ILLEGAL_ELIGIBILITY",),
+         "EDGE_STATE_VERDICT_MISMATCH"),
+    )
+    problems += [code for ok, code in checks if not ok]
+    return _RestrictedAdmission(not problems, pa, tuple(problems))
+
+
+def _check(problems: list[str], ok: Any, code: str) -> None:
+    if ok is not True:
+        problems.append(code)
+
+
+def _read_face_problems(result, requested_ref):
+    if type(result) is not PinnedAssetReadResult or result.descriptor is None:
+        return ["READ_SHAPE"], None
+    d, problems = result.descriptor, []
+    _check(problems, result.read_status is ArtifactStatus.COMPLETE,
+           "READ_NOT_COMPLETE")
+    _check(problems, result.save_status is SaveStatus.SAVED, "NOT_SAVED")
+    _check(problems, result.pinned_version_ref == requested_ref
+           and d.pinned_version_ref == requested_ref, "REF_ECHO")
+    _check(problems, result.artifact_status is d.artifact_status
+           and result.publish_eligibility is d.digest_publish_eligibility,
+           "STATUS_ECHO")
+    _check(problems, is_sha256(d.content_digest), "DIGEST_SHAPE")
+    _check(problems, d.read_semantics == registry.READ_SEMANTICS,
+           "READ_SEMANTICS")
+    _check(problems, not is_blank(d.subject_ref), "SUBJECT_BLANK")
+    return problems, d
+
+
+def _result_set_closure_problems(rs: PostMarketReviewResultSet) -> list[str]:
+    p: list[str] = []
+    records = rs.result_set_manifest
+    _check(p, type(records) is tuple and all(
+        type(r) is AssemblyNodeExecutionRecord for r in records), "MANIFEST_SHAPE")
+    if p:
+        return p
+    keys = [(r.node_id, r.target_scope_key) for r in records]
+    _check(p, len(set(keys)) == len(keys)
+           and len({(r.slot_id, r.target_scope_key) for r in records})
+           == len(records), "MANIFEST_UNIQUENESS")
+    _check(p, {r.node_id for r in records} == set(registry.CORE_NODE_IDS),
+           "MANIFEST_NODES")
+    skipped_targets: dict[str, set[str]] = {}
+    for r in records:
+        node = _NODE.get(r.node_id)
+        if node is None:
+            continue
+        cap = registry.CAPABILITY_VERSION_BY_MODULE[node.producer_module]
+        _check(p, (r.slot_id, r.track_id, r.producer_module, r.entry_kind)
+               == (node.slot_id, node.track_id, node.producer_module,
+                   node.entry_kind)
+               and r.declared_role is DeclaredNodeRole.REQUIRED_IN_RECIPE
+               and (r.capability_contract_version, r.capability_rule_version)
+               == (cap.contract_version, cap.rule_version),
+               f"RECORD_REGISTRY:{r.node_id}")
+        if r.node_assembly_disposition is \
+                NodeAssemblyDisposition.SKIPPED_LIVE_EXISTING_AUTHORITATIVE:
+            skipped_targets.setdefault(r.node_id, set()).add(r.target_scope_key)
+            _check(p, r.node_id in ("M06_INDUSTRY_LOGIC",
+                                    "M07_MARKET_RECOGNITION")
+                   and r.node_status is ArtifactStatus.NOT_EVALUABLE
+                   and r.forward_consumable is False
+                   and r.rw_save_status is SaveStatus.NOT_ATTEMPTED
+                   and r.pinned_version_ref is None
+                   and r.upstream_artifact_status is None
+                   and r.upstream_publish_eligibility is None
+                   and r.upstream_has_coexisting_not_evaluable is None
+                   and r.upstream_content_digest is None
+                   and r.semantic_handover_edge_refs == ()
+                   and r.diagnostic_codes == (
+                       M14DiagnosticCode
+                       .M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,),
+                   f"SKIPPED_SHAPE:{r.node_id}")
+        else:
+            disp = {
+                NodeAssemblyDisposition.NODE_REUSED_PINNED_FAILED_AUDIT: (
+                    (ArtifactStatus.FAILED,), False,
+                    M14DiagnosticCode.M14_UPSTREAM_DEPENDENCY_FAILED),
+                NodeAssemblyDisposition.NODE_REUSED_PINNED_BLOCKED_AUDIT: (
+                    (ArtifactStatus.BLOCKED,), False,
+                    M14DiagnosticCode.M14_REUSED_PINNED_BLOCKED_AUDIT),
+                NodeAssemblyDisposition.NODE_REUSED_PINNED_UNKNOWN_OR_NE: (
+                    (ArtifactStatus.UNKNOWN,
+                     ArtifactStatus.NOT_EVALUABLE), True,
+                    M14DiagnosticCode.M14_REUSED_PINNED_UNKNOWN_OR_NE),
+                NodeAssemblyDisposition.NODE_REUSED_PINNED_VALID: (
+                    (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL), True,
+                    M14DiagnosticCode.M14_REUSED_PINNED_VALID),
+            }
+            shape = disp.get(r.node_assembly_disposition)
+            _check(p, shape is not None
+                   and r.upstream_artifact_status in shape[0]
+                   and r.forward_consumable is shape[1]
+                   and r.diagnostic_codes == (shape[2],)
+                   and r.rw_save_status is SaveStatus.SAVED
+                   and not is_implicit_ref(r.pinned_version_ref)
+                   and is_sha256(r.upstream_content_digest)
+                   and r.upstream_publish_eligibility not in (
+                       None, PublishEligibility.NOT_PUBLISHED)
+                   and (r.upstream_has_coexisting_not_evaluable is None
+                        or type(r.upstream_has_coexisting_not_evaluable)
+                        is bool)
+                   and r.semantic_handover_edge_refs == (
+                       f"{r.node_id}:"
+                       f"{AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE.value}:"
+                       f"{r.pinned_version_ref}",)
+                   and r.node_status is r.upstream_artifact_status,
+                   f"SAVED_RECORD_SHAPE:{r.node_id}")
+    for node in registry.CORE_NODES:
+        mine = [r for r in records if r.node_id == node.node_id]
+        if node.scope_cardinality.value == "MARKET_WIDE":
+            _check(p, [r.target_scope_key for r in mine] == ["MARKET_WIDE"],
+                   f"MARKET_WIDE_CARDINALITY:{node.node_id}")
+        else:
+            _check(p, bool(mine), f"PER_SUBJECT_EMPTY:{node.node_id}")
+    targets = {n: {r.target_scope_key for r in records if r.node_id == n}
+               for n in ("M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION")}
+    _check(p, targets["M06_INDUSTRY_LOGIC"] == targets["M07_MARKET_RECOGNITION"],
+           "M06_M07_UNIVERSE_MISMATCH")
+    _check(p, skipped_targets.get("M06_INDUSTRY_LOGIC", set())
+           == skipped_targets.get("M07_MARKET_RECOGNITION", set()),
+           "SKIPPED_PARTITION_MISMATCH")
+    by_key = {(r.node_id, r.target_scope_key): r for r in records}
+    pinned = rs.pinned_module_refs
+    _check(p, all(type(e) is PinnedModuleRefEntry for e in pinned)
+           and {(e.node_id, e.target_scope_key) for e in pinned}
+           == {k for k, r in by_key.items() if r.forward_consumable}
+           and len(pinned) == len({(e.node_id, e.target_scope_key)
+                                   for e in pinned}), "PINNED_CLOSURE")
+    for e in pinned:
+        r, node = by_key.get((e.node_id, e.target_scope_key)), _NODE.get(e.node_id)
+        _check(p, r is not None and node is not None
+               and (e.slot_id, e.producer_module, e.artifact_kind)
+               == (node.slot_id, node.producer_module, node.artifact_kind)
+               and e.pinned_version_ref == r.pinned_version_ref
+               and e.content_digest == r.upstream_content_digest
+               and e.capability_contract_version == r.capability_contract_version
+               and e.capability_rule_version == r.capability_rule_version
+               and e.upstream_artifact_status is r.upstream_artifact_status
+               and e.upstream_publish_eligibility
+               is r.upstream_publish_eligibility
+               and e.upstream_has_coexisting_not_evaluable
+               is r.upstream_has_coexisting_not_evaluable,
+               f"PINNED_ENTRY:{e.node_id}")
+    audit = rs.audit_only_pinned_refs
+    hard = [e for e in audit if type(e) is AuditOnlyPinnedRefEntry
+            and e.declared_role is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY]
+    core_audit = [e for e in audit if e not in hard]
+    _check(p, len(hard) == 1
+           and hard[0].node_id == registry.HARD_ANCHOR_NODE_ID
+           and hard[0].slot_id == registry.HARD_ANCHOR_SLOT_ID
+           and hard[0].target_scope_key == registry.HARD_ANCHOR_STOCK_ID
+           and hard[0].producer_module == "M02"
+           and hard[0].artifact_kind == "EQUITY_DAILY_ANCHOR_SNAPSHOT"
+           and hard[0].node_assembly_disposition
+           is NodeAssemblyDisposition.RESTRICTED_PINNED_DISCLOSURE_AUDIT
+           and not is_implicit_ref(hard[0].pinned_version_ref)
+           and is_sha256(hard[0].content_digest), "HARD_ANCHOR_AUDIT")
+    _check(p, {(e.node_id, e.target_scope_key) for e in core_audit}
+           == {k for k, r in by_key.items()
+               if not r.forward_consumable and r.pinned_version_ref}
+           and len(audit) == len({(e.node_id, e.target_scope_key)
+                                  for e in audit}), "AUDIT_CLOSURE")
+    for e in core_audit:
+        r, node = by_key.get((e.node_id, e.target_scope_key)), _NODE.get(e.node_id)
+        _check(p, r is not None and node is not None
+               and (e.slot_id, e.producer_module, e.artifact_kind)
+               == (node.slot_id, node.producer_module, node.artifact_kind)
+               and e.declared_role is r.declared_role
+               and e.node_assembly_disposition is r.node_assembly_disposition
+               and e.pinned_version_ref == r.pinned_version_ref
+               and e.content_digest == r.upstream_content_digest,
+               f"AUDIT_ENTRY:{e.node_id}")
+    gaps = rs.explicit_gaps_and_disclosures
+    gap_keys = {(g.gap_code, g.node_id, g.target_scope_key) for g in gaps}
+    required = {(M14DiagnosticCode.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,
+                 r.node_id, r.target_scope_key) for r in records
+                if r.node_assembly_disposition is
+                NodeAssemblyDisposition.SKIPPED_LIVE_EXISTING_AUTHORITATIVE}
+    _gap_code = {
+        NodeAssemblyDisposition.NODE_REUSED_PINNED_FAILED_AUDIT:
+            M14DiagnosticCode.M14_UPSTREAM_DEPENDENCY_FAILED,
+        NodeAssemblyDisposition.NODE_REUSED_PINNED_BLOCKED_AUDIT:
+            M14DiagnosticCode.M14_REUSED_PINNED_BLOCKED_AUDIT,
+        NodeAssemblyDisposition.NODE_REUSED_PINNED_UNKNOWN_OR_NE:
+            M14DiagnosticCode.M14_REUSED_PINNED_UNKNOWN_OR_NE,
+    }
+    required |= {(_gap_code[r.node_assembly_disposition], r.node_id,
+                  r.target_scope_key) for r in records
+                 if r.node_assembly_disposition in _gap_code}
+    required.add((M14DiagnosticCode.M14_RESTRICTED_PINNED_DISCLOSURE,
+                  registry.HARD_ANCHOR_NODE_ID, registry.HARD_ANCHOR_STOCK_ID))
+    required |= {(M14DiagnosticCode.M14_OPTIONAL_MODULE_NOT_SUPPLIED, n, t)
+                 for _m, n, t in registry.OPTIONAL_MODULE_DISCLOSURES}
+    required.add((M14DiagnosticCode.M14_NO_SUPPLY_PORT_DISCLOSURE,
+                  registry.DRAGON_TIGER_DISCLOSURE_NODE_ID,
+                  registry.DRAGON_TIGER_DISCLOSURE_TARGET))
+    _check(p, required == gap_keys and len(gaps) == len(gap_keys)
+           and all(type(g) is ExplicitGapDisclosureEntry
+                   and g.reason_text
+                   == registry.DIAGNOSTIC_REASON_TEXT.get(g.gap_code)
+                   and g.gap_code
+                   is not M14DiagnosticCode.M14_REUSED_PINNED_VALID
+                   and type(g.affected_downstream_nodes) is tuple
+                   and all(type(x) is str
+                           for x in g.affected_downstream_nodes)
+                   and tuple(sorted(set(g.affected_downstream_nodes)))
+                   == g.affected_downstream_nodes
+                   for g in gaps), "GAPS_CLOSURE")
+    edges = rs.handover_edges
+    saved = [r for r in records if r.pinned_version_ref]
+    proj = rs.formal_history_anchors.full_market_live_anchor
+    rs05_key = f"rs05:{proj.snapshot_domain.value}:{proj.requested_snapshot_version}"
+    expected_edges = {(r.node_id, r.pinned_version_ref) for r in saved}
+    expected_edges.add((registry.RS05_CONSUMER_NODE_ID, rs05_key))
+    if hard:
+        expected_edges.add((registry.HARD_ANCHOR_NODE_ID,
+                            hard[0].pinned_version_ref))
+    _check(p, all(type(e) is SemanticHandoverEdgeProjection for e in edges)
+           and {(e.consumer_node_id, e.upstream_ref_or_rs05_key)
+                for e in edges} == expected_edges
+           and len(edges) == len(expected_edges)
+           and all(e.edge_class is not AssemblyEdgeClass.OPTIONAL
+                   and type(e.coexisting_ne_present) is bool
+                   and not set(e.semantic_reason_codes)
+                   - STATE_EDGE_REASON_CODES for e in edges)
+           and all(e.edge_class is AssemblyEdgeClass.DOMAIN_LOCAL
+                   for e in edges
+                   if e.consumer_node_id == registry.HARD_ANCHOR_NODE_ID)
+           and all(e.edge_class is AssemblyEdgeClass.WHOLE_NODE_PREREQUISITE
+                   for e in edges if e.consumer_node_id in _NODE),
+           "SEMANTIC_EDGE_CLOSURE")
+    return p
+
+
+def root_binding_problems(
+    *, read_result: PinnedAssetReadResult, requested_ref: str,
+    trade_date: date, cutoff_at: datetime, expected_plan_id: str,
+    expected_plan_version: str, ap_r26_artifact_kind: str,
+) -> tuple[str, ...]:
+    """根 payload↔descriptor 全绑定 + manifest/pinned/audit/gaps/边闭合。"""
+    problems, d = _read_face_problems(read_result, requested_ref)
+    rs = read_result.payload_view if d is not None else None
+    if d is None or type(rs) is not PostMarketReviewResultSet:
+        return tuple(problems + ["ROOT_EXACT_DATACLASS"])
+    proj = rs.formal_history_anchors.full_market_live_anchor
+    g = rs.safety_guardrails
+    checks = (
+        ((expected_plan_id, expected_plan_version, ap_r26_artifact_kind)
+         == (registry.PLAN_ID, registry.PLAN_VERSION,
+             registry.CW_ARTIFACT_KIND), "REGISTRY_PLAN_OR_KIND"),
+        (d.asset_category is AssetCategory.APPLICATION_WORKSHOP
+         and d.authority_class is AuthorityClass.WORKSHOP_APPLICATION_STUDY
+         and d.write_port is WritePortKind.CW and d.producer_module == "M14"
+         and d.artifact_kind == registry.CW_ARTIFACT_KIND
+         and d.subject_ref == registry.CW_SUBJECT_REF
+         and d.target_scope_key == registry.CW_TARGET_SCOPE_KEY
+         and d.scope_version is None and d.parent_version_ref is None
+         and d.contract_version == registry.CW_CONTRACT_VERSION
+         and d.rule_version == registry.CW_RULE_VERSION
+         and d.digest_schema_version == registry.CW_DIGEST_SCHEMA_VERSION
+         and (d.plan_id, d.plan_version) == (registry.PLAN_ID,
+                                             registry.PLAN_VERSION)
+         and d.scope_tag == registry.SCOPE_TAG.value, "ROOT_DESCRIPTOR"),
+        (rs.asset_category is d.asset_category
+         and rs.authority_class is d.authority_class
+         and (rs.plan_id, rs.plan_version) == (d.plan_id, d.plan_version)
+         and rs.recipe_kind is registry.RECIPE_KIND
+         and rs.scope_tag is registry.SCOPE_TAG
+         and rs.parent_result_set_version_ref is None
+         and rs.capability_versions == registry.CAPABILITY_VERSIONS
+         and rs.filter_rationale_refs == registry.FILTER_RATIONALE_REFS
+         and rs.assembly_status is d.artifact_status
+         and rs.digest_publish_eligibility is d.digest_publish_eligibility
+         and rs.digest_schema_version == d.digest_schema_version
+         and rs.content_digest == d.content_digest
+         and rs.result_set_version == d.natural_version_key
+         and type(rs.has_coexisting_not_evaluable) is bool
+         and rs.a12_comparison_binding is None, "ROOT_PAYLOAD_BINDING"),
+        (rs.trade_date == trade_date == d.trade_date
+         and is_aware(rs.cutoff_at) and rs.cutoff_at == d.cutoff_at
+         and rs.cutoff_at <= cutoff_at
+         and rs.read_semantics == registry.READ_SEMANTICS, "ROOT_MOMENT"),
+        (all(v is False for v in (
+            g.formal_state_mutated, g.formal_cmd_triggered,
+            g.rw_write_attempted, g.m13_auto_triggered,
+            g.business_calculation_performed)), "GUARDRAILS"),
+        (not validate_plain_any(rs.recipe_parameters,
+                                field_name="recipe_parameters")
+         and dict(rs.recipe_parameters)
+         == {"recipe_digest": registry.RECIPE_DIGEST}, "RECIPE_DIGEST"),
+        (proj.snapshot_domain is SnapshotDomain.REGISTRY_LIVE_IDENTITY
+         and proj.filter_scope == FULL_MARKET_UNFILTERED_SCOPE
+         and proj.requested_snapshot_version == registry.RS05_SNAPSHOT_VERSION
+         and proj.echoed_snapshot_version == proj.requested_snapshot_version
+         and proj.expected_trade_date == trade_date
+         and proj.echoed_trade_date == trade_date
+         and proj.read_semantics == registry.READ_SEMANTICS
+         and proj.read_status is ArtifactStatus.COMPLETE
+         and type(proj.is_verified_legal_empty) is bool
+         and proj.version_and_date_binding_verified is True
+         and proj.live_anchor_verdict in (LiveAnchorVerdict.VERIFIED_HAS_LIVE,
+                                          LiveAnchorVerdict.VERIFIED_ZERO_LIVE)
+         and bool(proj.verified_live_mainline_ids)
+         == (proj.live_anchor_verdict is LiveAnchorVerdict.VERIFIED_HAS_LIVE)
+         and tuple(sorted(set(proj.verified_live_mainline_ids)))
+         == proj.verified_live_mainline_ids
+         and is_aware(proj.cutoff_at) and proj.cutoff_at == rs.cutoff_at
+         and rs.formal_history_anchors.implicated_rs05_anchors == (),
+         "RS05_PROJECTION"),
+    )
+    problems += [code for ok, code in checks if ok is not True]
+    problems += _result_set_closure_problems(rs)
+    try:
+        _guards = registry.RECIPE.slot_criticality_list_approved is True \
+            and not any(
+                n.declared_role
+                is DeclaredNodeRole.CRITICALITY_UNDECIDED_OPEN
+                for n in registry.RECIPE.declared_nodes)
+        _cell = classify_assembly(
+            anchor_axis(proj.live_anchor_verdict, ()),
+            core_axis(rs.result_set_manifest, guards_ok=_guards),
+            opt_axis(rs.result_set_manifest))
+        _check(problems, (rs.assembly_status,
+                          rs.has_coexisting_not_evaluable,
+                          rs.digest_publish_eligibility)
+               == (_cell.assembly_status,
+                   _cell.has_coexisting_not_evaluable,
+                   _cell.digest_publish_eligibility),
+               "ASSEMBLY_CELL_RECOMPUTE")
+    except (TypeError, ValueError, KeyError, AttributeError):
+        problems.append("ASSEMBLY_CELL_UNCOMPUTABLE")
+    try:
+        _check(problems, compute_result_set_digest(rs) == rs.content_digest,
+               "ROOT_DIGEST_RECOMPUTE")
+        _check(problems, result_set_version_from_payload(rs)
+               == rs.result_set_version, "ROOT_NATURAL_KEY_RECOMPUTE")
+    except (TypeError, ValueError, KeyError, AttributeError):
+        problems.append("ROOT_DIGEST_OR_NATURAL_KEY_UNCOMPUTABLE")
+    upstream = {r.pinned_version_ref for r in rs.result_set_manifest
+                if r.pinned_version_ref}
+    upstream |= {e.pinned_version_ref for e in rs.audit_only_pinned_refs
+                 if e.declared_role
+                 is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY}
+    upstream.add(f"rs05:{proj.snapshot_domain.value}:"
+                 f"{proj.requested_snapshot_version}")
+    _check(problems, set(d.upstream_pinned_refs) == upstream
+           and len(d.upstream_pinned_refs) == len(upstream),
+           "ROOT_UPSTREAM_CLOSURE")
+    return tuple(dict.fromkeys(problems))
+
+
+def core_slot_binding_problems(
+    *, record: AssemblyNodeExecutionRecord,
+    read_result: PinnedAssetReadResult, trade_date: date,
+    cutoff_at: datetime, pinned_entry: PinnedModuleRefEntry | None = None,
+    audit_entry: AuditOnlyPinnedRefEntry | None = None,
+    expected_scope_version: str | None = None,
+    scope_version_known: bool = False,
+) -> tuple[str, ...]:
+    """核心槽全绑定；subject 只核 descriptor 非空，不喂边冒充独立期望。"""
+    node = _NODE.get(record.node_id)
+    problems, d = _read_face_problems(read_result,
+                                      record.pinned_version_ref or "")
+    if node is None or d is None:
+        return tuple(problems + ["CORE_NODE_OR_DESCRIPTOR"])
+    payload, cap = read_result.payload_view, \
+        registry.CAPABILITY_VERSION_BY_MODULE[node.producer_module]
+    _check(problems, type(payload) is _CORE_TYPES[node.node_id],
+           "CORE_EXACT_TYPE")
+    _check(problems, d.asset_category is AssetCategory.CORE_AUTHORITATIVE
+           and d.authority_class is AuthorityClass.CORE_AUTHORITATIVE_RESEARCH
+           and d.write_port is WritePortKind.RW
+           and d.producer_module == node.producer_module
+           and d.artifact_kind == node.artifact_kind
+           and d.target_scope_key == record.target_scope_key
+           and d.trade_date == trade_date and is_aware(d.cutoff_at)
+           and d.cutoff_at <= cutoff_at
+           and (d.contract_version, d.rule_version)
+           == (cap.contract_version, cap.rule_version)
+           and d.content_digest == record.upstream_content_digest
+           and d.artifact_status is record.upstream_artifact_status
+           and d.digest_publish_eligibility
+           is record.upstream_publish_eligibility
+           and d.plan_id is None and d.plan_version is None
+           and d.scope_tag is None, "CORE_DESCRIPTOR")
+    if node.node_id in ("M02_MARKET_ENVIRONMENT", "M05_FIXED_CANDIDATES"):
+        _check(problems, d.scope_version is None, "SCOPE_VERSION_NONE")
+    else:
+        _check(problems, not is_blank(d.scope_version), "SCOPE_VERSION")
+    if scope_version_known:
+        _check(problems, d.scope_version == expected_scope_version,
+               "SCOPE_VERSION_EXACT")
+    if pinned_entry is not None:
+        _check(problems, pinned_entry.scope_version == d.scope_version
+               and pinned_entry.pinned_version_ref == d.pinned_version_ref
+               and pinned_entry.content_digest == d.content_digest,
+               "PINNED_SCOPE_OR_DIGEST")
+    if audit_entry is not None:
+        _check(problems, audit_entry.pinned_version_ref == d.pinned_version_ref
+               and audit_entry.content_digest == d.content_digest,
+               "AUDIT_REF_OR_DIGEST")
+    if type(payload) is _CORE_TYPES[node.node_id]:
+        status = (payload.composite_status.value
+                  if type(payload) is MarketEnvironmentComposite
+                  else payload.artifact_status.value)
+        _check(problems, payload.trade_date == trade_date
+               and payload.cutoff_at == d.cutoff_at
+               and payload.content_digest == d.content_digest
+               and status == d.artifact_status.value
+               and payload.digest_publish_eligibility.value
+               == d.digest_publish_eligibility.value, "CORE_PAYLOAD")
+        if type(payload) is not MarketEnvironmentComposite:
+            _check(problems, payload.read_semantics
+                   == registry.READ_SEMANTICS, "PAYLOAD_READ_SEMANTICS")
+        if type(payload) is IndustryLogicEvaluationResult:
+            _check(problems, payload.scope_ref.representative_root_id
+                   == d.target_scope_key
+                   and payload.scope_ref.scope_version == d.scope_version
+                   and payload.artifact_kind == d.artifact_kind,
+                   "M06_SCOPE")
+        if type(payload) is MarketRecognitionResult:
+            _check(problems, payload.representative_root_id
+                   == d.target_scope_key
+                   and payload.scope_version == d.scope_version
+                   and payload.artifact_kind == d.artifact_kind, "M07_SCOPE")
+    return tuple(dict.fromkeys(problems))
+
+
+def hard_anchor_binding_problems(
+    *, audit_entry: AuditOnlyPinnedRefEntry,
+    read_result: PinnedAssetReadResult, trade_date: date,
+    cutoff_at: datetime,
+) -> tuple[str, ...]:
+    problems, d = _read_face_problems(read_result,
+                                      audit_entry.pinned_version_ref)
+    payload = read_result.payload_view if d is not None else None
+    if d is None or type(payload) is not EquityDailyAnchorSnapshot:
+        return tuple(problems + ["HARD_ANCHOR_EXACT_TYPE"])
+    _check(problems, d.authority_class
+           is AuthorityClass.CORE_AUTHORITATIVE_RESEARCH
+           and d.write_port is WritePortKind.RW
+           and d.trade_date == trade_date and is_aware(d.cutoff_at)
+           and d.cutoff_at <= cutoff_at and d.plan_id is None
+           and d.plan_version is None and d.scope_tag is None
+           and d.content_digest == audit_entry.content_digest
+           and payload.trade_date == trade_date
+           and payload.cutoff_at == d.cutoff_at
+           and payload.read_semantics == registry.READ_SEMANTICS
+           and payload.artifact_status is d.artifact_status
+           and payload.digest_publish_eligibility.value
+           == d.digest_publish_eligibility.value, "HARD_ANCHOR_BINDING")
+    return tuple(dict.fromkeys(problems))
+
+
+def semantic_edge_matches(projection: SemanticHandoverEdgeProjection,
+                          edge: HandoverEdgeRecord, *,
+                          upstream_ref: str) -> bool:
+    """consumer 不要求全等（M14 node_id 对 M13）；余逐面全等。"""
+    return (type(projection) is SemanticHandoverEdgeProjection
+            and type(edge) is HandoverEdgeRecord
+            and projection.upstream_ref_or_rs05_key == upstream_ref
+            and projection.edge_class is not AssemblyEdgeClass.OPTIONAL
+            and edge.edge_kind is HandoverEdgeKind.REQUIRED
+            and projection.verdict == edge.verdict.value
+            and projection.coexisting_ne_present is edge.coexisting_ne_present
+            and tuple(sorted(projection.semantic_reason_codes))
+            == tuple(sorted(edge.reason_codes))
+            and not _edge_source_rejected(edge))
+
+
+def verify_rs05_dual(
+    *, envelope: FormalHistorySnapshotEnvelope,
+    projection: FullMarketLiveAnchorProjection, edge: HandoverEdgeRecord,
+    trade_date: date, cutoff_at: datetime,
+) -> tuple[ZeroLiveSnapshotVerification, tuple[str, ...], tuple[str, ...]]:
+    """RS-05 直读↔M14 投影双核；33 records 不冒充 Live。"""
+    problems: list[str] = []
+    records = envelope.records if type(envelope) is \
+        FormalHistorySnapshotEnvelope else ()
+    live_ids: tuple[str, ...] = ()
+    shape = type(envelope) is FormalHistorySnapshotEnvelope and all(
+        isinstance(r, Mapping) and type(r.get("is_live")) is bool
+        and not is_blank(r.get("mainline_id")) for r in records)
+    if shape:
+        ids = [r["mainline_id"] for r in records]
+        shape = len(set(ids)) == len(ids)
+        live_ids = tuple(sorted(r["mainline_id"] for r in records
+                                if r["is_live"] is True))
+    binding = bool(
+        shape and envelope.snapshot_domain is projection.snapshot_domain
+        and envelope.echoed_snapshot_version
+        == projection.requested_snapshot_version
+        == projection.echoed_snapshot_version
+        and envelope.trade_date == trade_date == projection.echoed_trade_date
+        and envelope.read_semantics == registry.READ_SEMANTICS
+        and envelope.snapshot_as_of_basis == projection.echoed_as_of_basis
+        and is_aware(envelope.cutoff_at) and envelope.cutoff_at <= cutoff_at
+        and envelope.is_verified_legal_empty
+        is projection.is_verified_legal_empty
+        and live_ids == projection.verified_live_mainline_ids
+        and type(edge) is HandoverEdgeRecord
+        and edge.verdict is DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE
+        and not _edge_source_rejected(edge))
+    if not shape:
+        problems.append("RS05_RECORD_SHAPE")
+    if not binding:
+        problems.append("RS05_DUAL_BINDING")
+    status = classify_zero_live(
+        technical_failed=False, shape_ok=bool(shape), binding_ok=binding,
+        read_status=envelope.read_status,
+        is_verified_legal_empty=envelope.is_verified_legal_empty,
+        record_count=len(records), live_count=len(live_ids))
+    expected = (ZeroLiveVerificationStatus.VERIFIED_HAS_LIVE
+                if projection.live_anchor_verdict
+                is LiveAnchorVerdict.VERIFIED_HAS_LIVE
+                else ZeroLiveVerificationStatus.VERIFIED_ZERO_LIVE)
+    if status is not expected:
+        problems.append("RS05_VERDICT_MISMATCH")
+    return (ZeroLiveSnapshotVerification(
+        status, projection.requested_snapshot_version,
+        envelope.echoed_snapshot_version, envelope.snapshot_domain, binding,
+        envelope.read_status, envelope.is_verified_legal_empty,
+        ZeroLiveSourceKind.M12_RS05_LIVE_SNAPSHOT), live_ids,
+        tuple(problems))
+
+
+def skipped_verifications(
+    *, result_set: PostMarketReviewResultSet, m05_payload: FixedCandidateSet,
+    criticality: SlotCriticality,
+) -> tuple[tuple[SlotVerificationRecord, ...], tuple[str, ...]]:
+    """重读 M05 核 eligibility 分区，不只信 CW 文本。"""
+    if type(m05_payload) is not FixedCandidateSet:
+        return (), ("M05_EXACT_TYPE",)
+    candidates = m05_payload.candidates
+    universe = [c.representative_root_id for c in candidates]
+    eligible = {c.representative_root_id for c in candidates
+                if c.downstream_dispatch_eligibility
+                is DownstreamDispatchEligibility.ELIGIBLE_FOR_EVALUATION}
+    skipped = {c.representative_root_id for c in candidates
+               if c.downstream_dispatch_eligibility
+               is DownstreamDispatchEligibility.SKIPPED_LIVE_EXISTING}
+    problems: list[str] = []
+    _check(problems, len(set(universe)) == len(universe)
+           and eligible | skipped == set(universe)
+           and not eligible & skipped
+           and all(c.identity_classification.value == "LIVE_EXISTING"
+                   for c in candidates
+                   if c.representative_root_id in skipped),
+           "M05_PARTITION")
+    records = []
+    for node_id in ("M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION"):
+        mine = [r for r in result_set.result_set_manifest
+                if r.node_id == node_id]
+        _check(problems, {r.target_scope_key for r in mine} == set(universe)
+               and {r.target_scope_key for r in mine if r.pinned_version_ref}
+               == eligible, f"M05_UNIVERSE_CLOSURE:{node_id}")
+        for target in sorted(skipped):
+            records.append(SlotVerificationRecord(
+                node_id, target, criticality, None, None, None, None, None,
+                _NODE[node_id].producer_module, _NODE[node_id].artifact_kind,
+                None, None, None, None, None, None, False, False,
+                SlotVerificationVerdict.AUTHORITATIVE_SKIPPED_LIVE_EXISTING,
+                diagnostics=(Diagnostic(
+                    code="AUTHORITATIVE_SKIPPED_LIVE_EXISTING",
+                    message="M05 重读 eligibility 已核"),)))
+    return tuple(records), tuple(problems)
+
+
+def has_independent_content(
+    assets: tuple[VerifiedSlotAsset, ...]) -> bool:
+    """只认已核 SAVED 的 M02/M05 COMPLETE/PARTIAL；硬锚不冒充。"""
+    return any(a.slot_id in ("M02_MARKET_ENVIRONMENT", "M05_FIXED_CANDIDATES")
+               and a.verification.save_status is SaveStatus.SAVED
+               and a.descriptor.artifact_status in (ArtifactStatus.COMPLETE,
+                                                    ArtifactStatus.PARTIAL)
+               and a.verification.verification_verdict
+               is SlotVerificationVerdict.VERIFIED_OK for a in assets)
+
+
+def cap_stage4_gate(gate: ReportGateStatus, *,
+                    restricted_present: bool) -> ReportGateStatus:
+    if restricted_present and gate is ReportGateStatus.GENERATED:
+        return ReportGateStatus.PARTIAL_WITH_DISCLOSURE
+    return gate
+
+
 # ---------------------------------------------------------------------------
 # 服务层：守卫与 M12 端口协作（五能力面 + 只读过时查询，绝不自动串联）
 # ---------------------------------------------------------------------------
@@ -1517,6 +2323,16 @@ class M13ReportService:
                  approved_templates: tuple[ApprovedTemplateDescriptor, ...] = (),
                  slot_policy: ApprovedSlotCriticalityPolicy | None = None,
                  ap_r26_artifact_kind: str | None = None) -> None:
+        ports = (pinned_read_port, formal_history_port, handover_port,
+                 write_port, commit_guard_port)
+        if any(port is not None for port in ports) and (
+                any(port is None for port in ports)
+                or any(port is not ports[0] for port in ports)
+                or type(ports[0]) is not M12Service):
+            raise ValueError(
+                "阶段4五端口必须全非 None 且为同一 M12Service 实例（is）")
+        if stale_port is not None:
+            raise ValueError("阶段4 stale 端口必须为 None，恒 STALE_CHECK_UNKNOWN")
         self._read, self._history = pinned_read_port, formal_history_port
         self._handover, self._write = handover_port, write_port
         self._stale, self._guard = stale_port, commit_guard_port
@@ -1533,8 +2349,10 @@ class M13ReportService:
                 or p.execution_mode_bound is not ctx.execution_mode
                 or not frozenset(p.allowed_write_ports) <= frozenset({WritePortKind.WR})
                 or frozenset(p.allowed_producer_modules) != frozenset({"M13"})
-                or p.allowed_artifact_kinds_by_module.get("M13") != frozenset(
-                    NAMESPACE_KIND.values())
+                or not frozenset(p.allowed_artifact_kinds_by_module.get(
+                    "M13", ())) <= frozenset(NAMESPACE_KIND.values())
+                or frozenset(p.allowed_artifact_kinds_by_module.get("M13", ()))
+                != frozenset({M13_WR_ARTIFACT_KIND_DRAFT})
                 or not {AssetCategory.CORE_AUTHORITATIVE, AssetCategory.APPLICATION_WORKSHOP,
                         AssetCategory.REPORT} <= frozenset(p.allowed_read_asset_categories)
                 or SnapshotDomain.REGISTRY_LIVE_IDENTITY
@@ -1569,18 +2387,19 @@ class M13ReportService:
 
     def _verify_edge(self, m12, ref, result, category, authority, producer, kind,
                      *, required: bool, plan=None, subject=None, scope_version=None,
-                     trade_date=None):
+                     trade_date=None, consumer="M13"):
         if self._handover is None:
             return None
         try:
             edge = self._handover.verify_pinned_handover_edge(PinnedHandoverVerifyRequest(
-                m12, OperationChannel.VERIFY_HANDOVER, "M13",
+                m12, OperationChannel.VERIFY_HANDOVER, consumer,
                 HandoverEdgeKind.REQUIRED if required else HandoverEdgeKind.OPTIONAL,
                 None if required else OptionalEdgeFailPolicy.PROPAGATE_READ_FAIL,
                 ref, result, HandoverBindingExpectation(
                     category, authority, producer, kind,
                     plan[0] if plan else None, plan[1] if plan else None,
-                    trade_date, subject, scope_version)))
+                    trade_date, subject, scope_version,
+                    consumer_allows_coexisting_ne_withheld_observe=False)))
         except Exception:
             return None
         return edge if isinstance(getattr(edge, "verdict", None),
@@ -1621,10 +2440,10 @@ class M13ReportService:
                           or is_blank(request.schema_version)):
             f = _Failure(DC.M13_INVALID_REQUEST_OR_CONTEXT, "必填绑定缺失")
         refs = [request.pinned_result_set_ref, request.requested_report_version]
-        explicit = request.explicit_pinned_refs or ()
+        if f is None and request.explicit_pinned_refs is not None:
+            f = _Failure(DC.M13_INVALID_REQUEST_OR_CONTEXT,
+                         "阶段4 explicit_pinned_refs 必须为 None")
         if f is None and (any(is_implicit_ref(r) for r in refs)
-                          or any(is_blank(s) or is_implicit_ref(r) for s, r in explicit)
-                          or len({s for s, _ in explicit}) != len(explicit)
                           or request.contains_tmp_or_legacy_input is True):
             f = _Failure(DC.M13_IMPLICIT_LATEST_OR_TMP_FORBIDDEN, "隐式 latest/TMP")
         if f is None and request.generation_mode is not GenerationMode.DETERMINISTIC_TEMPLATE:
@@ -1651,6 +2470,17 @@ class M13ReportService:
         if template is None:
             return diagnostic(blocked, _Failure(DC.TEMPLATE_UNAPPROVED_OR_MISMATCH,
                                                 "GA2 获准模板守卫"))
+        if request.audience_view is AudienceView.INTERNAL_PREVIEW and (
+                template != registry.TEMPLATE
+                or self._policy != registry.SLOT_POLICY
+                or p != registry.M13_PRINCIPAL
+                or self._m12_principal != registry.M13_M12_PRINCIPAL
+                or (request.expected_plan_id, request.expected_plan_version)
+                != (registry.PLAN_ID, registry.PLAN_VERSION)
+                or self._ap_r26_kind != registry.CW_ARTIFACT_KIND):
+            return diagnostic(blocked, _Failure(
+                DC.TEMPLATE_UNAPPROVED_OR_MISMATCH,
+                "阶段4模板/槽位政策/内部主体登记守卫"))
         plan = (request.expected_plan_id, request.expected_plan_version)
         m12 = self._m12_context(ctx, "M13 generate", plan)
         if m12 is None or is_blank(self._ap_r26_kind):
@@ -1663,21 +2493,19 @@ class M13ReportService:
         if err == "R2":
             return diagnostic(ReportGateStatus.REPORT_FAILED,
                               _Failure(DC.M13_M12_READ_TECHNICAL_FAILED, "根读故障"))
-        if err == "R3" or not isinstance(root.payload_view, Mapping):
+        if err == "R3" or type(root.payload_view) is not PostMarketReviewResultSet:
             return diagnostic(blocked, _Failure(
-                DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE, "根非可信读/形状未冻结"))
-        d = root.descriptor
-        if (root.pinned_version_ref != request.pinned_result_set_ref
-                or d.pinned_version_ref != request.pinned_result_set_ref
-                or d.asset_category is not AssetCategory.APPLICATION_WORKSHOP
-                or d.authority_class is not AuthorityClass.WORKSHOP_APPLICATION_STUDY
-                or d.scope_tag != "DEFAULT_POST_MARKET_RECIPE" or d.producer_module != "M14"
-                or d.artifact_kind != self._ap_r26_kind
-                or (d.plan_id, d.plan_version) != plan or d.trade_date != ctx.trade_date
-                or d.read_semantics != READ_SEMANTICS_PHASE1A or not is_aware(d.cutoff_at)
-                or d.cutoff_at > ctx.cutoff_at or not is_sha256(d.content_digest)):
-            return diagnostic(blocked, _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                "根全量绑定错配"))
+                DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE,
+                "根非可信读或非 exact M14 dataclass"))
+        problems = root_binding_problems(
+            read_result=root, requested_ref=request.pinned_result_set_ref,
+            trade_date=ctx.trade_date, cutoff_at=ctx.cutoff_at,
+            expected_plan_id=plan[0], expected_plan_version=plan[1],
+            ap_r26_artifact_kind=self._ap_r26_kind)
+        if problems:
+            return diagnostic(blocked, _Failure(
+                DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                f"根全绑定/闭合 {problems}"))
         edge = self._verify_edge(m12, request.pinned_result_set_ref, root,
                                  AssetCategory.APPLICATION_WORKSHOP,
                                  AuthorityClass.WORKSHOP_APPLICATION_STUDY, "M14",
@@ -1686,286 +2514,306 @@ class M13ReportService:
         if edge is None:
             return diagnostic(ReportGateStatus.REPORT_FAILED,
                               _Failure(DC.M13_M12_READ_TECHNICAL_FAILED, "根交接核验故障"))
-        outcome = root_handover_outcome(edge.verdict)
-        if outcome is not None:
-            return diagnostic(outcome[0], _Failure(outcome[1], "根交接被拒/上游失败"))
+        admission = restricted_internal_admission(
+            audience_view=request.audience_view, read_result=root, edge=edge,
+            expected_type=PostMarketReviewResultSet, binding_verified=True)
+        if edge.verdict is DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED:
+            return diagnostic(ReportGateStatus.REPORT_FAILED,
+                              _Failure(DC.M13_CORE_SLOT_UPSTREAM_FAILED, "根上游失败"))
+        if not admission.admitted and not (
+                admission.pa_class in ("PA6", "PA8")
+                and root_handover_outcome(edge.verdict) is None
+                and not _edge_source_rejected(edge)):
+            return diagnostic(blocked, _Failure(
+                DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                f"根受限谓词/真边 {admission.pa_class} {admission.reason_codes}"))
         if not AP_R26_PAYLOAD_SHAPE_FROZEN:
-            # B1 硬门：根绑定+交接已核验，但 AP-R26 载荷形状/
-            # report_sections/探针/0 Live 固定投影字段为实现自定、
-            # OPEN-M13-10 未冻结——解释任一自定字段前结构性阻断。
+            # B4-01 硬门：对齐实现已落，但 Mira 预审对齐证明前不翻门；
+            # 正式 C2-C6、persist=False 试渲染与 WR 保存均不可达。
             return diagnostic(blocked, _Failure(
                 DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE,
-                "AP-R26 载荷形状未冻结（OPEN-M13-10）"))
-        return self._generate_c2_c6(request, template, m12, root, diagnostic)
+                "AP-R26 对齐证明未预审翻门（B4-01）"))
+        return self._generate_c2_c6(request, template, m12, root, diagnostic,
+                                    root_edge=edge,
+                                    root_restricted=admission.admitted)
 
-    def _live_verification(self, ctx, m12, payload: Mapping):
-        """回 (ZeroLiveSnapshotVerification, live_ids, error_class)。"""
-        anchor = payload.get("live_snapshot")
-        missing = ZeroLiveSnapshotVerification(
-            ZeroLiveVerificationStatus.REJECTED_INVALID, None, None, None, False, None,
-            None, ZeroLiveSourceKind.MISSING_ANCHOR)
-        if not isinstance(anchor, Mapping):
-            return missing, (), None  # 缺锚入 C3 A_BLK
+    def _generate_c2_c6(self, request, template, m12, root, diagnostic, *,
+                        root_edge, root_restricted):
+        """翻门后正式链；翻门前 generate_report 已结构性阻断，本法不可达。
+
+        RS-05 重读后立即核边；核心逐槽读后即核真边（1024 投影上限下
+        不先全读）；硬锚按 CW audit ref pinned 读；语义边逐条比对；
+        gate 封顶；anchors/version 重算；渲染；persist=False 只在此
+        硬门后试渲染回 bytes，正式保存传全部真边。
+        """
+        ctx, rs = request.context, root.payload_view
+        blocked, failed = (ReportGateStatus.BLOCKED_OR_INCOMPLETE,
+                           ReportGateStatus.REPORT_FAILED)
+        def bad(code, message, status=blocked):
+            return diagnostic(status, _Failure(code, message))
+        proj = rs.formal_history_anchors.full_market_live_anchor
         try:
-            kind = ZeroLiveSourceKind(anchor.get("source_kind"))
-        except (ValueError, TypeError):
-            return missing, (), "R3"
-        version = anchor.get("snapshot_version")
-        if kind is ZeroLiveSourceKind.MISSING_ANCHOR:
-            return missing, (), None
-        if is_implicit_ref(version):
-            return missing, (), "R3"
-        if kind is ZeroLiveSourceKind.AP_R26_FIXED_PROJECTION:
-            shape = anchor.get("full_market_unfiltered_scope_verified") is True
-            binding = (shape and anchor.get("snapshot_domain")
-                       == SnapshotDomain.REGISTRY_LIVE_IDENTITY.value
-                       and all(anchor.get(k) is None for k in
-                               ("mainline_id_filter", "root_id_filter", "domain_filter"))
-                       and anchor.get("trade_date") == ctx.trade_date
-                       and anchor.get("read_semantics") == READ_SEMANTICS_PHASE1A
-                       and is_aware(anchor.get("cutoff_at"))
-                       and anchor["cutoff_at"] <= ctx.cutoff_at
-                       and anchor.get("echoed_snapshot_version") == version)
-            status = anchor.get("read_status")
-            legal = anchor.get("is_verified_legal_empty")
-            result = classify_zero_live(technical_failed=False, shape_ok=shape,
-                                        binding_ok=bool(binding), read_status=status,
-                                        is_verified_legal_empty=legal)
-            ids = tuple(anchor.get("live_mainline_ids") or ())
-            err = None if result is not ZeroLiveVerificationStatus.REJECTED_INVALID \
-                else ("R3" if not shape else "R4")
-            return ZeroLiveSnapshotVerification(
-                result, version, anchor.get("echoed_snapshot_version"),
-                SnapshotDomain.REGISTRY_LIVE_IDENTITY, bool(binding), status, legal,
-                kind), ids, err
-        if self._history is None or self._handover is None:
-            return missing, (), "R2"
-        try:
-            env = self._history.read_formal_history_snapshot(FormalHistorySnapshotRequest(
-                m12, OperationChannel.READ_RS05_SNAPSHOT,
-                SnapshotDomain.REGISTRY_LIVE_IDENTITY, version, ctx.trade_date))
-            if env is None or env.read_status is ArtifactStatus.FAILED:
-                return missing, (), "R2"
-            edge = self._handover.verify_rs05_handover_edge(Rs05HandoverVerifyRequest(
-                m12, OperationChannel.VERIFY_HANDOVER, "M13", HandoverEdgeKind.REQUIRED,
-                None, Rs05HandoverKind.FORMAL_HISTORY_SNAPSHOT,
-                Rs05SnapshotExpectation(SnapshotDomain.REGISTRY_LIVE_IDENTITY, version,
-                                        ctx.trade_date), env))
+            envelope = self._history.read_formal_history_snapshot(
+                FormalHistorySnapshotRequest(
+                    m12, OperationChannel.READ_RS05_SNAPSHOT,
+                    SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                    proj.requested_snapshot_version, ctx.trade_date))
+            if envelope is None or envelope.read_status is ArtifactStatus.FAILED:
+                return bad(DC.M13_M12_READ_TECHNICAL_FAILED, "RS-05 重读故障",
+                           failed)
+            rs05_edge = self._handover.verify_rs05_handover_edge(
+                Rs05HandoverVerifyRequest(
+                    m12, OperationChannel.VERIFY_HANDOVER, "M13",
+                    HandoverEdgeKind.REQUIRED, None,
+                    Rs05HandoverKind.FORMAL_HISTORY_SNAPSHOT,
+                    Rs05SnapshotExpectation(
+                        SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                        proj.requested_snapshot_version, ctx.trade_date),
+                    envelope))
         except Exception:
-            return missing, (), "R2"
-        if edge is None or edge.verdict is DependencyHandoverVerdict.HANDOVER_PROPAGATE_FAILED:
-            return missing, (), "R2"
-        binding = (edge.verdict is not DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED
-                   and env.snapshot_domain is SnapshotDomain.REGISTRY_LIVE_IDENTITY
-                   and env.trade_date == ctx.trade_date
-                   and env.read_semantics == READ_SEMANTICS_PHASE1A
-                   and is_aware(env.cutoff_at) and env.cutoff_at <= ctx.cutoff_at
-                   and env.echoed_snapshot_version == version)
-        result = classify_zero_live(technical_failed=False, shape_ok=True,
-                                    binding_ok=bool(binding), read_status=env.read_status,
-                                    is_verified_legal_empty=env.is_verified_legal_empty)
-        ids = tuple(r.get("mainline_id") if isinstance(r, Mapping)
-                    else getattr(r, "mainline_id", None) for r in env.records)
-        err = None if result is not ZeroLiveVerificationStatus.REJECTED_INVALID else "R4"
-        return ZeroLiveSnapshotVerification(
-            result, version, env.echoed_snapshot_version, env.snapshot_domain,
-            bool(binding), env.read_status, env.is_verified_legal_empty, kind), \
-            tuple(i for i in ids if i), err
-
-    def _generate_c2_c6(self, request, template, m12, root, diagnostic):
-        ctx, payload = request.context, root.payload_view
-        blocked, failed = ReportGateStatus.BLOCKED_OR_INCOMPLETE, ReportGateStatus.REPORT_FAILED
-        declared = payload.get("pinned_module_refs")
-        if not isinstance(declared, (list, tuple)) or any(
-                not isinstance(e, Mapping) or is_blank(e.get("slot_id"))
-                or is_blank(e.get("target_scope_key")) for e in declared):
-            return diagnostic(blocked, _Failure(
-                DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE, "pinned_module_refs 未冻结形状"))
-        keys = [(e["slot_id"], e["target_scope_key"]) for e in declared]
-        explicit = dict(request.explicit_pinned_refs or ())
-        if len(set(keys)) != len(keys) or any(
-                ref not in {e.get("pinned_version_ref") for e in declared
-                            if e["slot_id"] == slot} for slot, ref in explicit.items()):
-            return diagnostic(blocked, _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                "清单重复或 explicit 冲突"))
-        live, live_ids, live_err = self._live_verification(ctx, m12, payload)
-        errors: dict[str, _Failure] = {}
-        if live_err:
-            errors[live_err] = _Failure(
-                DC.M13_M12_READ_TECHNICAL_FAILED if live_err == "R2" else
-                DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE if live_err == "R3"
-                else DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH, "0 Live 截面核验")
+            return bad(DC.M13_M12_READ_TECHNICAL_FAILED, "RS-05 重读/核边故障",
+                       failed)
+        live, _live_ids, problems = verify_rs05_dual(
+            envelope=envelope, projection=proj, edge=rs05_edge,
+            trade_date=ctx.trade_date, cutoff_at=ctx.cutoff_at)
+        semantic = {(e.consumer_node_id, e.upstream_ref_or_rs05_key): e
+                    for e in rs.handover_edges}
+        rs05_key = (f"rs05:{proj.snapshot_domain.value}:"
+                    f"{proj.requested_snapshot_version}")
+        if problems or not semantic_edge_matches(
+                semantic.get((registry.RS05_CONSUMER_NODE_ID, rs05_key)),
+                rs05_edge, upstream_ref=rs05_key):
+            return bad(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                       f"RS-05 双核/语义边 {problems}")
         entries = {e.slot_id: e for e in self._policy.entries}
-        if len(entries) != len(self._policy.entries):
-            entries = {}
+        pinned = {(e.node_id, e.target_scope_key): e
+                  for e in rs.pinned_module_refs}
+        audit = {(e.node_id, e.target_scope_key): e
+                 for e in rs.audit_only_pinned_refs}
         records: list[SlotVerificationRecord] = []
-        anchors = [PinnedRefDigestAnchor("M14_AP_R26_ROOT", "MARKET_WIDE",
-                                         request.pinned_result_set_ref,
-                                         root.descriptor.content_digest)]
-        seen_slots = set()
-        for e in declared:
-            slot, scope = e["slot_id"], e["target_scope_key"]
-            seen_slots.add(slot)
-            entry = entries.get(slot)
-            crit = slot_criticality_for(entry, live.status,
+        assets: dict[str, list[VerifiedSlotAsset]] = {
+            n.node_id: [] for n in registry.CORE_NODES}
+        edges = [root_edge, rs05_edge]
+        m05_scope = None
+        for node in registry.CORE_NODES:
+            mine = sorted((r for r in rs.result_set_manifest
+                           if r.node_id == node.node_id
+                           and r.pinned_version_ref),
+                          key=lambda r: r.target_scope_key)
+            crit = slot_criticality_for(entries.get(node.slot_id), live.status,
                                         policy_frozen=self._policy.is_frozen)
-            base = dict(slot_id=slot, target_scope_key=scope, slot_criticality=crit)
-            if entry is not None and entry.scope_cardinality == "MARKET_WIDE" \
-                    and scope != "MARKET_WIDE":
-                errors.setdefault("R4", _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                 "基数错配"))
-            if entry is not None and entry.scope_cardinality == "PER_LIVE_MAINLINE" \
-                    and live.status is ZeroLiveVerificationStatus.VERIFIED_HAS_LIVE \
-                    and scope not in live_ids:
-                errors.setdefault("R4", _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                 "非在位主线对象"))
-            if e.get("not_provided") is True or e.get("pinned_version_ref") is None:
-                records.append(SlotVerificationRecord(
-                    **base, requested_ref=None, echoed_ref=None, ap_r26_expected_digest=None,
-                    asset_category=None, authority_class=None, producer_module=None,
-                    artifact_kind=None, read_status=None, save_status=None,
-                    upstream_artifact_status=None, upstream_publish_eligibility=None,
-                    upstream_content_digest=None, handover_edge_verdict=None,
-                    handover_illegal_withheld=False, is_not_provided_in_ap_r26=True,
-                    verification_verdict=SlotVerificationVerdict.NOT_PROVIDED_NON_CORE
-                    if crit is SlotCriticality.NON_CORE_OPTIONAL
-                    else SlotVerificationVerdict.BLOCKED_CORE_NOT_PROVIDED_OR_ABSENT))
-                continue
-            ref, producer = e.get("pinned_version_ref"), \
-                (entry.producer_module if entry else e.get("producer_module"))
-            kind = entry.artifact_kind if entry else e.get("artifact_kind")
-            scope_declared = declared_slot_scope(e)
-            if is_implicit_ref(ref) or is_blank(producer) or is_blank(kind) \
-                    or scope_declared is None \
-                    or not is_sha256(e.get("expected_content_digest")):
-                errors.setdefault("R3", _Failure(
-                    DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE, f"槽位 {slot} 声明非法"))
-                continue
-            result, err = self._read_pinned(
-                m12, ref, AssetCategory.CORE_AUTHORITATIVE,
-                AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, producer, kind)
-            if err:
-                errors.setdefault(err, _Failure(
-                    DC.M13_M12_READ_TECHNICAL_FAILED if err == "R2"
-                    else DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE, f"槽位 {slot}"))
-                continue
-            d = result.descriptor
-            if (result.pinned_version_ref != ref or d.pinned_version_ref != ref
-                    or d.content_digest != e["expected_content_digest"]
-                    or d.asset_category is not AssetCategory.CORE_AUTHORITATIVE
-                    or d.authority_class is not AuthorityClass.CORE_AUTHORITATIVE_RESEARCH
-                    or d.producer_module != producer or d.artifact_kind != kind
-                    or d.trade_date != ctx.trade_date
-                    or d.read_semantics != READ_SEMANTICS_PHASE1A
-                    or not is_aware(d.cutoff_at) or d.cutoff_at > ctx.cutoff_at
-                    or not slot_scope_binding_ok(
-                        scope_declared,
-                        (d.subject_ref, getattr(d, "target_scope_key", None),
-                         d.scope_version))):
-                errors.setdefault("R4", _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                 f"槽位 {slot} ref+digest+范围"))
-                continue
-            edge = self._verify_edge(
-                m12, ref, result, AssetCategory.CORE_AUTHORITATIVE,
-                AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, producer, kind,
-                required=crit is not SlotCriticality.NON_CORE_OPTIONAL,
-                subject=e["subject_ref"], scope_version=e["scope_version"],
-                trade_date=ctx.trade_date)
-            if edge is None:
-                errors.setdefault("R2", _Failure(DC.M13_M12_READ_TECHNICAL_FAILED,
-                                                 f"槽位 {slot} 交接故障"))
-                continue
-            if edge.verdict is DependencyHandoverVerdict.HANDOVER_REJECT_BLOCKED \
-                    and set(edge.reason_codes) & SOURCE_REJECTION_REASON_CODES:
-                errors.setdefault("R4", _Failure(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
-                                                 f"槽位 {slot} 交接来源拒识"))
-                continue
-            status, elig = result.artifact_status or d.artifact_status, result.publish_eligibility
-            illegal = is_illegal_withheld(status, elig, tuple(edge.reason_codes))
-            audit_only = (crit is SlotCriticality.NON_CORE_OPTIONAL
-                          and status is ArtifactStatus.FAILED)
-            records.append(SlotVerificationRecord(
-                **base, requested_ref=ref, echoed_ref=result.pinned_version_ref,
-                ap_r26_expected_digest=e["expected_content_digest"],
-                asset_category=d.asset_category, authority_class=d.authority_class,
-                producer_module=d.producer_module, artifact_kind=d.artifact_kind,
-                read_status=result.read_status, save_status=result.save_status,
-                upstream_artifact_status=status, upstream_publish_eligibility=elig,
-                upstream_content_digest=d.content_digest, handover_edge_verdict=edge.verdict,
-                handover_illegal_withheld=illegal, is_not_provided_in_ap_r26=False,
-                verification_verdict=SlotVerificationVerdict.VERIFIED_OK,
-                handover_reason_codes=tuple(edge.reason_codes),
-                handover_coexisting_ne_present=edge.coexisting_ne_present is True,
-                is_saved_failed_audit_only=audit_only))
-            anchors.append(PinnedRefDigestAnchor(slot, scope, ref, d.content_digest))
-        for slot, entry in entries.items():
-            declared_scopes = {s for sl, s in keys if sl == slot}
-            absent = []
-            if slot not in seen_slots:
-                absent = ["MARKET_WIDE"]
-            elif entry.scope_cardinality == "PER_LIVE_MAINLINE" \
-                    and live.status is ZeroLiveVerificationStatus.VERIFIED_HAS_LIVE:
-                absent = [i for i in live_ids if i not in declared_scopes]
-            for scope in absent:
-                crit = slot_criticality_for(entry, live.status,
-                                            policy_frozen=self._policy.is_frozen)
-                records.append(SlotVerificationRecord(
-                    slot, scope, crit, None, None, None, None, None, None, None, None,
-                    None, None, None, None, None, False, True,
-                    SlotVerificationVerdict.BLOCKED_CORE_NOT_PROVIDED_OR_ABSENT))
-        r_read = classify_read_state(technical_failed="R2" in errors, bad_shape="R3" in errors,
-                                     binding_mismatch="R4" in errors)
-        if r_read != "R1":
-            cell = classify_generation(r_read, "A_FULL", "D1")
-            return diagnostic(cell.outcome, errors[r_read])
+            for record in mine:
+                ref = record.pinned_version_ref
+                result, err = self._read_pinned(
+                    m12, ref, AssetCategory.CORE_AUTHORITATIVE,
+                    AuthorityClass.CORE_AUTHORITATIVE_RESEARCH,
+                    node.producer_module, node.artifact_kind)
+                if err == "R2":
+                    return bad(DC.M13_M12_READ_TECHNICAL_FAILED,
+                               f"槽位 {node.node_id} 读故障", failed)
+                if err:
+                    return bad(DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE,
+                               f"槽位 {node.node_id} 非可信读")
+                entry = pinned.get((node.node_id, record.target_scope_key))
+                edge = self._verify_edge(
+                    m12, ref, result, AssetCategory.CORE_AUTHORITATIVE,
+                    AuthorityClass.CORE_AUTHORITATIVE_RESEARCH,
+                    node.producer_module, node.artifact_kind, required=True,
+                    scope_version=entry.scope_version if entry else None,
+                    trade_date=ctx.trade_date)
+                if edge is None:
+                    return bad(DC.M13_M12_READ_TECHNICAL_FAILED,
+                               f"槽位 {node.node_id} 核边故障", failed)
+                edges.append(edge)
+                known = node.node_id in ("M06_INDUSTRY_LOGIC",
+                                         "M07_MARKET_RECOGNITION",
+                                         "M08_MAINLINE_ADJUDICATION")
+                problems = core_slot_binding_problems(
+                    record=record, read_result=result,
+                    trade_date=ctx.trade_date, cutoff_at=ctx.cutoff_at,
+                    pinned_entry=entry,
+                    audit_entry=audit.get((node.node_id,
+                                           record.target_scope_key)),
+                    expected_scope_version=m05_scope,
+                    scope_version_known=known and m05_scope is not None)
+                if problems or _edge_source_rejected(edge) or not \
+                        semantic_edge_matches(
+                            semantic.get((node.node_id, ref)), edge,
+                            upstream_ref=ref):
+                    return bad(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                               f"槽位 {node.node_id}/{record.target_scope_key} "
+                               f"绑定/真边/语义 {problems}")
+                d = result.descriptor
+                admission = restricted_internal_admission(
+                    audience_view=request.audience_view, read_result=result,
+                    edge=edge, expected_type=_CORE_TYPES[node.node_id],
+                    binding_verified=True)
+                if d.artifact_status is ArtifactStatus.FAILED:
+                    verdict = SlotVerificationVerdict.FAILED_CORE_UPSTREAM
+                elif admission.admitted:
+                    verdict = SlotVerificationVerdict.RESTRICTED_INTERNAL_DISCLOSURE
+                elif admission.pa_class in ("PA6", "PA8") and edge.verdict in (
+                        DependencyHandoverVerdict.HANDOVER_ALLOW_DEFINITIVE,
+                        DependencyHandoverVerdict.HANDOVER_ALLOW_OBSERVE_UNKNOWN):
+                    verdict = SlotVerificationVerdict.VERIFIED_OK
+                elif admission.pa_class == "PA4":
+                    verdict = SlotVerificationVerdict.BLOCKED_ILLEGAL_WITHHELD
+                else:
+                    verdict = SlotVerificationVerdict.BLOCKED_CORE_STATUS_OR_LEGAL_WITHHELD
+                verification = SlotVerificationRecord(
+                    node.slot_id, record.target_scope_key, crit, ref,
+                    result.pinned_version_ref, record.upstream_content_digest,
+                    d.asset_category, d.authority_class, d.producer_module,
+                    d.artifact_kind, result.read_status, result.save_status,
+                    d.artifact_status, d.digest_publish_eligibility,
+                    d.content_digest, edge.verdict,
+                    admission.pa_class == "PA4", False, verdict,
+                    tuple(edge.reason_codes), edge.coexisting_ne_present,
+                    d.artifact_status is ArtifactStatus.FAILED,
+                    tuple(edge.diagnostics))
+                records.append(verification)
+                if verdict in (SlotVerificationVerdict.VERIFIED_OK,
+                               SlotVerificationVerdict.RESTRICTED_INTERNAL_DISCLOSURE):
+                    assets[node.node_id].append(VerifiedSlotAsset(
+                        node.node_id, node.slot_id, record.target_scope_key,
+                        d, result.payload_view, record, verification))
+                    if node.node_id == "M05_FIXED_CANDIDATES":
+                        m05_scope = result.payload_view.candidate_set_version
+        if not assets["M05_FIXED_CANDIDATES"]:
+            return bad(DC.M13_CORE_SLOT_BLOCKED_OR_ABSENT_OR_ILLEGAL_WITHHELD,
+                       "M05 不可消费")
+        crit = slot_criticality_for(entries.get("M06_INDUSTRY_LOGIC"),
+                                    live.status,
+                                    policy_frozen=self._policy.is_frozen)
+        skipped, problems = skipped_verifications(
+            result_set=rs,
+            m05_payload=assets["M05_FIXED_CANDIDATES"][0].payload,
+            criticality=crit)
+        if problems:
+            return bad(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                       f"M05 skipped 重读 {problems}")
+        records.extend(skipped)
+        hard_entry = next(e for e in rs.audit_only_pinned_refs
+                          if e.declared_role
+                          is DeclaredNodeRole.RESTRICTED_DISCLOSURE_ONLY)
+        hard, err = self._read_pinned(
+            m12, hard_entry.pinned_version_ref,
+            AssetCategory.CORE_AUTHORITATIVE,
+            AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, "M02",
+            "EQUITY_DAILY_ANCHOR_SNAPSHOT")
+        if err:
+            return bad(DC.M13_M12_READ_TECHNICAL_FAILED if err == "R2" else
+                       DC.M13_PINNED_MISSING_OR_UNSAVED_OR_BAD_SHAPE,
+                       "硬锚 pinned 读", failed if err == "R2" else blocked)
+        hard_edge = self._verify_edge(
+            m12, hard_entry.pinned_version_ref, hard,
+            AssetCategory.CORE_AUTHORITATIVE,
+            AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, "M02",
+            "EQUITY_DAILY_ANCHOR_SNAPSHOT", required=True,
+            trade_date=ctx.trade_date)
+        if hard_edge is None:
+            return bad(DC.M13_M12_READ_TECHNICAL_FAILED, "硬锚核边故障", failed)
+        edges.append(hard_edge)
+        problems = hard_anchor_binding_problems(
+            audit_entry=hard_entry, read_result=hard,
+            trade_date=ctx.trade_date, cutoff_at=ctx.cutoff_at)
+        admission = restricted_hard_anchor_admission(
+            audience_view=request.audience_view, read_result=hard,
+            edge=hard_edge, audit_entry=hard_entry,
+            binding_verified=not problems)
+        if problems or not admission.admitted or not semantic_edge_matches(
+                semantic.get((registry.HARD_ANCHOR_NODE_ID,
+                              hard_entry.pinned_version_ref)),
+                hard_edge, upstream_ref=hard_entry.pinned_version_ref):
+            return bad(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                       f"硬锚绑定/窄谓词/语义 {problems} {admission.reason_codes}")
+        hd = hard.descriptor
+        hard_record = SlotVerificationRecord(
+            registry.HARD_ANCHOR_SLOT_ID, registry.HARD_ANCHOR_STOCK_ID,
+            SlotCriticality.NON_CORE_OPTIONAL, hard_entry.pinned_version_ref,
+            hard.pinned_version_ref, hard_entry.content_digest,
+            hd.asset_category, hd.authority_class, hd.producer_module,
+            hd.artifact_kind, hard.read_status, hard.save_status,
+            hd.artifact_status, hd.digest_publish_eligibility,
+            hd.content_digest, hard_edge.verdict, True, False,
+            SlotVerificationVerdict.RESTRICTED_HARD_ANCHOR_DISCLOSURE,
+            tuple(hard_edge.reason_codes), hard_edge.coexisting_ne_present,
+            False, tuple(hard_edge.diagnostics))
+        all_assets = tuple(a for node in registry.CORE_NODES
+                           for a in assets[node.node_id])
         a_src = classify_source_state(
             tuple(records), live.status,
-            has_independent_effective_content=payload.get(
-                "has_independent_effective_content") is True)
+            has_independent_effective_content=has_independent_content(all_assets))
         if a_src in ("A_FAIL", "A_BLK", "A_ALL_NE"):
             cell = classify_generation("R1", a_src, "D1")
-            code = cell.code
-            if a_src == "A_BLK" and any(
-                    r.slot_criticality is SlotCriticality.CRITICALITY_UNVERIFIED_OR_UNDECIDED
-                    for r in records):
-                code = DC.M13_CRITICALITY_UNVERIFIED_OR_UNDECIDED
-            return diagnostic(cell.outcome, _Failure(code, f"C3 {a_src}"))
-        probes = declared_t3_probes(payload)
-        if probes is None:
-            # B3：探针两键缺失/未声明绝不默认空跳过脱敏（B1 硬门
-            # 解冻后生效；显式空元组才算已声明全量为空）。
-            return diagnostic(failed, _Failure(DC.CLIENT_REDACTION_LEAK_DETECTED,
-                                               "raw T3 探针未声明"))
-        sections, disclosures = payload.get("report_sections"), payload.get("disclosures")
-        if not isinstance(sections, (list, tuple)) or not sections or any(
-                not isinstance(b, ReportSectionBlock) for b in sections) \
-                or not isinstance(disclosures, (list, tuple)) or any(
-                    not isinstance(x, DisclosureItem) for x in disclosures):
-            return diagnostic(failed, _Failure(DC.NON_INLINE_ASSET_OR_INTEGRITY_UNVERIFIABLE,
-                                               "上游固化区块缺失（OPEN-M13-10）"))
-        disclosures = list(disclosures)
-        live_code = {ZeroLiveVerificationStatus.VERIFIED_ZERO_LIVE: "VERIFIED_ZERO_LIVE",
-                     ZeroLiveVerificationStatus.LIVE_SNAPSHOT_UNKNOWN:
-                     "LIVE_SNAPSHOT_UNKNOWN"}.get(live.status)
-        if live_code and live_code not in {x.disclosure_code for x in disclosures}:
-            disclosures.append(DisclosureItem(
-                live_code, DisclosureTier.T1_BODY_CRITICAL, "M12_RS05_LIVE_SNAPSHOT",
-                "REGISTRY_LIVE_IDENTITY",
-                "经核验全市场 0 条正式在位主线" if live_code == "VERIFIED_ZERO_LIVE"
-                else "正式在位主线截面不可核验（R-c7）", (request.pinned_result_set_ref,)))
-        model = project_audience(ReportDocumentModel(
-            ReportType.POST_MARKET_REVIEW, request.audience_view, ctx.trade_date,
-            ctx.cutoff_at, READ_SEMANTICS_PHASE1A, tuple(sections),
-            tuple(payload.get("t3_suppression_manifest") or ()),
-            tuple(payload.get("internal_only_audit_sections") or ()),
-            GenerationMode.DETERMINISTIC_TEMPLATE, None, None, tuple(disclosures)))
-        rendered = render_report(model, template, probes)
+            return diagnostic(cell.outcome, _Failure(cell.code, f"C3 {a_src}"))
+        if any(len(assets[n]) != len([r for r in rs.result_set_manifest
+                                      if r.node_id == n
+                                      and r.pinned_version_ref])
+               for n in assets):
+            return bad(DC.M13_CORE_SLOT_BLOCKED_OR_ABSENT_OR_ILLEGAL_WITHHELD,
+                       "核心资产未全准入")
+        verifications = tuple(records) + (hard_record,)
+        try:
+            sections = build_stage4_sections(
+                result_set=rs, root_ref=request.pinned_result_set_ref,
+                root_descriptor=root.descriptor,
+                m02=assets["M02_MARKET_ENVIRONMENT"][0],
+                hard_anchor_descriptor=hd, hard_anchor_payload=hard.payload_view,
+                m05=assets["M05_FIXED_CANDIDATES"][0],
+                m06=tuple(assets["M06_INDUSTRY_LOGIC"]),
+                m07=tuple(assets["M07_MARKET_RECOGNITION"]),
+                m08=assets["M08_MAINLINE_ADJUDICATION"][0],
+                rs05_envelope=envelope, verifications=verifications)
+            disclosures = build_stage4_disclosures(
+                result_set=rs, root_ref=request.pinned_result_set_ref,
+                verifications=verifications,
+                descriptors=(root.descriptor,
+                             *(a.descriptor for a in all_assets), hd))
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            return bad(DC.NON_INLINE_ASSET_OR_INTEGRITY_UNVERIFIABLE,
+                       f"确定性区块/披露组装失败: {exc}", failed)
+        anchors = tuple(sorted(
+            (PinnedRefDigestAnchor(registry.ROOT_SLOT_ID, "MARKET_WIDE",
+                                   request.pinned_result_set_ref,
+                                   root.descriptor.content_digest),
+             *(PinnedRefDigestAnchor(a.slot_id, a.target_scope_key,
+                                     a.descriptor.pinned_version_ref,
+                                     a.descriptor.content_digest)
+               for a in all_assets),
+             PinnedRefDigestAnchor(registry.HARD_ANCHOR_SLOT_ID,
+                                   registry.HARD_ANCHOR_STOCK_ID,
+                                   hd.pinned_version_ref, hd.content_digest)),
+            key=lambda a: (a.slot_id, a.target_scope_key,
+                           a.pinned_version_ref, a.content_digest)))
+        version = derive_report_version(
+            ap_r26_ref=request.pinned_result_set_ref,
+            ap_r26_digest=root.descriptor.content_digest,
+            template_id=template.template_id,
+            template_version=template.template_version,
+            schema_version=template.schema_version,
+            template_digest=registry.TEMPLATE_DIGEST,
+            policy_version=registry.POLICY_VERSION,
+            audience_view=request.audience_view, trade_date=ctx.trade_date,
+            cutoff_at=ctx.cutoff_at, anchors=anchors)
+        if version != request.requested_report_version:
+            return bad(DC.M13_ECHO_OR_BINDING_OR_SCOPE_MISMATCH,
+                       "requested_report_version 重算不符")
+        model = ReportDocumentModel(
+            ReportType.POST_MARKET_REVIEW, request.audience_view,
+            ctx.trade_date, ctx.cutoff_at, READ_SEMANTICS_PHASE1A, sections,
+            (), (), GenerationMode.DETERMINISTIC_TEMPLATE, None, None,
+            disclosures)
+        # 内部视图脱敏探针显式空 + 政策版本在质量区块；显式空不跳过渲染门。
+        rendered = render_report(model, template, T3LeakProbes((), ()))
         cell = classify_generation("R1", a_src, rendered.d_rend)
         if rendered.artifact is None:
             return diagnostic(cell.outcome, _Failure(rendered.code or cell.code,
                                                      rendered.message))
-        return self._finish_draft(request, template, m12, model, rendered.artifact,
-                                  cell.outcome, tuple(anchors), diagnostic)
+        gate = cap_stage4_gate(cell.outcome, restricted_present=True)
+        return self._finish_draft(request, template, m12, model,
+                                  rendered.artifact, gate, anchors,
+                                  diagnostic, edges=tuple(edges))
 
     def _draft_payload(self, *, model, artifact, gate, version, parent, template,
                        ap_r26_ref, anchors, audit=None) -> ReportDraftSavePayload:
@@ -1999,7 +2847,7 @@ class M13ReportService:
             return "AUTH_GUARD", DC.PERMISSION_DENIED
         return None, None
 
-    def _save_draft(self, ctx, m12, p: ReportDraftSavePayload, entry):
+    def _save_draft(self, ctx, m12, p: ReportDraftSavePayload, entry, *, edges=()):
         """回 (WrSaveOutcome, receipt, ReportVersionRecord|None)。"""
         if ctx.execution_mode in READONLY_MODES:
             return classify_wr_save(entry, "WA2", failure_kind="READONLY"), None, None
@@ -2023,7 +2871,7 @@ class M13ReportService:
                 p.report_content_digest,
                 ArtifactStatus.COMPLETE if p.report_gate_status is ReportGateStatus.GENERATED
                 else ArtifactStatus.PARTIAL,
-                eligibility, p, (), p.referenced_pinned_versions, (),
+                eligibility, p, (), p.referenced_pinned_versions, tuple(edges),
                 target_scope_key="MARKET_WIDE", parent_version_ref=p.parent_report_version_ref,
                 report_type=p.report_type.value, template_version=p.template_version,
                 referenced_pinned_versions=p.referenced_pinned_versions,
@@ -2070,7 +2918,7 @@ class M13ReportService:
         return outcome, receipt, record
 
     def _finish_draft(self, request, template, m12, model, artifact, gate, anchors,
-                      diagnostic):
+                      diagnostic, *, edges=()):
         ctx = request.context
         try:
             p = self._draft_payload(model=model, artifact=artifact, gate=gate,
@@ -2086,7 +2934,7 @@ class M13ReportService:
                 PublishState.NOT_PUBLISHED, PublishEligibility.NOT_PUBLISHED, True, True,
                 None, artifact, None, None, None)
         outcome, receipt, record = self._save_draft(
-            ctx, m12, p, M13OperationKind.GENERATE_REPORT)
+            ctx, m12, p, M13OperationKind.GENERATE_REPORT, edges=edges)
         if record is None:
             envelope = ReportWrSaveFailureEnvelope(
                 ctx.run_id, ctx.correlation_id, WrRecordNamespace.REPORT_DRAFT,

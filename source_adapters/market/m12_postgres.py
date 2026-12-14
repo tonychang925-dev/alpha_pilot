@@ -58,6 +58,9 @@ replaced by a fallback.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import importlib
 import json
 import math
@@ -137,6 +140,13 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # frozen digest verifier (e.g. M11) must extend this set in the same
 # change: until then such a payload fails closed at encode time rather
 # than being admitted by a prefix rule.
+# Stage 4 measured the two new roots the same way (2026-12-14, transitive
+# init-field closure, no unresolved annotation): CW
+# ``PostMarketReviewResultSet`` 27 classes, 3 already present, 24 added
+# (m05.SaveStatus; m12.AssetCategory/AuthorityClass/SnapshotDomain; 20
+# m14 classes); WR ``ReportDraftSavePayload`` 20 classes, all 20 added.
+# 244 + 44 = 288.  Approval/publish payload classes are deliberately not
+# in either closure and stay unlisted.
 FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     # core.contracts.m01 (5; M05 closure + directory audit, stage 1)
     ("core.contracts.m01", "Diagnostic"),
@@ -161,7 +171,7 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m03", "RC032VolumePriceSubResult"),
     ("core.contracts.m03", "ResultUsage"), ("core.contracts.m03", "SemanticAssessment"),
     ("core.contracts.m03", "SubResultStatus"),
-    # core.contracts.m05 (12)
+    # core.contracts.m05 (13; +SaveStatus, stage-4 CW closure)
     ("core.contracts.m05", "AggregationEvidence"),
     ("core.contracts.m05", "AppliedInclusionRecord"),
     ("core.contracts.m05", "ArtifactStatus"),
@@ -173,6 +183,7 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m05", "MemberIdentityDiagnostic"),
     ("core.contracts.m05", "PublishEligibility"),
     ("core.contracts.m05", "RawHotspotRef"),
+    ("core.contracts.m05", "SaveStatus"),
     ("core.contracts.m05", "UnmappedHotspotRecord"),
     # core.contracts.m08 (20)
     ("core.contracts.m08", "AdjudicationDisposition"),
@@ -376,15 +387,61 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m07", "SemanticEvaluationSlot"),
     ("core.contracts.m07", "SourceQualityEntry"),
     ("core.contracts.m07", "TopPerformerFact"),
-    # core.contracts.m12 (6; anchor audit added stage 1)
+    # core.contracts.m12 (9; anchor audit stage 1; +3 stage-4 CW closure)
+    ("core.contracts.m12", "AssetCategory"),
     ("core.contracts.m12", "AuditAccessRecord"),
+    ("core.contracts.m12", "AuthorityClass"),
     ("core.contracts.m12", "AuthorizationDecisionKind"),
     ("core.contracts.m12", "EvidenceRef"), ("core.contracts.m12", "ExecutionMode"),
     ("core.contracts.m12", "OperationChannel"),
     ("core.contracts.m12", "Rs05InternalAnchorAuditRecord"),
+    ("core.contracts.m12", "SnapshotDomain"),
+    # core.contracts.m13 (20; stage-4 WR closure, ReportDraftSavePayload)
+    ("core.contracts.m13", "ApprovalState"),
+    ("core.contracts.m13", "AssetDeliveryMode"),
+    ("core.contracts.m13", "AudienceView"),
+    ("core.contracts.m13", "DisclosureItem"),
+    ("core.contracts.m13", "DisclosureTier"),
+    ("core.contracts.m13", "EmbeddedChartEntry"),
+    ("core.contracts.m13", "EpistemicLayer"),
+    ("core.contracts.m13", "GenerationMode"),
+    ("core.contracts.m13", "PinnedRefDigestAnchor"),
+    ("core.contracts.m13", "PublishState"),
+    ("core.contracts.m13", "ReportDocumentModel"),
+    ("core.contracts.m13", "ReportDraftSavePayload"),
+    ("core.contracts.m13", "ReportEditAuditPayload"),
+    ("core.contracts.m13", "ReportGateStatus"),
+    ("core.contracts.m13", "ReportSectionBlock"),
+    ("core.contracts.m13", "ReportType"),
+    ("core.contracts.m13", "SectionDomain"),
+    ("core.contracts.m13", "StatementCategory"),
+    ("core.contracts.m13", "T3SuppressionEntry"),
+    ("core.contracts.m13", "WrRecordNamespace"),
+    # core.contracts.m14 (20; stage-4 CW closure, PostMarketReviewResultSet)
+    ("core.contracts.m14", "AssemblyEdgeClass"),
+    ("core.contracts.m14", "AssemblyNodeExecutionRecord"),
+    ("core.contracts.m14", "AssemblySafetyGuardrails"),
+    ("core.contracts.m14", "AuditOnlyPinnedRefEntry"),
+    ("core.contracts.m14", "CapabilityVersionSpec"),
+    ("core.contracts.m14", "DeclaredNodeRole"),
+    ("core.contracts.m14", "ExplicitGapDisclosureEntry"),
+    ("core.contracts.m14", "FormalHistoryAnchorBundle"),
+    ("core.contracts.m14", "FullMarketLiveAnchorProjection"),
+    ("core.contracts.m14", "ImplicatedAnchorVerdict"),
+    ("core.contracts.m14", "ImplicatedRs05AnchorProjection"),
+    ("core.contracts.m14", "LiveAnchorVerdict"),
+    ("core.contracts.m14", "M14DiagnosticCode"),
+    ("core.contracts.m14", "M14ScopeTag"),
+    ("core.contracts.m14", "NodeAssemblyDisposition"),
+    ("core.contracts.m14", "ParameterComparisonBindingRecord"),
+    ("core.contracts.m14", "PinnedModuleRefEntry"),
+    ("core.contracts.m14", "PostMarketReviewResultSet"),
+    ("core.contracts.m14", "RecipeKind"),
+    ("core.contracts.m14", "SemanticHandoverEdgeProjection"),
 })
 
 _TYPE_MARKER = "__m12_type__"
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
 # ---------------------------------------------------------------------------
@@ -403,12 +460,21 @@ def encode_typed_json(value: Any) -> Any:
 
     Raises ``TypeError`` for anything outside the supported set (dataclasses
     and enums in ``FROZEN_TYPED_JSON_CLASSES`` only, date, aware datetime, tuple,
-    list, frozenset, dict/Mapping, Decimal, str/int/float/bool/None) and
-    ``ValueError`` for naive datetimes and non-finite numbers.  There is no
-    best-effort fallback encoding.
+    list, frozenset, dict/Mapping, Decimal, exact ``bytes``,
+    str/int/float/bool/None) and ``ValueError`` for naive datetimes and
+    non-finite numbers.  There is no best-effort fallback encoding.
+    ``bytes`` carries no length limit here: any production limit belongs
+    to the owning digest verifier and its registry, not to this codec.
     """
     if value is None or isinstance(value, bool):
         return value
+    if type(value) is bytes:  # exact only: bytearray/memoryview/subclasses reject
+        return {
+            _TYPE_MARKER: "bytes",
+            "base64": base64.b64encode(value).decode("ascii"),
+            "sha256": hashlib.sha256(value).hexdigest(),
+            "length": len(value),
+        }
     if isinstance(value, Enum):  # before int/str: contract enums are str Enums
         _require_contract_class(type(value))
         return {
@@ -541,6 +607,29 @@ def decode_typed_json(data: Any) -> Any:
             except TypeError as exc:
                 raise _corrupted(f"unhashable dict key {key!r}: {exc}") from exc
         return result
+    if tag == "bytes":
+        if set(data) != {_TYPE_MARKER, "base64", "sha256", "length"}:
+            raise _corrupted(
+                f"bytes key set mismatch: {sorted(str(k) for k in data)}")
+        encoded, digest, length = data["base64"], data["sha256"], data["length"]
+        if type(length) is not int:  # exact int; bool is not a length
+            raise _corrupted(f"bytes length is not an exact int: {length!r}")
+        if type(encoded) is not str:
+            raise _corrupted(f"bytes base64 is not a string: {type(encoded).__name__}")
+        if type(digest) is not str or not _SHA256_HEX.fullmatch(digest):
+            raise _corrupted(f"bytes sha256 is not lowercase 64-hex: {digest!r}")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise _corrupted(f"bytes base64 is not strictly decodable: {exc}") from exc
+        if base64.b64encode(raw).decode("ascii") != encoded:
+            raise _corrupted("bytes base64 is not in canonical form")
+        if length != len(raw):
+            raise _corrupted(
+                f"bytes length mismatch: stored {length}, actual {len(raw)}")
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise _corrupted("bytes sha256 mismatch")
+        return raw
     if tag == "float":
         try:
             number = float(data["value"])
