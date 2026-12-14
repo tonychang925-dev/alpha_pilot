@@ -147,6 +147,12 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # m14 classes); WR ``ReportDraftSavePayload`` 20 classes, all 20 added.
 # 244 + 44 = 288.  Approval/publish payload classes are deliberately not
 # in either closure and stay unlisted.
+# Stage 5a approved lists (Mira #15 7695241765 item 5; appendix final
+# M11 section VIII): M03 +8 exact classes (3 evidence groups + 5 V2
+# wrappers), M11 +17 exact classes (E2 closure 20 = 3 already listed
+# + 17).  288 + 8 + 17 = 313 by the approved lists; the close-out must
+# re-measure the transitive closure from the final saved payload roots
+# after M03 reconciliation and stop on any difference.
 FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     # core.contracts.m01 (5; M05 closure + directory audit, stage 1)
     ("core.contracts.m01", "Diagnostic"),
@@ -154,7 +160,7 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m01", "SnapshotContentIdentity"),
     ("core.contracts.m01", "DirectorySnapshotRunAuditRecord"),
     ("core.contracts.m01", "SnapshotRunAuditEntry"),
-    # core.contracts.m03 (20)
+    # core.contracts.m03 (28; +8 stage-5a exact classes)
     ("core.contracts.m03", "CompletenessEvidence"),
     ("core.contracts.m03", "CompositeStatus"),
     ("core.contracts.m03", "DeferredGapRecord"), ("core.contracts.m03", "FieldStatus"),
@@ -171,6 +177,14 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m03", "RC032VolumePriceSubResult"),
     ("core.contracts.m03", "ResultUsage"), ("core.contracts.m03", "SemanticAssessment"),
     ("core.contracts.m03", "SubResultStatus"),
+    ("core.contracts.m03", "HighVolumeColumnEvidence"),
+    ("core.contracts.m03", "M03ObjectResultV2"),
+    ("core.contracts.m03", "RC031FactualMetricsV2"),
+    ("core.contracts.m03", "RC031MaTrendSubResultV2"),
+    ("core.contracts.m03", "RC032FactualMetricsV2"),
+    ("core.contracts.m03", "RC032VolumePriceSubResultV2"),
+    ("core.contracts.m03", "RelativeStrengthEvidence"),
+    ("core.contracts.m03", "TrendTemplateEvidence"),
     # core.contracts.m05 (13; +SaveStatus, stage-4 CW closure)
     ("core.contracts.m05", "AggregationEvidence"),
     ("core.contracts.m05", "AppliedInclusionRecord"),
@@ -438,6 +452,24 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m14", "PostMarketReviewResultSet"),
     ("core.contracts.m14", "RecipeKind"),
     ("core.contracts.m14", "SemanticHandoverEdgeProjection"),
+    # core.contracts.m11 (17; stage-5a E2 closure, exact classes only)
+    ("core.contracts.m11", "ComponentStatusRecord"),
+    ("core.contracts.m11", "E2SummaryCounts"),
+    ("core.contracts.m11", "FormalPoolBoundaryDeclaration"),
+    ("core.contracts.m11", "HardGateAudit"),
+    ("core.contracts.m11", "HardGateOutcome"),
+    ("core.contracts.m11", "HistoricalObservationStatus"),
+    ("core.contracts.m11", "IndependentTwoBoardObservationItem"),
+    ("core.contracts.m11", "IndependentTwoBoardObservationResult"),
+    ("core.contracts.m11", "M11EntryKind"),
+    ("core.contracts.m11", "M11StageId"),
+    ("core.contracts.m11", "ObservationDisposition"),
+    ("core.contracts.m11", "ObservationQualificationLayer"),
+    ("core.contracts.m11", "QualificationDomainType"),
+    ("core.contracts.m11", "QualificationKey"),
+    ("core.contracts.m11", "SecurityBoard"),
+    ("core.contracts.m11", "TwoBoardFactLayer"),
+    ("core.contracts.m11", "TwoBoardFactStatus"),
 })
 
 _TYPE_MARKER = "__m12_type__"
