@@ -981,6 +981,67 @@ class Stage4PackageB(unittest.TestCase):
             self.assertTrue(problems(desc), desc)
         self.assertTrue(problems(body={"candidates": []}))
 
+    def test_m02_current_read_requires_descriptor_and_all_five_sources(self):
+        # Mira #15 7687935739：真实 ProvenanceRecord/InputSourceProvenance，
+        # descriptor 与五源全核；任一不满足只落既有 read_semantics 拒识。
+        from core.contracts.m12 import AssetDescriptor, PinnedAssetReadResult
+        from engines.market_state_engine.m02_market_env import (
+            compute_content_digest)
+        from engines.support_engine.m14_assembly import _payload_facts
+        from tests.unit.test_e2e_stage2_m02m04 import _composite
+        body = replace(_composite(), cutoff_at=CUTOFF)
+        body = replace(body, content_digest=compute_content_digest(body))
+        node = {n.node_id: n for n in REG.CORE_NODES}[
+            "M02_MARKET_ENVIRONMENT"]
+        ref = ("m12:CORE_AUTHORITATIVE:M02:"
+               "MARKET_ENVIRONMENT_COMPOSITE:m02-v1")
+        descriptor = AssetDescriptor(
+            AssetCategory.CORE_AUTHORITATIVE,
+            AuthorityClass.CORE_AUTHORITATIVE_RESEARCH, WritePortKind.RW,
+            "M02", "MARKET_ENVIRONMENT_COMPOSITE", "m02-v1", ref,
+            "market:m02_market_environment", DAY, CUTOFF, "CURRENT_READ",
+            "M02-v0.3", "M02-v0.3", "M02-DIGEST-v2", body.content_digest,
+            AS.PARTIAL, PE.PUBLISHABLE_WITH_LIMITS, CUTOFF,
+            target_scope_key="MARKET_WIDE")
+
+        def problems(payload=body, desc=descriptor):
+            return reused_binding_problems(
+                node=node, target_scope_key="MARKET_WIDE", requested_ref=ref,
+                result=PinnedAssetReadResult(
+                    AS.COMPLETE, SaveStatus.SAVED, ref,
+                    desc.digest_publish_eligibility, desc.artifact_status,
+                    desc, payload),
+                capability=REG.CAPABILITY_VERSION_BY_MODULE["M02"],
+                trade_date=DAY, cutoff_at=CUTOFF,
+                read_semantics="CURRENT_READ")
+
+        self.assertEqual("CURRENT_READ",
+                         _payload_facts(body, "CURRENT_READ")["semantics"])
+        self.assertNotIn("read_semantics", problems())
+        sources = body.provenance.input_sources
+        variants = (
+            replace(body, provenance=replace(
+                body.provenance, strict_pit=True)),
+            replace(body, provenance=replace(
+                body.provenance, input_sources=sources[:4])),
+            replace(body, provenance=replace(
+                body.provenance,
+                input_sources=(replace(sources[0],
+                                       read_semantics="STRICT_PIT"),)
+                + sources[1:])),
+        )
+        for variant in variants:
+            variant = replace(
+                variant, content_digest=compute_content_digest(variant))
+            self.assertIsNone(
+                _payload_facts(variant, "CURRENT_READ")["semantics"])
+            self.assertIn("read_semantics", problems(
+                variant, replace(descriptor,
+                                 content_digest=variant.content_digest)))
+        self.assertIsNone(_payload_facts(body, "STRICT_PIT")["semantics"])
+        self.assertIn("read_semantics", problems(
+            desc=replace(descriptor, read_semantics="STRICT_PIT")))
+
     def _hard_anchor_descriptor(self):
         from core.contracts.m01 import Diagnostic as Diag
         from core.contracts.m02 import EquityDailyAnchorSnapshot, PublishEligibility as M02PE

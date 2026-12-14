@@ -93,7 +93,8 @@ from zoneinfo import ZoneInfo
 
 from core.contracts.m01 import Diagnostic
 from core.contracts.m02 import (
-    EquityDailyAnchorSnapshot, MarketEnvironmentComposite,
+    EquityDailyAnchorSnapshot, InputSourceProvenance,
+    MarketEnvironmentComposite, ProvenanceRecord,
     PublishEligibility as _M02PE)
 from core.contracts.m05 import (
     ArtifactStatus, FixedCandidateSet, PublishEligibility, SaveStatus,
@@ -1145,7 +1146,8 @@ def _payload_scope_version(payload: Any) -> str | None:
     return None   # M02 复合 / M05 / 硬锚：冻结形 scope 恒 None
 
 
-def _payload_facts(payload: Any) -> dict[str, Any] | None:
+def _payload_facts(payload: Any,
+                   descriptor_read_semantics: str) -> dict[str, Any] | None:
     """exact 已知类型的状态/版本/身份投影；未知或子类回 None。
 
     conflict 按 exact 类型表：仅 M07 有冻结通道且只认 exact bool，
@@ -1153,10 +1155,19 @@ def _payload_facts(payload: Any) -> dict[str, Any] | None:
     """
     t = type(payload)
     if t is MarketEnvironmentComposite:
+        provenance = payload.provenance
+        semantics = READ_SEMANTICS_PHASE1A if (
+            descriptor_read_semantics == READ_SEMANTICS_PHASE1A
+            and type(provenance) is ProvenanceRecord
+            and provenance.strict_pit is False
+            and type(provenance.input_sources) is tuple
+            and len(provenance.input_sources) == 5
+            and all(type(source) is InputSourceProvenance
+                    and source.read_semantics == READ_SEMANTICS_PHASE1A
+                    for source in provenance.input_sources)) else None
         return dict(status=payload.composite_status, contract=None,
                     rule=payload.rule_version, schema=None,
-                    semantics=payload.provenance.read_semantics
-                    if payload.provenance is not None else None,
+                    semantics=semantics,
                     identity=MARKET_WIDE_SCOPE_KEY, conflict=False)
     if t is FixedCandidateSet:
         return dict(status=payload.artifact_status, contract=None,
@@ -1225,7 +1236,7 @@ def _common_binding_problems(*, requested_ref: str,
         out.append("pinned_version_ref")
     if type(d) is not AssetDescriptor or payload is None:
         return out + ["descriptor_or_payload"]
-    facts = _payload_facts(payload)
+    facts = _payload_facts(payload, d.read_semantics)
     if facts is None:
         return out + ["payload_type"]
     checks = {
@@ -1290,7 +1301,7 @@ def reused_binding_problems(
     kind, digest_fn, schema = _PAYLOAD_SPECS[node.node_id]
     if type(payload) is not kind:
         return tuple(dict.fromkeys([*out, "payload_type"]))
-    facts = _payload_facts(payload)
+    facts = _payload_facts(payload, d.read_semantics)
     checks = {
         "producer_module": d.producer_module == node.producer_module,
         "artifact_kind": d.artifact_kind == node.artifact_kind,
