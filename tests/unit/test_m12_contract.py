@@ -522,7 +522,7 @@ class TestGoldenVectors(unittest.TestCase):
                          registry.verify(save_request(payload, payload_envelope={"x": 1})).error_code)
         self.assertEqual({
             ("M03", "M03-DIGEST-v1", None), ("M05", "M05-DIGEST-v2", None),
-            ("M08", "M08-DIGEST-v1", None), ("M09", "M09-DIGEST-v1", None),
+            ("M08", "M08-DIGEST-v1", "MAINLINE_ESTABLISHMENT_ADJUDICATION"), ("M09", "M09-DIGEST-v1", None),
             ("M10", "M10-DIGEST-v1", None),
             ("M02", "M02-DIGEST-v2", "MARKET_ENVIRONMENT_COMPOSITE"),
             ("M02", "M02-EQUITY-ANCHOR-DIGEST-v1", "EQUITY_DAILY_ANCHOR_SNAPSHOT"),
@@ -534,7 +534,7 @@ class TestGoldenVectors(unittest.TestCase):
             ("M06", "M06-DIGEST-v1", "INDUSTRY_LOGIC_EVALUATION"),
             ("M06", "M06-RESEARCH-DIGEST-v1", "INDUSTRY_LOGIC_RESEARCH_EVALUATION"),
             ("M07", "M07-DIGEST-v2", "MARKET_RECOGNITION_RESULT"),
-        }, set(registry.registered_routes()))  # 阶段2新路由全精确 kind，无 None 兜底
+        }, set(registry.registered_routes()))  # 阶段2/3 新路由全精确 kind，无 None 兜底
 
     def test_gv02_receipt_complement(self):
         self.assertEqual(64, len(D_M03))

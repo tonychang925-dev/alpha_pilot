@@ -495,7 +495,8 @@ class M08ContractPureFunctionTests(unittest.TestCase):
             open_ids,
         )
         open_status_map = {item[0]: item[1] for item in M08_OPEN_ITEMS}
-        self.assertEqual("OPEN", open_status_map["OPEN-M08-01"])
+        self.assertEqual("APPROVED_C4_STAGE3_APPENDIX_AUDIT_PENDING",
+                         open_status_map["OPEN-M08-01"])
         self.assertEqual("CLOSED", open_status_map["OPEN-M08-02"])
         self.assertEqual("OPEN", open_status_map["OPEN-M08-03"])
         self.assertEqual("OPEN", open_status_map["OPEN-M08-04"])
@@ -971,11 +972,12 @@ class M08ContractPureFunctionTests(unittest.TestCase):
                 "M08_M06_CONTRACT_VIOLATION",
             ),
         ]
-        # (b) M07 WITHHELD (OPEN-M08-01 fail-closed) or save_status != SAVED
+        # (b) M07 NOT_PUBLISHED (credible WITHHELD now enters ROW_10 under
+        # the approved C4 protocol; see M08Stage3C4ReceiptQueueTests) or unsaved
         cases_b: list[tuple[PinnedM06ReadResult | None, M07MarketResultView, str]] = [
             (
                 PinnedM06ReadResult(ArtifactStatus.COMPLETE, m06_ok),
-                replace(m07_credible_unk, publish_eligibility=PublishEligibility.WITHHELD),
+                replace(m07_credible_unk, publish_eligibility=PublishEligibility.NOT_PUBLISHED),
                 "M08_M07_PUBLISH_DISALLOWED",
             ),
             (
@@ -2079,6 +2081,217 @@ class M08ContractPureFunctionTests(unittest.TestCase):
         self.assertEqual(ArtifactStatus.BLOCKED, st)
         self.assertIn("M08_M06_CONTRACT_VIOLATION", codes)
 
+
+class M08Stage3C4ReceiptQueueTests(unittest.TestCase):
+    """Stage-3 C4 narrow exception, F-12 receipt and queue closure.
+
+    Pure immutable rows into the real engine only; no doubles of any layer.
+    """
+
+    def _evaluate_one(self, m06, m07):
+        out = evaluate_mainline_adjudication_from_inputs(
+            _make_req(bindings=(CandidateEvalBinding(
+                "1", m06.pinned_version_ref, m07.pinned_version_ref),)),
+            M08PureInputBundle(
+                m05_read_result=_make_m05_read(_make_m05_set((_make_cluster("1"),))),
+                m06_reads_by_ref=((
+                    m06.pinned_version_ref or "",
+                    PinnedM06ReadResult(ArtifactStatus.COMPLETE, m06)),),
+                m07_reads_by_ref=((
+                    m07.pinned_version_ref or "",
+                    PinnedM07ReadResult(ArtifactStatus.COMPLETE, m07)),),
+            ),
+        )
+        assert out.batch_result is not None
+        return out.batch_result
+
+    def _credible_withheld(self, coverage):
+        return _make_m07_view(
+            "1",
+            effective_market_state=EffectiveMarketState.UNKNOWN,
+            scope_coverage_state=coverage,
+            has_internal_scope_conflict=False,
+            artifact_status=ArtifactStatus.UNKNOWN,
+            publish_eligibility=PublishEligibility.WITHHELD,
+            diagnostics=(Diagnostic(
+                code="M07_COVERAGE_UNKNOWN", field="scope_coverage_state",
+                key=("1",), message="upstream credible unknown"),),
+        )
+
+    def test_c4_credible_withheld_unknown_s1_s3_enters_row_10(self) -> None:
+        for coverage in (ScopeCoverageState.FULL_COVERED,
+                         ScopeCoverageState.LOCAL_REP_ONLY,
+                         ScopeCoverageState.INSUFFICIENT_COVERAGE):
+            with self.subTest(coverage=coverage):
+                batch = self._evaluate_one(
+                    _make_m06_view("1"), self._credible_withheld(coverage))
+                dec = batch.decisions[0]
+                self.assertEqual(MatrixRowId.ROW_10, dec.matched_matrix_row)
+                self.assertEqual(AdjudicationDisposition.MATRIX_ADJUDICATED,
+                                 dec.adjudication_disposition)
+                self.assertNotIn("M08_M07_PUBLISH_DISALLOWED",
+                                 dec.decision_reason_codes)
+                codes = {d.code for d in dec.diagnostics}
+                self.assertIn("M07_COVERAGE_UNKNOWN", codes)  # payload diag kept
+                self.assertNotIn("M08_M07_PUBLISH_DISALLOWED", codes)
+                self.assertEqual((), batch.review_queue_proposals)
+        # Existing publishable path is not tightened by C4.
+        dec = self._evaluate_one(
+            _make_m06_view("1"),
+            replace(self._credible_withheld(ScopeCoverageState.LOCAL_REP_ONLY),
+                    publish_eligibility=PublishEligibility.PUBLISHABLE),
+        ).decisions[0]
+        self.assertEqual(MatrixRowId.ROW_10, dec.matched_matrix_row)
+
+    def test_c4_untrusted_or_conflicting_withheld_stays_row_12(self) -> None:
+        base = self._credible_withheld(ScopeCoverageState.LOCAL_REP_ONLY)
+        cases = {
+            "s4": (replace(base, scope_coverage_state=(
+                        ScopeCoverageState.UNRESOLVED_OR_CONFLICT)),
+                   "M08_M07_SCOPE_CONFLICT"),
+            "conflict_true": (replace(base, has_internal_scope_conflict=True),
+                              "M08_M07_SCOPE_CONFLICT"),
+            "conflict_none": (replace(base, has_internal_scope_conflict=None),
+                              "M08_M07_CONTRACT_VIOLATION"),
+            "binding": (replace(base, scope_version="m05-other-v9"),
+                        "M08_SCOPE_BINDING_MISMATCH"),
+            "cutoff": (replace(base, cutoff_at=CUTOFF_M08_SH + timedelta(minutes=1)),
+                       "M08_CUTOFF_ORDER_VIOLATION"),
+            "blocked_artifact": (replace(base, artifact_status=ArtifactStatus.BLOCKED),
+                                 "M08_M07_CONTRACT_VIOLATION"),
+            "not_evaluable": (replace(
+                                  base,
+                                  artifact_status=ArtifactStatus.NOT_EVALUABLE),
+                              "M08_M07_CONTRACT_VIOLATION"),
+            "not_published": (replace(
+                                  base,
+                                  publish_eligibility=PublishEligibility.NOT_PUBLISHED),
+                              "M08_M07_PUBLISH_DISALLOWED"),
+            "unsaved": (replace(base, save_status=SaveStatus.NOT_ATTEMPTED),
+                        "M08_UPSTREAM_MISSING_OR_UNPINNED"),
+            "withheld_positive": (
+                _make_m07_view(
+                    "1", effective_market_state=EffectiveMarketState.STRONG,
+                    scope_coverage_state=ScopeCoverageState.FULL_COVERED,
+                    artifact_status=ArtifactStatus.COMPLETE,
+                    publish_eligibility=PublishEligibility.WITHHELD),
+                "M08_M07_PUBLISH_DISALLOWED"),
+            "positive_non_full": (
+                _make_m07_view(
+                    "1", effective_market_state=EffectiveMarketState.STRONG,
+                    scope_coverage_state=ScopeCoverageState.LOCAL_REP_ONLY),
+                "M08_M07_CONTRACT_VIOLATION"),
+        }
+        for name, (m07, expected) in cases.items():
+            with self.subTest(case=name):
+                dec = self._evaluate_one(_make_m06_view("1"), m07).decisions[0]
+                self.assertEqual(MatrixRowId.ROW_12, dec.matched_matrix_row)
+                self.assertIn(expected, dec.decision_reason_codes)
+
+    def test_c4_row_12_priority_and_no_m06_exception(self) -> None:
+        credible = self._credible_withheld(ScopeCoverageState.INSUFFICIENT_COVERAGE)
+        # Any M06 rejection keeps the whole candidate on ROW_12, with the
+        # M07 publish violation still reported: the exemption applies only
+        # when it is the candidate's sole violation.
+        dec = self._evaluate_one(
+            replace(_make_m06_view("1"), m05_candidate_set_version="m05-other-v9"),
+            credible).decisions[0]
+        self.assertEqual(MatrixRowId.ROW_12, dec.matched_matrix_row)
+        self.assertIn("M08_SCOPE_BINDING_MISMATCH", dec.decision_reason_codes)
+        self.assertIn("M08_M07_PUBLISH_DISALLOWED", dec.decision_reason_codes)
+        # M06 has no symmetric exception, even for a legal triplet, and the
+        # formal S-leg NOT_EVALUABLE/null shape is never let through.
+        for m06 in (
+            replace(_make_m06_view("1"),
+                    publish_eligibility=PublishEligibility.WITHHELD),
+            _make_m06_view(
+                "1", logic_state=None, logic_level=None,
+                line_classification=None, logic_type=None,
+                artifact_status=ArtifactStatus.NOT_EVALUABLE,
+                publish_eligibility=PublishEligibility.WITHHELD),
+        ):
+            dec = self._evaluate_one(m06, _make_m07_view("1")).decisions[0]
+            self.assertEqual(MatrixRowId.ROW_12, dec.matched_matrix_row)
+            self.assertIn("M08_M06_PUBLISH_DISALLOWED", dec.decision_reason_codes)
+
+    def test_queue_36_legal_cells_no_leak(self) -> None:
+        cells = established = 0
+        for logic_state, logic_level, line in sorted(
+                VALID_M06_TRIPLETS, key=lambda t: tuple(x.value for x in t)):
+            for market in EffectiveMarketState:
+                m06 = _make_m06_view(
+                    "1", logic_state=logic_state, logic_level=logic_level,
+                    line_classification=line)
+                if market is EffectiveMarketState.UNKNOWN:
+                    m07 = self._credible_withheld(
+                        ScopeCoverageState.INSUFFICIENT_COVERAGE)
+                else:
+                    m07 = _make_m07_view("1", effective_market_state=market)
+                batch = self._evaluate_one(m06, m07)
+                dec = batch.decisions[0]
+                cells += 1
+                self.assertEqual(AdjudicationDisposition.MATRIX_ADJUDICATED,
+                                 dec.adjudication_disposition)
+                if dec.mainline_decision is MainlineDecision.ESTABLISHED:
+                    established += 1
+                    self.assertEqual(OneDayTourDecision.NO,
+                                     dec.one_day_tour_decision)
+                    self.assertEqual(1, len(batch.review_queue_proposals))
+                    prop = batch.review_queue_proposals[0]
+                    self.assertTrue(prop.requires_human_confirmation)
+                    self.assertFalse(prop.formal_effect_applied)
+                else:
+                    self.assertEqual((), batch.review_queue_proposals)
+        self.assertEqual(36, cells)
+        self.assertGreater(established, 0)
+
+    def test_receipt_tail_extension_and_diagnostics_passthrough(self) -> None:
+        # Old positional shape: fourth position is still error_code.
+        old = AdjudicationHandoverReceipt(
+            SaveStatus.SAVE_FAILED, None, None, "M08_ADJUDICATION_VERSION_CONFLICT")
+        self.assertEqual("M08_ADJUDICATION_VERSION_CONFLICT", old.error_code)
+        self.assertFalse(old.idempotent_reused)
+        self.assertEqual((), old.diagnostics)
+        self.assertIsNone(old.persisted_at)
+
+        req, bundle = _build_golden_inputs()
+        batch = evaluate_mainline_adjudication_from_inputs(req, bundle).batch_result
+        assert batch is not None
+        diag = Diagnostic(code="M12_VERSION_CONFLICT", field="natural_version_key",
+                          key=(batch.adjudication_version,),
+                          message="original M12 diagnostic")
+        saved = apply_adjudication_handover_receipt(
+            batch, persist_to_m12=True,
+            receipt=AdjudicationHandoverReceipt(
+                SaveStatus.SAVED, "m12:m08:v1", batch.content_digest,
+                idempotent_reused=True, diagnostics=(diag,),
+                persisted_at=datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)))
+        self.assertEqual(SaveStatus.SAVED, saved.save_status)
+        self.assertEqual((diag,), saved.handover_diagnostics)
+        # Conflict: mapped M08 code plus the original M12 diagnostic.
+        conflict = apply_adjudication_handover_receipt(
+            batch, persist_to_m12=True,
+            receipt=replace(old, diagnostics=(diag,)))
+        self.assertEqual(SaveStatus.SAVE_FAILED, conflict.save_status)
+        self.assertEqual(
+            {"M08_ADJUDICATION_VERSION_CONFLICT", "M12_VERSION_CONFLICT"},
+            {d.code for d in conflict.handover_diagnostics})
+        # Non-None persisted_at must be aware UTC; reused only on SAVED.
+        for receipt in (
+            AdjudicationHandoverReceipt(
+                SaveStatus.SAVED, "m12:m08:v1", batch.content_digest,
+                persisted_at=datetime(2026, 12, 3, 16, 0)),
+            AdjudicationHandoverReceipt(
+                SaveStatus.SAVED, "m12:m08:v1", batch.content_digest,
+                persisted_at=CUTOFF_M08_SH),
+            AdjudicationHandoverReceipt(
+                SaveStatus.SAVE_FAILED, None, None, "X", idempotent_reused=True),
+        ):
+            out = apply_adjudication_handover_receipt(
+                batch, persist_to_m12=True, receipt=receipt)
+            self.assertEqual(SaveStatus.SAVE_FAILED, out.save_status)
+            self.assertIn("M08_M12_SAVE_FAILED",
+                          {d.code for d in out.handover_diagnostics})
 
 if __name__ == "__main__":
     unittest.main()

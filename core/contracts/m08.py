@@ -36,6 +36,19 @@ READ_SEMANTICS_PHASE1A = "CURRENT_READ"
 BELIEF_PROXY_USAGE_MODE = "REFERENCE_DISPLAY_ONLY"
 M08_PRODUCER_MODULE = "M08"
 M08_ARTIFACT_KIND = "MAINLINE_ESTABLISHMENT_ADJUDICATION"
+M08_SUBJECT_REF = "market:m08_mainline_establishment_adjudication"
+M08_ADJUDICATION_VERSION_CONFLICT = "M08_ADJUDICATION_VERSION_CONFLICT"
+# Stage-3 save disclosures approved 2026-12-13 (approval 7673494118 item 4).
+# Stored in deterministic sorted order; run/time literals are forbidden here.
+M08_STAGE3_REQUIRED_LIMITATIONS: tuple[str, ...] = tuple(sorted((
+    "CURRENT_READ_NOT_PIT",
+    "FORMAL_S_LEG_NOT_ENABLED",
+    "HANDOVER_EDGES_NOT_ISSUED_STAGE3",
+    "C4_CREDIBLE_UNKNOWN_PROTOCOL_STAGE3",
+    "REVIEW_QUEUE_PROPOSAL_NOT_FORMAL_EFFECT",
+    "STALE_MARKING_UNRULED",
+    "RETENTION_UNRULED",
+)))
 
 FORBIDDEN_IMPLICIT_VERSION_TOKENS: frozenset[str] = frozenset(
     {"latest", "current", "newest", "head", "default", "*"}
@@ -73,13 +86,15 @@ FORBIDDEN_INPUT_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Registered OPEN-M08-01..07 verbatim from Design v0.1.1 §9.2 & Contract v0.1.1 §7
-# (zero self-arbitration; OPEN items remain strictly fail-closed until Owner approval)
+# Registered OPEN-M08-01..07 from Design v0.1.1 §9.2 & Contract v0.1.1 §7,
+# synchronised only where the frozen integration contract / stage-3 approval
+# 7673494118 fixed the shape. Unapproved remainders stay OPEN fail-closed;
+# no item below is promoted beyond that approval.
 M08_OPEN_ITEMS: tuple[tuple[str, str, str], ...] = (
     (
         "OPEN-M08-01",
-        "OPEN",
-        "Cross-module consumption protocol for M07 credible business UNKNOWN entering M08 ROW_10 pending Owner decision; until approved, M08 fail-closes all WITHHELD M07 artifacts to ROW_12 (M08_M07_PUBLISH_DISALLOWED), and M07 S4/internal scope conflict always rejects to ROW_12 (M08_M07_SCOPE_CONFLICT)",
+        "APPROVED_C4_STAGE3_APPENDIX_AUDIT_PENDING",
+        "Approved C4 protocol (integration contract section 4; stage-3 approval 7673494118 item 1, appendix route, rule M08-v0.1 / M08-DIGEST-v1 unchanged, upgrade-vs-appendix classification left to Codex audit): a candidate whose sole admission violation is M07 WITHHELD, exactly matching SAVED pinned echo, full scope binding, cutoff partial order, effective UNKNOWN, artifact UNKNOWN, S1-S3 coverage and has_internal_scope_conflict exact False, enters ROW_10; every other WITHHELD/NOT_PUBLISHED, S4, internal conflict, binding/cutoff/contract violation or M06 rejection remains ROW_12, and M06 has no symmetric exception",
     ),
     (
         "OPEN-M08-02",
@@ -89,12 +104,12 @@ M08_OPEN_ITEMS: tuple[tuple[str, str, str], ...] = (
     (
         "OPEN-M08-03",
         "OPEN",
-        "ReviewQueueProposal enqueue filter boundary beyond ESTABLISHED/NO (whether PENDING/UNKNOWN or NOT_ESTABLISHED/YES enqueue, deduplication/idempotency keys, and AP-R6 consumer protocol) pending Owner and AP-R6 decision; fail-closed to ESTABLISHED/NO only until decided",
+        "Enqueue filter is frozen to ESTABLISHED/NO only (integration contract section 4); the OPEN remainder is the review-end/AP-R6 consumer protocol and cross-version deduplication keys, pending Owner and AP-R6 decision, with no formal effect from enqueue",
     ),
     (
         "OPEN-M08-04",
         "OPEN",
-        "Re-evaluation orchestration and stale-version marking in M12 when analyst merges derive a new M05 candidate_set_version pending M12/M14 and Owner decision; M08 strictly binds a single explicit m05_pinned_version_ref and rejects cross-version mixing with M08_SCOPE_BINDING_MISMATCH",
+        "Stage-3 minimal re-evaluation only: explicit new pinned refs/subset derive a new adjudication_version, old versions are retained unoverwritten and parent_version_ref stays None; stale marking, effective-version selection and analyst merges remain OPEN/UNKNOWN pending M12/M14 and Owner decision, and cross-version mixing rejects with M08_SCOPE_BINDING_MISMATCH",
     ),
     (
         "OPEN-M08-05",
@@ -104,7 +119,7 @@ M08_OPEN_ITEMS: tuple[tuple[str, str, str], ...] = (
     (
         "OPEN-M08-06",
         "OPEN",
-        "Physical persistence boundary of Daily Row and Review Queue in M12 and remaining O-07/OQ-27 authority sub-items pending M12 Contract and Owner decision; M08 delivers immutable batch artifacts solely via append-only RW M12AdjudicationHandoverPort with zero formal ledger writes",
+        "Stage-3 first round only: Daily Row and Review Queue persist as logical projections inside the single immutable M08 batch asset via append-only RW, with zero formal ledger writes; any physical split, retention and remaining O-07/OQ-27 authority sub-items remain OPEN pending M12 Contract and Owner decision",
     ),
     (
         "OPEN-M08-07",
@@ -667,9 +682,9 @@ class ReviewQueueProposal:
     member_root_ids: tuple[str, ...]
     identity_classification: IdentityClassification  # FIRST_TIME or HISTORICAL_RESTART only
     resolved_mainline_id: str | None  # None for FIRST_TIME; non-empty exact ID for HISTORICAL_RESTART
-    recommendation_action: RecommendationAction  # PROPOSE_NEW_MAINLINE / PROPOSE_HISTORICAL_RESTART before OPEN-M08-03
-    mainline_decision: MainlineDecision          # ESTABLISHED before OPEN-M08-03
-    one_day_tour_decision: OneDayTourDecision    # NO before OPEN-M08-03
+    recommendation_action: RecommendationAction  # PROPOSE_NEW_MAINLINE / PROPOSE_HISTORICAL_RESTART
+    mainline_decision: MainlineDecision          # ESTABLISHED (frozen enqueue filter)
+    one_day_tour_decision: OneDayTourDecision    # NO (frozen enqueue filter)
     decision_id: str
     requires_human_confirmation: bool = True     # Hard invariant: always True
     formal_effect_applied: bool = False          # Hard invariant: always False
@@ -681,11 +696,11 @@ class ReviewQueueProposal:
             raise ValueError("ReviewQueueProposal.formal_effect_applied must always be False")
         if self.mainline_decision is not MainlineDecision.ESTABLISHED:
             raise ValueError(
-                "Before OPEN-M08-03 resolution, ReviewQueueProposal requires mainline_decision=ESTABLISHED"
+                "ReviewQueueProposal requires mainline_decision=ESTABLISHED (frozen enqueue filter)"
             )
         if self.one_day_tour_decision is not OneDayTourDecision.NO:
             raise ValueError(
-                "Before OPEN-M08-03 resolution, ReviewQueueProposal requires one_day_tour_decision=NO"
+                "ReviewQueueProposal requires one_day_tour_decision=NO (frozen enqueue filter)"
             )
         if self.identity_classification is IdentityClassification.FIRST_TIME:
             if (
@@ -785,6 +800,13 @@ class AdjudicationHandoverReceipt:
     pinned_version_ref: str | None
     echoed_content_digest: str | None
     error_code: str | None = None
+    # F-12 stage-3 tail extension (approval 7673494118 item 4): appended
+    # after error_code so existing three/four positional call sites keep
+    # binding the fourth position to error_code. Receipts never enter the
+    # M08-DIGEST-v1 preimage.
+    idempotent_reused: bool = False
+    diagnostics: tuple[Diagnostic, ...] = ()
+    persisted_at: datetime | None = None
 
 
 class M12AdjudicationHandoverPort(Protocol):
@@ -870,8 +892,11 @@ __all__ = [
     "M07MarketResultView",
     "M08PureInputBundle",
     "M08_ARTIFACT_KIND",
+    "M08_ADJUDICATION_VERSION_CONFLICT",
     "M08_OPEN_ITEMS",
     "M08_PRODUCER_MODULE",
+    "M08_STAGE3_REQUIRED_LIMITATIONS",
+    "M08_SUBJECT_REF",
     "M12AdjudicationAssetReadPort",
     "M12AdjudicationHandoverPort",
     "MainlineAdjudicationBatchResult",

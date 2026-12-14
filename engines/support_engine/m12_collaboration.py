@@ -926,12 +926,6 @@ class _FrozenModuleVerifier:
                 out.append(("upstream_pinned_refs", "M05 fixed upstream/anchor refs are required"))
             if req.scope_version is not None:
                 out.append(("scope_version", "M05 stage-1 scope is target_scope_key, not scope_version"))
-        elif self._module == "M08":
-            from core.contracts.m08 import M08_ARTIFACT_KIND
-            check("artifact_kind", M08_ARTIFACT_KIND, req.artifact_kind)
-            check("natural_version_key", p.adjudication_version, req.natural_version_key)
-            if req.upstream_pinned_refs and p.m05_pinned_version_ref not in req.upstream_pinned_refs:
-                out.append(("upstream_pinned_refs", "m05_pinned_version_ref 不在上游清单"))
         elif self._module in ("M09", "M10"):
             if p.study_version not in req.natural_version_key:
                 out.append(("natural_version_key", "study_version 不在自然键内"))
@@ -1371,6 +1365,127 @@ def _m06_research_attribution_problems(req: ArtifactSaveRequest, p: Any,
     return out
 
 
+def _m08_attribution_problems(req: ArtifactSaveRequest, p: Any,
+                              verified: str) -> list[tuple[str, str]]:
+    """Stage-3 M08 closed attribution (approval 7673494118 items 2 and 4).
+
+    The complete actual input set cannot be re-derived from the batch alone
+    (a batch-level BLOCKED payload carries no bindings), so this verifier
+    closes the shape it can prove -- exact literals, sorted/deduplicated
+    upstream with the M05 ref present, one aligned pinned-evidence record
+    per upstream ref, empty handover edges with the stage-3 disclosure,
+    and the fixed limitations -- while the adapter binding and the run
+    report prove completeness. Business state is never a save gate here:
+    BLOCKED/NOT_EVALUABLE/FAILED/WITHHELD batches keep their original
+    artifact status and publish eligibility.
+    """
+    from core.contracts.m08 import (
+        CONTRACT_VERSION_M08, DIGEST_SCHEMA_VERSION, M08_ARTIFACT_KIND,
+        M08_STAGE3_REQUIRED_LIMITATIONS, M08_SUBJECT_REF, RULE_VERSION_DEFAULT,
+    )
+
+    out: list[tuple[str, str]] = []
+    _stage2_check(out, "artifact_kind", req.artifact_kind, M08_ARTIFACT_KIND)
+    _stage2_check(out, "subject_ref", req.subject_ref, M08_SUBJECT_REF)
+    _stage2_check(out, "target_scope_key", req.target_scope_key, "MARKET_WIDE")
+    _stage2_check(out, "contract_version", req.contract_version,
+                  CONTRACT_VERSION_M08)
+    _stage2_check(out, "rule_version", req.rule_version, RULE_VERSION_DEFAULT)
+    _stage2_check(out, "payload.rule_version", p.rule_version,
+                  RULE_VERSION_DEFAULT)
+    _stage2_check(out, "digest_schema_version", req.digest_schema_version,
+                  DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "payload.digest_schema_version", p.digest_schema_version,
+                  DIGEST_SCHEMA_VERSION)
+    _stage2_check(out, "trade_date", req.trade_date, p.trade_date)
+    _stage2_check(out, "cutoff_at", req.cutoff_at, p.cutoff_at)
+    if not is_aware(p.cutoff_at):
+        out.append(("cutoff_at", "payload cutoff_at 必须 timezone-aware"))
+    _stage2_check(out, "payload.read_semantics", p.read_semantics, "CURRENT_READ")
+    _stage2_check(out, "artifact_status", req.artifact_status.value,
+                  p.artifact_status.value)
+    _stage2_check(out, "digest_publish_eligibility",
+                  req.digest_publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    _stage2_check(out, "payload.publish_eligibility",
+                  p.publish_eligibility.value,
+                  p.digest_publish_eligibility.value)
+    _stage2_check(out, "natural_version_key", req.natural_version_key,
+                  p.adjudication_version)
+    # scope_version is the batch M05 candidate-set version, staying None
+    # when the batch has none; it is never re-parsed from a ref string.
+    _stage2_check(out, "scope_version", req.scope_version,
+                  p.m05_candidate_set_version)
+    _stage2_check(out, "parent_version_ref", req.parent_version_ref, None)
+    # parameter_version is not persisted on the asset row/descriptor; this
+    # verifier (with the adapter) is the only place that can constrain it.
+    _stage2_check(out, "parameter_version", req.parameter_version, None)
+    # The save surface would silently drop edges, so stage 3 forbids them
+    # outright and requires the explicit not-issued disclosure below.
+    _stage2_check(out, "handover_edges", tuple(req.handover_edges), ())
+
+    upstream = tuple(req.upstream_pinned_refs)
+    if is_implicit_ref(p.m05_pinned_version_ref):
+        out.append(("m05_pinned_version_ref",
+                    "payload m05_pinned_version_ref 为空/隐式版本通配"))
+    if any(is_implicit_ref(ref) for ref in upstream):
+        out.append(("upstream_pinned_refs",
+                    "upstream_pinned_refs 含空/隐式版本通配"))
+    elif upstream != tuple(sorted(set(upstream))):
+        out.append(("upstream_pinned_refs",
+                    "upstream_pinned_refs 必须确定性排序去重"))
+    if p.m05_pinned_version_ref not in upstream:
+        out.append(("upstream_pinned_refs",
+                    "m05_pinned_version_ref 不在上游清单"))
+
+    limitations = tuple(req.limitations_and_open_disclosures)
+    if any(is_blank(item) for item in limitations) \
+            or limitations != tuple(sorted(set(limitations))):
+        out.append(("limitations_and_open_disclosures",
+                    "limitations 必须非空字面确定性排序去重"))
+    for item in M08_STAGE3_REQUIRED_LIMITATIONS:
+        if item not in limitations:
+            out.append(("limitations_and_open_disclosures", f"缺披露 {item!r}"))
+
+    evidence = tuple(req.evidence_refs)
+    evidence_refs = [e.source_original_id for e in evidence]
+    if len(evidence_refs) != len(upstream) \
+            or set(evidence_refs) != set(upstream):
+        out.append(("evidence_refs",
+                    "evidence 必须与 upstream_pinned_refs 逐件对齐"))
+    artifact_statuses = {status.value for status in ArtifactStatus}
+    for e in evidence:
+        ref = e.source_original_id
+        modules = [m for m in ("m05", "m06", "m07")
+                   if e.evidence_id == f"m08-ev:{m}:{ref}"
+                   and e.source_system == f"M12_PINNED_{m.upper()}"]
+        if len(modules) != 1:
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} 证据标识/源系统与 "
+                        "m08-ev:{m05|m06|m07}:<pinned_ref> 形状不符"))
+        elif (ref == p.m05_pinned_version_ref) != (modules[0] == "m05"):
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} 模块归属与 M05 ref 不符"))
+        if e.snapshot_or_stable_ref != ref:
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} snapshot_or_stable_ref "
+                        "必须等于 pinned ref"))
+        if not isinstance(e.content_hash, str) \
+                or re.fullmatch(r"[0-9a-f]{64}", e.content_hash) is None:
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} content_hash 必须为 "
+                        "绑定期望摘要（64 位小写十六进制）"))
+        if e.source_quality not in artifact_statuses:
+            out.append(("evidence_refs",
+                        f"EvidenceRef {e.evidence_id!r} source_quality 必须为 "
+                        "已核 artifact_status 字面"))
+        _stage2_check(out, "evidence_refs.adapter_or_rule_version",
+                      e.adapter_or_rule_version, RULE_VERSION_DEFAULT)
+        _stage2_check(out, "evidence_refs.license_and_retention_class",
+                      e.license_and_retention_class, "INTERNAL_CORE_RESEARCH")
+    return out
+
+
 def default_digest_verifiers() -> DigestVerifierRegistry:
     """注册已冻结 M03/M05/M08/M09/M10 与阶段2精确 kind 路由。
 
@@ -1429,8 +1544,15 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
                       _FrozenModuleVerifier("M03", (M03ObjectResult,), m03_digest))
     registry._register("M05", "M05-DIGEST-v2",  # minimal stage-1 sync
                       _FrozenModuleVerifier("M05", (FixedCandidateSet,), m05_digest))
-    registry._register("M08", "M08-DIGEST-v1", _FrozenModuleVerifier(
-        "M08", (MainlineAdjudicationBatchResult,), m08_digest))
+    # Stage 3: exact-kind route only (the former kind=None M08 route is
+    # removed, not kept as a fallback), RW common gate plus the closed
+    # M08 attribution above.
+    from core.contracts.m08 import M08_ARTIFACT_KIND
+    registry._register(
+        "M08", "M08-DIGEST-v1",
+        _Stage2Verifier("M08", MainlineAdjudicationBatchResult, m08_digest,
+                        _m08_attribution_problems),
+        artifact_kind=M08_ARTIFACT_KIND)
     registry._register("M09", "M09-DIGEST-v1", _FrozenModuleVerifier("M09", (
         SingleMainlineCycleResult, CrossMainlineComparisonResult, FadeR1StructuralResult,
         FadeR2SentimentResult, MainlinePersistenceResult), m09_digest))

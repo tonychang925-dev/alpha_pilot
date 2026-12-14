@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import fields, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import json
@@ -37,6 +37,7 @@ from core.contracts.m08 import (
     DIGEST_SCHEMA_VERSION,
     FORBIDDEN_IMPLICIT_VERSION_TOKENS,
     FORBIDDEN_INPUT_KEYS,
+    M08_ADJUDICATION_VERSION_CONFLICT,
     READ_SEMANTICS_PHASE1A,
     AdjudicationDisposition,
     AdjudicationHandoverReceipt,
@@ -848,6 +849,47 @@ def apply_adjudication_handover_receipt(
 
     # Case 2 & 3: persistence initiated -> fail-closed complement unless ALL 3 conditions hold
     handover_diags: list[Diagnostic] = []
+    receipt_diags: list[Diagnostic] = []
+    if save_exception is None and isinstance(receipt, AdjudicationHandoverReceipt):
+        # F-12: receipt diagnostics are contract data, never swallowed on
+        # either the saved or the failed path.
+        if isinstance(receipt.diagnostics, tuple) and all(
+            isinstance(d, Diagnostic) for d in receipt.diagnostics
+        ):
+            receipt_diags.extend(receipt.diagnostics)
+        else:
+            handover_diags.append(
+                Diagnostic(
+                    code="M08_M12_SAVE_FAILED",
+                    field="diagnostics",
+                    key=(batch_result.adjudication_version,),
+                    message="M12 save receipt diagnostics must be a tuple of Diagnostic",
+                )
+            )
+        if receipt.persisted_at is not None and (
+            not is_valid_aware_datetime(receipt.persisted_at)
+            or receipt.persisted_at.utcoffset() != timedelta(0)
+        ):
+            handover_diags.append(
+                Diagnostic(
+                    code="M08_M12_SAVE_FAILED",
+                    field="persisted_at",
+                    key=(batch_result.adjudication_version,),
+                    message="M12 save receipt persisted_at must be aware UTC when present",
+                )
+            )
+        if type(receipt.idempotent_reused) is not bool or (
+            receipt.idempotent_reused
+            and receipt.save_status is not SaveStatus.SAVED
+        ):
+            handover_diags.append(
+                Diagnostic(
+                    code="M08_M12_SAVE_FAILED",
+                    field="idempotent_reused",
+                    key=(batch_result.adjudication_version,),
+                    message="idempotent_reused must be an exact bool and True only on SAVED",
+                )
+            )
     if save_exception is not None:
         handover_diags.append(
             Diagnostic(
@@ -867,10 +909,10 @@ def apply_adjudication_handover_receipt(
             )
         )
     elif receipt.save_status is not SaveStatus.SAVED:
-        if receipt.error_code == "M08_ADJUDICATION_VERSION_CONFLICT":
+        if receipt.error_code == M08_ADJUDICATION_VERSION_CONFLICT:
             handover_diags.append(
                 Diagnostic(
-                    code="M08_ADJUDICATION_VERSION_CONFLICT",
+                    code=M08_ADJUDICATION_VERSION_CONFLICT,
                     field="adjudication_version",
                     key=(batch_result.adjudication_version,),
                     message=(
@@ -929,7 +971,9 @@ def apply_adjudication_handover_receipt(
             save_status=SaveStatus.SAVE_FAILED,
             publish_eligibility=PublishEligibility.NOT_PUBLISHED,
             pinned_version_ref=None,
-            handover_diagnostics=_dedup_sort_diagnostics(handover_diags),
+            handover_diagnostics=_dedup_sort_diagnostics(
+                [*receipt_diags, *handover_diags]
+            ),
         )
 
     assert receipt is not None and receipt.pinned_version_ref is not None
@@ -943,7 +987,7 @@ def apply_adjudication_handover_receipt(
         save_status=SaveStatus.SAVED,
         publish_eligibility=saved_batch.publish_eligibility,
         pinned_version_ref=receipt.pinned_version_ref,
-        handover_diagnostics=(),
+        handover_diagnostics=_dedup_sort_diagnostics(receipt_diags),
     )
 
 
@@ -1003,7 +1047,7 @@ def _build_review_queue_proposals(
     trade_date: date,
     adjudication_version: str,
 ) -> tuple[ReviewQueueProposal, ...]:
-    """OPEN-M08-03 fail-closed: only verified ESTABLISHED / NO candidates generate proposals."""
+    """Frozen enqueue filter: only verified ESTABLISHED / NO candidates generate proposals."""
 
     proposals: list[ReviewQueueProposal] = []
     for dec in decisions:
@@ -1569,8 +1613,16 @@ def _validate_m07_for_candidate(
     request: MainlineAdjudicationRequest,
     m05_cutoff_utc: datetime,
     req_cutoff_utc: datetime,
-) -> tuple[M07MarketResultView | None, list[str], list[Diagnostic]]:
-    """Validate M07 U2..U5 admission guards and global scope conflict guard. Assumes P1 FAILED checked."""
+) -> tuple[M07MarketResultView | None, list[str], list[Diagnostic], Diagnostic | None]:
+    """Validate M07 U2..U5 admission guards and global scope conflict guard. Assumes P1 FAILED checked.
+
+    The fourth value is the synthesised publish diagnostic only when the
+    M07 side exactly matches the approved C4 credible-UNKNOWN shape and
+    carries no other M07 rejection. The publish code itself stays in the
+    returned codes: the candidate pipeline may exempt it only after it has
+    collected every M06+M07 rejection and found this one violation alone,
+    so ROW_12 priority is structural, not branch-order luck.
+    """
 
     reason_codes: list[str] = []
     diags: list[Diagnostic] = []
@@ -1585,7 +1637,7 @@ def _validate_m07_for_candidate(
                 message="Missing, empty, or implicit m07_pinned_version_ref binding",
             )
         )
-        return None, reason_codes, diags
+        return None, reason_codes, diags, None
 
     assert binding.m07_pinned_version_ref is not None
     if m07_read is None:
@@ -1598,7 +1650,7 @@ def _validate_m07_for_candidate(
                 message="M07 pinned read result is missing",
             )
         )
-        return None, reason_codes, diags
+        return None, reason_codes, diags, None
 
     # Always preserve read port diagnostics (Contract §2.2 & §3.1(2))
     diags.extend(m07_read.diagnostics)
@@ -1617,7 +1669,7 @@ def _validate_m07_for_candidate(
                 ),
             )
         )
-        return None, reason_codes, diags
+        return None, reason_codes, diags, None
 
     m07 = m07_read.result
     diags.extend(m07.diagnostics)
@@ -1637,24 +1689,6 @@ def _validate_m07_for_candidate(
                 message=(
                     f"M07 save_status={getattr(m07.save_status, 'value', m07.save_status)!r}, "
                     f"pinned_version_ref={m07.pinned_version_ref!r}, expected={binding.m07_pinned_version_ref!r}"
-                ),
-            )
-        )
-
-    # U3: Publish eligibility (OPEN-M08-01 fail-closed on WITHHELD until Owner approves cross-module protocol)
-    if m07.publish_eligibility not in (
-        PublishEligibility.PUBLISHABLE,
-        PublishEligibility.PUBLISHABLE_WITH_LIMITS,
-    ):
-        reason_codes.append("M08_M07_PUBLISH_DISALLOWED")
-        diags.append(
-            Diagnostic(
-                code="M08_M07_PUBLISH_DISALLOWED",
-                field="m07.publish_eligibility",
-                key=(scope_snapshot.representative_root_id,),
-                message=(
-                    f"M07 publish_eligibility={getattr(m07.publish_eligibility, 'value', m07.publish_eligibility)!r} "
-                    f"is disallowed (OPEN-M08-01 fail-closed)"
                 ),
             )
         )
@@ -1798,7 +1832,50 @@ def _validate_m07_for_candidate(
             )
         )
 
-    return m07, reason_codes, diags
+    # U3 (deferred to the end, C4 approval 7673494118 item 1): every other
+    # M07 rejection above is already collected. WITHHELD is exemptible only
+    # for the exact credible-UNKNOWN shape; NOT_PUBLISHED and every other
+    # non-publishable value are never exemptible. The existing
+    # PUBLISHABLE/PUBLISHABLE_WITH_LIMITS path is not tightened here, and
+    # the positive FULL_COVERED gate above is not relaxed.
+    c4_exemptible_diag: Diagnostic | None = None
+    if m07.publish_eligibility not in (
+        PublishEligibility.PUBLISHABLE,
+        PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+    ):
+        credible_withheld_unknown = (
+            not reason_codes
+            and m07.publish_eligibility is PublishEligibility.WITHHELD
+            and m07_read.read_status is ArtifactStatus.COMPLETE
+            and m07.save_status is SaveStatus.SAVED
+            and not is_forbidden_implicit_version(m07.pinned_version_ref)
+            and m07.pinned_version_ref == binding.m07_pinned_version_ref
+            and not binding_mismatches
+            and is_valid_aware_datetime(m07.cutoff_at)
+            and m05_cutoff_utc
+            <= m07.cutoff_at.astimezone(timezone.utc)
+            <= req_cutoff_utc
+            and m07.effective_market_state is EffectiveMarketState.UNKNOWN
+            and m07.artifact_status is ArtifactStatus.UNKNOWN
+            and m07.scope_coverage_state in _CREDIBLE_UNKNOWN_COVERAGE_STATES
+            and type(m07.has_internal_scope_conflict) is bool
+            and m07.has_internal_scope_conflict is False
+        )
+        publish_diag = Diagnostic(
+            code="M08_M07_PUBLISH_DISALLOWED",
+            field="m07.publish_eligibility",
+            key=(scope_snapshot.representative_root_id,),
+            message=(
+                f"M07 publish_eligibility={getattr(m07.publish_eligibility, 'value', m07.publish_eligibility)!r} "
+                f"is disallowed outside the approved C4 credible UNKNOWN protocol"
+            ),
+        )
+        reason_codes.append("M08_M07_PUBLISH_DISALLOWED")
+        diags.append(publish_diag)
+        if credible_withheld_unknown:
+            c4_exemptible_diag = publish_diag
+
+    return m07, reason_codes, diags, c4_exemptible_diag
 
 
 def _build_logic_evidence_ref(m06: M06LogicResultView) -> LogicEvidenceRef:
@@ -2577,7 +2654,7 @@ def _evaluate_pipeline(
             m05_cutoff_utc=m05_cutoff_utc,
             req_cutoff_utc=req_cutoff_utc,
         )
-        m07_view, m07_rej_codes, m07_diags = _validate_m07_for_candidate(
+        m07_view, m07_rej_codes, m07_diags, c4_exemptible_diag = _validate_m07_for_candidate(
             binding=binding,
             m07_read=m07_read,
             scope_snapshot=scope_snapshot,
@@ -2587,6 +2664,17 @@ def _evaluate_pipeline(
         )
 
         all_rej_codes = tuple(sorted(set([*m06_rej_codes, *m07_rej_codes])))
+        if (
+            c4_exemptible_diag is not None
+            and all_rej_codes == ("M08_M07_PUBLISH_DISALLOWED",)
+        ):
+            # C4: the candidate's sole violation, across M06 and M07, is the
+            # credible M07 WITHHELD. Drop exactly the synthesised publish
+            # diagnostic (no new diagnostic code is invented; the M07
+            # payload's own diagnostics stay) and let the matrix decide,
+            # which lands a credible market UNKNOWN on ROW_10.
+            all_rej_codes = ()
+            m07_diags = [d for d in m07_diags if d is not c4_exemptible_diag]
         all_cand_diags = _dedup_sort_diagnostics([*m06_diags, *m07_diags])
         m07_local_rep_diags = (
             tuple(sorted(m07_view.local_representative_diagnostic_refs))
