@@ -1222,33 +1222,50 @@ def _stage4_result_set():
 def _stage4_read(payload, *, status, elig, ref="m12:X:v1", producer="M14",
                  kind="AP_R26_POST_MARKET_RESULT_SET", target="MARKET_WIDE",
                  digest=None, **over):
+    from core.contracts.m02 import EquityDailyAnchorSnapshot
     from core.contracts.m12 import (
         AssetDescriptor, PinnedAssetReadResult, WritePortKind)
+    from core.contracts.m14 import PostMarketReviewResultSet
+    from engines.market_state_engine.m02_equity_anchor import (
+        derive_equity_anchor_natural_version_key)
     from runtime import e2e_stage4_registry as reg
-    base = dict(
-        asset_category=AssetCategory.APPLICATION_WORKSHOP,
-        authority_class=AuthorityClass.WORKSHOP_APPLICATION_STUDY,
-        write_port=WritePortKind.CW, producer_module=producer,
-        artifact_kind=kind,
-        natural_version_key=getattr(payload, "result_set_version", "v1"),
-        pinned_version_ref=ref, subject_ref=reg.CW_SUBJECT_REF,
-        trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
-        contract_version=reg.CW_CONTRACT_VERSION,
-        rule_version=reg.CW_RULE_VERSION,
-        digest_schema_version=reg.CW_DIGEST_SCHEMA_VERSION,
-        content_digest=digest or getattr(payload, "content_digest", "0" * 64),
-        artifact_status=status, digest_publish_eligibility=elig,
-        persisted_at=CUTOFF, plan_id=reg.PLAN_ID,
-        plan_version=reg.PLAN_VERSION, scope_tag=reg.SCOPE_TAG.value,
-        target_scope_key=target)
-    if hasattr(payload, "result_set_manifest"):
+    if type(payload) is PostMarketReviewResultSet:
+        content_digest = digest if digest is not None else payload.content_digest
+        natural_version_key = payload.result_set_version
         proj = payload.formal_history_anchors.full_market_live_anchor
-        base["upstream_pinned_refs"] = tuple(sorted(
+        upstream_pinned_refs = tuple(sorted(
             {r.pinned_version_ref for r in payload.result_set_manifest
              if r.pinned_version_ref}
             | {e.pinned_version_ref for e in payload.audit_only_pinned_refs
                if e.declared_role.value == "RESTRICTED_DISCLOSURE_ONLY"}
             | {f"rs05:REGISTRY_LIVE_IDENTITY:{proj.requested_snapshot_version}"}))
+    elif type(payload) is EquityDailyAnchorSnapshot:
+        content_digest = digest if digest is not None else payload.content_digest
+        natural_version_key = derive_equity_anchor_natural_version_key(
+            payload, verified_digest=content_digest)
+        upstream_pinned_refs = None
+    else:
+        raise TypeError(
+            f"_stage4_read payload must be exact PostMarketReviewResultSet "
+            f"or EquityDailyAnchorSnapshot, got {type(payload).__name__}")
+    base = dict(
+        asset_category=AssetCategory.APPLICATION_WORKSHOP,
+        authority_class=AuthorityClass.WORKSHOP_APPLICATION_STUDY,
+        write_port=WritePortKind.CW, producer_module=producer,
+        artifact_kind=kind,
+        natural_version_key=natural_version_key,
+        pinned_version_ref=ref, subject_ref=reg.CW_SUBJECT_REF,
+        trade_date=DAY, cutoff_at=CUTOFF, read_semantics="CURRENT_READ",
+        contract_version=reg.CW_CONTRACT_VERSION,
+        rule_version=reg.CW_RULE_VERSION,
+        digest_schema_version=reg.CW_DIGEST_SCHEMA_VERSION,
+        content_digest=content_digest,
+        artifact_status=status, digest_publish_eligibility=elig,
+        persisted_at=CUTOFF, plan_id=reg.PLAN_ID,
+        plan_version=reg.PLAN_VERSION, scope_tag=reg.SCOPE_TAG.value,
+        target_scope_key=target)
+    if upstream_pinned_refs is not None:
+        base["upstream_pinned_refs"] = upstream_pinned_refs
     d = AssetDescriptor(**{**base, **over})
     return PinnedAssetReadResult(
         ArtifactStatus.COMPLETE, SaveStatus.SAVED, ref, elig, status, d,
