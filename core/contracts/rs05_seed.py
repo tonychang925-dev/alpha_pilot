@@ -76,9 +76,22 @@ class Stage5bSeedConsumption:
     proof: Stage5bSeedProof
     role_sidecar: tuple[TemporaryRoleSidecarEntry, ...]
     verify_proof: Callable[..., bool]
+    # Current consumption context supplied by the assembly root,
+    # independently of the proof object.  Required, non-blank, and
+    # never defaulted from ``proof.correlation_id``: a proof issued
+    # under another correlation must fail verification, not define
+    # its own expected value.
+    expected_correlation_id: str
     # (mainline_id, exact missing subject keys) from the proved scope
     # records; empty tuple per complete line.
     scope_missing_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
     # Exact proved active-pool qualification keys
     # (stock_id, domain_type, domain_id, path_id).
     active_pool_keys: tuple[tuple[str, str, str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.expected_correlation_id, str) \
+                or not self.expected_correlation_id.strip():
+            raise ValueError(
+                "expected_correlation_id must be a non-blank string "
+                "supplied by the assembly root")

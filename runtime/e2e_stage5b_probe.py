@@ -14,7 +14,7 @@ import os
 import time
 from typing import Any
 
-from core.contracts.m11 import AdmissionDisposition
+from core.contracts.m11 import AdmissionDisposition, MainlinePoolAdmissionRequest
 from core.contracts.m12 import (
     ArtifactSaveRequest, AssetCategory, AuthorityClass, OperationChannel,
     PinnedAssetReadRequest, WritePortKind)
@@ -24,10 +24,12 @@ from engines.support_engine.rs05_stage5b_seed import (
     APPROVED_DIGESTS, AUTHORIZED_DOMAINS_BY_PRINCIPAL, ISOLATED_SCHEMA,
     PACKAGE_ID, REQUEST_CUTOFF_AT, SEED_DOMAIN_ORDER, SEED_SPECS, TARGET_DATE,
     audit_evidence_from_package_audit, compute_seed_digest, package_audit_record)
-from engines.theme_engine.m11_strong_stock import compute_content_digest
+from engines.theme_engine.m11_strong_stock import (
+    _seed_proof_ok, _seed_temporary_present, compute_content_digest)
 from runtime.e2e_stage5a_m03 import STAGE5B_M03_SPEC, m03_context
 from runtime.e2e_stage5b_adapters import (
-    M11Ports, Stage5bState, m03_channel, obtain_seed, producer_context)
+    CUTOFF_AT, M11Ports, POOL_VERSION, ROLE_VERSION, SCOPE_VERSION,
+    Stage5bState, m03_channel, obtain_seed, producer_context)
 from runtime.e2e_stage5b_reconcile import ReconcileBlocked, validate_filtered_strong
 from runtime.e2e_stage5b_seed import (
     M12_CONNECT_PARAMS, SeedBlocked, build_seed_package, load_seed_package)
@@ -229,6 +231,30 @@ def run_probe() -> dict[str, Any]:
         "cross_date": formal.verify_stage5b_seed_proof(proof, principal_id="M11", correlation_id="stage5b-probe", target_trade_date=date(2026, 12, 8)),
         "cross_schema_service": temp.verify_stage5b_seed_proof(proof, principal_id="M11", correlation_id="stage5b-probe", target_trade_date=TARGET_DATE),
         "self_made": formal.verify_stage5b_seed_proof(self_made, principal_id="M11", correlation_id="stage5b-probe", target_trade_date=TARGET_DATE)}
+    # N36 engine level: the same genuine proof through the M11
+    # consumption gate.  Expected correlation comes from the caller,
+    # never from the proof; another current correlation fails closed
+    # and the temporary-line exception stays unavailable.
+    engine_request = MainlinePoolAdmissionRequest(
+        trade_date=TARGET_DATE, cutoff_at=CUTOFF_AT, run_id="stage5b-probe",
+        purpose="stage5b-probe", target_mainline_id="ml_9013933_202605",
+        live_snapshot_version=SCOPE_VERSION, pool_snapshot_version=POOL_VERSION,
+        role_snapshot_version=ROLE_VERSION,
+        m09_e1_pinned_version_ref="m12:probe-not-read",
+        target_path_ids=("PATH_GENE",))
+    matched = proved.consumption("stage5b-probe")
+    replayed = proved.consumption("stage5b-other-run")
+    blank_refused = False
+    try:
+        proved.consumption("  ")
+    except ValueError:
+        blank_refused = True
+    out["N36_engine"] = {
+        "matched_proof_ok": _seed_proof_ok(matched, engine_request),
+        "matched_temporary_present": _seed_temporary_present(matched, engine_request),
+        "cross_correlation_proof_ok": _seed_proof_ok(replayed, engine_request),
+        "cross_correlation_temporary_present": _seed_temporary_present(replayed, engine_request),
+        "blank_expected_refused": blank_refused}
     # D9 table gate, read-only.
     c = _connect()
     try:
@@ -248,6 +274,11 @@ def run_probe() -> dict[str, Any]:
         and out["N34"].get("save_status") != "SAVED"
         and out["N36"]["same_context"] is True
         and not any(v for k, v in out["N36"].items() if k != "same_context")
+        and out["N36_engine"] == {
+            "matched_proof_ok": True, "matched_temporary_present": True,
+            "cross_correlation_proof_ok": False,
+            "cross_correlation_temporary_present": False,
+            "blank_expected_refused": True}
         and "public" not in out["D9_audit_table_schemas"]
         and "e2e_20261203_internal" not in out["D9_audit_table_schemas"])
     return out

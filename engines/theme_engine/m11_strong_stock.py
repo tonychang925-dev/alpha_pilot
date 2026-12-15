@@ -87,7 +87,7 @@ def _seed_proof_ok(seed, request) -> bool:
             return False
     try:
         return seed.verify_proof(proof, principal_id="M11",
-                                 correlation_id=proof.correlation_id,
+                                 correlation_id=seed.expected_correlation_id,
                                  target_trade_date=_SEED_TARGET) is True
     except Exception:
         return False

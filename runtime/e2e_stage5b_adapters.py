@@ -150,7 +150,7 @@ class Stage5bState:
             self.records["PRIOR_ROLE_T_MINUS_1"],
             content_digest=APPROVED_DIGESTS["PRIOR_ROLE_T_MINUS_1"])
 
-    def consumption(self) -> Stage5bSeedConsumption:
+    def consumption(self, correlation_id: str) -> Stage5bSeedConsumption:
         missing = tuple((mid, tuple(sorted(
             k["subject_key"] for k in r["member_resolution"]["keys"]
             if k["status"] != "PRESENT"))) for mid, r in sorted(self.scope.items()))
@@ -159,6 +159,7 @@ class Stage5bState:
         return Stage5bSeedConsumption(
             proof=self.proofs["M11"], role_sidecar=self.sidecar(),
             verify_proof=self.service.verify_stage5b_seed_proof,
+            expected_correlation_id=correlation_id,
             scope_missing_keys=missing, active_pool_keys=keys)
 
     def common_evidence(self, *extra: str) -> tuple[str, ...]:

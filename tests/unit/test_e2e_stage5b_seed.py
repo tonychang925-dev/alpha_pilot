@@ -17,7 +17,7 @@ import unittest
 from core.contracts.m12 import (
     FormalHistorySnapshotRequest, OperationChannel, SnapshotDomain,
 )
-from core.contracts.rs05_seed import Stage5bSeedProof
+from core.contracts.rs05_seed import Stage5bSeedConsumption, Stage5bSeedProof
 from engines.support_engine.m12_collaboration import (
     M12Service, _determine_snapshot_truth_configured,
 )
@@ -214,6 +214,33 @@ class Stage5bSeedTest(unittest.TestCase):
             load_seed_package({}, schema=OLD_SCHEMA, formal=False)
         with self.assertRaises(Stage5bBlocked):
             e2e_stage5b.run_double(schema=OLD_SCHEMA)
+
+    def test_consumption_expected_correlation_required_nonblank(self):
+        service = M12Service(PostgresM12Repository(
+            schema=ISOLATED_SCHEMA, shape=STAGE1_SHAPE))
+        proof = Stage5bSeedProof(
+            proof_id="self-made", package_id=PACKAGE_ID, schema=ISOLATED_SCHEMA,
+            principal_id="M11", correlation_id="stage5b-unit",
+            target_trade_date=TARGET_DATE, request_cutoff_at=REQUEST_CUTOFF_AT,
+            snapshot_identities=tuple(
+                (d, SEED_SPECS[d].version, APPROVED_DIGESTS[d])
+                for d in SEED_DOMAIN_ORDER),
+            authorized_domains=AUTHORIZED_DOMAINS_BY_PRINCIPAL["M11"],
+            projection_ids=(), issued_by_read_port_id=service.read_port_id)
+        base = dict(proof=proof, role_sidecar=(),
+                    verify_proof=service.verify_stage5b_seed_proof)
+        # Missing: no default from the proof, construction refuses.
+        with self.assertRaises(TypeError):
+            Stage5bSeedConsumption(**base)
+        for bad in ("", "  ", None, 7):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Stage5bSeedConsumption(**base, expected_correlation_id=bad)
+        # A different current correlation is carried as supplied; the
+        # genuine-proof engine regression lives in the real-DB probe
+        # (N36_engine), never in a unit double.
+        seed = Stage5bSeedConsumption(**base, expected_correlation_id="other-run")
+        self.assertEqual("other-run", seed.expected_correlation_id)
+        self.assertNotEqual(proof.correlation_id, seed.expected_correlation_id)
 
     def test_role_sidecar_second_leader_never_zhongjun(self):
         records = [{

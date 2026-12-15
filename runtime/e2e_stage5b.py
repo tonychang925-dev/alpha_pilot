@@ -195,7 +195,7 @@ def run_once(*, service, m01, run_id: str, correlation_id: str, m03_computation,
                          upstream=(SCOPE_VERSION, POOL_VERSION, ROLE_VERSION, state.m09_e1_refs[mid],
                                    *[b.m03_pinned_version_ref for b in bindings if b.m03_pinned_version_ref]))
         svc = M11StrongStockServiceImpl(m01_port=ports, history_port=ports, upstream_port=ports,
-                                        handover_port=ports, seed_consumption=state.consumption())
+                                        handover_port=ports, seed_consumption=state.consumption(correlation_id))
         output = svc.run_mainline_pool_admission(C11.MainlinePoolAdmissionRequest(
             trade_date=TRADE_DATE, cutoff_at=CUTOFF_AT, run_id=run_id, purpose=PURPOSE,
             target_mainline_id=mid, live_snapshot_version=SCOPE_VERSION,
@@ -215,7 +215,7 @@ def run_once(*, service, m01, run_id: str, correlation_id: str, m03_computation,
                      upstream=(POOL_VERSION, ROLE_VERSION, FADE_VERSION,
                                *[b.m03_pinned_version_ref for b in bindings if b.m03_pinned_version_ref]))
     svc = M11StrongStockServiceImpl(m01_port=ports, history_port=ports, upstream_port=ports,
-                                    handover_port=ports, seed_consumption=state.consumption())
+                                    handover_port=ports, seed_consumption=state.consumption(correlation_id))
     output = svc.run_pool_lifecycle_study(C11.PoolLifecycleStudyRequest(
         trade_date=TRADE_DATE, cutoff_at=CUTOFF_AT, run_id=run_id, purpose=PURPOSE,
         pool_snapshot_version=POOL_VERSION, role_snapshot_version=ROLE_VERSION,
