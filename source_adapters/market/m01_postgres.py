@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import asdict
@@ -403,6 +404,45 @@ def _board_from_code_table(stock_id: str, trade_date: date,
                 and row.effective_from <= trade_date \
                 and (row.effective_to is None or trade_date <= row.effective_to):
             return boards.get(row.board)
+    return None
+
+def _df07_listing_open_days(list_date: date | None, calendar_start: date | None,
+                            trade_date: date,
+                            open_days: Sequence[date]) -> int | None:
+    """Python equivalent of the former correlated listing_open_days count.
+
+    ``open_days`` is the sorted SSE is_open=1 dates.  None list_date stays
+    None; the window is [max(list_date, calendar_start), trade_date]
+    inclusive (SQL greatest/BETWEEN, greatest ignoring a NULL
+    calendar_start), and a start after trade_date counts 0.
+    """
+    if list_date is None:
+        return None
+    start = list_date if calendar_start is None else max(list_date, calendar_start)
+    if start > trade_date:
+        return 0
+    return bisect_right(open_days, trade_date) - bisect_left(open_days, start)
+
+
+def _df07_merge_jyhf(rows: list[dict[str, Any]],
+                     jyhf_rows: Sequence[dict[str, Any]]) -> Any | None:
+    """Merge standalone jyhf rows into fact rows by code6 (LEFT JOIN shape).
+
+    Absent code6 gets None names/as_of/ingested_at.  A duplicate jyhf
+    code6 returns that code6 without merging anything, so the caller can
+    fail closed; the first row is never silently taken.  Name sets are
+    carried exactly as read.
+    """
+    by_code: dict[Any, dict[str, Any]] = {}
+    for jyhf in jyhf_rows:
+        if jyhf["code6"] in by_code:
+            return jyhf["code6"]
+        by_code[jyhf["code6"]] = jyhf
+    for row in rows:
+        jyhf = by_code.get(row["code6"])
+        row["jyhf_names"] = jyhf["names"] if jyhf is not None else None
+        row["jyhf_as_of"] = jyhf["as_of"] if jyhf is not None else None
+        row["jyhf_ingested_at"] = jyhf["ingested_at"] if jyhf is not None else None
     return None
 
 
@@ -1673,11 +1713,36 @@ class PostgresM01Adapter:
         st_cutoff = datetime.combine(cal["next_open"], time(9, 0),
                                      tzinfo=ZoneInfo("Asia/Shanghai"))
         try:
-            rows = self._query(_DF07_FACT_INPUTS_SQL, (trade_date,) * 8, connection=connection)
+            rows = self._query(_DF07_FACT_INPUTS_SQL, (trade_date,) * 6, connection=connection)
         except Exception as error:
             return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
                                           DF07_CALENDAR_BASIS, (
                 Diagnostic("FAILED_SOURCE", f"fact read failed: {type(error).__name__}"),))
+        # jyhf and the SSE calendar are separate statements on the same
+        # connection so no single statement carries the whole DF-07 cost
+        # past the 5s guard; semantics are unchanged (see helpers).
+        try:
+            jyhf_rows = self._query(_DF07_JYHF_SQL, (trade_date,), connection=connection)
+        except Exception as error:
+            return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
+                                          DF07_CALENDAR_BASIS, (
+                Diagnostic("FAILED_SOURCE", f"jyhf fact read failed: {type(error).__name__}"),))
+        duplicate = _df07_merge_jyhf(rows, jyhf_rows)
+        if duplicate is not None:
+            return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
+                                          DF07_CALENDAR_BASIS, (
+                Diagnostic("DF07_DUPLICATE_JYHF_CODE6",
+                           f"jyhf fact read failed: duplicate code6 {duplicate}"),))
+        try:
+            calendar_rows = self._query(
+                "SELECT cal_date, is_open FROM trade_calendar "
+                "WHERE exchange = 'SSE'", (), connection=connection)
+        except Exception as error:
+            return Df07LimitFactsSnapshot("FAILED", trade_date, (), None,
+                                          DF07_CALENDAR_BASIS, (
+                Diagnostic("FAILED_SOURCE",
+                           f"calendar open-days read failed: {type(error).__name__}"),))
+        open_days = sorted(r["cal_date"] for r in calendar_rows if r["is_open"] == 1)
         if not rows:
             return blocked(Diagnostic("DF07_NO_FACT_ROWS",
                                       "no daily bars and no listed stocks for trade_date"))
@@ -1715,7 +1780,8 @@ class PostgresM01Adapter:
             else:
                 new_listing, listing_problem = df07_is_new_listing(
                     board=board, trade_date=trade_date, list_date=r["list_date"],
-                    listing_open_days=r["listing_open_days"],
+                    listing_open_days=_df07_listing_open_days(
+                        r["list_date"], r["calendar_start"], trade_date, open_days),
                     calendar_start=r["calendar_start"])
             status, reasons = df07_lu_status(
                 trade_date=trade_date, board=board, close=r["close_price"],
@@ -1817,30 +1883,28 @@ em AS (
     FROM eastmoney_board_pool_daily
     WHERE trade_date = %s::date AND stock_name <> ''
     GROUP BY stock_code
-),
-jyhf AS (
-    SELECT split_part(stock_id, '.', 1) AS code6, array_agg(DISTINCT stock_name) AS names, max(created_at)::text AS as_of,
-           max(greatest(created_at, coalesce(updated_at, created_at))) AT TIME ZONE 'Asia/Shanghai' AS ingested_at
-    FROM subject_stock_daily_snapshot
-    WHERE trade_date = %s::date AND stock_name <> ''
-    GROUP BY split_part(stock_id, '.', 1)
 )
 SELECT u.stock_id, u.code6, u.close_price, u.pre_close, u.has_bar, win.calendar_start, win.data_start,
        sl.list_date, sl.delist_date,
-       CASE WHEN sl.list_date IS NULL THEN NULL ELSE
-           (SELECT count(*) FROM trade_calendar c WHERE c.exchange = 'SSE' AND c.is_open = 1
-             AND c.cal_date BETWEEN greatest(sl.list_date, win.calendar_start) AND %s::date) END AS listing_open_days,
        snc.names AS name_change_names, snc.starts AS name_change_starts,
        jy.names AS jiuyan_names, jy.as_of AS jiuyan_as_of, jy.ingested_at AS jiuyan_ingested_at,
        ths.names AS ths_names, ths.as_of AS ths_as_of, ths.ingested_at AS ths_ingested_at,
-       em.names AS eastmoney_names, em.as_of AS eastmoney_as_of, em.ingested_at AS eastmoney_ingested_at,
-       jyhf.names AS jyhf_names, jyhf.as_of AS jyhf_as_of, jyhf.ingested_at AS jyhf_ingested_at
+       em.names AS eastmoney_names, em.as_of AS eastmoney_as_of, em.ingested_at AS eastmoney_ingested_at
 FROM universe u CROSS JOIN win
 LEFT JOIN stock_listing sl ON sl.ts_code = u.stock_id
 LEFT JOIN snc ON snc.ts_code = u.stock_id
 LEFT JOIN jy ON jy.code6 = u.code6
 LEFT JOIN ths ON ths.code6 = u.code6
 LEFT JOIN em ON em.code6 = u.code6
-LEFT JOIN jyhf ON jyhf.code6 = u.code6
 ORDER BY u.stock_id
+"""
+
+# Former jyhf CTE body verbatim, run as its own statement and merged
+# by code6 in Python (_df07_merge_jyhf).
+_DF07_JYHF_SQL = """
+    SELECT split_part(stock_id, '.', 1) AS code6, array_agg(DISTINCT stock_name) AS names, max(created_at)::text AS as_of,
+           max(greatest(created_at, coalesce(updated_at, created_at))) AT TIME ZONE 'Asia/Shanghai' AS ingested_at
+    FROM subject_stock_daily_snapshot
+    WHERE trade_date = %s::date AND stock_name <> ''
+    GROUP BY split_part(stock_id, '.', 1)
 """
