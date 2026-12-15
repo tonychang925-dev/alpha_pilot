@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -57,6 +57,82 @@ LIMITATIONS = (
     STAGE5A_M03_BACKFILL_LIMITATION,
 )
 
+# Stage 5b (Mira #15 7723304990 item 5): the M03 v2 sample set is closed
+# to exactly {2026-12-03, 2026-12-07}, each with its own cutoff, purpose,
+# adapter version and limitations.  This is not an arbitrary-date opening:
+# any other date, or a sample date with another day's cutoff, is refused
+# before any read.  The 2026-12-07 window_start is deliberately not in the
+# spec (D4 pending Mira naming); callers must still pass it explicitly.
+STAGE5B_M03_TRADE_DATE = date(2026, 12, 7)
+STAGE5B_M03_CUTOFF_AT = datetime(2026, 12, 7, 23, 59, 59,
+                                 tzinfo=timezone(timedelta(hours=8)))
+STAGE5B_M03_PURPOSE = "E2E_STAGE5B_M03_20261207_SEED_INTERNAL"
+STAGE5B_M03_ADAPTER_VERSION = "e2e-stage5b-m03-adapters-v1"
+STAGE5B_M03_LIMITATIONS = (
+    "CURRENT_READ_NOT_PIT",
+    "CURRENT_READ_SOURCE_ROWS_MAY_BE_CREATED_OR_UPDATED_AFTER_CUTOFF_NOT_THEN_VISIBLE",
+    "STAGE5B_R_A3_SEED_ISOLATED_INTERNAL_ACCEPTANCE_NOT_PUBLISHED_NOT_FORMAL_HISTORY",
+    "NON_SSE_NO_M03_OBJECT_RS_CROSS_SECTION_ONLY_NO_SELF_COMPUTED_MA",
+    "MISSING_BARS_COMPRESSED_NOT_PROVEN_HALTS",
+    "RS_OBSERVED_SNAPSHOT_NOT_AUTHORITATIVE_MEMBER_TABLE",
+    "SLOPE_DEFERRED_COMPLETE_REACHABLE", "BASIC_ACTUAL_CONSUMED_T_KEY_ONLY",
+    "EDGES_EMPTY_BINDING_BY_PINNED_REFS_IN_STAGE5B_ASSEMBLY",
+    STAGE5A_M03_BACKFILL_LIMITATION,
+)
+
+
+@dataclass(frozen=True)
+class M03SampleSpec:
+    """One closed M03 sample day; every per-day literal lives here."""
+
+    trade_date: date
+    cutoff_at: datetime
+    purpose: str
+    adapter_version: str
+    limitations: tuple[str, ...]
+    downstream_gap: str
+    semantic_changes_for_owner: tuple[str, ...]
+
+
+_SEMANTIC_CHANGES_COMMON = (
+    "basic actual consumed T key only (U-M03-20/21 erratum)",
+    "slope excluded from F_opt; COMPLETE reachable as measured",
+    "RS universe is T-day K-line observed snapshot, not authoritative members",
+    "RS cross-section replaces benchmark ratio; WITHHELD audit-only internal save",
+)
+STAGE5A_M03_SPEC = M03SampleSpec(
+    trade_date=ANCHOR_TRADE_DATE, cutoff_at=ANCHOR_CUTOFF_AT, purpose=PURPOSE,
+    adapter_version=ADAPTER_VERSION, limitations=LIMITATIONS,
+    downstream_gap="M07/M11 not connected; no assembly claim",
+    semantic_changes_for_owner=_SEMANTIC_CHANGES_COMMON + (
+        "MA20 expanded to equities; edges=() downstream gap",))
+STAGE5B_M03_SPEC = M03SampleSpec(
+    trade_date=STAGE5B_M03_TRADE_DATE, cutoff_at=STAGE5B_M03_CUTOFF_AT,
+    purpose=STAGE5B_M03_PURPOSE, adapter_version=STAGE5B_M03_ADAPTER_VERSION,
+    limitations=STAGE5B_M03_LIMITATIONS,
+    downstream_gap=("no handover edges issued by M03 supply; stage5b "
+                    "downstream binding is by pinned refs, not edges"),
+    semantic_changes_for_owner=_SEMANTIC_CHANGES_COMMON + (
+        "MA20 expanded to equities; edges=() with pinned-ref binding",))
+M03_SAMPLES: Mapping[date, M03SampleSpec] = {
+    spec.trade_date: spec for spec in (STAGE5A_M03_SPEC, STAGE5B_M03_SPEC)}
+
+
+def m03_sample_spec(trade_date: date) -> M03SampleSpec:
+    """Closed sample lookup; an unlisted date is refused, never derived."""
+    spec = M03_SAMPLES.get(trade_date)
+    if spec is None:
+        raise ValueError(
+            f"M03 sample date {trade_date!r} is outside the closed set "
+            f"{sorted(d.isoformat() for d in M03_SAMPLES)}")
+    return spec
+
+
+def _closed_spec(spec: M03SampleSpec) -> M03SampleSpec:
+    if M03_SAMPLES.get(spec.trade_date) != spec:
+        raise ValueError("M03 spec is not one of the closed sample specs")
+    return spec
+
 
 @dataclass(frozen=True)
 class Stage5aM03Computation:
@@ -81,7 +157,7 @@ def _duplicates(diagnostics, *, index: bool = False) -> dict[str, set[date]]:
     return dict(out)
 
 
-def _chunked(read, start: date, end: date, **extra):
+def _chunked(read, start: date, end: date, *, purpose: str, **extra):
     """14-day M01 chunks under its 5s statement timeout; same rows and
     duplicate diagnostics as one read, in date order."""
     from types import SimpleNamespace
@@ -89,7 +165,7 @@ def _chunked(read, start: date, end: date, **extra):
     day = start
     while day <= end:
         stop = min(end, day + timedelta(days=13))
-        res = read(start_date=day, end_date=stop, scope=Scope.all(), purpose=PURPOSE, **extra)
+        res = read(start_date=day, end_date=stop, scope=Scope.all(), purpose=purpose, **extra)
         if res.quality in ("FAILED", "BLOCKED"):
             return res
         rows.extend(res.rows)
@@ -110,17 +186,24 @@ def compute_stage5a_m03(m01, *, window_start: date,
                         ) -> Stage5aM03Computation:
     if window_start is None:
         raise ValueError("window_start is required; no default lookback")
+    spec = m03_sample_spec(trade_date)
+    if cutoff_at != spec.cutoff_at:
+        raise ValueError(
+            f"M03 cutoff {cutoff_at!r} != closed sample cutoff "
+            f"{spec.cutoff_at!r} for {trade_date}")
     cal = m01.read_calendar(exchange="SSE", start_date=window_start,
-                            end_date=trade_date, purpose=PURPOSE)
+                            end_date=trade_date, purpose=spec.purpose)
     # Only stage-5a M03 enters the closed dual source, explicitly
     # (Mira 7695241765); every default M01 caller stays exact tushare.
     daily = _chunked(m01.read_equity_daily, window_start, trade_date,
+                     purpose=spec.purpose,
                      daily_sources=STAGE5A_M03_DAILY_SOURCES)
-    factors = _chunked(m01.read_adjustment_factor, window_start, trade_date)
+    factors = _chunked(m01.read_adjustment_factor, window_start, trade_date,
+                       purpose=spec.purpose)
     basic = m01.read_equity_basic(start_date=trade_date, end_date=trade_date,
-                                  scope=Scope.all(), purpose=PURPOSE)
+                                  scope=Scope.all(), purpose=spec.purpose)
     index = m01.read_index_daily(start_date=window_start, end_date=trade_date,
-                                 scope=Scope.ids("1:000001"), purpose=PURPOSE)
+                                 scope=Scope.ids("1:000001"), purpose=spec.purpose)
     for name, res in (("calendar", cal), ("daily", daily), ("factor", factors),
                       ("index", index)):
         if res.quality in ("FAILED", "BLOCKED") or not res.rows:
@@ -190,13 +273,8 @@ def compute_stage5a_m03(m01, *, window_start: date,
             r.digest_publish_eligibility.value for r in results)),
         "rc03_1_status": dict(Counter(r.rc03_1.status.value for r in results)),
         "rc03_2_status": dict(Counter(r.rc03_2.status.value for r in results)),
-        "edges": [], "downstream_gap": "M07/M11 not connected; no assembly claim",
-        "semantic_changes_for_owner": [
-            "basic actual consumed T key only (U-M03-20/21 erratum)",
-            "slope excluded from F_opt; COMPLETE reachable as measured",
-            "RS universe is T-day K-line observed snapshot, not authoritative members",
-            "RS cross-section replaces benchmark ratio; WITHHELD audit-only internal save",
-            "MA20 expanded to equities; edges=() downstream gap"],
+        "edges": [], "downstream_gap": spec.downstream_gap,
+        "semantic_changes_for_owner": list(spec.semantic_changes_for_owner),
     }
     return Stage5aM03Computation(
         cross, tuple(results), {k: tuple(v) for k, v in daily_by.items()},
@@ -215,21 +293,25 @@ def m03_principal() -> VerifiedCallerPrincipal:
         on_demand_ap_r50_authorized=False)
 
 
-def m03_context(*, run_id: str, correlation_id: str) -> ExecutionContext:
+def m03_context(*, run_id: str, correlation_id: str,
+                spec: M03SampleSpec = STAGE5A_M03_SPEC) -> ExecutionContext:
+    spec = _closed_spec(spec)
     p = m03_principal()
     return ExecutionContext(
         run_id=run_id, correlation_id=correlation_id, verified_caller_principal=p,
         caller_id="M03", caller_kind=p.caller_kind,
-        execution_mode=p.execution_mode_bound, trade_date=ANCHOR_TRADE_DATE,
-        cutoff_at=ANCHOR_CUTOFF_AT, read_semantics="CURRENT_READ", purpose=PURPOSE)
+        execution_mode=p.execution_mode_bound, trade_date=spec.trade_date,
+        cutoff_at=spec.cutoff_at, read_semantics="CURRENT_READ",
+        purpose=spec.purpose)
 
 
 def m03_evidence_refs(p: M03ObjectResultV2) -> tuple[EvidenceRef, ...]:
+    spec = m03_sample_spec(p.analysis_date)
     refs = [EvidenceRef(
         evidence_id=f"m03-ev:{s.capability_id}:{p.object_id}:{p.analysis_date}",
         source_system=s.source, source_original_id=p.object_id,
         cutoff_at=p.cutoff_at, source_quality=s.input_quality.value,
-        adapter_or_rule_version=ADAPTER_VERSION,
+        adapter_or_rule_version=spec.adapter_version,
         license_and_retention_class="INTERNAL_READONLY_M01_FACT",
         verification_limit_note=s.provenance_limitation)
         for s in p.provenance.input_sources]
@@ -239,7 +321,7 @@ def m03_evidence_refs(p: M03ObjectResultV2) -> tuple[EvidenceRef, ...]:
             evidence_id=f"m03-ev:RS_CROSS_SECTION:{digest}",
             source_system=STAGE5A_M03_DAILY_SOURCE_IDENTITY,
             source_original_id=digest, cutoff_at=p.cutoff_at,
-            source_quality="PARTIAL", adapter_or_rule_version=ADAPTER_VERSION,
+            source_quality="PARTIAL", adapter_or_rule_version=spec.adapter_version,
             license_and_retention_class="INTERNAL_READONLY_M01_FACT",
             snapshot_or_stable_ref=digest, content_hash=digest,
             verification_limit_note=RS_LIMITATION))
@@ -249,7 +331,7 @@ def m03_evidence_refs(p: M03ObjectResultV2) -> tuple[EvidenceRef, ...]:
 def m03_limitations(p: M03ObjectResultV2) -> tuple[str, ...]:
     extra = ("WITHHELD_AUDIT_RECORD_ONLY_NOT_SUPPLIED_NOT_PUBLISHABLE",) \
         if p.digest_publish_eligibility is M03PublishEligibility.WITHHELD else ()
-    return tuple(sorted(set(LIMITATIONS + extra)))
+    return tuple(sorted(set(m03_sample_spec(p.analysis_date).limitations + extra)))
 
 
 def m03_save_binding(p: M03ObjectResultV2) -> dict[str, Any]:
@@ -319,6 +401,16 @@ def m03_attribution_problems(req: ArtifactSaveRequest, p: Any,
         if got != want:
             out.append((field, f"{field}={got!r} != {want!r}"))
     equity = p.object_type is ObjectType.EQUITY
+    spec = M03_SAMPLES.get(p.analysis_date)
+    if spec is None:
+        out.append(("trade_date",
+                    f"{p.analysis_date!r} outside closed M03 sample set "
+                    f"{sorted(d.isoformat() for d in M03_SAMPLES)}"))
+    else:
+        check("sample_cutoff_at", p.cutoff_at, spec.cutoff_at)
+        check("context.trade_date", req.context.trade_date, spec.trade_date)
+        check("context.cutoff_at", req.context.cutoff_at, spec.cutoff_at)
+        check("context.purpose", req.context.purpose, spec.purpose)
     check("artifact_kind", req.artifact_kind, M03_ARTIFACT_KIND)
     check("subject_ref", req.subject_ref,
           f"{'equity' if equity else 'index'}:{p.object_id}")
@@ -358,15 +450,20 @@ def m03_attribution_problems(req: ArtifactSaveRequest, p: Any,
     if p.digest_publish_eligibility is M03PublishEligibility.WITHHELD \
             and p.result_usage is not ResultUsage.AUDIT_RECORD_ONLY:
         out.append(("result_usage", "WITHHELD must be AUDIT_RECORD_ONLY"))
-    check("evidence_refs", tuple(req.evidence_refs), m03_evidence_refs(p))
-    check("limitations_and_open_disclosures",
-          tuple(req.limitations_and_open_disclosures), m03_limitations(p))
+    if spec is not None:
+        check("evidence_refs", tuple(req.evidence_refs), m03_evidence_refs(p))
+        check("limitations_and_open_disclosures",
+              tuple(req.limitations_and_open_disclosures), m03_limitations(p))
     return out
 
 
 def save_stage5a_m03(service, computation: Stage5aM03Computation, *,
-                     run_id: str, correlation_id: str) -> list[dict[str, Any]]:
-    context = m03_context(run_id=run_id, correlation_id=correlation_id)
+                     run_id: str, correlation_id: str,
+                     spec: M03SampleSpec = STAGE5A_M03_SPEC) -> list[dict[str, Any]]:
+    spec = _closed_spec(spec)
+    if any(r.analysis_date != spec.trade_date for r in computation.results):
+        raise ValueError("M03 computation results do not match the sample spec date")
+    context = m03_context(run_id=run_id, correlation_id=correlation_id, spec=spec)
     out = []
     for p in computation.results:
         receipt, readback, diags = save_and_readback(

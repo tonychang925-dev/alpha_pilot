@@ -248,8 +248,24 @@ from core.contracts.m12 import (
     M12_STORE_IO_OR_TX_FAILED,
     M12_VERSION_CONFLICT,
 )
+from core.contracts.rs05_seed import Stage5bSeedProof
 from engines.support_engine.rs05_internal_anchor import (
     ANCHOR_DOMAIN, ANCHOR_SNAPSHOT_VERSION, validate_internal_anchor_row,
+)
+from engines.support_engine.rs05_stage5b_seed import (
+    APPROVED_DIGESTS as _SEED_APPROVED_DIGESTS,
+    AUTHORIZED_DOMAINS_BY_PRINCIPAL as _SEED_DOMAINS_BY_PRINCIPAL,
+    ISOLATED_SCHEMA as _SEED_ISOLATED_SCHEMA,
+    PACKAGE_ID as _SEED_PACKAGE_ID,
+    REQUEST_CUTOFF_AT as _SEED_REQUEST_CUTOFF_AT,
+    SEED_DOMAIN_ORDER as _SEED_DOMAIN_ORDER,
+    SEED_SPECS as _SEED_SPECS,
+    TARGET_DATE as _SEED_TARGET_DATE,
+    SeedSnapshot as _SeedSnapshot,
+    audit_evidence_from_package_audit as _seed_audit_evidence,
+    seed_spec_for as _seed_spec_for,
+    validate_seed_package as _validate_seed_package,
+    validate_seed_row as _validate_seed_row,
 )
 # 阶段4 §3.3：M12 与 M14 必须 import 同一 evaluate 函数对象（探针以
 # ``is`` 证明）；subject_universe 不 import M12/M14 引擎，无环。
@@ -2472,14 +2488,20 @@ def _m03_stage5a_attribution_problems(req: ArtifactSaveRequest, p: Any,
     contract/parameter/digest versions, SSE-or-index identity, status,
     empty edges/upstream, scope_version, WITHHELD AUDIT_RECORD_ONLY and
     exact evidence/limitations.  The approved sample date and cutoff are
-    pinned here so the v2 route cannot carry another day.
+    checked against the closed sample set {2026-12-03, 2026-12-07}
+    so the v2 route cannot carry another day.
     """
-    from runtime.e2e_stage5a_m03 import m03_attribution_problems
+    from runtime.e2e_stage5a_m03 import M03_SAMPLES, m03_attribution_problems
     out = list(m03_attribution_problems(req, p, verified))
-    _stage2_check(out, "trade_date", req.trade_date, date(2026, 12, 3))
-    _stage2_check(out, "cutoff_at", req.cutoff_at,
-                  datetime(2026, 12, 3, 23, 59, 59,
-                           tzinfo=timezone(timedelta(hours=8))))
+    # Stage 5b: closed sample set {2026-12-03, 2026-12-07} only; the
+    # module list already pins per-sample cutoff/purpose/evidence.
+    spec = M03_SAMPLES.get(req.trade_date)
+    if spec is None:
+        out.append(("trade_date",
+                    f"{req.trade_date!r} outside closed M03 sample set "
+                    f"{sorted(d.isoformat() for d in M03_SAMPLES)}"))
+    else:
+        _stage2_check(out, "cutoff_at", req.cutoff_at, spec.cutoff_at)
     return out
 
 
@@ -2488,6 +2510,13 @@ def _m11_stage5a_attribution_problems(req: ArtifactSaveRequest, p: Any,
     """Stage-5a M11 E2 closed attribution (runtime close-out list)."""
     from runtime.e2e_stage5a_closeout import m11_attribution_problems
     return list(m11_attribution_problems(req, p, verified))
+
+
+def _stage5b_attribution(module: str, kind: str):
+    def problems(req, p, verified):
+        from runtime.e2e_stage5b_adapters import stage5b_attribution_problems
+        return stage5b_attribution_problems(req, p, verified, module=module, kind=kind)
+    return problems
 
 
 def default_digest_verifiers() -> DigestVerifierRegistry:
@@ -2582,11 +2611,21 @@ def default_digest_verifiers() -> DigestVerifierRegistry:
         _Stage2Verifier("M08", MainlineAdjudicationBatchResult, m08_digest,
                         _m08_attribution_problems),
         artifact_kind=M08_ARTIFACT_KIND)
-    registry._register("M09", "M09-DIGEST-v1", _FrozenModuleVerifier("M09", (
-        SingleMainlineCycleResult, CrossMainlineComparisonResult, FadeR1StructuralResult,
-        FadeR2SentimentResult, MainlinePersistenceResult), m09_digest))
-    registry._register("M10", "M10-DIGEST-v1", _FrozenModuleVerifier(
-        "M10", (PreCycleRoleFactsResult, PostCycleRoleStudyResult), m10_digest))
+    # Stage 5b: kind=None M09/M10 routes removed, not kept as fallback.
+    # Only the six run entries register; M09 E2/E5, M10 E2 stay
+    # unregistered (NOT_RUN), M11 E2 keeps its stage-5a exact route.
+    from core.contracts.m11 import MainlinePoolAdmissionResult, PoolLifecycleStudyResult
+    for _module, _schema, _kind, _type, _digest in (
+            ("M09", "M09-DIGEST-v1", "E1_SINGLE_CYCLE", SingleMainlineCycleResult, m09_digest),
+            ("M09", "M09-DIGEST-v1", "E3_FADE_R1", FadeR1StructuralResult, m09_digest),
+            ("M09", "M09-DIGEST-v1", "E4_FADE_R2", FadeR2SentimentResult, m09_digest),
+            ("M10", "M10-DIGEST-v1", "E1_PRE_CYCLE_ROLE_FACTS", PreCycleRoleFactsResult, m10_digest),
+            ("M11", "M11-DIGEST-v1", "E1_MAINLINE_POOL_ADMISSION", MainlinePoolAdmissionResult, m11_digest),
+            ("M11", "M11-DIGEST-v1", "E3_POOL_LIFECYCLE_STUDY", PoolLifecycleStudyResult, m11_digest)):
+        registry._register(_module, _schema,
+                           _Stage2Verifier(_module, _type, _digest,
+                                           _stage5b_attribution(_module, _kind)),
+                           artifact_kind=_kind)
     registry._register(
         "M02", M02_DIGEST_SCHEMA,
         _Stage2Verifier("M02", MarketEnvironmentComposite, m02_digest,
@@ -3004,7 +3043,8 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
 
 def _determine_snapshot_truth_configured(
         req: FormalHistorySnapshotRequest, row: dict | None,
-        schema: Any) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
+        schema: Any, seed_package_audit: Any = None
+        ) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
     """Snapshot truth with the stage-5a legal-empty narrow branch.
 
     ``determine_snapshot_truth`` keeps its frozen (req, row) signature;
@@ -3046,6 +3086,57 @@ def _determine_snapshot_truth_configured(
             return st5("stage5a legal-empty closed predicate violation: "
                        f"{violation}")
         return "ST2", None, (), ()
+    seed_spec = _seed_spec_for(req.snapshot_domain.value, req.snapshot_version)
+    if seed_spec is not None:
+        # Stage-5b closed seed branch (#15 7723231357/7723304990; D3/D9
+        # candidate shape in rs05_stage5b_seed, not claimed approved).
+        # A domain+version identity hit takes only this branch: missing
+        # row, echo/date/cutoff/filter/basis/schema/principal/audit/
+        # digest/record-shape violations are all ST5 with zero
+        # carry-over, never a fall-through to the CMD branch and never
+        # a schema-prefix relaxation.  Rows outside the set that carry
+        # seed provenance still reach the generic classifier's ST4.
+        def seed_st5(message, code=M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT):
+            return ("ST5", code, (), (_diag(code, message),))
+        if row is None:
+            return seed_st5("stage5b seed snapshot does not exist",
+                            M12_RS05_SNAPSHOT_NOT_FOUND)
+        if (row.get("snapshot_domain") != seed_spec.domain
+                or row.get("snapshot_version") != seed_spec.version
+                or row.get("trade_date") != req.trade_date
+                or req.trade_date != _SEED_TARGET_DATE
+                or req.context.trade_date != _SEED_TARGET_DATE
+                or req.context.cutoff_at != _SEED_REQUEST_CUTOFF_AT):
+            return seed_st5("stage5b seed echo/target-date/request-cutoff mismatch")
+        if (req.mainline_id_filter, req.root_id_filter,
+                req.domain_filter) != (None, None, None):
+            return seed_st5("stage5b seed branch accepts no filters")
+        if (req.expected_as_of_basis is not None
+                and req.expected_as_of_basis != seed_spec.basis):
+            return seed_st5("stage5b seed basis expectation mismatch")
+        if schema != _SEED_ISOLATED_SCHEMA:
+            return seed_st5("stage5b seed literals outside the formal "
+                            "isolated schema")
+        evidence, violation = _seed_audit_evidence(
+            seed_package_audit, seed_spec.domain)
+        if violation is not None:
+            return seed_st5(f"stage5b seed {violation}")
+        if (seed_package_audit["domains"][seed_spec.domain]["content_digest"]
+                != row.get("content_digest")):
+            return seed_st5("stage5b seed row digest != package audit digest")
+        principal = req.context.verified_caller_principal
+        violation = _validate_seed_row(
+            row, evidence, schema=schema,
+            principal_id=principal.principal_id if principal else "")
+        if violation is not None:
+            return seed_st5(f"stage5b seed closed predicate violation: {violation}")
+        if seed_spec.domain == "FORMAL_FADE_CMD":
+            # Exact UNKNOWN, empty but never legal-empty.
+            return ("ST3", M12_RS05_COVERAGE_UNKNOWN, (),
+                    (_diag(M12_RS05_COVERAGE_UNKNOWN,
+                           "stage5b formal fade coverage UNKNOWN; "
+                           "no CMD evidence, not legal-empty"),))
+        return "ST1", None, tuple(row["records"]), ()
     return determine_snapshot_truth(req, row)
 
 
@@ -3536,6 +3627,7 @@ class M12Service:
         self._registry_max_entries = registry_max_entries
         self._registry_ttl_seconds = float(registry_ttl_seconds)
         self._projections: OrderedDict[str, tuple] = OrderedDict()
+        self._seed_proofs: OrderedDict[str, tuple] = OrderedDict()
         self._edges: OrderedDict[str, tuple] = OrderedDict()
         self._subject_universe_attestations: OrderedDict[str, tuple] = \
             OrderedDict()
@@ -3850,8 +3942,15 @@ class M12Service:
         try:
             row = self._repo.get_snapshot(snapshot_domain=request.snapshot_domain.value,
                                           snapshot_version=request.snapshot_version)
+            schema = getattr(self._repo, "schema", None)
+            seed_audit = None
+            if (schema == _SEED_ISOLATED_SCHEMA
+                    and _seed_spec_for(request.snapshot_domain.value,
+                                       request.snapshot_version) is not None):
+                seed_audit = self._repo.get_stage5b_seed_package_audit(
+                    package_id=_SEED_PACKAGE_ID)
             truth, code, records, diags = _determine_snapshot_truth_configured(
-                request, row, getattr(self._repo, "schema", None))
+                request, row, schema, seed_audit)
             result = project_snapshot(request, "HS1", truth, row, records, code, diags)
         except M12CorruptedRecord as exc:
             result = project_snapshot(request, "HS1", "ST6", diagnostics=(
@@ -3868,6 +3967,114 @@ class M12Service:
             lambda diags: FormalHistorySnapshotEnvelope(
                 ArtifactStatus.FAILED, request.snapshot_domain, None, request.trade_date,
                 None, "CURRENT_READ", None, None, None, diagnostics=diags))
+
+    def issue_stage5b_seed_proof(self, context: ExecutionContext,
+                                 projections) -> Stage5bSeedProof | None:
+        """Issue one registry-bound stage-5b seed proof, or None.
+
+        The caller must already have read exactly its authorized seed
+        domains through this service's public snapshot port.  This
+        method then re-reads all six rows plus the whole-package audit
+        internally and re-validates the closed package (unauthorized
+        records are never returned; only domain/version/digest bind
+        the proof).  Audit success precedes registration.  In-process
+        registry trust level only -- not a cryptographic boundary.
+        Every mismatch, missing row or store failure is None; consumers
+        turn None into their contract BLOCKED shape.
+        """
+        principal = context.verified_caller_principal
+        schema = getattr(self._repo, "schema", None)
+        if (principal is None or schema != _SEED_ISOLATED_SCHEMA
+                or context.trade_date != _SEED_TARGET_DATE
+                or context.cutoff_at != _SEED_REQUEST_CUTOFF_AT
+                or context.read_semantics != "CURRENT_READ"
+                or principal.principal_id not in _SEED_DOMAINS_BY_PRINCIPAL):
+            return None
+        authorized = _SEED_DOMAINS_BY_PRINCIPAL[principal.principal_id]
+        by_domain = {}
+        for projection in projections:
+            domain = getattr(projection.snapshot_domain, "value", None)
+            if domain in by_domain or domain not in authorized:
+                return None
+            by_domain[domain] = projection
+        if set(by_domain) != set(authorized):
+            return None
+        for domain in authorized:
+            spec, projection = _SEED_SPECS[domain], by_domain[domain]
+            params = self._projection_identity_params(
+                projection, context, OperationChannel.READ_RS05_SNAPSHOT)
+            if (params is None or len(params) != 7
+                    or params[0].value != domain or params[1] != spec.version
+                    or params[2] != _SEED_TARGET_DATE
+                    or params[3] not in (None, spec.basis)
+                    or params[4:] != (None, None, None)
+                    or projection.echoed_snapshot_version != spec.version
+                    or projection.read_status is not (
+                        ArtifactStatus.UNKNOWN if domain == "FORMAL_FADE_CMD"
+                        else ArtifactStatus.COMPLETE)):
+                return None
+        try:
+            audit = self._repo.get_stage5b_seed_package_audit(
+                package_id=_SEED_PACKAGE_ID)
+            package = {}
+            for domain in _SEED_DOMAIN_ORDER:
+                evidence, violation = _seed_audit_evidence(audit, domain)
+                row = self._repo.get_snapshot(
+                    snapshot_domain=domain,
+                    snapshot_version=_SEED_SPECS[domain].version)
+                if violation is not None or row is None or (
+                        audit["domains"][domain]["content_digest"]
+                        != row.get("content_digest")):
+                    return None
+                package[domain] = _SeedSnapshot(row, evidence)
+        except (M12StoreError, M12CorruptedRecord):
+            return None
+        if _validate_seed_package(package, schema=schema) is not None:
+            return None
+        if self._audit(context, OperationChannel.READ_RS05_SNAPSHOT,
+                       _SEED_PACKAGE_ID,
+                       AuthorizationDecisionKind.ALLOWED) is not None:
+            return None
+        self._prune(self._seed_proofs)
+        proof = Stage5bSeedProof(
+            proof_id=f"{self._read_port_id}:seed-proof-{next(self._counter)}",
+            package_id=_SEED_PACKAGE_ID, schema=schema,
+            principal_id=principal.principal_id,
+            correlation_id=context.correlation_id,
+            target_trade_date=_SEED_TARGET_DATE,
+            request_cutoff_at=_SEED_REQUEST_CUTOFF_AT,
+            snapshot_identities=tuple(
+                (d, _SEED_SPECS[d].version, package[d].row["content_digest"])
+                for d in _SEED_DOMAIN_ORDER),
+            authorized_domains=authorized,
+            projection_ids=tuple((d, by_domain[d].projection_id)
+                                 for d in authorized),
+            issued_by_read_port_id=self._read_port_id)
+        self._seed_proofs[proof.proof_id] = (time.monotonic(), proof)
+        return proof
+
+    def verify_stage5b_seed_proof(self, proof: Stage5bSeedProof, *,
+                                  principal_id: str, correlation_id: str,
+                                  target_trade_date: date) -> bool:
+        """Registry equality plus exact context; replay is False."""
+        if not isinstance(proof, Stage5bSeedProof):
+            return False
+        registered = self._live(self._seed_proofs, proof.proof_id or "")
+        return bool(
+            registered == proof
+            and proof.package_id == _SEED_PACKAGE_ID
+            and proof.schema == getattr(self._repo, "schema", None)
+            and proof.schema == _SEED_ISOLATED_SCHEMA
+            and proof.principal_id == principal_id
+            and proof.correlation_id == correlation_id
+            and proof.target_trade_date == target_trade_date == _SEED_TARGET_DATE
+            and proof.request_cutoff_at == _SEED_REQUEST_CUTOFF_AT
+            and proof.issued_by_read_port_id == self._read_port_id
+            and proof.authorized_domains
+            == _SEED_DOMAINS_BY_PRINCIPAL.get(principal_id)
+            and proof.snapshot_identities == tuple(
+                (d, _SEED_SPECS[d].version, _SEED_APPROVED_DIGESTS.get(d))
+                for d in _SEED_DOMAIN_ORDER))
 
     def read_historical_e1_series(self, request: HistoricalE1SeriesReadRequest
                                   ) -> HistoricalE1SeriesEnvelope:

@@ -9,7 +9,7 @@ views; missing or contradictory evidence fails closed.
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from enum import Enum
 import hashlib
@@ -53,6 +53,50 @@ _VOLUME_PATTERN_LABELS = frozenset({"\u653e\u91cf\u4e0a\u6da8", "\u653e\u91cf\u4
 _PULLBACK_LABELS = frozenset({"\u7f29\u91cf\u56de\u8e29", "\u7f29\u91cf\u4e0b\u8dcc", "\u653e\u91cf\u4e0b\u8dcc", "\u7f29\u91cf\u4e0a\u6da8", "\u6b63\u5e38"})
 _BREAKOUT_LABELS = frozenset({"\u653e\u91cf\u7a81\u7834", "\u7f29\u91cf\u7a81\u7834", "\u63a5\u8fd1\u7a81\u7834", "\u672a\u7a81\u7834"})
 _POSITION_LABELS = frozenset({"\u7a81\u7834\u524d\u9ad8", "\u63a5\u8fd1\u524d\u9ad8"})
+
+
+# Stage-5b D1/D3 proof-aware narrow exception (Mira #15 7723940078).
+# Default seed_consumption=None leaves every formal guard unchanged.
+_SEED_PACKAGE = "AP_STAGE5B_R_A3_SEED_20261204_FOR_20261207_V1"
+_SEED_SCHEMA = "e2e_20261207_stage5b_seed_internal"
+_SEED_TARGET = date(2026, 12, 7)
+_SEED_CUTOFF = datetime(2026, 12, 7, 23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
+_SEED_TEMPORARY_LINES = frozenset({"ml_9013933_202605", "ml_9014636_202605"})
+_SEED_MISSING = {"ml_9013933_202605": frozenset({"9055669", "9057052", "9055379", "9055668"})}
+_SEED_DOMAINS = ("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE", "PRIOR_ROLE_T_MINUS_1",
+                 "ACTIVE_POOL_T_MINUS_1", "OBSERVATION_POOL_T_MINUS_1", "FORMAL_FADE_CMD")
+
+def _seed_proof_ok(seed, request) -> bool:
+    if seed is None:
+        return False
+    proof = getattr(seed, "proof", None)
+    if proof is None or proof.package_id != _SEED_PACKAGE or proof.schema != _SEED_SCHEMA \
+            or proof.principal_id != "M11" or proof.target_trade_date != _SEED_TARGET \
+            or proof.request_cutoff_at != _SEED_CUTOFF \
+            or getattr(request, "trade_date", None) != _SEED_TARGET \
+            or getattr(request, "cutoff_at", None) != _SEED_CUTOFF \
+            or tuple(x[0] for x in proof.snapshot_identities) != _SEED_DOMAINS \
+            or tuple(proof.authorized_domains) != _SEED_DOMAINS:
+        return False
+    versions = {x[0]: x[1] for x in proof.snapshot_identities}
+    for attr, domain in (("live_snapshot_version", "LIVE_SCOPE"),
+                         ("pool_snapshot_version", "ACTIVE_POOL_T_MINUS_1"),
+                         ("role_snapshot_version", "PRIOR_ROLE_T_MINUS_1"),
+                         ("formal_fade_snapshot_version", "FORMAL_FADE_CMD")):
+        if hasattr(request, attr) and getattr(request, attr) != versions[domain]:
+            return False
+    try:
+        return seed.verify_proof(proof, principal_id="M11",
+                                 correlation_id=proof.correlation_id,
+                                 target_trade_date=_SEED_TARGET) is True
+    except Exception:
+        return False
+
+def _seed_temporary_present(seed, request) -> bool:
+    mid = getattr(request, "target_mainline_id", None)
+    return bool(_seed_proof_ok(seed, request) and mid in _SEED_TEMPORARY_LINES and any(
+        e.mainline_id == mid and e.presence_state == "TEMPORARY_PRESENT"
+        and e.temporary_leader_stock_id for e in seed.role_sidecar))
 
 
 def _diag(code: str, message: str, field: str | None = None, *key: object) -> Diagnostic:
@@ -578,6 +622,7 @@ def _validate_pool_snapshot(
     expected_version: str,
     request: object,
     domain_filter: QualificationDomainType | None,  # noqa: F405
+    seed_consumption=None,
 ) -> Diagnostic | None:
     if snapshot is None or snapshot.read_status is ArtifactStatus.FAILED:
         return _diag("M11_RS05_SNAPSHOT_READ_FAILED", "pool snapshot read failed")
@@ -599,6 +644,17 @@ def _validate_pool_snapshot(
         return _diag("M11_POOL_SNAPSHOT_UNKNOWN", "pool snapshot is unknown")
     if snapshot.read_status is not ArtifactStatus.COMPLETE:
         return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "invalid pool snapshot status")
+    seed_ok = _seed_proof_ok(seed_consumption, request)
+    if seed_ok and domain_filter is None:
+        got = tuple(sorted((r.qualification_key.stock_id,
+                            r.qualification_key.domain_type.value,
+                            r.qualification_key.domain_id,
+                            r.qualification_key.path_id)
+                           for r in snapshot.active_records))
+        if len(got) != 149 or got != tuple(sorted(seed_consumption.active_pool_keys)):
+            return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "seed pool is not the exact proved 149 set")
+    if seed_ok and domain_filter is QualificationDomainType.MAINLINE and snapshot.active_records:  # noqa: F405
+        return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "seed has zero mainline qualifications")
     seen: set[QualificationKey] = set()  # noqa: F405
     for record in snapshot.active_records:
         key = record.qualification_key
@@ -614,15 +670,21 @@ def _validate_pool_snapshot(
         if (
             key in seen or invalid_domain or not _stock_id_ok(key.stock_id)
             or _blank(key.domain_id) or _blank(key.path_id)
-            or record.is_effective is not True
+            or (record.is_effective is not False if seed_ok else record.is_effective is not True)
             or record.admitted_trade_date >= getattr(request, "trade_date")
             or _blank(record.origin_attribution) or _blank(record.record_source)
             or record.record_source in {"LEGACY_CSV", "OLD_REPORT", "UNCONFIRMED_DRAFT", "M10_UNCONFIRMED_CANDIDATE", "CW_OPINION", "AI_OPINION"}
         ):
             return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "pool snapshot contains an invalid row")
-        cutoff_error = _cutoff_diag(record.cmd_applied_at, snapshot.cutoff_at, "cmd_applied_at")
-        if cutoff_error:
-            return cutoff_error
+        if seed_ok:
+            # D1: only CMD true/time are waived, and only in the honest
+            # seed shape (False + None); a fabricated time still blocks.
+            if record.cmd_applied_at is not None:
+                return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "seed pool cmd_applied_at must be None")
+        else:
+            cutoff_error = _cutoff_diag(record.cmd_applied_at, snapshot.cutoff_at, "cmd_applied_at")
+            if cutoff_error:
+                return cutoff_error
         seen.add(key)
     return None
 
@@ -869,7 +931,7 @@ def _verify_m03_channel(binding, read, request):
     return ("CHANNEL2", a, ("M11_M03_NON_SSE_BLOCKED",)) if trusted else ("BLOCKED", None, ("M11_M03_UNPINNED_OR_MISMATCH",))
 
 
-def _validate_live_snapshot(snapshot: PinnedLiveSnapshotReadResult, request: MainlinePoolAdmissionRequest) -> Diagnostic | None:  # noqa: F405
+def _validate_live_snapshot(snapshot: PinnedLiveSnapshotReadResult, request: MainlinePoolAdmissionRequest, seed_consumption=None) -> Diagnostic | None:  # noqa: F405
     if snapshot is None or snapshot.read_status is ArtifactStatus.FAILED:
         return _diag("M11_RS05_SNAPSHOT_READ_FAILED", "live snapshot read failed")
     if (
@@ -899,7 +961,11 @@ def _validate_live_snapshot(snapshot: PinnedLiveSnapshotReadResult, request: Mai
     if _implicit(entry.scope_version):
         return _diag("M11_AP_R7_NOT_LIVE_OR_BLOCKED", "live target lacks scope_version")
     if entry.scope_members_verified is not True:
-        return _diag("M11_LIVE_OR_SCOPE_UNKNOWN", "scope membership is not authoritative")
+        missing = dict(getattr(seed_consumption, "scope_missing_keys", ()) or ())
+        if not (_seed_temporary_present(seed_consumption, request)
+                and entry.scope_members_verified is False
+                and frozenset(missing.get(entry.mainline_id, ())) == _SEED_MISSING.get(entry.mainline_id)):
+            return _diag("M11_LIVE_OR_SCOPE_UNKNOWN", "scope membership is not authoritative")
     if tuple(sorted(set(entry.member_stock_ids))) != entry.member_stock_ids or any(not _stock_id_ok(x) for x in entry.member_stock_ids):
         return _diag("M11_AP_R7_NOT_LIVE_OR_BLOCKED", "scope members are malformed")
     if not entry.member_stock_ids:
@@ -907,7 +973,7 @@ def _validate_live_snapshot(snapshot: PinnedLiveSnapshotReadResult, request: Mai
     return None
 
 
-def _validate_m09(read, request, scope_version: str):
+def _validate_m09(read, request, scope_version: str, seed_consumption=None):
     """Appendix B1a UM1-UM6.  Returns None (UM6) or (diag, status, eligibility)."""
     withheld = PublishEligibility.WITHHELD  # noqa: F405
     if read is None or read.read_status is ArtifactStatus.FAILED:
@@ -931,6 +997,12 @@ def _validate_m09(read, request, scope_version: str):
     combo = (view.artifact_status, view.has_coexisting_not_evaluable, view.publish_eligibility)
     if view.entry_kind != "E1_SINGLE_CYCLE" or type(view.has_coexisting_not_evaluable) is not bool:
         return _diag("M11_M09_E1_UNPINNED_OR_MISMATCH", "M09 entry/NE-flag guard failed (UM3)"), ArtifactStatus.BLOCKED, withheld
+    if _seed_temporary_present(seed_consumption, request) and combo in {
+            (ArtifactStatus.UNKNOWN, True, PublishEligibility.PUBLISHABLE_WITH_LIMITS),  # noqa: F405
+            (ArtifactStatus.UNKNOWN, True, withheld)}:
+        # D1 exact UNKNOWN only; pinned ref/scope/date/cutoff already
+        # checked above.  Formal path (seed=None) is unchanged.
+        return None
     if combo in {(ArtifactStatus.UNKNOWN, False, PublishEligibility.PUBLISHABLE_WITH_LIMITS),
                  (ArtifactStatus.UNKNOWN, True, withheld)}:
         return (_diag("M11_M09_E1_UNKNOWN_R_C7_REJECTED", "legal M09 UNKNOWN; R-c7 rejects formal admission"),
@@ -1205,6 +1277,7 @@ def evaluate_mainline_pool_admission(
     m09_read: PinnedM09E1ReadResult,  # noqa: F405
     stock_batch: M01StockBatchReadResult,  # noqa: F405
     m03_reads: Mapping[str, PinnedM03ReadResult | PinnedM03PermissionBlockAuditReadResult] | None = None,  # noqa: F405
+    seed_consumption=None,
 ) -> M11MainlineAdmissionRunOutput:  # noqa: F405
     kind = M11EntryKind.E1_MAINLINE_POOL_ADMISSION  # noqa: F405
     preflight = _entry_preflight(request, kind)
@@ -1212,18 +1285,19 @@ def evaluate_mainline_pool_admission(
         return _early_run_output(kind, ArtifactStatus.BLOCKED, preflight)
     for error in (
         _validate_calendar(calendar, request),
-        _validate_live_snapshot(live_snapshot, request),
-        _validate_pool_snapshot(pool_snapshot, expected_version=request.pool_snapshot_version, request=request, domain_filter=QualificationDomainType.MAINLINE),  # noqa: F405
+        _validate_live_snapshot(live_snapshot, request, seed_consumption),
+        _validate_pool_snapshot(pool_snapshot, expected_version=request.pool_snapshot_version, request=request, domain_filter=QualificationDomainType.MAINLINE, seed_consumption=seed_consumption),  # noqa: F405
         _validate_role_snapshot(role_snapshot, expected_version=request.role_snapshot_version, request=request, e1=True),
     ):
         if error:
             return _early_run_output(kind, _early_status_for_code(error.code), error)
     role_entry = next((e for e in role_snapshot.entries if e.mainline_id == request.target_mainline_id), None)
-    if role_entry is None or role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN:  # noqa: F405
+    if role_entry is None or (role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN  # noqa: F405
+                              and not _seed_temporary_present(seed_consumption, request)):
         return _early_run_output(kind, ArtifactStatus.UNKNOWN,
                                  _diag("M11_ROLE_SNAPSHOT_UNKNOWN", "target role entry absent or IDENTITY_UNKNOWN (whole batch)"))
     live = next(e for e in live_snapshot.live_entries if e.mainline_id == request.target_mainline_id)
-    m09 = _validate_m09(m09_read, request, live.scope_version or "")
+    m09 = _validate_m09(m09_read, request, live.scope_version or "", seed_consumption)
     if m09:
         return _early_run_output(kind, m09[1], m09[0], m09[2])
     batch_error = _validate_m01_batch(stock_batch, request=request, requested=live.member_stock_ids)
@@ -1240,6 +1314,8 @@ def evaluate_mainline_pool_admission(
     active = {r.qualification_key for r in pool_snapshot.active_records}
     upstream_partial = (stock_batch.read_status is ArtifactStatus.PARTIAL
                         or m09_read.result.artifact_status is ArtifactStatus.PARTIAL)
+    if seed_consumption is not None and request.strong_v17_gate_status is StrongV17GateStatus.FROZEN_VERIFIED:  # noqa: F405
+        return _early_run_output(kind, ArtifactStatus.BLOCKED, _diag("M11_M09_E1_UNPINNED_OR_MISMATCH", "seed branch is OPEN-M11-01 pending only"))
     frozen = request.strong_v17_gate_status is StrongV17GateStatus.FROZEN_VERIFIED  # noqa: F405
     pinned_refs: set[str] = set(); audit_refs: set[str] = set()
     diagnostics: list[Diagnostic] = []
@@ -1247,7 +1323,7 @@ def evaluate_mainline_pool_admission(
 
     for stock_id in live.member_stock_ids:
         fact = facts.get(stock_id)
-        identity = (stock_id, "FORMAL_LEADER") in active_roles or (stock_id, "FORMAL_ZHONGJUN") in active_roles
+        identity = False if seed_consumption is not None else ((stock_id, "FORMAL_LEADER") in active_roles or (stock_id, "FORMAL_ZHONGJUN") in active_roles)
         # per-stock M03 verification (once), only if some path is not in pool
         m03 = None
         if fact is not None and any(QualificationKey(stock_id, QualificationDomainType.MAINLINE, request.target_mainline_id, p) not in active for p in request.target_path_ids):  # noqa: F405
@@ -1916,6 +1992,7 @@ def evaluate_pool_lifecycle_study(
     role_snapshot: PinnedRoleSnapshotReadResult,  # noqa: F405
     fade_snapshot: PinnedFormalFadeSnapshotReadResult,  # noqa: F405
     m03_reads: Mapping[str, PinnedM03ReadResult | PinnedM03PermissionBlockAuditReadResult],  # noqa: F405
+    seed_consumption=None,
 ) -> M11PoolLifecycleRunOutput:  # noqa: F405
     kind = M11EntryKind.E3_POOL_LIFECYCLE_STUDY  # noqa: F405
     preflight = _entry_preflight(request, kind)
@@ -1924,7 +2001,7 @@ def evaluate_pool_lifecycle_study(
     calendar_error = _validate_calendar(calendar, request)
     if calendar_error:
         return _early_run_output(request.entry_kind, _early_status_for_code(calendar_error.code), calendar_error)
-    pool_error = _validate_pool_snapshot(pool_snapshot, expected_version=request.pool_snapshot_version, request=request, domain_filter=None)
+    pool_error = _validate_pool_snapshot(pool_snapshot, expected_version=request.pool_snapshot_version, request=request, domain_filter=None, seed_consumption=seed_consumption)
     if pool_error:
         return _early_run_output(request.entry_kind, _early_status_for_code(pool_error.code), pool_error)
     if not pool_snapshot.active_records:
@@ -2229,8 +2306,9 @@ class M11StrongStockServiceImpl:
     stock's FAILED read (None), never a whole-batch swallow.
     """
 
-    def __init__(self, *, m01_port, history_port, upstream_port, handover_port=None):
+    def __init__(self, *, m01_port, history_port, upstream_port, handover_port=None, seed_consumption=None):
         self._m01, self._history, self._upstream, self._handover = m01_port, history_port, upstream_port, handover_port
+        self._seed = seed_consumption
 
     def _m03_reads(self, bindings, purpose):
         reads = {}
@@ -2281,12 +2359,12 @@ class M11StrongStockServiceImpl:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             live = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "live", lambda: self._history.read_pinned_live_snapshot(
                 live_snapshot_version=request.live_snapshot_version, trade_date=t, purpose=p))
-            error = _validate_live_snapshot(live, request)
+            error = _validate_live_snapshot(live, request, self._seed)
             if error:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             pool = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "pool", lambda: self._history.read_pinned_pool_snapshot(
                 pool_snapshot_version=request.pool_snapshot_version, domain_filter=QualificationDomainType.MAINLINE, trade_date=t, purpose=p))  # noqa: F405
-            error = _validate_pool_snapshot(pool, expected_version=request.pool_snapshot_version, request=request, domain_filter=QualificationDomainType.MAINLINE)  # noqa: F405
+            error = _validate_pool_snapshot(pool, expected_version=request.pool_snapshot_version, request=request, domain_filter=QualificationDomainType.MAINLINE, seed_consumption=self._seed)  # noqa: F405
             if error:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             role = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "role", lambda: self._history.read_pinned_role_snapshot(
@@ -2295,13 +2373,13 @@ class M11StrongStockServiceImpl:
             if error:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             role_entry = next((e for e in role.entries if e.mainline_id == request.target_mainline_id), None)
-            if role_entry is None or role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN:  # noqa: F405
+            if role_entry is None or (role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN and not _seed_temporary_present(self._seed, request)):  # noqa: F405
                 return _early_run_output(kind, ArtifactStatus.UNKNOWN,
                                          _diag("M11_ROLE_SNAPSHOT_UNKNOWN", "target role entry absent or IDENTITY_UNKNOWN (whole batch)"))
             entry = next(e for e in live.live_entries if e.mainline_id == request.target_mainline_id)
             m09 = self._read("M11_M09_E1_READ_FAILED", "m09", lambda: self._upstream.read_pinned_m09_e1_result(
                 pinned_version_ref=request.m09_e1_pinned_version_ref, purpose=p))
-            m09_error = _validate_m09(m09, request, entry.scope_version or "")
+            m09_error = _validate_m09(m09, request, entry.scope_version or "", self._seed)
             if m09_error:
                 return _early_run_output(kind, m09_error[1], m09_error[0], m09_error[2])
             members = entry.member_stock_ids
@@ -2309,7 +2387,7 @@ class M11StrongStockServiceImpl:
                 trade_date=t, stock_ids=tuple(sorted(set(members))), purpose=p))
             output = evaluate_mainline_pool_admission(
                 request, calendar=calendar, live_snapshot=live, pool_snapshot=pool, role_snapshot=role,
-                m09_read=m09, stock_batch=batch, m03_reads=self._m03_reads(request.m03_stock_bindings, p))
+                m09_read=m09, stock_batch=batch, m03_reads=self._m03_reads(request.m03_stock_bindings, p), seed_consumption=self._seed)
             return finalize_handover(output, request, self._handover)
         return self._guard(kind, request, body)
 
@@ -2347,7 +2425,7 @@ class M11StrongStockServiceImpl:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             pool = self._read("M11_RS05_SNAPSHOT_READ_FAILED", "pool", lambda: self._history.read_pinned_pool_snapshot(
                 pool_snapshot_version=request.pool_snapshot_version, domain_filter=None, trade_date=t, purpose=p))
-            error = _validate_pool_snapshot(pool, expected_version=request.pool_snapshot_version, request=request, domain_filter=None)
+            error = _validate_pool_snapshot(pool, expected_version=request.pool_snapshot_version, request=request, domain_filter=None, seed_consumption=self._seed)
             if error:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             if not pool.active_records:
@@ -2364,7 +2442,7 @@ class M11StrongStockServiceImpl:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             return finalize_handover(evaluate_pool_lifecycle_study(
                 request, calendar=calendar, pool_snapshot=pool, role_snapshot=role, fade_snapshot=fade,
-                m03_reads=self._m03_reads(request.m03_stock_bindings, p)), request, self._handover)
+                m03_reads=self._m03_reads(request.m03_stock_bindings, p), seed_consumption=self._seed), request, self._handover)
         return self._guard(kind, request, body)
 
 

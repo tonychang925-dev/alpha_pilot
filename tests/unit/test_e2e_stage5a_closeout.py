@@ -47,25 +47,33 @@ def _request():
 
 
 class Stage5aSharedRegistrationTest(unittest.TestCase):
-    def test_routes_19_modules_12_exact(self):
+    def test_routes_23_modules_12_exact(self):
         routes = default_digest_verifiers().registered_routes()
-        self.assertEqual(19, len(routes))
+        self.assertEqual(23, len(routes))
         self.assertEqual(12, len({m for m, _, _ in routes}))
         self.assertIn(("M03", "M03-DIGEST-v1", "M03_OBJECT_RESULT"), routes)
         self.assertIn(("M03", "M03-DIGEST-v2", "M03_OBJECT_RESULT"), routes)
         self.assertIn(
             ("M11", "M11-DIGEST-v1", "INDEPENDENT_TWO_BOARD_OBSERVATION"), routes)
         self.assertNotIn(("M03", "M03-DIGEST-v1", None), routes)
-        for untouched in (("M05", "M05-DIGEST-v2", None),
-                          ("M09", "M09-DIGEST-v1", None),
-                          ("M10", "M10-DIGEST-v1", None)):
-            self.assertIn(untouched, routes)
+        self.assertIn(("M05", "M05-DIGEST-v2", None), routes)
+        # Stage 5b removed M09/M10 kind=None; six exact routes only.
+        for gone in (("M09", "M09-DIGEST-v1", None), ("M10", "M10-DIGEST-v1", None)):
+            self.assertNotIn(gone, routes)
+        for exact in (("M09", "M09-DIGEST-v1", "E1_SINGLE_CYCLE"),
+                      ("M09", "M09-DIGEST-v1", "E3_FADE_R1"),
+                      ("M09", "M09-DIGEST-v1", "E4_FADE_R2"),
+                      ("M10", "M10-DIGEST-v1", "E1_PRE_CYCLE_ROLE_FACTS"),
+                      ("M11", "M11-DIGEST-v1", "E1_MAINLINE_POOL_ADMISSION"),
+                      ("M11", "M11-DIGEST-v1", "E3_POOL_LIFECYCLE_STUDY")):
+            self.assertIn(exact, routes)
 
     def test_whitelist_approved_exact_classes(self):
-        self.assertEqual(313, len(FROZEN_TYPED_JSON_CLASSES))
+        self.assertEqual(340, len(FROZEN_TYPED_JSON_CLASSES))  # 313 + 5b M11 E1 13 + E3 14
         self.assertTrue(M03_NEW <= FROZEN_TYPED_JSON_CLASSES)
-        self.assertEqual(M11_NEW, {c for c in FROZEN_TYPED_JSON_CLASSES
-                                   if c[0] == "core.contracts.m11"})
+        self.assertTrue(M11_NEW <= FROZEN_TYPED_JSON_CLASSES)
+        self.assertEqual(44, len({c for c in FROZEN_TYPED_JSON_CLASSES
+                                  if c[0] == "core.contracts.m11"}))
         self.assertEqual(28, len({c for c in FROZEN_TYPED_JSON_CLASSES
                                   if c[0] == "core.contracts.m03"}))
 
