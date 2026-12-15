@@ -91,7 +91,7 @@ __all__ = [
     "FROZEN_TYPED_JSON_CLASSES",
     "DEFAULT_PGPASSFILE",
     "DEFAULT_DATA_DIRECTORY", "PUBLIC_SHAPE", "STAGE1_SHAPE",
-    "DIRECTORY_AUDIT_TABLE", "ANCHOR_AUDIT_TABLE",
+    "DIRECTORY_AUDIT_TABLE", "ANCHOR_AUDIT_TABLE", "SEED_PACKAGE_AUDIT_TABLE",
 ]
 
 DEFAULT_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass"
@@ -153,6 +153,9 @@ _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@"
 # + 17).  288 + 8 + 17 = 313 by the approved lists; the close-out must
 # re-measure the transitive closure from the final saved payload roots
 # after M03 reconciliation and stop on any difference.
+# Stage 5b re-measured 2026-12-15 by the same transitive init-field
+# closure over the real saved roots: M09 E1/E3/E4 and M10 E1 add 0;
+# M11 E1 adds 13, M11 E3 adds 14 (all core.contracts.m11).  313+27=340.
 FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     # core.contracts.m01 (5; M05 closure + directory audit, stage 1)
     ("core.contracts.m01", "Diagnostic"),
@@ -470,6 +473,34 @@ FROZEN_TYPED_JSON_CLASSES: frozenset[tuple[str, str]] = frozenset({
     ("core.contracts.m11", "SecurityBoard"),
     ("core.contracts.m11", "TwoBoardFactLayer"),
     ("core.contracts.m11", "TwoBoardFactStatus"),
+    # core.contracts.m11 stage-5b E1 (+13) / E3 (+14), exact classes
+    ("core.contracts.m11", "AdmissionDisposition"),
+    ("core.contracts.m11", "ChannelStateKind"),
+    ("core.contracts.m11", "E1ExtendedHardGatesAudit"),
+    ("core.contracts.m11", "E1SummaryCounts"),
+    ("core.contracts.m11", "MainlinePoolAdmissionItem"),
+    ("core.contracts.m11", "MainlinePoolAdmissionResult"),
+    ("core.contracts.m11", "MainlineRoutePathKind"),
+    ("core.contracts.m11", "PoolSizeDiagnostic"),
+    ("core.contracts.m11", "RouteEvaluationAudit"),
+    ("core.contracts.m11", "SignalOnlyKind"),
+    ("core.contracts.m11", "SignalOnlyRecord"),
+    ("core.contracts.m11", "StrongV17GateStatus"),
+    ("core.contracts.m11", "TriStateEval"),
+    ("core.contracts.m11", "E3DomainSummaryCounts"),
+    ("core.contracts.m11", "FormalFadeDisclosureValue"),
+    ("core.contracts.m11", "FormalFadeRuleEvalStatus"),
+    ("core.contracts.m11", "FormalFadeRuleEvaluation"),
+    ("core.contracts.m11", "GeneralLifecycleRuleEvalStatus"),
+    ("core.contracts.m11", "GeneralLifecycleRuleEvaluation"),
+    ("core.contracts.m11", "LifecycleRecommendation"),
+    ("core.contracts.m11", "LifecycleRuleEvaluations"),
+    ("core.contracts.m11", "Ma10RuleEvalStatus"),
+    ("core.contracts.m11", "Ma10RuleEvaluation"),
+    ("core.contracts.m11", "Obs10dRuleEvalStatus"),
+    ("core.contracts.m11", "Obs10dRuleEvaluation"),
+    ("core.contracts.m11", "PoolLifecycleItem"),
+    ("core.contracts.m11", "PoolLifecycleStudyResult"),
 })
 
 _TYPE_MARKER = "__m12_type__"
@@ -765,6 +796,25 @@ _STAGE1_ASSET_SCALAR_COLUMNS = (
 _STAGE1_SNAPSHOT_COLUMNS = _SNAPSHOT_COLUMNS + ("content_digest",)
 DIRECTORY_AUDIT_TABLE = "m12_directory_snapshot_run_audits"
 ANCHOR_AUDIT_TABLE = "m12_rs05_internal_anchor_audits"
+# Stage-5b D9 approved (Mira #15 7723940078): one whole-package
+# audit row for the six seed snapshots, never the anchor table.
+# The table exists ONLY in the 5b formal isolated schema and in the
+# 5b probe temporary schemas the probes actually create
+# (runtime.e2e_stage5b_seed_probe: e2e_stage5b_seed_test_<pid>_<ts>_<a-d>;
+# runtime.e2e_stage5b_probe: e2e_stage5b_integration_test_<pid>_<ts>_<x>).
+# public, the 5a schema and every other schema never get this table.
+# This DDL gate does NOT widen any read predicate: production seed
+# reads still recognise only the formal isolated schema (D10).
+SEED_PACKAGE_AUDIT_TABLE = "m12_rs05_stage5b_seed_audits"
+STAGE5B_FORMAL_SCHEMA = "e2e_20261207_stage5b_seed_internal_r2"
+_STAGE5B_PROBE_SCHEMA = re.compile(
+    r"^e2e_stage5b_(?:seed|integration)_test_\d+_\d+_[a-z]$")
+
+
+def stage5b_seed_audit_schema(schema: str) -> bool:
+    """D9 DDL gate: 5b formal isolated or 5b probe temporary schema only."""
+    return (schema == STAGE5B_FORMAL_SCHEMA
+            or _STAGE5B_PROBE_SCHEMA.match(schema) is not None)
 
 
 class PostgresM12Repository:
@@ -892,6 +942,7 @@ class PostgresM12Repository:
         snapshots = self._table("m12_formal_history_snapshots")
         directory_audit = self._table(DIRECTORY_AUDIT_TABLE)
         anchor_audit = self._table(ANCHOR_AUDIT_TABLE)
+        seed_audit = self._table(SEED_PACKAGE_AUDIT_TABLE)
         reject = self._table("m12_reject_mutation")
         stage1 = self._shape == STAGE1_SHAPE
         target_column = ("target_scope_key text NOT NULL "
@@ -1033,6 +1084,14 @@ class PostgresM12Repository:
             ]
             tables += [(directory_audit, "m12_directory_snapshot_run_audits_immutable"),
                        (anchor_audit, "m12_rs05_internal_anchor_audits_immutable")]
+            if stage5b_seed_audit_schema(self._schema):
+                # D9 (7723940078): 5b formal isolated / 5b probe only.
+                statements.append(
+                    f"""CREATE TABLE IF NOT EXISTS {seed_audit} (
+                    package_id text PRIMARY KEY CHECK (btrim(package_id) <> ''),
+                    record_json jsonb NOT NULL)""")
+                tables.append(
+                    (seed_audit, "m12_rs05_stage5b_seed_audits_immutable"))
         for table, trigger in tables:
             statements.append(f"DROP TRIGGER IF EXISTS {trigger} ON {table}")
             # Statement-level so TRUNCATE is covered too: a row-level
@@ -1322,6 +1381,29 @@ class PostgresM12Repository:
             row["isolated_unconfirmed_candidates"],
             "isolated_unconfirmed_candidates")
         return row
+
+    def get_stage5b_seed_package_audit(self, *, package_id: str) -> dict | None:
+        """Read-only whole-package seed audit (loader writes, M12 reads).
+
+        Plain JSONB returned as-is; shape, pins and confirmation are
+        judged by the service-layer seed predicates, never here.  A
+        schema bootstrapped before this table existed raises
+        ``M12StoreError`` explicitly rather than reading as absent.
+        """
+        if self._shape != STAGE1_SHAPE:
+            raise M12StoreError("seed package audit requires e2e_stage1_v1 shape")
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT record_json FROM {self._table(SEED_PACKAGE_AUDIT_TABLE)} "
+                    "WHERE package_id=%s", (package_id,))
+                rows = self._fetch_dicts(cursor)
+        if not rows:
+            return None
+        record = rows[0]["record_json"]
+        if not isinstance(record, dict):
+            raise _corrupted("seed package audit record_json is not an object")
+        return record
 
     def append_directory_snapshot_audit(self, record: Any) -> None:
         """Stage-1 run audit; unique run_id, every failure raises."""

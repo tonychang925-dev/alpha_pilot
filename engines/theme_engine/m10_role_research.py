@@ -1091,6 +1091,28 @@ def resolve_e1_artifact_state(
     return ArtifactStatus.PARTIAL, False, PublishEligibility.PUBLISHABLE_WITH_LIMITS
 
 
+def _cap_e1_state_for_m03_limits(
+    state: tuple[ArtifactStatus, bool, PublishEligibility],
+    *,
+    m03_publishable_with_limits: bool,
+) -> tuple[ArtifactStatus, bool, PublishEligibility]:
+    """Propagate a bound M03 PUBLISHABLE_WITH_LIMITS ceiling to the whole E1 artifact.
+
+    M03 Contract section 3.4 makes COMPLETE plus the mandatory Phase 1A
+    deferred gaps PUBLISHABLE_WITH_LIMITS.  That limitation may not be
+    laundered into a COMPLETE / PUBLISHABLE M10 artifact.  Only the
+    otherwise-COMPLETE state is capped, to PARTIAL /
+    PUBLISHABLE_WITH_LIMITS; every heavier state (and its coexisting-NE
+    flag and eligibility, including WITHHELD) is returned unchanged.
+    The M03 view itself is never rewritten: its deferred slot is carried
+    in StockObjectivePerfFact and its diagnostics in the artifact.
+    """
+
+    if m03_publishable_with_limits and state[0] is ArtifactStatus.COMPLETE:
+        return ArtifactStatus.PARTIAL, False, PublishEligibility.PUBLISHABLE_WITH_LIMITS
+    return state
+
+
 def resolve_e2_b2_binding_state(
     *,
     u_08a: str,
@@ -2849,12 +2871,19 @@ def run_pre_cycle_role_facts(
             perf_coexisting_ne=perf_coexisting_ne,
             chal_coexisting_ne=chal_coexisting_ne,
         )
-        artifact_status, has_coexisting_ne, digest_pub = resolve_e1_artifact_state(
-            p_anchor=p_anchor,
-            f_obs_status=f_obs_status,
-            f_obs_coexisting_ne=f_obs_coexisting_ne,
-            candidate_channel_status=cand_channel_status,
-            invariants_passed=True,
+        artifact_status, has_coexisting_ne, digest_pub = _cap_e1_state_for_m03_limits(
+            resolve_e1_artifact_state(
+                p_anchor=p_anchor,
+                f_obs_status=f_obs_status,
+                f_obs_coexisting_ne=f_obs_coexisting_ne,
+                candidate_channel_status=cand_channel_status,
+                invariants_passed=True,
+            ),
+            m03_publishable_with_limits=any(
+                view is not None
+                and view.publish_eligibility is PublishEligibility.PUBLISHABLE_WITH_LIMITS
+                for view in m03_views.values()
+            ),
         )
 
         reason_code = _pick_primary_reason_code(artifact_status, diags)
@@ -3356,7 +3385,13 @@ def _is_valid_m03_eligibility_combo(
     publish_eligibility: PublishEligibility,
 ) -> bool:
     if artifact_status is ArtifactStatus.COMPLETE:
-        return publish_eligibility is PublishEligibility.PUBLISHABLE
+        # M03 Contract section 3.4 / U-M03-03B: mandatory deferred gaps
+        # cap a COMPLETE M03 at PUBLISHABLE_WITH_LIMITS; no-deferred
+        # versions are PUBLISHABLE.  COMPLETE + WITHHELD stays illegal.
+        return publish_eligibility in (
+            PublishEligibility.PUBLISHABLE,
+            PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+        )
     if artifact_status is ArtifactStatus.PARTIAL:
         return publish_eligibility is PublishEligibility.PUBLISHABLE_WITH_LIMITS
     if artifact_status is ArtifactStatus.UNKNOWN:
