@@ -64,7 +64,7 @@ TRADE_DATE = date(2026, 12, 7)
 SEED_DATE = date(2026, 12, 4)
 CUTOFF_AT = datetime(2026, 12, 7, 23, 59, 59,
                      tzinfo=timezone(timedelta(hours=8)))
-ISOLATED_SCHEMA = "e2e_20261207_stage5b_seed_internal"
+ISOLATED_SCHEMA = "e2e_20261207_stage5b_seed_internal_r2"
 PURPOSE = "E2E_STAGE5B_20261207_SEED_INTERNAL"
 M03_PURPOSE = STAGE5B_M03_PURPOSE
 # The M01 adapter purpose whitelist is a constructor argument

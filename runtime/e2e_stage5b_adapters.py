@@ -369,7 +369,7 @@ class M10Ports(_Base):
             p.analysis_date, p.cutoff_at, "CURRENT_READ",
             ArtifactStatus(p.rc03_1.status.value), ArtifactStatus(p.rc03_2.status.value),
             rc5.value if rc5.status.value == "VALID" and type(rc5.value) is bool else None,
-            ArtifactStatus.NOT_EVALUABLE, False, ()), ())
+            ArtifactStatus.NOT_EVALUABLE, False, tuple(p.diagnostics)), ())
 
     def read_pinned_rc08a_result(self, **kw):
         return C10.PinnedRC08aReadResult(ArtifactStatus.BLOCKED, SaveStatus.NOT_ATTEMPTED,

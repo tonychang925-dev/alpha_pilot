@@ -100,7 +100,7 @@ class SupplyConstantsTest(unittest.TestCase):
         self.assertEqual(supply.M03_WINDOW_START,
                          date(2025, 9, 29))
         self.assertEqual(supply.ISOLATED_SCHEMA,
-                         "e2e_20261207_stage5b_seed_internal")
+                         "e2e_20261207_stage5b_seed_internal_r2")
         # D2/D4: no table by default, no window default at all.
         self.assertIsNone(inspect.signature(
             supply.read_stage5b_df07_window).parameters["board_code_table"].default)

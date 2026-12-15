@@ -806,7 +806,7 @@ ANCHOR_AUDIT_TABLE = "m12_rs05_internal_anchor_audits"
 # This DDL gate does NOT widen any read predicate: production seed
 # reads still recognise only the formal isolated schema (D10).
 SEED_PACKAGE_AUDIT_TABLE = "m12_rs05_stage5b_seed_audits"
-STAGE5B_FORMAL_SCHEMA = "e2e_20261207_stage5b_seed_internal"
+STAGE5B_FORMAL_SCHEMA = "e2e_20261207_stage5b_seed_internal_r2"
 _STAGE5B_PROBE_SCHEMA = re.compile(
     r"^e2e_stage5b_(?:seed|integration)_test_\d+_\d+_[a-z]$")
 

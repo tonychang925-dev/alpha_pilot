@@ -32,9 +32,16 @@ from runtime.e2e_stage5b_seed import (
     SeedBlocked, load_seed_package, seed_reader_context,
     seed_reader_principal,
 )
+from engines.theme_engine import m11_strong_stock
+from runtime import e2e_stage5b, e2e_stage5b_supply
+from runtime.e2e_stage5b_adapters import Stage5bBlocked
 from source_adapters.market.m12_postgres import (
-    STAGE1_SHAPE, PostgresM12Repository,
+    STAGE1_SHAPE, STAGE5B_FORMAL_SCHEMA, PostgresM12Repository,
+    stage5b_seed_audit_schema,
 )
+
+R2_SCHEMA = "e2e_20261207_stage5b_seed_internal_r2"
+OLD_SCHEMA = "e2e_20261207_stage5b_seed_internal"
 
 FADE = "FORMAL_FADE_CMD"
 # Recon-C prototype digest for this exact registered fade shape; the
@@ -182,6 +189,31 @@ class Stage5bSeedTest(unittest.TestCase):
         self.assertIsNone(service.issue_stage5b_seed_proof(
             seed_reader_context("M11", run_id="u", correlation_id="stage5b-unit"),
             ()))
+
+    def test_r2_four_constants_and_old_schema_refused(self):
+        # The four formal-schema literals move together to r2.
+        self.assertEqual(
+            (R2_SCHEMA,) * 4,
+            (ISOLATED_SCHEMA, m11_strong_stock._SEED_SCHEMA,
+             e2e_stage5b_supply.ISOLATED_SCHEMA, STAGE5B_FORMAL_SCHEMA))
+        row, audit = _fade()
+        # Same literals under the retained pre-r2 schema: ST5, no records,
+        # and the production row predicate refuses the schema outright.
+        truth, _, records, _ = _determine_snapshot_truth_configured(
+            _request(), row, OLD_SCHEMA)
+        self.assertEqual(("ST5", ()), (truth, records))
+        self.assertIn("schema", validate_seed_row(
+            row, audit, schema=OLD_SCHEMA, principal_id="M11"))
+        self.assertFalse(stage5b_seed_audit_schema(OLD_SCHEMA))
+        self.assertTrue(stage5b_seed_audit_schema(R2_SCHEMA))
+        # Loader and formal double run refuse the old schema before any
+        # store access (formal and temporary alike).
+        with self.assertRaises(SeedBlocked):
+            load_seed_package({}, schema=OLD_SCHEMA, formal=True)
+        with self.assertRaises(SeedBlocked):
+            load_seed_package({}, schema=OLD_SCHEMA, formal=False)
+        with self.assertRaises(Stage5bBlocked):
+            e2e_stage5b.run_double(schema=OLD_SCHEMA)
 
     def test_role_sidecar_second_leader_never_zhongjun(self):
         records = [{

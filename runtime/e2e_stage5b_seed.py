@@ -572,7 +572,8 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
         if confirmed_digest_ref != CONFIRMED_DIGEST_REF:
             raise SeedBlocked("confirmed_digest_ref must equal the code literal")
     else:
-        if schema in (ISOLATED_SCHEMA, "public", "e2e_20261203_internal"):
+        if schema in (ISOLATED_SCHEMA, "e2e_20261207_stage5b_seed_internal",
+                      "public", "e2e_20261203_internal"):
             raise SeedBlocked("temporary seed load refused in formal/public/5a schema")
         if confirmed_digest_ref is not None:
             raise SeedBlocked("temporary seed load carries no confirmation reference")

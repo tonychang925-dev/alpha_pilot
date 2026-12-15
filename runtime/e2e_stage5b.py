@@ -233,10 +233,10 @@ def run_once(*, service, m01, run_id: str, correlation_id: str, m03_computation,
 
 def run_double(*, schema: str = ISOLATED_SCHEMA) -> dict[str, Any]:
     """D8 same-process adjacent runs; M03 computed once, drift stops."""
-    service = M12Service(bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
-                                       pgpassfile=DEFAULT_PGPASSFILE, **M12_CONNECT_PARAMS))
     if schema != ISOLATED_SCHEMA:
         raise Stage5bBlocked("formal double run only in isolated schema")
+    service = M12Service(bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
+                                       pgpassfile=DEFAULT_PGPASSFILE, **M12_CONNECT_PARAMS))
     package = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
     digests = {d: package[d].row["content_digest"] for d in SEED_DOMAIN_ORDER}
     if digests != dict(APPROVED_DIGESTS):

@@ -262,7 +262,8 @@ def _stage5a_identity_and_public() -> dict[str, Any]:
 
 
 def run_probe() -> dict[str, Any]:
-    from engines.support_engine.m12_collaboration import M12Service
+    from engines.support_engine.m12_collaboration import (
+        M12Service, _determine_snapshot_truth_configured)
     from source_adapters.market.m12_postgres import (
         DEFAULT_PGPASSFILE, SEED_PACKAGE_AUDIT_TABLE, STAGE1_SHAPE,
         bootstrap_m12)
@@ -339,6 +340,17 @@ def run_probe() -> dict[str, Any]:
         "N10_filter": _envelope(service, _request(
             "M11", "ACTIVE_POOL_T_MINUS_1", domain_filter="MAINLINE")),
     }
+    # r2: the exact stored literals (row + package audit) under the
+    # retained pre-r2 schema name are ST5 with zero records.  Pure
+    # classifier call only: the old schema is never opened or written.
+    _truth, _code, _records, _diags = _determine_snapshot_truth_configured(
+        _request("M11", "LIVE_SCOPE"), stored["LIVE_SCOPE"].row,
+        "e2e_20261207_stage5b_seed_internal", audit)
+    out["r2_same_literals_old_schema"] = {
+        "formal_schema": ISOLATED_SCHEMA,
+        "old_schema": "e2e_20261207_stage5b_seed_internal",
+        "truth": _truth, "code": _code, "records": len(_records),
+        "messages": [d.message for d in _diags]}
     # N02: seed identity missing in the partial schema (before its load).
     _insert_rows(schemas["b"], [package["REGISTRY_LIVE_IDENTITY"].row])
     out["service"]["N02_missing"] = _envelope(
@@ -409,6 +421,8 @@ def run_probe() -> dict[str, Any]:
           == ["M12_SEED_UNVERIFIED_OR_UNAPPROVED"]
           and out["invariants"]["stage5a_identity"] == STAGE5A_ASSET_IDENTITY
           and set(out["invariants"]["public"].values()) == {0}
+          and out["r2_same_literals_old_schema"]["truth"] == "ST5"
+          and out["r2_same_literals_old_schema"]["records"] == 0
           and out["N36_pre_confirmation"] == {"issued": None,
                                               "self_made_verified": False})
     out["ok"] = bool(ok)

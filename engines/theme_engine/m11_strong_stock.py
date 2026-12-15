@@ -58,7 +58,7 @@ _POSITION_LABELS = frozenset({"\u7a81\u7834\u524d\u9ad8", "\u63a5\u8fd1\u524d\u9
 # Stage-5b D1/D3 proof-aware narrow exception (Mira #15 7723940078).
 # Default seed_consumption=None leaves every formal guard unchanged.
 _SEED_PACKAGE = "AP_STAGE5B_R_A3_SEED_20261204_FOR_20261207_V1"
-_SEED_SCHEMA = "e2e_20261207_stage5b_seed_internal"
+_SEED_SCHEMA = "e2e_20261207_stage5b_seed_internal_r2"
 _SEED_TARGET = date(2026, 12, 7)
 _SEED_CUTOFF = datetime(2026, 12, 7, 23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
 _SEED_TEMPORARY_LINES = frozenset({"ml_9013933_202605", "ml_9014636_202605"})
@@ -997,9 +997,8 @@ def _validate_m09(read, request, scope_version: str, seed_consumption=None):
     combo = (view.artifact_status, view.has_coexisting_not_evaluable, view.publish_eligibility)
     if view.entry_kind != "E1_SINGLE_CYCLE" or type(view.has_coexisting_not_evaluable) is not bool:
         return _diag("M11_M09_E1_UNPINNED_OR_MISMATCH", "M09 entry/NE-flag guard failed (UM3)"), ArtifactStatus.BLOCKED, withheld
-    if _seed_temporary_present(seed_consumption, request) and combo in {
-            (ArtifactStatus.UNKNOWN, True, PublishEligibility.PUBLISHABLE_WITH_LIMITS),  # noqa: F405
-            (ArtifactStatus.UNKNOWN, True, withheld)}:
+    if _seed_temporary_present(seed_consumption, request) and combo == (
+            ArtifactStatus.UNKNOWN, True, PublishEligibility.PUBLISHABLE_WITH_LIMITS):  # noqa: F405
         # D1 exact UNKNOWN only; pinned ref/scope/date/cutoff already
         # checked above.  Formal path (seed=None) is unchanged.
         return None
