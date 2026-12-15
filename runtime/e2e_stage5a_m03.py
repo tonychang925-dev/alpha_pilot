@@ -158,13 +158,13 @@ def _duplicates(diagnostics, *, index: bool = False) -> dict[str, set[date]]:
 
 
 def _chunked(read, start: date, end: date, *, purpose: str, **extra):
-    """14-day M01 chunks under its 5s statement timeout; same rows and
+    """4-day M01 chunks under its 5s statement timeout; same rows and
     duplicate diagnostics as one read, in date order."""
     from types import SimpleNamespace
     rows, diagnostics, qualities = [], [], []
     day = start
     while day <= end:
-        stop = min(end, day + timedelta(days=13))
+        stop = min(end, day + timedelta(days=3))
         res = read(start_date=day, end_date=stop, scope=Scope.all(), purpose=purpose, **extra)
         if res.quality in ("FAILED", "BLOCKED"):
             return res
