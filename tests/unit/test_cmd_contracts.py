@@ -139,17 +139,231 @@ class SubjectKeyTest(unittest.TestCase):
 
 class Section54Test(unittest.TestCase):
     def test_permanently_blocked_fixed_shape(self):
-        for kind in ("CHANGE_SCOPE", "REVOKE_MAINLINE", "DELIST_MAINLINE"):
-            shape = derive_section54(kind, SnapshotDomain.LIVE_SCOPE)
-            self.assertEqual((SnapshotDomain.LIVE_SCOPE,),
-                             shape.affected_domains)
+        targets = {
+            "CHANGE_SCOPE": "LIVE_SCOPE",
+            "REVOKE_MAINLINE": "REGISTRY_LIVE_IDENTITY",
+            "DELIST_MAINLINE": "REGISTRY_LIVE_IDENTITY",
+        }
+        for kind, target in targets.items():
+            shape = derive_section54(kind, target)
+            self.assertEqual((target,), shape.affected_domains)
             self.assertEqual((), shape.ledger_write_domains)
             self.assertEqual((), shape.produced_snapshot_domains)
 
-    def test_other_kinds_not_covered_by_skeleton(self):
+    def test_blocked_target_mismatch_rejected(self):
+        with self.assertRaises(CmdContractError):
+            derive_section54("REVOKE_MAINLINE", "LIVE_SCOPE")
+
+    def test_other_kinds_not_covered_by_narrow_surface(self):
         with self.assertRaises(CmdContractError):
             derive_section54("ANNOTATE_MAINLINE",
                              SnapshotDomain.FORMAL_FADE_CMD)
+
+    def test_full_row_confirm_fade(self):
+        from core.contracts.cmd import derive_section54_row
+        row = derive_section54_row("CONFIRM_FADE")
+        self.assertEqual("FORMAL_FADE_CMD", row.target_domain)
+        self.assertEqual(("FORMAL_FADE_CMD",), row.ledger_write_domains)
+        self.assertEqual(("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE"),
+                         row.carried_companion_domains)
+        self.assertEqual(
+            {"REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE", "FORMAL_FADE_CMD"},
+            set(row.affected_domains))
+
+    def test_full_row_correct_requires_object_kind(self):
+        from core.contracts.cmd import derive_section54_row
+        with self.assertRaises(CmdContractError):
+            derive_section54_row("CORRECT_FORMAL_HISTORY")
+        row = derive_section54_row(
+            "CORRECT_FORMAL_HISTORY", correct_object_kind="LIVE_EXIT_EVENT")
+        self.assertEqual("FORMAL_FADE_CMD", row.target_domain)
+        self.assertEqual(3, len(row.ledger_write_domains))
+
+
+class ClosedSetsTest(unittest.TestCase):
+    """Pre-review M5: every closed set asserted value-by-value against
+    the frozen design text."""
+
+    def test_principal_kinds_17(self):
+        from core.contracts.cmd import PRINCIPAL_KINDS
+        self.assertEqual({
+            "AI_OP", "SYSTEM_PROPOSAL_PRODUCER", "MANUAL_PROPOSER",
+            "CMD_DRAFT_BUILDER", "ANALYST_REVIEWER", "OWNER_APPROVER",
+            "CMD_EXECUTOR", "CMD_IDENTITY_REGISTRAR", "CMD_AUDIT_READER",
+            "CMD_VERSION_READER", "CMD_FAILURE_AUDITOR",
+            "CMD_STOP_CONTROLLER", "CMD_RUN_AUTHORIZER",
+            "CMD_INITIALIZATION_AUTHORIZER", "M12_CONSUMER_READER",
+            "RW_OBSERVATION_PRODUCER", "TEMP_ASSET_ASSEMBLER",
+        }, set(PRINCIPAL_KINDS))
+
+    def test_queue_derived_states_10(self):
+        from core.contracts.cmd import QUEUE_DERIVED_STATES
+        self.assertEqual({
+            "PENDING_REVIEW", "REVIEW_CONFIRMED", "ANALYST_REJECTED",
+            "OWNER_APPROVED", "OWNER_NOT_APPROVED", "WITHDRAWN", "APPLIED",
+            "COMMAND_BLOCKED", "HELD_FOR_REVIEW", "NOT_SELECTED",
+        }, set(QUEUE_DERIVED_STATES))
+
+    def test_queue_event_kinds_12(self):
+        from core.contracts.cmd import QUEUE_EVENT_KINDS
+        self.assertEqual({
+            "ENQUEUED_PENDING", "ENQUEUED_HELD",
+            "HELD_RELEASED_TO_PRIOR_STATE", "MARKED_NOT_SELECTED",
+            "ANALYST_CONFIRMED", "ANALYST_REJECTED", "OWNER_APPROVED",
+            "OWNER_APPROVED_DIRECT", "OWNER_NOT_APPROVED", "WITHDRAWN",
+            "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL",
+        }, set(QUEUE_EVENT_KINDS))
+
+    def test_attempt_sets(self):
+        from core.contracts.cmd import (
+            ATTEMPT_RESULT_STATUSES, ATTEMPT_TERMINATION_KINDS,
+            AUDIT_ATTEMPT_KINDS, FAILURE_CLASSES,
+        )
+        self.assertEqual({"SUCCEEDED", "BLOCKED", "FAILED",
+                          "COMMIT_UNKNOWN"}, set(ATTEMPT_RESULT_STATUSES))
+        self.assertEqual({
+            "NORMAL_COMPLETION", "DETERMINISTIC_REJECTION",
+            "TECHNICAL_FAILURE", "WITHDRAWN_BEFORE_COMMIT",
+            "CONSISTENCY_VIOLATION",
+        }, set(ATTEMPT_TERMINATION_KINDS))
+        self.assertEqual({"COMMAND_ATTEMPT", "PRODUCTION_ATTEMPT", "NONE"},
+                         set(AUDIT_ATTEMPT_KINDS))
+        self.assertEqual({"ADMISSION_REJECTION", "EXECUTION_FAILURE"},
+                         set(FAILURE_CLASSES))
+
+    def test_decision_and_approval_sets(self):
+        from core.contracts.cmd import (
+            APPROVAL_PURPOSE_KINDS, DECISION_KINDS, REVIEW_MODES,
+        )
+        self.assertEqual({"WITHDRAW_BEFORE_EXECUTION",
+                          "CONFIRM_R2_FADE_CANDIDATE"}, set(DECISION_KINDS))
+        self.assertEqual({
+            "NORMAL_COMMAND_EXECUTION", "CORRECTION_REGISTRATION_ERROR",
+            "EXPLICIT_NEW_BUSINESS_RULING_RESERVED",
+        }, set(APPROVAL_PURPOSE_KINDS))
+        self.assertEqual({"ANALYST_REVIEWED", "OWNER_DIRECT_RULING"},
+                         set(REVIEW_MODES))
+
+    def test_manual_six(self):
+        from core.contracts.cmd import MANUAL_PROPOSAL_KINDS
+        self.assertEqual({
+            "REVOKE_MAINLINE", "DELIST_MAINLINE", "EXIT_LIVE",
+            "ANNOTATE_MAINLINE", "NORMAL_END_ROLE",
+            "CORRECT_FORMAL_HISTORY",
+        }, set(MANUAL_PROPOSAL_KINDS))
+
+
+class SourceMapTest(unittest.TestCase):
+    def test_m09_r1_only_confirm_fade(self):
+        from core.contracts.cmd import resolve_proposal_source
+        kind, blocked = resolve_proposal_source(
+            proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+            producer_module="M09")
+        self.assertEqual("CONFIRM_FADE", kind)
+        self.assertIsNone(blocked)
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+                producer_module="M08")
+
+    def test_m08_discriminators(self):
+        from core.contracts.cmd import resolve_proposal_source
+        kind, _ = resolve_proposal_source(
+            proposal_kind="PROPOSE_NEW_MAINLINE",
+            proposal_source_kind="SYSTEM", producer_module="M08",
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE")
+        self.assertEqual("ESTABLISH_MAINLINE", kind)
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="PROPOSE_NEW_MAINLINE",
+                proposal_source_kind="SYSTEM", producer_module="M08",
+                identity_classification="HISTORICAL_RESTART",
+                recommendation_action="PROPOSE_NEW_MAINLINE")
+
+    def test_manual_licence(self):
+        from core.contracts.cmd import resolve_proposal_source
+        kind, _ = resolve_proposal_source(
+            proposal_kind="EXIT_LIVE", proposal_source_kind="MANUAL",
+            producer_module="MANUAL_PROPOSER")
+        self.assertEqual("EXIT_LIVE", kind)
+        for bad in ("CONFIRM_FADE", "APPOINT_ROLE", "ESTABLISH_MAINLINE",
+                    "CHANGE_SCOPE"):
+            with self.assertRaises(CmdContractError):
+                resolve_proposal_source(
+                    proposal_kind=bad, proposal_source_kind="MANUAL",
+                    producer_module="MANUAL_PROPOSER")
+
+    def test_challenger_and_change_scope_have_no_source(self):
+        from core.contracts.cmd import resolve_proposal_source
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="POSITION_CHALLENGER_CANDIDATE",
+                proposal_source_kind="SYSTEM", producer_module="M10")
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="CHANGE_SCOPE",
+                proposal_source_kind="SYSTEM", producer_module="M08")
+
+    def test_m11_exit_recommendations_closed(self):
+        from core.contracts.cmd import resolve_proposal_source
+        for literal in ("EXIT_RECOMMENDED_MA10_BREAK",
+                        "EXIT_RECOMMENDED_FORMAL_FADE",
+                        "EXIT_RECOMMENDED_MA10_AND_FORMAL_FADE"):
+            kind, _ = resolve_proposal_source(
+                proposal_kind=literal, proposal_source_kind="SYSTEM",
+                producer_module="M11")
+            self.assertEqual("EXIT_POOL_QUALIFICATION", kind)
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="EXIT_REVIEW_OTHER",
+                proposal_source_kind="SYSTEM", producer_module="M11")
+
+    def test_zhongjun_maps_but_blocked(self):
+        from core.contracts.cmd import resolve_proposal_source
+        kind, blocked = resolve_proposal_source(
+            proposal_kind="ZHONGJUN_CANDIDATE_PROPOSAL",
+            proposal_source_kind="SYSTEM", producer_module="M10")
+        self.assertEqual("APPOINT_ROLE", kind)
+        self.assertIsNotNone(blocked)
+
+
+class CasGuardTest(unittest.TestCase):
+    def test_guard_rows(self):
+        from core.contracts.cmd import (
+            derive_cas_guard_domains, derive_conflict_domains,
+        )
+        self.assertEqual(("ACTIVE_POOL_T_MINUS_1",),
+                         derive_cas_guard_domains("EXIT_LIVE"))
+        self.assertEqual(
+            ("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE"),
+            derive_cas_guard_domains("CONFIRM_FADE"))
+        self.assertEqual((), derive_cas_guard_domains("ESTABLISH_MAINLINE"))
+        with self.assertRaises(CmdContractError):
+            derive_cas_guard_domains("CORRECT_FORMAL_HISTORY")
+        with self.assertRaises(CmdContractError):
+            derive_conflict_domains("CONFIRM_FADE", ())
+        conflict = derive_conflict_domains(
+            "CONFIRM_FADE", (SnapshotDomain.FORMAL_FADE_CMD,))
+        self.assertEqual(
+            {"FORMAL_FADE_CMD", "REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE"},
+            set(conflict))
+
+
+class EnvLockKeyTest(unittest.TestCase):
+    def test_frozen_equation(self):
+        import hashlib
+        from core.contracts.cmd import canonical_encode, environment_lock_key
+        digest = "a" * 64
+        expected = int.from_bytes(
+            hashlib.sha256(canonical_encode(
+                ("CMD_ENV_LOCK_v1", digest))).digest()[:8],
+            "big", signed=True)
+        self.assertEqual(expected, environment_lock_key(digest))
+        self.assertNotEqual(environment_lock_key("a" * 64),
+                            environment_lock_key("b" * 64))
+        with self.assertRaises(CmdContractError):
+            environment_lock_key("not-a-digest")
 
 
 class CasPredicateTest(unittest.TestCase):
@@ -202,11 +416,22 @@ class ExactKeyAndBindingTest(unittest.TestCase):
         self.assertEqual("33:cmd_iso_x", a.schema_identity)
 
     def test_idempotency_key_stable_and_bound(self):
-        k1 = execution_idempotency_key("cmd-1", "a" * 64, "b" * 64)
-        k2 = execution_idempotency_key("cmd-1", "a" * 64, "b" * 64)
-        k3 = execution_idempotency_key("cmd-1", "a" * 64, "c" * 64)
+        # SS3.13 frozen equation: SHA-256(canonical((approval_id,
+        # approved_command_item_id))) -- nothing else enters.
+        import hashlib
+        from core.contracts.cmd import canonical_encode
+        k1 = execution_idempotency_key("appr-1", "cmd-1")
+        k2 = execution_idempotency_key("appr-1", "cmd-1")
+        k3 = execution_idempotency_key("appr-2", "cmd-1")
+        k4 = execution_idempotency_key("appr-1", "cmd-2")
         self.assertEqual(k1, k2)
         self.assertNotEqual(k1, k3)
+        self.assertNotEqual(k1, k4)
+        self.assertEqual(
+            hashlib.sha256(canonical_encode(("appr-1", "cmd-1"))).hexdigest(),
+            k1)
+        with self.assertRaises(CmdContractError):
+            execution_idempotency_key("", "cmd-1")
 
 
 if __name__ == "__main__":

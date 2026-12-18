@@ -412,43 +412,79 @@ PERMANENTLY_BLOCKED_KINDS = frozenset({
 
 PROPOSAL_SOURCE_KINDS = frozenset({"SYSTEM", "MANUAL", "DERIVATION"})
 
-# SS3.5 closed proposal-source mapping (proposal_kind -> command_kind).
+# SS3.5 closed proposal-source mapping (upstream proposal_kind literal ->
+# command_kind), copied verbatim from the SS3.5 table and the SS10.7.1
+# mechanical mapping list.  MANUAL proposals do not appear here: their
+# proposal_kind IS the command-kind literal and must lie in
+# MANUAL_PROPOSAL_KINDS (SS3.5 closed licence, exactly six kinds).
 PROPOSAL_SOURCE_MAP = {
-    "M08_REVIEW_QUEUE": "ESTABLISH_MAINLINE",
-    "M08_REVIEW_QUEUE_RESTART": "RESTART_MAINLINE",
-    "M09_R1_EXIT_SIGNAL": "EXIT_LIVE",
-    "M10_ROLE_CANDIDATE": "APPOINT_ROLE",
-    "MANUAL_PROPOSAL": None,  # six kinds, see MANUAL_PROPOSAL_KINDS
-    "M11_ADMISSION": "ADMIT_POOL_QUALIFICATION",
-    "M11_EXIT": "EXIT_POOL_QUALIFICATION",
-    "OP_CORRECTION": "CORRECT_FORMAL_HISTORY",
+    "PROPOSE_NEW_MAINLINE": "ESTABLISH_MAINLINE",
+    "PROPOSE_HISTORICAL_RESTART": "RESTART_MAINLINE",
+    "E3_FADE_R1": "CONFIRM_FADE",
+    "FIRST_TIME_LEADER_CANDIDATE": "APPOINT_ROLE",
+    "ZHONGJUN_CANDIDATE_PROPOSAL": "APPOINT_ROLE",
+    "LEADER_REPLACEMENT_PROPOSAL": "REPLACE_ROLE",
+    "ROLE_REVOCATION_REVIEW_PROPOSAL": "REVOKE_ROLE",
+    "ADMISSION_PROPOSED": "ADMIT_POOL_QUALIFICATION",
+    "EXIT_RECOMMENDED_MA10_BREAK": "EXIT_POOL_QUALIFICATION",
+    "EXIT_RECOMMENDED_FORMAL_FADE": "EXIT_POOL_QUALIFICATION",
+    "EXIT_RECOMMENDED_MA10_AND_FORMAL_FADE": "EXIT_POOL_QUALIFICATION",
 }
 
-# SS3.5.1 manual proposal allowed command kinds (exactly six).
+# Proposal kinds whose command path is permanently blocked even though the
+# SS3.5 mapping exists (UB-04 zhongjun cardinality undecided).
+SOURCE_BLOCKED_PROPOSAL_KINDS = frozenset({"ZHONGJUN_CANDIDATE_PROPOSAL"})
+
+# SS3.5: POSITION_CHALLENGER_CANDIDATE is research evidence only and must
+# never be registered as a command proposal (submission is BLOCKED).
+NEVER_PROPOSAL_KINDS = frozenset({"POSITION_CHALLENGER_CANDIDATE"})
+
+# SS3.5.1 manual proposal allowed command kinds (exactly six, verbatim).
 MANUAL_PROPOSAL_KINDS = frozenset({
-    "APPOINT_ROLE", "REPLACE_ROLE", "REVOKE_ROLE", "NORMAL_END_ROLE",
-    "CONFIRM_FADE", "ANNOTATE_MAINLINE",
+    "REVOKE_MAINLINE", "DELIST_MAINLINE", "EXIT_LIVE",
+    "ANNOTATE_MAINLINE", "NORMAL_END_ROLE", "CORRECT_FORMAL_HISTORY",
 })
 
+# SS4.3 principal kinds (exactly seventeen values, verbatim).
 PRINCIPAL_KINDS = frozenset({
-    "SYSTEM_PROPOSAL_PRODUCER", "MANUAL_PROPOSER", "AI_OP",
+    "AI_OP", "SYSTEM_PROPOSAL_PRODUCER", "MANUAL_PROPOSER",
     "CMD_DRAFT_BUILDER", "ANALYST_REVIEWER", "OWNER_APPROVER",
-    "CMD_EXECUTOR", "CMD_IDENTITY_REGISTRAR", "CMD_RUN_AUTHORIZER",
-    "CMD_INITIALIZATION_AUTHORIZER", "CMD_FAILURE_AUDITOR",
-    "CMD_STOP_CONTROLLER", "M12_CONSUMER_READER", "RW_OBSERVATION_PRODUCER",
-    "TEMP_ASSET_ASSEMBLER", "HUMAN_OWNER",
+    "CMD_EXECUTOR", "CMD_IDENTITY_REGISTRAR", "CMD_AUDIT_READER",
+    "CMD_VERSION_READER", "CMD_FAILURE_AUDITOR", "CMD_STOP_CONTROLLER",
+    "CMD_RUN_AUTHORIZER", "CMD_INITIALIZATION_AUTHORIZER",
+    "M12_CONSUMER_READER", "RW_OBSERVATION_PRODUCER",
+    "TEMP_ASSET_ASSEMBLER",
 })
 
 REVIEW_DECISIONS = frozenset({"CONFIRMED", "REJECTED"})
 APPROVAL_DECISIONS = frozenset({"APPROVED", "NOT_APPROVED"})
-DECISION_KINDS = frozenset({"APPROVED", "NOT_APPROVED", "WITHDRAWN"})
 
-# SS10.7 derived queue states (eleven values).
+# SS3.3 approval_purpose_kind closed set (verbatim).
+APPROVAL_PURPOSE_KINDS = frozenset({
+    "NORMAL_COMMAND_EXECUTION", "CORRECTION_REGISTRATION_ERROR",
+    "EXPLICIT_NEW_BUSINESS_RULING_RESERVED",
+})
+
+# SS3.3 / SS3.7 review_mode closed set (declared only on the approval
+# record, never pre-marked on the draft).
+REVIEW_MODES = frozenset({"ANALYST_REVIEWED", "OWNER_DIRECT_RULING"})
+
+# SS3.3.1 OwnerDecisionEvent.decision_kind closed set (verbatim).  Owner
+# approval / rejection live on OwnerApprovalRecord only and never appear
+# here.
+DECISION_KINDS = frozenset({
+    "WITHDRAW_BEFORE_EXECUTION", "CONFIRM_R2_FADE_CANDIDATE",
+})
+
+# SS10.7 derived queue states.  The design text closes eleven values; the
+# eleventh (R2_CANDIDATE_CONFIRMED_AWAITING_R1) belongs to the UB-16
+# appendix item (design point 23) and is outside the slice-1 baseline
+# confirmed by the PM pre-review (10 values).  R2 promotion therefore has
+# no state here and fails closed everywhere in slice 1.
 QUEUE_DERIVED_STATES = frozenset({
-    "PENDING_REVIEW", "REVIEW_CONFIRMED", "HELD_FOR_REVIEW", "ENQUEUED_HELD",
-    "ENQUEUED_PENDING", "ANALYST_REJECTED", "OWNER_NOT_APPROVED",
-    "WITHDRAWN", "OWNER_APPROVED", "COMMAND_APPLIED",
-    "COMMAND_BLOCKED_TERMINAL",
+    "PENDING_REVIEW", "REVIEW_CONFIRMED", "ANALYST_REJECTED",
+    "OWNER_APPROVED", "OWNER_NOT_APPROVED", "WITHDRAWN", "APPLIED",
+    "COMMAND_BLOCKED", "HELD_FOR_REVIEW", "NOT_SELECTED",
 })
 
 # SS10.7.1 HELD primary diagnostics, priority order fixed by the design:
@@ -462,24 +498,57 @@ HELD_DIAGNOSTIC_PRIORITY = (
 )
 HELD_DIAGNOSTICS = frozenset(HELD_DIAGNOSTIC_PRIORITY)
 
-# SS10.6.1 / SS10.6 queue event kinds (thirteen values).
+# SS10.6 QueueVersionEvent.event_kind closed set.  The design text closes
+# thirteen values; the thirteenth (OWNER_CONFIRMED_R2_FADE_CANDIDATE)
+# belongs to the UB-16 appendix item (design point 23) and is outside the
+# slice-1 baseline confirmed by the PM pre-review (12 values).
 QUEUE_EVENT_KINDS = frozenset({
-    "ENQUEUED_PENDING", "ENQUEUED_HELD", "ANALYST_CONFIRMED",
-    "ANALYST_REJECTED", "HELD_RELEASED_TO_PENDING",
-    "HELD_RELEASED_TO_CONFIRMED", "SELECTION_NOT_SELECTED",
-    "OWNER_APPROVED", "OWNER_NOT_APPROVED", "OWNER_WITHDRAWN",
-    "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL", "CAS_CONFLICT_REQUEUE",
+    "ENQUEUED_PENDING", "ENQUEUED_HELD", "HELD_RELEASED_TO_PRIOR_STATE",
+    "MARKED_NOT_SELECTED", "ANALYST_CONFIRMED", "ANALYST_REJECTED",
+    "OWNER_APPROVED", "OWNER_APPROVED_DIRECT", "OWNER_NOT_APPROVED",
+    "WITHDRAWN", "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL",
 })
 
-# SS3.9.1 command persistent states derived from (queue, draft, approval,
-# attempt) -- the draft/approval/attempt projections are tracked by the
-# ledger service; the queue projection states are QUEUE_DERIVED_STATES.
-ATTEMPT_STATES = frozenset({
-    "APPLYING", "COMMIT_UNKNOWN", "COMMITTED_APPLIED",
-    "ROLLED_BACK_BLOCKED", "ROLLED_BACK_NO_ATTEMPT_RECORDED",
+# Queue event kinds after which a queue version is terminal (SS10.7).
+TERMINAL_QUEUE_EVENTS = frozenset({
+    "ANALYST_REJECTED", "OWNER_NOT_APPROVED", "WITHDRAWN",
+    "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL", "MARKED_NOT_SELECTED",
 })
-ATTEMPT_KINDS = frozenset({"EXECUTION", "PRODUCTION"})
+
+# SS3.4 CommandAttemptResultEvent.result_status closed set (verbatim);
+# with no result event the attempt derives APPLYING.
+ATTEMPT_RESULT_STATUSES = frozenset({
+    "SUCCEEDED", "BLOCKED", "FAILED", "COMMIT_UNKNOWN",
+})
+ATTEMPT_DERIVED_STATES = ATTEMPT_RESULT_STATUSES | {"APPLYING"}
+ATTEMPT_TERMINAL_STATUSES = frozenset({"SUCCEEDED", "BLOCKED", "FAILED"})
+
+# SS3.4 attempt_termination_kind closed set (verbatim; None only for
+# COMMIT_UNKNOWN).
+ATTEMPT_TERMINATION_KINDS = frozenset({
+    "NORMAL_COMPLETION", "DETERMINISTIC_REJECTION", "TECHNICAL_FAILURE",
+    "WITHDRAWN_BEFORE_COMMIT", "CONSISTENCY_VIOLATION",
+})
+
+# SS8.2 FailedAttemptAuditRecord sets (verbatim): failure_class is exactly
+# two values; attempt_kind exactly three.
+FAILURE_CLASSES = frozenset({"ADMISSION_REJECTION", "EXECUTION_FAILURE"})
+AUDIT_ATTEMPT_KINDS = frozenset({"COMMAND_ATTEMPT", "PRODUCTION_ATTEMPT", "NONE"})
 FAILURE_OUTCOMES = frozenset({"BLOCKED", "FAILED"})
+
+# SS3.9 command persistent states (six) plus the SS2.11.2 compensation
+# projection value.
+COMMAND_PERSISTENT_STATES = frozenset({
+    "DRAFT", "OWNER_APPROVED", "NOT_APPROVED", "WITHDRAWN", "APPLIED",
+    "BLOCKED",
+})
+
+# PM ruling registered on issue #15 (pre-review 7834003580, self-report
+# item 2 hard gate): until the slice-2 Root grid (SS10.4 full table) is
+# landed, ESTABLISH_MAINLINE / RESTART_MAINLINE must not be approved or
+# executed.  The ledger service enforces this constant at both entries.
+SLICE2_ROOT_GRID_LANDED = False
+ESTABLISH_RESTART_GATE = "BLOCKED_UNTIL_SLICE2_ROOT_GRID"
 
 ENVIRONMENT_KINDS = frozenset({"FORMAL", "ISOLATED"})
 
@@ -657,32 +726,365 @@ def subject_key_digest(key: tuple) -> str:
 
 
 # ---------------------------------------------------------------------------
-# SS5.4 three-column derivation -- permanently blocked commands only.
-# The remaining twelve kinds' write sets are domain-adapter material
-# (slice 2); asking for them here is an explicit not-covered rejection,
-# never an invented row.
+# SS3.5 proposal-source resolution.  Pure function of the registered
+# proposal facts; every unlisted combination is a rejection, never a
+# default.  Returns (command_kind, source_blocked_reason_or_None).
+# ---------------------------------------------------------------------------
+
+
+def resolve_proposal_source(*, proposal_kind: str, proposal_source_kind: str,
+                            producer_module: str,
+                            identity_classification: str | None = None,
+                            recommendation_action: str | None = None,
+                            qualification_domain: str | None = None
+                            ) -> tuple[str, str | None]:
+    """Resolve a proposal registration to its unique SS3.5 command kind."""
+    _closed(proposal_source_kind, PROPOSAL_SOURCE_KINDS, "proposal_source_kind")
+    if proposal_kind in NEVER_PROPOSAL_KINDS:
+        raise CmdContractError(
+            f"{proposal_kind} is research evidence only and must never be "
+            "registered as a command proposal (SS3.5)")
+    if proposal_kind == "CHANGE_SCOPE":
+        raise CmdContractError(
+            "CHANGE_SCOPE has no authorised proposal source (UB-09); "
+            "proposal / enqueue / draft paths are all closed (SS3.5)")
+    if proposal_source_kind == "MANUAL":
+        if producer_module != "MANUAL_PROPOSER":
+            raise CmdContractError(
+                "MANUAL proposals require producer_module=MANUAL_PROPOSER")
+        if proposal_kind not in MANUAL_PROPOSAL_KINDS:
+            raise CmdContractError(
+                f"MANUAL_PROPOSAL does not allow {proposal_kind}; the "
+                f"closed licence is {sorted(MANUAL_PROPOSAL_KINDS)} (SS3.5)")
+        return proposal_kind, None
+    if proposal_source_kind == "DERIVATION":
+        raise CmdContractError(
+            "DERIVATION proposals are not a CMD command source in slice 1 "
+            "(SS3.5); fail-closed")
+    # SYSTEM sources: upstream literal mapping with per-module binding.
+    if proposal_kind not in PROPOSAL_SOURCE_MAP:
+        raise CmdContractError(
+            f"no SS3.5 SYSTEM source mapping for proposal_kind="
+            f"{proposal_kind!r}")
+    command_kind = PROPOSAL_SOURCE_MAP[proposal_kind]
+    if command_kind in ("ESTABLISH_MAINLINE", "RESTART_MAINLINE"):
+        if producer_module != "M08":
+            raise CmdContractError(
+                f"{proposal_kind} requires producer_module=M08 (SS3.5)")
+        if proposal_kind == "PROPOSE_NEW_MAINLINE":
+            if identity_classification != "FIRST_TIME" or \
+                    recommendation_action != "PROPOSE_NEW_MAINLINE":
+                raise CmdContractError(
+                    "ESTABLISH_MAINLINE requires M08 ReviewQueueProposal "
+                    "identity_classification=FIRST_TIME and "
+                    "recommendation_action=PROPOSE_NEW_MAINLINE (SS3.5)")
+        else:
+            if identity_classification != "HISTORICAL_RESTART" or \
+                    recommendation_action != "PROPOSE_HISTORICAL_RESTART":
+                raise CmdContractError(
+                    "RESTART_MAINLINE requires M08 ReviewQueueProposal "
+                    "identity_classification=HISTORICAL_RESTART and "
+                    "recommendation_action=PROPOSE_HISTORICAL_RESTART "
+                    "(SS3.5)")
+    elif command_kind == "CONFIRM_FADE":
+        if producer_module != "M09":
+            raise CmdContractError(
+                "CONFIRM_FADE is M09 R1 only (FadeR1StructuralResult); "
+                "R2 material reaching CONFIRM_FADE directly is BLOCKED "
+                "(SS3.5 / UB-16)")
+    elif command_kind in ("APPOINT_ROLE", "REPLACE_ROLE", "REVOKE_ROLE"):
+        if producer_module != "M10":
+            raise CmdContractError(
+                f"{proposal_kind} requires producer_module=M10 (SS3.5)")
+    elif command_kind == "ADMIT_POOL_QUALIFICATION":
+        if producer_module != "M11":
+            raise CmdContractError(
+                "ADMIT_POOL_QUALIFICATION requires producer_module=M11 "
+                "(SS3.5)")
+        if qualification_domain == "INDEPENDENT_TWO_BOARD":
+            raise CmdContractError(
+                "INDEPENDENT_TWO_BOARD admission entry stays BLOCKED "
+                "until the UB-15 appendix design is approved (SS3.5)")
+        if qualification_domain != "MAINLINE":
+            raise CmdContractError(
+                "ADMIT_POOL_QUALIFICATION requires qualification_domain="
+                "MAINLINE in slice 1 (SS3.5)")
+    elif command_kind == "EXIT_POOL_QUALIFICATION":
+        if producer_module != "M11":
+            raise CmdContractError(
+                "EXIT_POOL_QUALIFICATION requires producer_module=M11 "
+                "(SS3.5)")
+    blocked = None
+    if proposal_kind in SOURCE_BLOCKED_PROPOSAL_KINDS:
+        blocked = "UB-04 zhongjun cardinality undecided; APPOINT_ROLE via " \
+                  "ZHONGJUN_CANDIDATE_PROPOSAL stays BLOCKED (SS3.5)"
+    return command_kind, blocked
+
+
+# ---------------------------------------------------------------------------
+# SS5.4 three-column derivation (full fifteen-kind table, verbatim from
+# the SS5.4 matrix; CORRECT_FORMAL_HISTORY resolves through its
+# per-object table).  Domain write *content* is slice 2; the domain sets
+# themselves are frozen here and mechanically derivable at draft time.
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Section54Shape:
+    target_domain: str
     affected_domains: tuple
     ledger_write_domains: tuple
     produced_snapshot_domains: tuple
+    carried_companion_domains: tuple
 
 
-def derive_section54(command_kind: str, target_domain: SnapshotDomain) -> Section54Shape:
+# SS1.4.1 SnapshotDomain closes eight literal values; the frozen M12
+# enum in code carries the first six, and FORMAL_ANNOTATION /
+# SAME_DAY_ROLE_AS_OF_T are Tony-approved (2026-12-17) CMD engineering
+# domains that have no M12 enum member yet.  The SS5.4 / SS5.3 domain
+# sets below are therefore expressed as literal strings (the same values
+# the ledgers store), and every comparison normalises enum members to
+# their .value first.
+DOMAIN_ORDER = (
+    "REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE", "PRIOR_ROLE_T_MINUS_1",
+    "ACTIVE_POOL_T_MINUS_1", "FORMAL_FADE_CMD",
+    "OBSERVATION_POOL_T_MINUS_1", "FORMAL_ANNOTATION",
+    "SAME_DAY_ROLE_AS_OF_T",
+)
+
+
+def _domain_value(value) -> str:
+    return value.value if hasattr(value, "value") else value
+
+
+class _D:
+    REGISTRY_LIVE_IDENTITY = "REGISTRY_LIVE_IDENTITY"
+    LIVE_SCOPE = "LIVE_SCOPE"
+    PRIOR_ROLE_T_MINUS_1 = "PRIOR_ROLE_T_MINUS_1"
+    ACTIVE_POOL_T_MINUS_1 = "ACTIVE_POOL_T_MINUS_1"
+    FORMAL_FADE_CMD = "FORMAL_FADE_CMD"
+    OBSERVATION_POOL_T_MINUS_1 = "OBSERVATION_POOL_T_MINUS_1"
+    FORMAL_ANNOTATION = "FORMAL_ANNOTATION"
+    SAME_DAY_ROLE_AS_OF_T = "SAME_DAY_ROLE_AS_OF_T"
+
+
+_SECTION54_ROWS: dict[str, tuple] = {
+    # kind: (target, ledger, produced, carried)
+    "ESTABLISH_MAINLINE": (
+        _D.REGISTRY_LIVE_IDENTITY,
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE), ()),
+    "RESTART_MAINLINE": (
+        _D.REGISTRY_LIVE_IDENTITY,
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE), ()),
+    "REVOKE_MAINLINE": (_D.REGISTRY_LIVE_IDENTITY, (), (), ()),
+    "DELIST_MAINLINE": (_D.REGISTRY_LIVE_IDENTITY, (), (), ()),
+    "CHANGE_SCOPE": (_D.LIVE_SCOPE, (), (), ()),
+    "CONFIRM_FADE": (
+        _D.FORMAL_FADE_CMD, (_D.FORMAL_FADE_CMD,), (_D.FORMAL_FADE_CMD,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "ANNOTATE_MAINLINE": (
+        _D.FORMAL_ANNOTATION, (_D.FORMAL_ANNOTATION,),
+        (_D.FORMAL_ANNOTATION,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "APPOINT_ROLE": (
+        _D.SAME_DAY_ROLE_AS_OF_T, (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "REPLACE_ROLE": (
+        _D.SAME_DAY_ROLE_AS_OF_T, (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "REVOKE_ROLE": (
+        _D.SAME_DAY_ROLE_AS_OF_T, (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "NORMAL_END_ROLE": (
+        _D.SAME_DAY_ROLE_AS_OF_T, (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "ADMIT_POOL_QUALIFICATION": (
+        _D.ACTIVE_POOL_T_MINUS_1, (_D.ACTIVE_POOL_T_MINUS_1,), (),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "EXIT_POOL_QUALIFICATION": (
+        _D.ACTIVE_POOL_T_MINUS_1, (_D.ACTIVE_POOL_T_MINUS_1,), (),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+}
+
+# SS5.4 CORRECT_FORMAL_HISTORY per-object table:
+# object_kind -> (target, ledger, produced, carried).  Rows whose ledger
+# set depends on the touched-field set (REGISTRY_RECORD / SCOPE_RECORD)
+# take the conservative full-coupling row unless the caller states the
+# narrow field set explicitly.
+_CORRECT_ROWS: dict[str, tuple] = {
+    "FADE_CONFIRMATION_EVENT": (
+        _D.FORMAL_FADE_CMD, (_D.FORMAL_FADE_CMD,), (_D.FORMAL_FADE_CMD,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "LIVE_EXIT_EVENT": (
+        _D.FORMAL_FADE_CMD,
+        (_D.FORMAL_FADE_CMD, _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE),
+        (_D.FORMAL_FADE_CMD, _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE), ()),
+    "MAINLINE_ANNOTATION": (
+        _D.FORMAL_ANNOTATION, (_D.FORMAL_ANNOTATION,),
+        (_D.FORMAL_ANNOTATION,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "ROLE_TENURE": (
+        _D.SAME_DAY_ROLE_AS_OF_T, (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "ROLE_CHANGE_EVENT": (
+        _D.SAME_DAY_ROLE_AS_OF_T, (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.SAME_DAY_ROLE_AS_OF_T,),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "POOL_QUALIFICATION_RECORD": (
+        _D.ACTIVE_POOL_T_MINUS_1, (_D.ACTIVE_POOL_T_MINUS_1,), (),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    "POOL_EXIT_EVENT": (
+        _D.ACTIVE_POOL_T_MINUS_1, (_D.ACTIVE_POOL_T_MINUS_1,), (),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+}
+
+
+def _sorted_domains(domains) -> tuple:
+    order = {d: i for i, d in enumerate(DOMAIN_ORDER)}
+    values = {_domain_value(d) for d in domains}
+    unknown = values - set(DOMAIN_ORDER)
+    if unknown:
+        raise CmdContractError(
+            f"domains outside the SS1.4.1 eight-value set: {sorted(unknown)}")
+    return tuple(sorted(values, key=lambda d: order[d]))
+
+
+def derive_section54(command_kind: str, target_domain) -> Section54Shape:
+    """Permanently blocked kinds only (the original slice-1 surface)."""
     _closed(command_kind, COMMAND_KINDS, "command_kind")
     if command_kind in PERMANENTLY_BLOCKED_KINDS:
-        # CHANGE_SCOPE: no draft-registration fractal; REVOKE_MAINLINE /
-        # DELIST_MAINLINE probe form and rejected-final form share the same
-        # fixed shape (SS5.4): affected=(target_domain,), ledger=(),
-        # produced=().
-        return Section54Shape((target_domain,), (), ())
+        target, ledger, produced, carried = _SECTION54_ROWS[command_kind]
+        if _domain_value(target_domain) != target:
+            raise CmdContractError(
+                f"SS5.4 fixes target_domain={target} for "
+                f"{command_kind}, got {_domain_value(target_domain)}")
+        return Section54Shape(target, (target,), ledger, produced, carried)
     raise CmdContractError(
-        f"SS5.4 row for {command_kind} is domain-adapter material (slice 2), "
-        "not registered in the slice-1 skeleton"
+        f"derive_section54 covers permanently blocked kinds only; use "
+        f"derive_section54_row for {command_kind}"
     )
+
+
+def derive_section54_row(command_kind: str, *,
+                         exit_live_non_fade_with_active_pool: bool = False,
+                         exit_pool_fade_reason: bool = False,
+                         correct_object_kind: str | None = None,
+                         correct_narrow_fields: bool = False
+                         ) -> Section54Shape:
+    """Full SS5.4 row for any of the fifteen kinds (mechanical, frozen)."""
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    if command_kind == "CORRECT_FORMAL_HISTORY":
+        if correct_object_kind is None:
+            raise CmdContractError(
+                "CORRECT_FORMAL_HISTORY SS5.4 row requires the corrected "
+                "object_kind (SS5.4 per-object table); fail-closed")
+        if correct_object_kind == "REGISTRY_RECORD":
+            if correct_narrow_fields:
+                row = (_D.REGISTRY_LIVE_IDENTITY, (_D.REGISTRY_LIVE_IDENTITY,),
+                       (_D.REGISTRY_LIVE_IDENTITY,), (_D.LIVE_SCOPE,))
+            else:
+                row = (_D.REGISTRY_LIVE_IDENTITY,
+                       (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE),
+                       (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE), ())
+        elif correct_object_kind == "SCOPE_RECORD":
+            if correct_narrow_fields:
+                row = (_D.LIVE_SCOPE, (_D.LIVE_SCOPE,), (_D.LIVE_SCOPE,),
+                       (_D.REGISTRY_LIVE_IDENTITY,))
+            else:
+                row = (_D.LIVE_SCOPE,
+                       (_D.LIVE_SCOPE, _D.REGISTRY_LIVE_IDENTITY),
+                       (_D.LIVE_SCOPE, _D.REGISTRY_LIVE_IDENTITY), ())
+        elif correct_object_kind == "INTERMEDIATE_STATE_REGISTRATION":
+            raise CmdContractError(
+                "INTERMEDIATE_STATE_REGISTRATION corrections ride the "
+                "group's main correction member and have no standalone "
+                "SS5.4 row (SS5.4); fail-closed in slice 1")
+        elif correct_object_kind in _CORRECT_ROWS:
+            row = _CORRECT_ROWS[correct_object_kind]
+        else:
+            raise CmdContractError(
+                f"no SS5.4 per-object row for {correct_object_kind!r}")
+        target, ledger, produced, carried = row
+        return Section54Shape(
+            target, _sorted_domains(ledger + produced + carried),
+            ledger, produced, carried)
+    target, ledger, produced, carried = _SECTION54_ROWS[command_kind]
+    if command_kind == "EXIT_LIVE" and exit_live_non_fade_with_active_pool:
+        ledger = (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE,
+                  _D.FORMAL_FADE_CMD, _D.ACTIVE_POOL_T_MINUS_1)
+    if command_kind == "EXIT_POOL_QUALIFICATION" and exit_pool_fade_reason:
+        carried = (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE,
+                   _D.FORMAL_FADE_CMD)
+    affected = _sorted_domains(ledger + produced + carried)
+    if command_kind in PERMANENTLY_BLOCKED_KINDS:
+        affected = (target,)
+    return Section54Shape(target, affected, ledger, produced, carried)
+
+
+# SS5.3 cas_guard_domains per kind (SS2.11.1 authority table, verbatim):
+# conflict_domains = ledger_write_domains U produced_snapshot_domains U
+# cas_guard_domains.  CORRECT_FORMAL_HISTORY guards depend on the
+# corrected object's slice and are payload-derived in slice 2; asking
+# here without an object kind fails closed.
+_CAS_GUARD_ROWS: dict[str, tuple] = {
+    "ESTABLISH_MAINLINE": (),
+    "RESTART_MAINLINE": (),
+    "REVOKE_MAINLINE": (),
+    "DELIST_MAINLINE": (),
+    "CHANGE_SCOPE": (),
+    "CONFIRM_FADE": (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE),
+    "EXIT_LIVE": (_D.ACTIVE_POOL_T_MINUS_1,),
+    "ANNOTATE_MAINLINE": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+    "APPOINT_ROLE": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+    "REPLACE_ROLE": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+    "REVOKE_ROLE": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+    "NORMAL_END_ROLE": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+    "ADMIT_POOL_QUALIFICATION": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+    "EXIT_POOL_QUALIFICATION": (
+        _D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+}
+
+
+def derive_cas_guard_domains(command_kind: str) -> tuple:
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    if command_kind == "CORRECT_FORMAL_HISTORY":
+        raise CmdContractError(
+            "cas_guard_domains(CORRECT_FORMAL_HISTORY) is payload-derived "
+            "from the SS2.11.1 slice table (slice 2); fail-closed in "
+            "slice 1 (SS5.3)")
+    return _CAS_GUARD_ROWS[command_kind]
+
+
+def derive_conflict_domains(command_kind: str, affected_domains) -> tuple:
+    """SS5.3 conflict set, mechanically derived from the draft itself.
+
+    conflict_domains = affected_domains (the draft's frozen SS5.4 union
+    of ledger / produced / carried) U cas_guard_domains(kind).  There is
+    no caller-supplied guard set anywhere: omitting the derivation input
+    (an empty affected set) fails closed.
+    """
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    affected = tuple(affected_domains or ())
+    if not affected:
+        raise CmdContractError(
+            "conflict-domain derivation requires the draft's frozen "
+            "affected_domains; an empty derivation input fails closed "
+            "(SS5.3)")
+    guards = derive_cas_guard_domains(command_kind)
+    return _sorted_domains(affected + guards)
 
 
 # ---------------------------------------------------------------------------
@@ -690,17 +1092,35 @@ def derive_section54(command_kind: str, target_domain: SnapshotDomain) -> Sectio
 # ---------------------------------------------------------------------------
 
 
-def execution_idempotency_key(command_id: str, command_digest: str,
-                              binding_digest: str) -> str:
-    require_sha256_hex(command_digest, "command_digest")
+def execution_idempotency_key(approval_id: str,
+                              approved_command_item_id: str) -> str:
+    """SS3.13 execution idempotency key, exact frozen equation:
+
+    SHA-256(CMD-CANONICAL-ENCODING-v1((approval_id,
+    approved_command_item_id))).  One key per approved command item
+    (group members each derive their own).  No other material enters.
+    """
+    if type(approval_id) is not str or not approval_id:
+        raise CmdContractError("approval_id must be a non-empty str")
+    if type(approved_command_item_id) is not str or \
+            not approved_command_item_id:
+        raise CmdContractError(
+            "approved_command_item_id must be a non-empty str")
+    return sha256_hex(canonical_encode(
+        (approval_id, approved_command_item_id)))
+
+
+def environment_lock_key(binding_digest: str) -> int:
+    """SS5.5 environment single-lock key, exact frozen equation:
+
+    int64 big-endian of SHA-256(CMD-CANONICAL-ENCODING-v1(
+    ("CMD_ENV_LOCK_v1", binding_digest)))[0:8], read as a signed int64
+    for pg_advisory_xact_lock.
+    """
     require_sha256_hex(binding_digest, "binding_digest")
-    payload = (
-        _encode_str("CMD_EXECUTION_IDEMPOTENCY_V1")
-        + _encode_str(command_id)
-        + _encode_str(command_digest)
-        + _encode_str(binding_digest)
-    )
-    return sha256_hex(_frame(_TAG_TUPLE, payload))
+    digest = hashlib.sha256(canonical_encode(
+        ("CMD_ENV_LOCK_v1", binding_digest))).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
 
 
 def has_newer_conflicting_command(ledger_rows, *, conflict_domains,

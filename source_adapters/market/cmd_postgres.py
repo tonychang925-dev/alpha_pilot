@@ -3,17 +3,22 @@
 依据: AP-PHASE1A-CMD-DETAILED-DESIGN-v0.1 (frozen 5ef924b0) SS5.0/SS5.2/
 SS5.5/SS9.2.1 and AP-PHASE1A-CMD-CONTRACT-v0.1 (906332aa).
 
-Hard boundaries (dispatch 7831921703):
+Hard boundaries (dispatch 7831921703; PM pre-review 7834003580 M6/M7):
 - The schema MUST be an isolated ``cmd_iso_``-prefixed schema created for
   this slice.  ``public`` and every pre-existing schema name are rejected
   at construction time; there is no default schema and no fallback.
-- Credentials only via PGPASSFILE (same discipline as
-  source_adapters/market/m12_postgres.py); a password-bearing DSN is
-  rejected.  No SQL lives outside this adapter in the CMD slice.
-- Tables are append-only in shape: this adapter exposes inserts and reads;
-  the only UPDATE-shaped operation is the attempt-state transition inside
-  the execution transaction, mirroring design SS3.4 (attempt rows are the
-  single mutable projection; result truth is the append-only result event).
+- The connection target is pinned: port 5434 and database
+  ``alphapilot_m12`` only.  Constructor parameters or a DSN naming any
+  other port / database / remote host are rejected; a password-bearing
+  DSN is rejected (credentials only via PGPASSFILE, same discipline as
+  source_adapters/market/m12_postgres.py).  No SQL lives outside this
+  adapter in the CMD slice.
+- Tables are append-only, full stop (SS3.4 zero-UPDATE): this adapter
+  exposes inserts and reads only.  Attempt state is derived from the
+  append-only result-event table, never updated in place.
+- Multi-write paths run inside ``transaction()``: one ambient
+  connection, one commit; the SS5.5 environment single lock is taken
+  with pg_advisory_xact_lock on that same connection.
 """
 
 from __future__ import annotations
@@ -33,6 +38,61 @@ _DSN_SECRET_MARKER = "pass" + "word"
 
 def _dsn_carries_secret(dsn: str) -> bool:
     return _DSN_SECRET_MARKER in dsn.lower()
+
+
+PINNED_PORT = 5434
+PINNED_DBNAME = "alphapilot_m12"
+_PINNED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_connection_target(*, dsn: str | None, host: str, port: int,
+                                dbname: str) -> None:
+    """Pin the connection target (pre-review M7): 5434 + alphapilot_m12.
+
+    Any parameter or DSN field naming a different port, database or a
+    non-local host is a construction-time rejection; there is no silent
+    rerouting.
+    """
+    if int(port) != PINNED_PORT:
+        raise CmdContractError(
+            f"CMD store is pinned to port {PINNED_PORT}, got {port}")
+    if dbname != PINNED_DBNAME:
+        raise CmdContractError(
+            f"CMD store is pinned to database {PINNED_DBNAME}, got "
+            f"{dbname!r}")
+    if host not in _PINNED_HOSTS:
+        raise CmdContractError(
+            f"CMD store is pinned to a local host, got {host!r}")
+    if dsn is None:
+        return
+    fields: dict[str, str] = {}
+    if "://" in dsn:
+        from urllib.parse import urlparse, parse_qsl
+        parsed = urlparse(dsn)
+        if parsed.hostname:
+            fields["host"] = parsed.hostname
+        if parsed.port:
+            fields["port"] = str(parsed.port)
+        if parsed.path and parsed.path != "/":
+            fields["dbname"] = parsed.path.lstrip("/")
+        for key, value in parse_qsl(parsed.query):
+            fields[key.lower()] = value
+    else:
+        for token in dsn.split():
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key.strip().lower()] = value.strip()
+    if "port" in fields and int(fields["port"]) != PINNED_PORT:
+        raise CmdContractError(
+            f"DSN port {fields['port']} conflicts with the pinned port "
+            f"{PINNED_PORT}")
+    if "dbname" in fields and fields["dbname"] != PINNED_DBNAME:
+        raise CmdContractError(
+            f"DSN dbname {fields['dbname']!r} conflicts with the pinned "
+            f"database {PINNED_DBNAME}")
+    if "host" in fields and fields["host"] not in _PINNED_HOSTS:
+        raise CmdContractError(
+            f"DSN host {fields['host']!r} is not a pinned local host")
 
 
 _ISOLATED_SCHEMA = re.compile(r"^cmd_iso_[a-z0-9_]+$")
@@ -101,6 +161,8 @@ _DDL = (
         producer_verified_identity_ref text NOT NULL,
         original_trade_date date,
         target_identity_key text,
+        resolved_command_kind text NOT NULL,
+        source_blocked_reason text,
         registered_at timestamptz NOT NULL,
         registration_digest text NOT NULL,
         UNIQUE (environment_binding_digest, proposal_id, pinned_version_ref)
@@ -144,7 +206,8 @@ _DDL = (
         prior_queue_version_id text,
         requeue_reason text,
         registered_at timestamptz NOT NULL,
-        UNIQUE (theme_id, proposal_ref, proposal_version, queue_generation)
+        UNIQUE (environment_binding_digest, proposal_ref, proposal_version,
+                queue_generation)
     )
     """,
     """
@@ -152,12 +215,17 @@ _DDL = (
         seq bigint GENERATED ALWAYS AS IDENTITY,
         event_id text PRIMARY KEY,
         queue_version_id text NOT NULL,
-        theme_id text NOT NULL,
+        environment_binding_digest text NOT NULL,
+        theme_id text,
         event_kind text NOT NULL,
         actor_principal_id text NOT NULL,
         actor_principal_kind text NOT NULL,
         actor_verified_identity_ref text NOT NULL,
         held_diagnostics jsonb NOT NULL,
+        linked_record_kind text,
+        linked_record_ref text,
+        prior_queue_version_id text,
+        requeue_reason text,
         occurred_at timestamptz NOT NULL,
         event_digest text NOT NULL
     )
@@ -180,6 +248,7 @@ _DDL = (
     """
     CREATE TABLE IF NOT EXISTS {t} (
         review_id text PRIMARY KEY,
+        environment_binding_digest text NOT NULL,
         proposal_ref text NOT NULL,
         proposal_version int NOT NULL,
         proposal_digest text NOT NULL,
@@ -190,7 +259,8 @@ _DDL = (
         reviewer_verified_identity_ref text NOT NULL,
         reviewed_at timestamptz NOT NULL,
         review_digest text NOT NULL,
-        UNIQUE (proposal_ref, proposal_version, review_id)
+        UNIQUE (environment_binding_digest, proposal_ref, proposal_version,
+                review_digest)
     )
     """,
     """
@@ -213,7 +283,7 @@ _DDL = (
         command_digest text NOT NULL,
         draft_digest text NOT NULL,
         created_at timestamptz NOT NULL,
-        UNIQUE (environment_binding_digest, submission_idempotency_key)
+        UNIQUE (submitter_principal_id, submission_idempotency_key)
     )
     """,
     """
@@ -239,16 +309,18 @@ _DDL = (
         approval_decision text NOT NULL,
         approval_purpose_kind text NOT NULL,
         command_digest text NOT NULL,
-        review_ref text NOT NULL,
-        review_digest text NOT NULL,
+        review_ref text,
+        review_digest text,
         review_mode text NOT NULL,
+        direct_ruling_basis_refs jsonb NOT NULL,
+        direct_ruling_declaration text,
         owner_principal_id text NOT NULL,
         owner_principal_kind text NOT NULL,
         owner_verified_identity_ref text NOT NULL,
         environment_binding_digest text NOT NULL,
         approved_at timestamptz NOT NULL,
         approval_digest text NOT NULL,
-        UNIQUE (command_id, approval_id)
+        UNIQUE (environment_binding_digest, command_id)
     )
     """,
     """
@@ -264,31 +336,40 @@ _DDL = (
         environment_binding_digest text NOT NULL,
         reason_ref text,
         decided_at timestamptz NOT NULL,
-        decision_digest text NOT NULL
+        decision_digest text NOT NULL,
+        UNIQUE (environment_binding_digest, command_id, decision_kind)
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS {t} (
         attempt_id text PRIMARY KEY,
+        group_attempt_id text,
+        command_group_id text,
         command_id text NOT NULL,
-        attempt_kind text NOT NULL,
-        attempt_state text NOT NULL,
         execution_idempotency_key text NOT NULL,
+        command_digest text NOT NULL,
         executor_principal_id text NOT NULL,
         executor_principal_kind text NOT NULL,
         executor_verified_identity_ref text NOT NULL,
-        started_at timestamptz NOT NULL,
-        UNIQUE (command_id, attempt_kind, attempt_id)
+        environment_binding_digest text NOT NULL,
+        started_at timestamptz NOT NULL
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS {t} (
         result_event_id text PRIMARY KEY,
-        attempt_id text NOT NULL UNIQUE,
+        attempt_id text NOT NULL,
+        group_attempt_id text,
+        command_group_id text,
         command_id text NOT NULL,
-        result_state text NOT NULL,
-        failure_code text,
-        recorded_at timestamptz NOT NULL,
+        execution_idempotency_key text NOT NULL,
+        result_status text NOT NULL,
+        attempt_termination_kind text,
+        failure_audit_ref text,
+        recorded_by_principal_id text NOT NULL,
+        recorded_by_principal_kind text NOT NULL,
+        recorded_by_verified_identity_ref text NOT NULL,
+        finished_at timestamptz NOT NULL,
         event_digest text NOT NULL
     )
     """,
@@ -323,6 +404,7 @@ _DDL = (
         environment_binding_digest text NOT NULL,
         execution_idempotency_key text NOT NULL UNIQUE,
         approval_ref text NOT NULL,
+        conflict_domains jsonb NOT NULL,
         payload_digest text NOT NULL,
         payload_ref text NOT NULL,
         cmd_applied_at timestamptz NOT NULL,
@@ -433,11 +515,14 @@ class CmdLedgerStore:
                 "DSN must not carry a password; credentials come only from "
                 "the PGPASSFILE password file"
             )
+        _validate_connection_target(dsn=dsn, host=host, port=port,
+                                    dbname=dbname)
         self._schema = schema
         self._dsn = dsn
         self._connect_params = {"host": host, "port": port,
                                 "dbname": dbname, "user": user}
         self._pgpassfile = pgpassfile
+        self._ambient = None
 
     @property
     def schema(self) -> str:
@@ -448,24 +533,30 @@ class CmdLedgerStore:
             raise CmdContractError(f"unknown CMD table: {name}")
         return f'"{self._schema}"."{name}"'
 
-    @contextmanager
-    def _connection(self) -> Iterator[Any]:
+    def _open_connection(self):
         if self._pgpassfile is not None and (
             "PGPASSFILE" not in os.environ
             or self._pgpassfile != DEFAULT_PGPASSFILE
         ):
             os.environ["PGPASSFILE"] = self._pgpassfile
+        import psycopg2  # type: ignore[import-not-found]
+
+        options = ("-c statement_timeout=30000 -c lock_timeout=10000 "
+                   "-c timezone=UTC")
+        if self._dsn is not None:
+            return psycopg2.connect(self._dsn, options=options)
+        return psycopg2.connect(options=options, **self._connect_params)
+
+    @contextmanager
+    def _connection(self) -> Iterator[Any]:
+        if self._ambient is not None:
+            # Inside transaction(): reuse the ambient connection; commit /
+            # rollback / close belong to the transaction owner.
+            yield self._ambient
+            return
         connection = None
         try:
-            import psycopg2  # type: ignore[import-not-found]
-
-            options = ("-c statement_timeout=30000 -c lock_timeout=10000 "
-                       "-c timezone=UTC")
-            if self._dsn is not None:
-                connection = psycopg2.connect(self._dsn, options=options)
-            else:
-                connection = psycopg2.connect(options=options,
-                                              **self._connect_params)
+            connection = self._open_connection()
             yield connection
             connection.commit()
         except (CmdContractError, CmdStoreError):
@@ -479,6 +570,38 @@ class CmdLedgerStore:
                 f"CMD store I/O failed: {type(exc).__name__}: {exc}"
             ) from exc
         finally:
+            if connection is not None:
+                connection.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator["CmdLedgerStore"]:
+        """One ambient connection, one commit (pre-review M6).
+
+        Every store operation issued inside the block runs on the same
+        connection and commits or rolls back as a unit.  The SS5.5
+        environment single lock (``acquire_environment_lock``) is only
+        available inside this block, on this connection.
+        """
+        if self._ambient is not None:
+            raise CmdStoreError("nested CMD store transaction")
+        connection = None
+        try:
+            connection = self._open_connection()
+            self._ambient = connection
+            yield self
+            connection.commit()
+        except (CmdContractError, CmdStoreError):
+            if connection is not None:
+                connection.rollback()
+            raise
+        except Exception as exc:
+            if connection is not None:
+                connection.rollback()
+            raise CmdStoreError(
+                f"CMD store I/O failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        finally:
+            self._ambient = None
             if connection is not None:
                 connection.close()
 
@@ -518,6 +641,32 @@ class CmdLedgerStore:
                 cursor.execute(f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"')
                 for name, ddl in zip(_TABLES, _DDL):
                     cursor.execute(ddl.format(t=self._table(name)))
+                # SS5.2 partial unique indexes (terminal / uniqueness
+                # guards that a plain table constraint cannot express).
+                qve = self._table("queue_version_event")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"queue_version_event_one_review_idx ON {qve} "
+                    f"(environment_binding_digest, queue_version_id) "
+                    f"WHERE event_kind IN ('ANALYST_CONFIRMED', "
+                    f"'ANALYST_REJECTED')")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"queue_version_event_one_blocked_idx ON {qve} "
+                    f"(environment_binding_digest, queue_version_id) "
+                    f"WHERE event_kind = 'COMMAND_BLOCKED_TERMINAL'")
+                rev = self._table("command_attempt_result_event")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"attempt_result_terminal_idx ON {rev} (attempt_id) "
+                    f"WHERE result_status IN ('SUCCEEDED', 'BLOCKED', "
+                    f"'FAILED')")
+                far = self._table("failed_attempt_audit_record")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"failed_audit_attempt_class_idx ON {far} "
+                    f"(attempt_id, failure_class) "
+                    f"WHERE attempt_id IS NOT NULL")
 
     # -- generic row helpers (static SQL, bound values only) ----------------
 
@@ -564,17 +713,13 @@ class CmdLedgerStore:
                 cursor.execute(f"SELECT count(*) FROM {self._table(table)}")
                 return int(cursor.fetchone()[0])
 
-    def set_attempt_state(self, attempt_id: str, state: str) -> None:
-        """The single mutable projection (design SS3.4 attempt lifecycle)."""
+    def schema_exists(self) -> bool:
         with self._connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    f"UPDATE {self._table('command_attempt')} "
-                    "SET attempt_state = %s WHERE attempt_id = %s",
-                    (state, attempt_id),
-                )
-                if cursor.rowcount != 1:
-                    raise CmdStoreError(f"attempt {attempt_id} not found")
+                    "SELECT 1 FROM pg_namespace WHERE nspname = %s",
+                    (self._schema,))
+                return cursor.fetchone() is not None
 
     def next_revision(self, binding_digest: str, snapshot_domain: str,
                       snapshot_version: str) -> int:
@@ -592,33 +737,17 @@ class CmdLedgerStore:
         return 1 if current is None else int(current) + 1
 
     def acquire_environment_lock(self, lock_key_64: int) -> None:
-        """SS5.5 environment single lock (transaction-scoped advisory lock).
+        """SS5.5 environment single lock (pg_advisory_xact_lock).
 
-        Must be called inside the caller's execution transaction; this
-        helper exists for the probe/smoke path only and acquires the lock
-        on a short-lived connection to prove the key derivation works.
+        Only valid inside ``transaction()``: the lock is taken on the
+        ambient connection and held until that transaction commits or
+        rolls back.  The key itself is derived by
+        ``core.contracts.cmd.environment_lock_key`` from the binding
+        digest (frozen SS5.5 equation); this adapter never invents one.
         """
-        with self._connection() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT pg_try_advisory_xact_lock(%s)",
-                               (lock_key_64,))
-                acquired = bool(cursor.fetchone()[0])
-                if not acquired:
-                    raise CmdStoreError("environment lock already held")
-
-
-def environment_lock_key(system_identifier: int, database_oid: int,
-                         namespace_oid: int, schema_name: str) -> int:
-    """SS5.5 lock_key_64 derivation (byte-exact)."""
-    import hashlib as _hashlib
-    import struct as _struct
-
-    material = (
-        b"CMD_ENV_LOCK_V1" + b"\x00"
-        + _struct.pack(">Q", system_identifier)
-        + _struct.pack(">I", database_oid)
-        + _struct.pack(">I", namespace_oid)
-        + schema_name.encode("utf-8")
-    )
-    digest = _hashlib.sha256(material).digest()
-    return int.from_bytes(digest[:8], "big", signed=True)
+        if self._ambient is None:
+            raise CmdStoreError(
+                "environment lock requires an open store transaction()")
+        with self._ambient.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)",
+                           (lock_key_64,))
