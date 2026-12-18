@@ -355,12 +355,37 @@ class SourceMapTest(unittest.TestCase):
                         "EXIT_RECOMMENDED_MA10_AND_FORMAL_FADE"):
             kind, _ = resolve_proposal_source(
                 proposal_kind=literal, proposal_source_kind="SYSTEM",
-                producer_module="M11")
+                producer_module="M11", qualification_domain="MAINLINE")
             self.assertEqual("EXIT_POOL_QUALIFICATION", kind)
         with self.assertRaises(CmdContractError):
             resolve_proposal_source(
                 proposal_kind="EXIT_REVIEW_OTHER",
-                proposal_source_kind="SYSTEM", producer_module="M11")
+                proposal_source_kind="SYSTEM", producer_module="M11",
+                qualification_domain="MAINLINE")
+
+    def test_pool_domain_dual_check_both_sides(self):
+        # Round-3 item 2: ADMIT and EXIT share the same dual check --
+        # qualification_domain must be exactly MAINLINE; None and
+        # garbage values are refused on BOTH sides (round 2 refused
+        # None/garbage only on the admission side and only the
+        # self-reported INDEPENDENT_TWO_BOARD on the exit side).
+        from core.contracts.cmd import resolve_proposal_source
+        for bad_domain in (None, "GARBAGE", "MAINLINE_TYPO", ""):
+            with self.assertRaises(CmdContractError):
+                resolve_proposal_source(
+                    proposal_kind="EXIT_RECOMMENDED_MA10_BREAK",
+                    proposal_source_kind="SYSTEM", producer_module="M11",
+                    qualification_domain=bad_domain)
+            with self.assertRaises(CmdContractError):
+                resolve_proposal_source(
+                    proposal_kind="ADMISSION_PROPOSED",
+                    proposal_source_kind="SYSTEM", producer_module="M11",
+                    qualification_domain=bad_domain)
+        kind, _ = resolve_proposal_source(
+            proposal_kind="EXIT_RECOMMENDED_FORMAL_FADE",
+            proposal_source_kind="SYSTEM", producer_module="M11",
+            qualification_domain="MAINLINE")
+        self.assertEqual("EXIT_POOL_QUALIFICATION", kind)
 
     def test_zhongjun_maps_but_blocked(self):
         from core.contracts.cmd import resolve_proposal_source

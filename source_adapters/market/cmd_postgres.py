@@ -155,7 +155,7 @@ _DDL = (
     """
     CREATE TABLE IF NOT EXISTS {t} (
         revocation_event_id text PRIMARY KEY,
-        identity_registration_id text NOT NULL,
+        identity_registration_id text NOT NULL UNIQUE,
         revoked_at timestamptz NOT NULL,
         revoker_principal_id text NOT NULL,
         revoker_principal_kind text NOT NULL,

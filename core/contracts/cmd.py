@@ -915,6 +915,16 @@ def resolve_proposal_source(*, proposal_kind: str, proposal_source_kind: str,
             raise CmdContractError(
                 "INDEPENDENT_TWO_BOARD exit entry stays BLOCKED until "
                 "the UB-15 appendix design is approved (SS3.5)")
+        if qualification_domain != "MAINLINE":
+            # Round-3 item 2: the exit side carries the same dual
+            # check as admission -- round 2 blocked only the self-
+            # reported INDEPENDENT_TWO_BOARD value, so a None or
+            # garbage qualification_domain walked the exit path
+            # through enqueue to execution.  Any value other than
+            # MAINLINE is refused, exactly as on the admission side.
+            raise CmdContractError(
+                "EXIT_POOL_QUALIFICATION requires qualification_domain="
+                "MAINLINE in slice 1 (SS3.5)")
     blocked = None
     if proposal_kind in SOURCE_BLOCKED_PROPOSAL_KINDS:
         blocked = "UB-04 zhongjun cardinality undecided; APPOINT_ROLE via " \

@@ -6,11 +6,11 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r5_20261218`` (round-2 repair run;
+the isolated schema ``cmd_iso_slice1_r6_20261218`` (round-3 repair run;
 the r1/r2 schemas are preserved untouched as earlier delivery evidence,
-r3 remains as the aborted first repair attempt's record, and r4 as a
+r3 remains as the aborted first repair attempt's record, r4 as a
 complete run whose two review rejections fired at the evidence gate
-rather than the labelled gate).
+rather than the labelled gate, and r5 as the round-2 repair run).
 The probe NEVER drops or recreates an existing schema: if the schema
 already exists it refuses to run, so a completed run's evidence stays
 intact for PM / Codex inspection (pre-review M7).  No doubles at any
@@ -49,8 +49,8 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r5_20261218"
-RUN_SCOPE = "slice1-r5-20261218"
+SCHEMA = "cmd_iso_slice1_r6_20261218"
+RUN_SCOPE = "slice1-r6-20261218"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -143,6 +143,45 @@ _PROBE_MATRIX_ENTRY = (
 )
 
 
+def _fade_chain(svc, *, binding, builder, analyst, approver, producer,
+                prop_id, command_id, mainline_id, digest,
+                parent_as_of=None):
+    """One full CONFIRM_FADE chain (proposal -> enqueue -> review ->
+    draft -> approval) on a fresh subject; round-3 evidence helper."""
+    prop = svc.register_proposal(
+        exact_key=ExactProposalKey("M09", prop_id, "asset-v1"),
+        proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+        proposal_version=1, proposal_digest=digest,
+        producer_module="M09", producer=producer,
+        target_identity_key=mainline_id)
+    enq = svc.enqueue(
+        command_kind="CONFIRM_FADE",
+        proposal_ref=prop["registration_id"], proposal_version=1,
+        proposal_digest=digest, actor=builder,
+        subject_key_parts={"mainline_id": mainline_id,
+                           "identity_cycle_id": "cycle-1"})
+    review = svc.submit_review(
+        proposal_ref=prop["registration_id"], proposal_version=1,
+        proposal_digest=digest, decision="CONFIRMED", reviewer=analyst,
+        evidence_refs=(f"ev-{prop_id}",))
+    draft = svc.register_draft(
+        draft_fields=_draft_fields(
+            command_id=command_id, command_kind="CONFIRM_FADE",
+            queue_version_id=enq["queue_version_id"],
+            proposal_ref=prop["registration_id"], proposal_version=1,
+            proposal_digest=digest, submitter=builder, binding=binding,
+            target_domain=SnapshotDomain.FORMAL_FADE_CMD,
+            affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                              SnapshotDomain.LIVE_SCOPE,
+                              SnapshotDomain.FORMAL_FADE_CMD),
+            review_ref=review["review_id"],
+            parent_ledger_as_of=parent_as_of),
+        builder=builder)
+    approval = svc.approve(command_id=command_id, owner=approver,
+                           decision="APPROVED")
+    return enq, draft, approval
+
+
 def _public_snapshot(store) -> dict:
     with store._connection() as connection:
         with connection.cursor() as cursor:
@@ -219,6 +258,60 @@ def run_probe() -> dict:
     results.append(("identity-chain", "OK",
                     "8 isolated identities registered"))
 
+    # -- round-3 item 26: identity replay gate + revocation single-use -----
+    _expect_error(
+        lambda: svc.register_identity(
+            principal_id="producer-1",
+            principal_kind="SYSTEM_PROPOSAL_PRODUCER",
+            environment_scope=scope, db_role_name="role_producer-1",
+            credential_binding_ref="cred-producer-1",
+            identity_provider_ref="isolated-probe-idp"),
+        "identity-replay-without-registrar", results)
+    _expect_error(
+        lambda: svc.register_identity(
+            principal_id="producer-1",
+            principal_kind="SYSTEM_PROPOSAL_PRODUCER",
+            environment_scope=scope, db_role_name="role_producer-1",
+            credential_binding_ref="cred-producer-1",
+            identity_provider_ref="isolated-probe-idp",
+            registrar=manual),
+        "identity-replay-by-stranger", results)
+    replayed = svc.register_identity(
+        principal_id="producer-1",
+        principal_kind="SYSTEM_PROPOSAL_PRODUCER",
+        environment_scope=scope, db_role_name="role_producer-1",
+        credential_binding_ref="cred-producer-1",
+        identity_provider_ref="isolated-probe-idp",
+        registrar=registrar)
+    assert replayed["identity_registration_id"] == \
+        producer["identity_registration_id"]
+    self_replayed = svc.register_identity(
+        principal_id="producer-1",
+        principal_kind="SYSTEM_PROPOSAL_PRODUCER",
+        environment_scope=scope, db_role_name="role_producer-1",
+        credential_binding_ref="cred-producer-1",
+        identity_provider_ref="isolated-probe-idp",
+        registrar=producer)
+    assert self_replayed["identity_registration_id"] == \
+        producer["identity_registration_id"]
+    throwaway = ident("temp-1", "CMD_AUDIT_READER")
+    svc.revoke_identity(
+        identity_registration_id=throwaway["identity_registration_id"],
+        revoker=registrar)
+    _expect_error(
+        lambda: svc.revoke_identity(
+            identity_registration_id=throwaway["identity_registration_id"],
+            revoker=registrar),
+        "identity-revoke-twice", results)
+    _expect_error(
+        lambda: svc.verify_identity(
+            principal_id="temp-1", principal_kind="CMD_AUDIT_READER",
+            environment_scope=scope),
+        "identity-revoked-unverifiable", results)
+    results.append(("identity-replay-and-revocation-gates", "OK",
+                    "replay gated to registrar / own principal; "
+                    "revocation single-use under lock + UNIQUE"))
+
     # -- M1: SS3.5 source-map hard checks at the registration entry ---------
     _expect_error(
         lambda: svc.register_proposal(
@@ -265,6 +358,46 @@ def run_probe() -> dict:
     results.append(("manual-proposal-legal-six", "OK",
                     mp["manual_proposal_id"]))
 
+    # -- round-3 item 29 + S1: exact-key cross-check, OP shape, audits ------
+    op = ident("op-1", "AI_OP")
+    _expect_error(
+        lambda: svc.register_proposal(
+            exact_key=ExactProposalKey("M08", "prop-fake-module",
+                                       "asset-v1"),
+            proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+            proposal_version=1, proposal_digest="a" * 64,
+            producer_module="M09", producer=producer),
+        "exact-key-producer-component-forged", results)
+    _expect_error(
+        lambda: svc.register_proposal(
+            exact_key=ExactProposalKey("M09", "prop-manual-fake",
+                                       "asset-v1"),
+            proposal_kind="ANNOTATE_MAINLINE",
+            proposal_source_kind="MANUAL",
+            proposal_version=1, proposal_digest="f" * 64,
+            producer_module="MANUAL_PROPOSER", producer=manual),
+        "manual-exact-key-component-forged", results)
+    _expect_error(
+        lambda: svc.register_proposal(
+            exact_key=ExactProposalKey("M11", "prop-op-1", "asset-v1"),
+            proposal_kind="OP_OPINION", proposal_source_kind="OP_OPINION",
+            proposal_version=1, proposal_digest="a" * 64,
+            producer_module="AI_OP", producer=op),
+        "op-opinion-no-exact-key", results)
+    refusal_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"failure_class": "ADMISSION_REJECTION",
+         "failure_code": "PROPOSAL_SOURCE_REJECTED"})
+    reg_details = [r["failure_detail_ref"] for r in refusal_audits]
+    assert sum(1 for d in reg_details
+               if "register_manual_proposal" in d) >= 2, reg_details
+    assert sum(1 for d in reg_details
+               if "register_proposal" in d) >= 6, reg_details
+    results.append(("s1-registration-refusals-audited", "OK",
+                    "manual-kind, register_proposal (incl. exact-key "
+                    "cross-check) refusals all leave ADMISSION_REJECTION "
+                    "audit rows"))
+
     # -- main chain: M09 R1 -> CONFIRM_FADE ----------------------------------
     key = ExactProposalKey("M09", "prop-fade-1", "asset-v1")
     prop = svc.register_proposal(
@@ -302,6 +435,52 @@ def run_probe() -> dict:
                            "identity_cycle_id": "cycle-1"})
     assert replay["idempotent_replay"] is True
     results.append(("enqueue-idempotent", "OK", "same proposal+version replays"))
+
+    # -- round-3 S1: enqueue / draft resolved-kind mismatches are audited ---
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="APPOINT_ROLE", proposal_ref=pref,
+            proposal_version=1, proposal_digest="a" * 64, actor=builder,
+            subject_key_parts={"mainline_id": "mainline-probe-1",
+                               "identity_cycle_id": "cycle-1",
+                               "role_type": "FORMAL_LEADER",
+                               "previous_tenure_id": None}),
+        "enqueue-resolved-kind-mismatch", results)
+    enq_audits = [r for r in store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"failure_class": "ADMISSION_REJECTION",
+         "failure_code": "PROPOSAL_SOURCE_REJECTED"})
+        if "enqueue:resolved-kind-mismatch" in r["failure_detail_ref"]]
+    assert enq_audits, "enqueue mismatch audit row missing"
+    results.append(("s1-enqueue-mismatch-audit", "OK",
+                    "enqueue resolved-kind mismatch leaves an "
+                    "ADMISSION_REJECTION audit row"))
+    _expect_error(
+        lambda: svc.register_draft(
+            draft_fields=_draft_fields(
+                command_id="cmd-mismatch-1", command_kind="APPOINT_ROLE",
+                queue_version_id=enq["queue_version_id"],
+                proposal_ref=pref, proposal_version=1,
+                proposal_digest="a" * 64, submitter=builder,
+                binding=binding,
+                target_domain=SnapshotDomain.FORMAL_FADE_CMD,
+                affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                                  SnapshotDomain.LIVE_SCOPE,
+                                  SnapshotDomain.FORMAL_FADE_CMD)),
+            builder=builder),
+        "draft-resolved-kind-mismatch", results)
+    assert store.fetch_rows(
+        "command_draft", {"command_id": "cmd-mismatch-1"}) == []
+    draft_audits = [r for r in store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"failure_class": "ADMISSION_REJECTION",
+         "failure_code": "PROPOSAL_SOURCE_REJECTED"})
+        if "register_draft:resolved-kind-mismatch"
+        in r["failure_detail_ref"]]
+    assert draft_audits, "register_draft mismatch audit row missing"
+    results.append(("s1-draft-mismatch-audit", "OK",
+                    "register_draft resolved-kind mismatch leaves an "
+                    "ADMISSION_REJECTION audit row and no draft row"))
 
     # A second registered version of the same subject coexists as HELD
     # while v1 is still PENDING_REVIEW (SS10.7.1 subset).
@@ -513,6 +692,127 @@ def run_probe() -> dict:
     results.append(("ledger-still-empty", "OK",
                     "blocked kinds never enter CommandLedger"))
 
+    # -- round-3 item 4: probe matrix enumeration + context pinned ----------
+    svc.register_manual_proposal(
+        command_kind="REVOKE_MAINLINE", proposer=manual,
+        physical_subject_ref="subject-manual-1",
+        payload={"note": "probe-r3"}, payload_digest="7" * 64,
+        evidence_refs=("ev-manual-r3",))
+    prop_b2 = svc.register_proposal(
+        exact_key=ExactProposalKey("MANUAL_PROPOSER",
+                                   "prop-revoke-matrix", "asset-v1"),
+        proposal_kind="REVOKE_MAINLINE", proposal_source_kind="MANUAL",
+        proposal_version=1, proposal_digest="7" * 64,
+        producer_module="MANUAL_PROPOSER", producer=manual,
+        target_identity_key="mainline-probe-7")
+    enq_b2 = svc.enqueue(
+        command_kind="REVOKE_MAINLINE",
+        proposal_ref=prop_b2["registration_id"], proposal_version=1,
+        proposal_digest="7" * 64, actor=builder,
+        subject_key_parts={"mainline_id": "mainline-probe-7",
+                           "identity_cycle_id": "cycle-1"})
+    assert enq_b2["state"] == "PENDING_REVIEW"
+    _BAD_ENUM_ENTRY = (
+        "REGISTRY_LIVE_IDENTITY", "M09",
+        ("REGISTRY_LIVE_IDENTITY", "PRODUCED_IN_TRANSACTION", None,
+         "APPLIED_LOCAL_DATE", None, "REGISTRY_LEDGER_AS_OF",
+         "EQ_LEDGER_AS_OF", None, None, None),
+        ("BLOCKED", "VERIFIED", (), (), (), None))
+    _BAD_CTX_ENTRY = (
+        "REGISTRY_LIVE_IDENTITY", "M09",
+        ("REGISTRY_LIVE_IDENTITY", "CARRIED_EXPLICIT_VERSION", "snap-v1",
+         "EXPLICIT_DATE", date(2026, 12, 18), "REGISTRY_LEDGER_AS_OF",
+         "EQ_LEDGER_AS_OF", None, None, None),
+        ("BLOCKED", "UNKNOWN", (), (), (), None))
+    for label, bad_entry in (
+            ("probe-matrix-enumeration-pinned", _BAD_ENUM_ENTRY),
+            ("probe-matrix-context-pinned", _BAD_CTX_ENTRY)):
+        _expect_error(
+            lambda bad_entry=bad_entry, label=label: svc.register_draft(
+                draft_fields=_draft_fields(
+                    command_id=f"cmd-{label}",
+                    command_kind="REVOKE_MAINLINE",
+                    queue_version_id=enq_b2["queue_version_id"],
+                    proposal_ref=prop_b2["registration_id"],
+                    proposal_version=1, proposal_digest="7" * 64,
+                    submitter=builder, binding=binding,
+                    target_domain=SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                    affected_domains=(
+                        SnapshotDomain.REGISTRY_LIVE_IDENTITY,),
+                    review_matrix=(bad_entry,),
+                    readback_matrix=(bad_entry,)),
+                builder=builder),
+            label, results)
+        assert store.fetch_rows(
+            "command_draft", {"command_id": f"cmd-{label}"}) == []
+    svc.register_draft(
+        draft_fields=_draft_fields(
+            command_id="cmd-revoke-matrix", command_kind="REVOKE_MAINLINE",
+            queue_version_id=enq_b2["queue_version_id"],
+            proposal_ref=prop_b2["registration_id"], proposal_version=1,
+            proposal_digest="7" * 64, submitter=builder, binding=binding,
+            target_domain=SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+            affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,),
+            review_matrix=(_PROBE_MATRIX_ENTRY,),
+            readback_matrix=(_PROBE_MATRIX_ENTRY,)),
+        builder=builder)
+    results.append(("probe-matrix-fixed-shape", "OK",
+                    "enumeration VERIFIED and carried-version context "
+                    "refused; the pinned fixed shape still registers"))
+
+    # -- round-3 item 15: APPLIED residue closed by the ORIGINAL executor ---
+    executor2 = ident("executor-2", "CMD_EXECUTOR")
+    key_f1 = execution_idempotency_key(approval["approval_id"],
+                                       "cmd-fade-1")
+    store.insert_row("command_ledger", {
+        "command_id": "cmd-fade-1",
+        "command_group_id": None,
+        "command_kind": "CONFIRM_FADE",
+        "target_domain": "FORMAL_FADE_CMD",
+        "target_identity_key": "mainline-probe-1",
+        "environment_binding_digest": binding.binding_digest,
+        "execution_idempotency_key": key_f1,
+        "command_digest": draft["command_digest"],
+        "approval_ref": approval["approval_id"],
+        "conflict_domains": ["FORMAL_FADE_CMD"],
+        "payload_digest": "3" * 64,
+        "payload_ref": "draft-fade-1",
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "row_payload": {"conflict_domains": ["FORMAL_FADE_CMD"]},
+        "command_ledger_digest": "4" * 64,
+    })
+    store.insert_row("applied_command_receipt", {
+        "receipt_id": "rcpt-fade-1",
+        "command_id": "cmd-fade-1",
+        "command_group_id": None,
+        "approval_ref": approval["approval_id"],
+        "command_digest": draft["command_digest"],
+        "execution_idempotency_key": key_f1,
+        "publication_set_ref": "pubset-fade-1",
+        "environment_binding_digest": binding.binding_digest,
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "row_payload": {},
+        "receipt_digest": "5" * 64,
+    })
+    out = svc.execute(command_id="cmd-fade-1", executor=executor2,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "APPLIED" and out["idempotent_replay"] is True
+    residue_events = store.fetch_rows(
+        "command_attempt_result_event", {"attempt_id": "att-residue-1"})
+    assert len(residue_events) == 1
+    assert residue_events[0]["result_status"] == "SUCCEEDED"
+    assert residue_events[0]["recorded_by_principal_id"] == \
+        executor["principal_id"]
+    results.append(("applied-residue-closed-by-original-executor", "OK",
+                    "APPLIED replay by a different executor closes the "
+                    "APPLYING residue with a SUCCEEDED event recorded "
+                    "by the attempt's original executor, under the "
+                    "environment lock"))
+
     # -- CMD-T05a: CHANGE_SCOPE closed at every path --------------------------
     audit = svc.reject_permanently_blocked(
         command_kind="CHANGE_SCOPE", actor=auditor)
@@ -664,6 +964,217 @@ def run_probe() -> dict:
     assert state == "COMMAND_BLOCKED"
     results.append(("cas-conflict-requeue", "OK",
                     "generation 2 registered, zero inheritance"))
+
+    # -- round-3 item 14: foreign ledger / receipt under this key -----------
+    enq_f4, draft_f4, approval_f4 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-4",
+        command_id="cmd-fade-4", mainline_id="mainline-probe-4",
+        digest="8" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    key_f4 = execution_idempotency_key(approval_f4["approval_id"],
+                                       "cmd-fade-4")
+    store.insert_row("command_ledger", {
+        "command_id": "cmd-foreign-planted",
+        "command_group_id": None,
+        "command_kind": "CONFIRM_FADE",
+        "target_domain": "FORMAL_FADE_CMD",
+        "target_identity_key": "mainline-foreign",
+        "environment_binding_digest": binding.binding_digest,
+        "execution_idempotency_key": key_f4,
+        "approval_ref": "appr-foreign",
+        "conflict_domains": [],
+        "payload_digest": "3" * 64,
+        "payload_ref": "draft-foreign",
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "row_payload": {"conflict_domains": []},
+        "command_ledger_digest": "4" * 64,
+    })
+    store.insert_row("applied_command_receipt", {
+        "receipt_id": "rcpt-foreign",
+        "command_id": "cmd-foreign-planted",
+        "command_group_id": None,
+        "approval_ref": "appr-foreign",
+        "command_digest": draft_f4["command_digest"],
+        "execution_idempotency_key": key_f4,
+        "publication_set_ref": "pubset-foreign",
+        "environment_binding_digest": binding.binding_digest,
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "row_payload": {},
+        "receipt_digest": "5" * 64,
+    })
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-4", executor=executor,
+                            auditor=auditor, builder=builder),
+        "foreign-ledger-missing-digest-refused", results)
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE "{SCHEMA}"."command_ledger" '
+                "SET command_digest = %s WHERE command_id = %s",
+                (draft_f4["command_digest"], "cmd-foreign-planted"))
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-4", executor=executor,
+                            auditor=auditor, builder=builder),
+        "foreign-object-identity-refused", results)
+    foreign_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-4",
+         "failure_class": "ADMISSION_REJECTION"})
+    foreign_codes = {r["failure_code"] for r in foreign_audits}
+    assert "FOREIGN_DIGEST_REFUSAL" in foreign_codes, foreign_codes
+    assert "FOREIGN_OBJECT_REFUSAL" in foreign_codes, foreign_codes
+    results.append(("foreign-object-refusal-audits", "OK",
+                    "missing ledger digest refused; foreign ledger + "
+                    "receipt with matching digests refused on identity "
+                    "fields; APPLIED is never replayed for them"))
+
+    # -- round-3 item 16: BLOCKED replay must not mask inconsistency --------
+    enq_f5, draft_f5, approval_f5 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-5",
+        command_id="cmd-fade-5", mainline_id="mainline-probe-5",
+        digest="d" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    key_f5 = execution_idempotency_key(approval_f5["approval_id"],
+                                       "cmd-fade-5")
+
+    def _plant_attempt(attempt_id, started):
+        store.insert_row("command_attempt", {
+            "attempt_id": attempt_id,
+            "group_attempt_id": None,
+            "command_group_id": None,
+            "command_id": "cmd-fade-5",
+            "execution_idempotency_key": key_f5,
+            "command_digest": draft_f5["command_digest"],
+            "executor_principal_id": executor["principal_id"],
+            "executor_principal_kind": "CMD_EXECUTOR",
+            "executor_verified_identity_ref":
+                executor["identity_registration_id"],
+            "environment_binding_digest": binding.binding_digest,
+            "attempt_started_at": started,
+            "attempt_digest": digest_of("CommandAttempt", {
+                "attempt_id": attempt_id,
+                "attempt_started_at": started,
+                "command_digest": draft_f5["command_digest"],
+                "command_group_id": None,
+                "command_id": "cmd-fade-5",
+                "environment_binding": binding,
+                "execution_idempotency_key": key_f5,
+                "executor_principal_id": executor["principal_id"],
+                "executor_principal_kind": "CMD_EXECUTOR",
+                "executor_verified_identity_ref":
+                    executor["identity_registration_id"],
+                "group_attempt_id": None,
+            }),
+        })
+
+    def _plant_result(attempt_id, event_id, status, termination,
+                      recorded_by, receipt_ref=None,
+                      failure_audit_ref=None):
+        fields = {
+            "attempt_id": attempt_id,
+            "attempt_result_event_id": event_id,
+            "attempt_termination_kind": termination,
+            "command_group_id": None,
+            "command_id": "cmd-fade-5",
+            "execution_idempotency_key": key_f5,
+            "executor_principal_id": executor["principal_id"],
+            "executor_principal_kind": "CMD_EXECUTOR",
+            "executor_verified_identity_ref":
+                executor["identity_registration_id"],
+            "failure_audit_ref": failure_audit_ref,
+            "finished_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+            "group_attempt_id": None,
+            "receipt_ref": receipt_ref,
+            "recorded_by_principal_id": recorded_by["principal_id"],
+            "recorded_by_principal_kind": recorded_by["principal_kind"],
+            "recorded_by_verified_identity_ref":
+                recorded_by["identity_registration_id"],
+            "result_status": status,
+        }
+        row = dict(fields)
+        row["result_digest"] = digest_of(
+            "CommandAttemptResultEvent", fields)
+        store.insert_row("command_attempt_result_event", row)
+
+    _plant_attempt("att-mask-blocked",
+                   datetime(2026, 12, 18, tzinfo=timezone.utc))
+    mask_audit = svc._failed_audit(
+        command_id="cmd-fade-5", attempt_id="att-mask-blocked",
+        attempt_kind="COMMAND_ATTEMPT", failure_class="EXECUTION_FAILURE",
+        failure_code="CAS_CONFLICT", failure_outcome="BLOCKED",
+        failure_detail_ref="SS5.3:probe-mask", principal=auditor,
+        rollback_confirmed=True)
+    _plant_result("att-mask-blocked", "arev-mask-blocked", "BLOCKED",
+                  "DETERMINISTIC_REJECTION", auditor,
+                  failure_audit_ref=mask_audit["failed_audit_id"])
+    _plant_attempt("att-mask-succeeded",
+                   datetime(2026, 12, 18, tzinfo=timezone.utc))
+    _plant_result("att-mask-succeeded", "arev-mask-succeeded",
+                  "SUCCEEDED", "NORMAL_COMPLETION", executor,
+                  receipt_ref="rcpt-ghost")
+    try:
+        svc.execute(command_id="cmd-fade-5", executor=executor,
+                    auditor=auditor, builder=builder)
+    except CmdContractError as exc:
+        assert "SUCCEEDED but no CommandLedger" in str(exc), exc
+    else:
+        raise AssertionError(
+            "item 16: BLOCKED replay masked a SUCCEEDED attempt with "
+            "no ledger row")
+    results.append(("blocked-replay-no-longer-masks-inconsistency", "OK",
+                    "full consistency scan precedes terminal replay: "
+                    "SUCCEEDED-without-ledger surfaces despite an "
+                    "earlier BLOCKED attempt"))
+
+    # -- round-3 S2: approved_command_item_id readback verified -------------
+    enq_f6, draft_f6, approval_f6 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-6",
+        command_id="cmd-fade-6", mainline_id="mainline-probe-6",
+        digest="e" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE "{SCHEMA}"."owner_approval_record" '
+                "SET approved_command_item_id = %s "
+                "WHERE command_id = %s",
+                ("cmd-swapped", "cmd-fade-6"))
+    try:
+        svc.execute(command_id="cmd-fade-6", executor=executor,
+                    auditor=auditor, builder=builder)
+    except CmdContractError as exc:
+        assert "approved_command_item_id" in str(exc), exc
+    else:
+        raise AssertionError(
+            "S2: divergent approved_command_item_id readback was not "
+            "refused")
+    results.append(("approved-item-readback-verified", "OK",
+                    "execution refuses a stored approved_command_item_id "
+                    "that differs from command_id, before key derivation"))
+
+    # -- round-3 item 18: invalid parent_ledger_as_of finalised -------------
+    enq_f7, draft_f7, approval_f7 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-7",
+        command_id="cmd-fade-7", mainline_id="mainline-probe-8",
+        digest="f" * 64, parent_as_of="not-a-timestamp")
+    out = svc.execute(command_id="cmd-fade-7", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["failure_code"] == "INVALID_PARENT_LEDGER_AS_OF"
+    state, _ = svc.derive_queue_state(enq_f7["queue_version_id"])
+    assert state == "COMMAND_BLOCKED"
+    results.append(("invalid-parent-as-of-audited-finalisation", "OK",
+                    "unparseable parent_ledger_as_of receives the "
+                    "audited deterministic-rejection trio instead of a "
+                    "bare ValueError"))
 
     # -- pool direct ruling + SS3.10 withdrawal --------------------------------
     key5 = ExactProposalKey("M11", "prop-admit-1", "asset-v1")

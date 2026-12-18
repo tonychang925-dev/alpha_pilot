@@ -58,6 +58,47 @@ conflicts):
   registered digest key sets and frozen field names; result events
   enforce the SS3.4 status / termination / audit-ref / receipt /
   recorded-by pairing table at the write entry.
+
+PM third-review repair pass, 2026-12-18 (issue #15 comment 7836382395;
+26 round-2 items stand as truly repaired and are untouched; only the
+10 residuals below were open):
+- EXIT_POOL_QUALIFICATION carries the same qualification_domain dual
+  check as admission: any value other than MAINLINE (None and garbage
+  included) is refused in resolve_proposal_source (item 2).
+- The probe-draft fixed matrix shape now also pins
+  expected_coverage_enumeration = UNKNOWN and the full command-path
+  readback context field by field (item 4).
+- SS3.13 step 2 verifies the ledger / receipt identity fields
+  (command_id / approval_ref / environment) in full and treats a
+  missing command_digest as a refusal, never a skip (item 14); the
+  APPLIED residue closure runs inside the environment lock and is
+  recorded by each attempt's ORIGINAL executor, with uniqueness
+  collisions resolving to the APPLIED replay (item 15); step 3 scans
+  ALL attempts for consistency violations before any terminal replay
+  (item 16).
+- parent_ledger_as_of is type- and awareness-validated inside the
+  CAS stage and an invalid value receives the deterministic-rejection
+  finalisation instead of a bare TypeError / ValueError; the CAS and
+  deterministic-rejection stages re-verify the decisive state
+  (queue state, approval not withdrawn, no governing prior attempt)
+  inside the environment lock before registering an attempt
+  (item 18).
+- register_identity runs its registrar gate BEFORE any replay return
+  (replay is allowed to the registrar or the row's own principal) and
+  its check-then-write, like revoke_identity's, runs under the
+  environment lock with a UNIQUE backstop on the revocation table
+  (item 26).
+- register_proposal cross-checks exact_key.producer_module_or_source
+  against producer_module under the SS10.2 fixed mapping; the
+  OP_OPINION shape is fixed as unregistrable through an exact key
+  because the SS10.2 five-value set has no AI_OP (item 29).
+- Source-class refusal audits now also cover register_manual_proposal
+  (kind outside the frozen six), the enqueue resolved-kind mismatch,
+  and the register_draft resolved-kind mismatch (detected before the
+  write transaction opens, since an in-transaction audit would roll
+  back) (S1).
+- execute() verifies the read-back approved_command_item_id equals
+  command_id before deriving the execution key (S2).
 """
 
 from __future__ import annotations
@@ -167,67 +208,117 @@ class CmdChainService:
                           allowed_formal_history_domains: tuple = (),
                           registrar: dict | None = None) -> dict:
         _closed(principal_kind, PRINCIPAL_KINDS, "principal_kind")
-        existing = self._store.fetch_one(
-            "trusted_identity_registration",
-            {"principal_id": principal_id,
-             "environment_scope": environment_scope,
-             "db_role_name": db_role_name},
-        )
-        if existing is not None:
-            if existing["principal_kind"] != principal_kind:
-                raise CmdContractError(
-                    "identity registration key reused with a different kind")
-            return existing
-        # Round-2 item 26: registration is registrar-gated.  Round 1 let
-        # any caller self-register any principal kind (including
-        # OWNER_APPROVER).  Bootstrap is fixed: while the environment
-        # scope has no registration at all, the only registrable kind
-        # is CMD_IDENTITY_REGISTRAR itself; afterwards every new
-        # registration must be performed by a verified registrar.
-        scope_rows = self._store.fetch_rows(
-            "trusted_identity_registration",
-            {"environment_scope": environment_scope})
-        if not scope_rows:
-            if principal_kind != "CMD_IDENTITY_REGISTRAR":
-                raise CmdContractError(
-                    "identity bootstrap: the first registration in an "
-                    "environment scope must be a CMD_IDENTITY_REGISTRAR "
-                    "(SS4.2); self-registration of other kinds is "
-                    "rejected")
-        else:
-            if registrar is None:
-                raise CmdContractError(
-                    "register_identity requires a verified "
-                    "CMD_IDENTITY_REGISTRAR actor (SS4.2)")
-            reg_row = self.verify_identity(
-                principal_id=registrar.get("principal_id"),
-                principal_kind="CMD_IDENTITY_REGISTRAR",
-                environment_scope=environment_scope)
-            if reg_row["identity_registration_id"] != \
-                    registrar.get("identity_registration_id"):
-                raise CmdContractError(
-                    "registrar identity_registration_id does not match "
-                    "the registered registrar; forged registrar rejected "
-                    "(SS4.2)")
-        fields = {
-            "allowed_formal_history_domains": tuple(allowed_formal_history_domains),
-            "credential_binding_ref": credential_binding_ref,
-            "db_role_name": db_role_name,
-            "environment_scope": environment_scope,
-            "identity_provider_ref": identity_provider_ref,
-            "identity_registration_id": _uid("idir"),
-            "principal_id": principal_id,
-            "principal_kind": principal_kind,
-            "verified_at": _now(),
-        }
-        digest = digest_of("TrustedIdentityRegistration", fields)
-        row = dict(fields)
-        row["allowed_formal_history_domains"] = [
-            d.value for d in allowed_formal_history_domains
-        ]
-        row["registration_digest"] = digest
-        self._store.insert_row("trusted_identity_registration", row)
-        return row
+        # Round-3 item 26: the registrar gate runs BEFORE the replay
+        # return and the whole check-then-write runs inside one
+        # transaction under the SS5.5 environment single lock.
+        # Round 2 returned the existing row (including its
+        # identity_registration_id) before any gate, so any caller
+        # could harvest a registered identity row and impersonate it;
+        # and the bootstrap / insert check-then-write was lock-free,
+        # so concurrent registrations could double-land.  Now: while
+        # the scope is empty the bootstrap rule applies; afterwards
+        # EVERY call -- new registration or replay -- must present a
+        # verified actor, and only the CMD_IDENTITY_REGISTRAR may
+        # register new rows, while a replay of an existing row is
+        # allowed to the registrar or to that row's own principal.
+        try:
+            with self._store.transaction():
+                self._store.acquire_environment_lock(
+                    environment_lock_key(environment_scope))
+                existing = self._store.fetch_one(
+                    "trusted_identity_registration",
+                    {"principal_id": principal_id,
+                     "environment_scope": environment_scope,
+                     "db_role_name": db_role_name},
+                )
+                scope_rows = self._store.fetch_rows(
+                    "trusted_identity_registration",
+                    {"environment_scope": environment_scope})
+                if not scope_rows:
+                    if principal_kind != "CMD_IDENTITY_REGISTRAR":
+                        raise CmdContractError(
+                            "identity bootstrap: the first registration "
+                            "in an environment scope must be a "
+                            "CMD_IDENTITY_REGISTRAR (SS4.2); "
+                            "self-registration of other kinds is "
+                            "rejected")
+                else:
+                    if registrar is None:
+                        raise CmdContractError(
+                            "register_identity requires a verified "
+                            "CMD_IDENTITY_REGISTRAR actor (SS4.2); the "
+                            "gate also covers replays of existing rows "
+                            "(round-3 item 26)")
+                    reg_row = self.verify_identity(
+                        principal_id=registrar.get("principal_id"),
+                        principal_kind=registrar.get("principal_kind"),
+                        environment_scope=environment_scope)
+                    if reg_row["identity_registration_id"] != \
+                            registrar.get("identity_registration_id"):
+                        raise CmdContractError(
+                            "registrar identity_registration_id does "
+                            "not match the registered identity; forged "
+                            "registrar rejected (SS4.2)")
+                    is_registrar = \
+                        reg_row["principal_kind"] == \
+                        "CMD_IDENTITY_REGISTRAR"
+                    is_self_replay = existing is not None and \
+                        reg_row["identity_registration_id"] == \
+                        existing["identity_registration_id"]
+                    if existing is None and not is_registrar:
+                        raise CmdContractError(
+                            "new identity registrations must be "
+                            "performed by a verified "
+                            "CMD_IDENTITY_REGISTRAR (SS4.2)")
+                    if existing is not None and not is_registrar and \
+                            not is_self_replay:
+                        raise CmdContractError(
+                            "an existing identity row may be replayed "
+                            "only by the CMD_IDENTITY_REGISTRAR or by "
+                            "that row's own principal (SS4.2); "
+                            "unauthenticated replay is refused "
+                            "(round-3 item 26)")
+                if existing is not None:
+                    if existing["principal_kind"] != principal_kind:
+                        raise CmdContractError(
+                            "identity registration key reused with a "
+                            "different kind")
+                    return existing
+                fields = {
+                    "allowed_formal_history_domains":
+                        tuple(allowed_formal_history_domains),
+                    "credential_binding_ref": credential_binding_ref,
+                    "db_role_name": db_role_name,
+                    "environment_scope": environment_scope,
+                    "identity_provider_ref": identity_provider_ref,
+                    "identity_registration_id": _uid("idir"),
+                    "principal_id": principal_id,
+                    "principal_kind": principal_kind,
+                    "verified_at": _now(),
+                }
+                digest = digest_of("TrustedIdentityRegistration", fields)
+                row = dict(fields)
+                row["allowed_formal_history_domains"] = [
+                    d.value for d in allowed_formal_history_domains
+                ]
+                row["registration_digest"] = digest
+                self._store.insert_row("trusted_identity_registration", row)
+                return row
+        except CmdUniqueViolation:
+            # A concurrent registration of the same key landed first;
+            # resolve to replay-or-reject, never a raw store error.
+            raced = self._store.fetch_one(
+                "trusted_identity_registration",
+                {"principal_id": principal_id,
+                 "environment_scope": environment_scope,
+                 "db_role_name": db_role_name},
+            )
+            if raced is not None and \
+                    raced["principal_kind"] == principal_kind:
+                return raced
+            raise CmdContractError(
+                "identity registration hit a uniqueness conflict that "
+                "does not resolve to the same registration key (SS4.2)")
 
     def verify_identity(self, *, principal_id: str, principal_kind: str,
                         environment_scope: str) -> dict:
@@ -257,6 +348,12 @@ class CmdChainService:
         # Round-2 item 26: the target must exist and revocation is
         # single-use; round 1 inserted a revocation event for unknown
         # or already-revoked registrations without complaint.
+        # Round-3 item 26: the check-then-write now runs inside one
+        # transaction under the environment single lock with the
+        # checks repeated inside the lock, and the revocation table
+        # carries a UNIQUE constraint on identity_registration_id as
+        # the physical backstop; round 2 checked lock-free, so two
+        # concurrent revocations could both land.
         target = self._store.fetch_one(
             "trusted_identity_registration",
             {"identity_registration_id": identity_registration_id})
@@ -264,25 +361,43 @@ class CmdChainService:
             raise CmdContractError(
                 "revocation target identity registration does not exist "
                 "(SS4.2)")
-        prior = self._store.fetch_rows(
-            "identity_revocation_event",
-            {"identity_registration_id": identity_registration_id})
-        if prior:
+        try:
+            with self._store.transaction():
+                self._store.acquire_environment_lock(
+                    environment_lock_key(target["environment_scope"]))
+                locked_target = self._store.fetch_one(
+                    "trusted_identity_registration",
+                    {"identity_registration_id":
+                     identity_registration_id})
+                if locked_target is None:
+                    raise CmdContractError(
+                        "revocation target identity registration does "
+                        "not exist (SS4.2)")
+                prior = self._store.fetch_rows(
+                    "identity_revocation_event",
+                    {"identity_registration_id":
+                     identity_registration_id})
+                if prior:
+                    raise CmdContractError(
+                        "identity already revoked; revocation is "
+                        "single-use (SS4.2)")
+                fields = {
+                    "revocation_event_id": _uid("irev"),
+                    "identity_registration_id": identity_registration_id,
+                    "revoked_at": _now(),
+                    "revoker_principal_id": revoker["principal_id"],
+                    "revoker_principal_kind": revoker["principal_kind"],
+                    "revoker_verified_identity_ref":
+                        revoker["identity_registration_id"],
+                }
+                fields["event_digest"] = sha256_hex(canonical_encode(
+                    tuple(sorted(fields.items()))))
+                self._store.insert_row("identity_revocation_event", fields)
+                return fields
+        except CmdUniqueViolation:
             raise CmdContractError(
                 "identity already revoked; revocation is single-use "
                 "(SS4.2)")
-        fields = {
-            "revocation_event_id": _uid("irev"),
-            "identity_registration_id": identity_registration_id,
-            "revoked_at": _now(),
-            "revoker_principal_id": revoker["principal_id"],
-            "revoker_principal_kind": revoker["principal_kind"],
-            "revoker_verified_identity_ref": revoker["identity_registration_id"],
-        }
-        fields["event_digest"] = sha256_hex(canonical_encode(
-            tuple(sorted(fields.items()))))
-        self._store.insert_row("identity_revocation_event", fields)
-        return fields
 
     # -- stage 1: proposal registration (SS3.5 / SS4.4.1 / SS10.2) ----------
 
@@ -314,6 +429,40 @@ class CmdChainService:
                 identity_classification=identity_classification,
                 recommendation_action=recommendation_action,
                 qualification_domain=qualification_domain)
+            # Round-3 item 29: the ExactProposalKey producer component
+            # is cross-checked against the producer_module argument
+            # under the SS10.2 fixed mapping -- SYSTEM: the component
+            # IS the producing module (M08/M09/M10/M11); MANUAL: the
+            # component is MANUAL_PROPOSER.  Round 2 never compared
+            # the two, so a SYSTEM or MANUAL registration could carry
+            # a forged producer component in its exact key.  The
+            # OP_OPINION shape is fixed here as well: SS10.2 closes
+            # producer_module_or_source to the five values above and
+            # AI_OP is not one of them, so an OP_OPINION registration
+            # can never present a consistent ExactProposalKey and is
+            # refused at this entry (its enqueue path is refused
+            # separately); ANALYST_R2_PROMOTION never reaches this
+            # point (resolve_proposal_source fails closed first).
+            expected_key_source = {
+                "SYSTEM": producer_module,
+                "MANUAL": "MANUAL_PROPOSER",
+            }.get(proposal_source_kind)
+            if expected_key_source is None:
+                raise CmdContractError(
+                    "OP_OPINION registrations cannot carry an "
+                    "ExactProposalKey: SS10.2 closes "
+                    "producer_module_or_source to M08/M09/M10/M11/"
+                    "MANUAL_PROPOSER and AI_OP is not in that set, so "
+                    "no consistent key exists for an opinion (SS10.2)")
+            if exact_key.producer_module_or_source != expected_key_source:
+                raise CmdContractError(
+                    f"exact_key.producer_module_or_source="
+                    f"{exact_key.producer_module_or_source!r} does not "
+                    f"equal the SS10.2 fixed producer component "
+                    f"{expected_key_source!r} for a "
+                    f"{proposal_source_kind} registration "
+                    f"(producer_module={producer_module!r}); forged "
+                    "producer components are refused (SS10.2 / SS4.4.1)")
         except CmdContractError:
             # S1: a source-class refusal at this entry leaves an
             # ADMISSION_REJECTION audit row before the error propagates.
@@ -495,6 +644,13 @@ class CmdChainService:
                                  evidence_refs: tuple = ()) -> dict:
         proposer = self._verify(proposer, "MANUAL_PROPOSER")
         if command_kind not in MANUAL_PROPOSAL_KINDS:
+            # Round-3 S1: this source-class refusal by a verified
+            # proposer also leaves an ADMISSION_REJECTION audit row;
+            # round 2 audited only the register_proposal / enqueue /
+            # register_draft refusals.
+            self._source_refusal_audit(
+                principal=proposer,
+                detail_ref="SS3.5:register_manual_proposal:kind-outside-six")
             raise CmdContractError(
                 f"MANUAL_PROPOSAL does not allow {command_kind} (SS3.5.1); "
                 f"the closed licence is {sorted(MANUAL_PROPOSAL_KINDS)}"
@@ -686,6 +842,12 @@ class CmdChainService:
                 "OP_OPINION registrations hold an opinion only and "
                 "have no enqueue path (SS3.5)")
         if proposal["resolved_command_kind"] != command_kind:
+            # Round-3 S1: a resolved-kind mismatch at enqueue is a
+            # source-class refusal by a verified actor and leaves an
+            # ADMISSION_REJECTION audit row; round 2 raised bare.
+            self._source_refusal_audit(
+                principal=actor,
+                detail_ref="SS3.5:enqueue:resolved-kind-mismatch")
             raise CmdContractError(
                 f"SS3.5 resolves proposal {proposal_ref} to "
                 f"{proposal['resolved_command_kind']}, not {command_kind}")
@@ -966,6 +1128,22 @@ class CmdChainService:
             "draft_digest": command_digest,
             "created_at": _now(),
         }
+        # Round-3 S1: the SS3.5 resolved-kind mismatch at this entry
+        # is a source-class refusal and must leave an
+        # ADMISSION_REJECTION audit row.  The in-transaction check
+        # below cannot carry the audit (it would roll back with the
+        # transaction), so the mismatch is detected on the immutable
+        # registration row BEFORE the transaction opens and the audit
+        # is written first; the in-lock check stays as backstop.
+        _pre_proposal = self._proposal_for(draft_fields["proposal_ref"])
+        if _pre_proposal["resolved_command_kind"] != command_kind:
+            self._source_refusal_audit(
+                principal=builder,
+                detail_ref="SS3.5:register_draft:resolved-kind-mismatch")
+            raise CmdContractError(
+                f"SS3.5 resolves this proposal to "
+                f"{_pre_proposal['resolved_command_kind']}, not "
+                f"{command_kind}")
         # Round-2 items 13/21: all state checks and the insert run
         # inside one transaction under the environment single lock; a
         # concurrent same-key insert resolves to replay-or-reject
@@ -1102,14 +1280,46 @@ class CmdChainService:
                         f"probe draft {matrix_name} entry domain must "
                         "be the command target domain (SS3.1.2)")
                 semantics = entry[3]
-                if semantics[0] != "BLOCKED" or tuple(semantics[2]) or \
+                if semantics[0] != "BLOCKED" or \
+                        semantics[1] != "UNKNOWN" or \
+                        tuple(semantics[2]) or \
                         tuple(semantics[3]) or tuple(semantics[4]) or \
                         semantics[5] is not None:
                     raise CmdContractError(
                         f"probe draft {matrix_name} entry must be the "
                         "fixed probe shape: expected_read_status="
-                        "BLOCKED, all three object key sets empty, "
-                        "expected_is_verified_legal_empty None (SS3.1.2)")
+                        "BLOCKED, expected_coverage_enumeration="
+                        "UNKNOWN, all three object key sets empty, "
+                        "expected_is_verified_legal_empty None "
+                        "(SS3.1.2)")
+                # Round-3 item 4: the round-2 shape check never read
+                # semantics[1], so a probe entry claiming enumeration
+                # VERIFIED could be persisted; and the readback
+                # context was only shape-validated, not pinned to the
+                # fixed command-path form.  The probe context is now
+                # pinned field by field: produced-in-transaction, no
+                # carried version, applied-local / manifest trade
+                # date, no explicit date, EQ_LEDGER_AS_OF cutoff and
+                # all three filters None (the domain and its fixed
+                # as-of basis are already enforced by
+                # validate_review_matrix_entry).
+                context = entry[2]
+                if context[1] != "PRODUCED_IN_TRANSACTION" or \
+                        context[2] is not None or \
+                        context[3] not in ("APPLIED_LOCAL_DATE",
+                                           "MANIFEST_TRADE_DATE") or \
+                        context[4] is not None or \
+                        context[6] != "EQ_LEDGER_AS_OF" or \
+                        context[7] is not None or \
+                        context[8] is not None or \
+                        context[9] is not None:
+                    raise CmdContractError(
+                        f"probe draft {matrix_name} entry context must "
+                        "be the fixed command-path readback context: "
+                        "PRODUCED_IN_TRANSACTION, carried version "
+                        "None, APPLIED_LOCAL_DATE / MANIFEST_TRADE_DATE, "
+                        "explicit date None, EQ_LEDGER_AS_OF cutoff, "
+                        "all filters None (SS3.1.2)")
             return
         if review_ref is None:
             # Form 2: pool major direct-ruling exception (SS3.1 fractal 2).
@@ -1480,6 +1690,25 @@ class CmdChainService:
 
     # -- stage 4: execution entry (SS3.13 / SS4.5 / SS7.3) --------------------
 
+    def _attempt_executor_row(self, attempt: dict) -> dict:
+        """Rebuild and re-verify the ORIGINAL executor identity row
+        of an attempt (round-3 item 15).  Result events for an attempt
+        are recorded by its own executor (SS3.4); an idempotent replay
+        by a different caller must not substitute the caller, so the
+        recorded-by identity is taken from the attempt row itself and
+        verified against the registry (a revoked or mismatched
+        original executor fails closed)."""
+        row = self.verify_identity(
+            principal_id=attempt["executor_principal_id"],
+            principal_kind=attempt["executor_principal_kind"],
+            environment_scope=self._binding.binding_digest)
+        if row["identity_registration_id"] != \
+                attempt["executor_verified_identity_ref"]:
+            raise CmdContractError(
+                "attempt executor identity does not match the "
+                "registered identity; residue closure refused (SS3.4)")
+        return row
+
     def _derive_attempt(self, attempt_id: str):
         """Derive one attempt's state from ALL its result events
         (round-2 item 16).
@@ -1622,6 +1851,20 @@ class CmdChainService:
         # S2: the execution key derives from the approval record's
         # persisted approved_command_item_id column (read back), not
         # from a caller-side assumption that it equals command_id.
+        # Round-3 S2: the read-back value is now VERIFIED against
+        # command_id before the key is derived -- round 2 read it
+        # back but never compared it, so a divergent stored value
+        # silently swapped the execution key and bypassed every
+        # object registered under the true key.  In slice 1 a single
+        # command's approved item id is identically its command_id;
+        # any other stored value is a consistency violation and the
+        # entry fails closed before any object is touched.
+        if approval["approved_command_item_id"] != command_id:
+            raise CmdContractError(
+                "approval approved_command_item_id readback "
+                f"{approval['approved_command_item_id']!r} does not "
+                f"equal command_id {command_id!r}; execution key "
+                "derivation refused (SS3.13 / round-3 S2)")
         key = execution_idempotency_key(
             approval["approval_id"], approval["approved_command_item_id"])
         # Step 2: foreign-digest refusal.  Round-2 item 14: the scan
@@ -1650,8 +1893,14 @@ class CmdChainService:
             registered.append(("owner_decision_event", event))
         for source, row in registered:
             row_digest = row.get("command_digest")
-            if row_digest is not None and \
+            if row_digest is None or \
                     row_digest != draft["command_digest"]:
+                # Round-3 item 14: a MISSING digest is a refusal, not
+                # a skip.  The CommandLedger.command_digest column is
+                # nullable and no slice-1 writer fills it, so round 2's
+                # "is not None" guard silently skipped the ledger leg
+                # of this scan entirely; an absent digest can no
+                # longer wave a foreign object through.
                 self._failed_audit(
                     command_id=command_id, attempt_id=None,
                     attempt_kind="NONE",
@@ -1662,8 +1911,44 @@ class CmdChainService:
                     principal=auditor, rollback_confirmed=True)
                 raise CmdContractError(
                     "execution key already registered with a different "
-                    "command digest; foreign-digest refusal, original "
-                    "objects untouched (SS3.13 step 2)")
+                    "or missing command digest; foreign-digest "
+                    "refusal, original objects untouched (SS3.13 "
+                    "step 2)")
+            if source in ("command_ledger", "applied_command_receipt"):
+                # Round-3 item 14: the ledger / receipt identity
+                # fields are verified in full -- command_id,
+                # approval_ref and environment binding must all name
+                # THIS command, THIS approval and THIS environment.
+                # Round 2 compared only the digest, so a foreign
+                # ledger row plus a matching foreign receipt planted
+                # under this execution key could be replayed as this
+                # command's APPLIED objects at step 3.
+                identity_mismatch = []
+                if row["command_id"] != command_id:
+                    identity_mismatch.append("command_id")
+                if row["approval_ref"] != approval["approval_id"]:
+                    identity_mismatch.append("approval_ref")
+                if row["environment_binding_digest"] != \
+                        self._binding.binding_digest:
+                    identity_mismatch.append("environment_binding_digest")
+                if identity_mismatch:
+                    self._failed_audit(
+                        command_id=command_id, attempt_id=None,
+                        attempt_kind="NONE",
+                        failure_class="ADMISSION_REJECTION",
+                        failure_code="FOREIGN_OBJECT_REFUSAL",
+                        failure_outcome="BLOCKED",
+                        failure_detail_ref=(
+                            "SS3.13:step2-foreign-object:"
+                            + ",".join(identity_mismatch)),
+                        principal=auditor, rollback_confirmed=True)
+                    raise CmdContractError(
+                        f"{source} registered under this execution key "
+                        f"belongs to a different object: identity "
+                        f"fields {identity_mismatch} do not match "
+                        "this command / approval / environment; "
+                        "foreign-object refusal, original objects "
+                        "untouched (SS3.13 step 2)")
         # Step 3: idempotent close-out (SS3.13 table order; round-2
         # items 15/16).  Attempt state derives from ALL result events;
         # residue (unclosed COMMIT_UNKNOWN / APPLYING) outranks the
@@ -1687,13 +1972,55 @@ class CmdChainService:
                     "APPLIED objects coexist with an unclosed "
                     "COMMIT_UNKNOWN attempt; SS7.11 reconciliation is "
                     "mandatory, fail-closed (SS3.13 step 3)")
-            for attempt, _status, _row in residue:
-                self._result_event(
-                    attempt=attempt, result_status="SUCCEEDED",
-                    termination_kind="NORMAL_COMPLETION",
-                    failure_audit_ref=None,
-                    receipt_ref=receipt["receipt_id"],
-                    recorded_by=executor)
+            if residue:
+                # Round-3 item 15: the residue closure now runs
+                # inside ONE transaction under the environment single
+                # lock, re-derives the residue inside the lock, and
+                # records each SUCCEEDED event by the attempt's
+                # ORIGINAL executor (rebuilt from the attempt row and
+                # re-verified), never by the current caller.  Round 2
+                # wrote the events lock-free with recorded_by = the
+                # calling executor, so a different executor replaying
+                # the APPLIED objects raised on the SS3.4 pairing
+                # check, and two concurrent replays could collide on
+                # the terminal-result unique index and surface a raw
+                # store error; a uniqueness collision now resolves to
+                # the APPLIED replay below instead.
+                try:
+                    with self._store.transaction():
+                        self._store.acquire_environment_lock(
+                            environment_lock_key(
+                                self._binding.binding_digest))
+                        locked_attempts = self._store.fetch_rows(
+                            "command_attempt",
+                            {"command_id": command_id})
+                        for locked_attempt in locked_attempts:
+                            lstatus, _t, _r = self._derive_attempt(
+                                locked_attempt["attempt_id"])
+                            if lstatus != "APPLYING":
+                                continue
+                            self._result_event(
+                                attempt=locked_attempt,
+                                result_status="SUCCEEDED",
+                                termination_kind="NORMAL_COMPLETION",
+                                failure_audit_ref=None,
+                                receipt_ref=receipt["receipt_id"],
+                                recorded_by=self._attempt_executor_row(
+                                    locked_attempt))
+                except CmdUniqueViolation:
+                    closed_ledger = self._store.fetch_one(
+                        "command_ledger",
+                        {"execution_idempotency_key": key})
+                    closed_receipt = self._store.fetch_one(
+                        "applied_command_receipt",
+                        {"execution_idempotency_key": key})
+                    if closed_ledger is None or closed_receipt is None:
+                        raise CmdContractError(
+                            "residue closure hit a uniqueness conflict "
+                            "and the APPLIED objects no longer resolve; "
+                            "consistency violation, fail-closed "
+                            "(SS3.13 step 3)")
+                    ledger_row, receipt = closed_ledger, closed_receipt
             return {"state": "APPLIED", "idempotent_replay": True,
                     "ledger": ledger_row, "receipt": receipt}
         if (ledger_row is None) != (receipt is None):
@@ -1763,11 +2090,15 @@ class CmdChainService:
                 "an APPLYING attempt residue exists with no result "
                 "event; SS7.11 reconciliation is mandatory and no "
                 "new attempt may start (SS3.13 step 3)")
+        # Round-3 item 16: the consistency scan runs over ALL
+        # attempts BEFORE any terminal replay.  Round 2 returned the
+        # first BLOCKED attempt in fetch order, so a later SUCCEEDED
+        # attempt with no ledger row (or a FAILED attempt with no
+        # rollback evidence) was masked by the replay and the
+        # inconsistency never surfaced.
         retry_allowed = False
+        blocked_replay = None
         for attempt, status, terminal_row in derived:
-            if status == "BLOCKED":
-                return {"state": "BLOCKED", "idempotent_replay": True,
-                        "result": terminal_row}
             if status == "SUCCEEDED":
                 raise CmdContractError(
                     "attempt SUCCEEDED but no CommandLedger row exists; "
@@ -1784,6 +2115,11 @@ class CmdChainService:
                         "audit evidence; SS7.11 reconciliation is "
                         "mandatory (SS3.13 step 3)")
                 retry_allowed = True
+            if status == "BLOCKED" and blocked_replay is None:
+                blocked_replay = terminal_row
+        if blocked_replay is not None:
+            return {"state": "BLOCKED", "idempotent_replay": True,
+                    "result": blocked_replay}
         # Step 4: queue-state re-check (new-write path only).
         state, _ = self.derive_queue_state(draft["queue_version_id"])
         if state != "OWNER_APPROVED":
@@ -1828,6 +2164,62 @@ class CmdChainService:
             draft=draft, approval=approval, executor=executor,
             auditor=auditor, builder=builder)
 
+    def _recheck_decisive_state_in_lock(self, *, draft: dict,
+                                        approval: dict) -> None:
+        """Round-3 item 18: decisive-state re-verification INSIDE the
+        environment lock, immediately before an attempt is registered
+        on a finalisation path.  The step-3 / step-4 checks in
+        execute() run lock-free, so a withdrawal (or a concurrent
+        execute) landing between those checks and the locked stage
+        could finalise an already-withdrawn command or register a
+        second attempt under the same execution key and surface a raw
+        uniqueness error.  Inside the lock the queue state must still
+        be OWNER_APPROVED, the approval must carry no
+        WITHDRAW_BEFORE_EXECUTION decision, and no attempt under this
+        execution key may stand in a state step 3 reserves for replay
+        or reconciliation (a FAILED attempt with rollback evidence is
+        the one retryable predecessor); any drift aborts the stage
+        with a contract error (the transaction rolls back, nothing is
+        finalised)."""
+        state, _ = self.derive_queue_state(draft["queue_version_id"])
+        if state != "OWNER_APPROVED":
+            raise CmdContractError(
+                f"queue state inside the environment lock is {state}, "
+                "not OWNER_APPROVED; the command's decisive state "
+                "changed after the lock-free checks and finalisation "
+                "is refused (SS3.10 / SS4.5)")
+        withdrawn = self._store.fetch_rows(
+            "owner_decision_event",
+            {"approval_ref": approval["approval_id"],
+             "decision_kind": "WITHDRAW_BEFORE_EXECUTION"})
+        if withdrawn:
+            raise CmdContractError(
+                "the approval was withdrawn before this locked stage "
+                "ran; a withdrawn command is never finalised by the "
+                "execution path (SS3.10)")
+        key = execution_idempotency_key(
+            approval["approval_id"], approval["approved_command_item_id"])
+        for prior_attempt in self._store.fetch_rows(
+                "command_attempt", {"execution_idempotency_key": key}):
+            prior_status, _t, _r = self._derive_attempt(
+                prior_attempt["attempt_id"])
+            if prior_status == "FAILED":
+                evidence = self._store.fetch_rows(
+                    "failed_attempt_audit_record",
+                    {"attempt_id": prior_attempt["attempt_id"],
+                     "failure_class": "EXECUTION_FAILURE",
+                     "rollback_confirmed": True})
+                if evidence:
+                    # The one legitimate predecessor: a FAILED
+                    # attempt with rollback evidence, after which
+                    # SS3.13 step 3 allows a fresh attempt.
+                    continue
+            raise CmdContractError(
+                "an attempt is already registered under this "
+                "execution key in state "
+                f"{prior_status}; SS3.13 step-3 replay rules govern "
+                "it and no second attempt may be registered (SS3.13)")
+
     def _cas_stage(self, *, draft: dict, approval: dict, executor: dict,
                    auditor: dict, builder: dict) -> dict:
         """SS5.3 CAS stage as ONE environment-lock transaction (S4;
@@ -1850,14 +2242,45 @@ class CmdChainService:
         with self._store.transaction():
             self._store.acquire_environment_lock(
                 environment_lock_key(self._binding.binding_digest))
+            # Round-3 item 18: decisive state is re-verified inside
+            # the lock before anything is finalised (see
+            # _recheck_decisive_state_in_lock).
+            self._recheck_decisive_state_in_lock(
+                draft=draft, approval=approval)
             parent_as_of_raw = payload.get("parent_ledger_as_of")
             if parent_as_of_raw is None:
                 raise CmdContractError(
                     "draft parent_ledger_as_of is missing; CAS "
                     "derivation input absent, fail-closed (SS5.3)")
             from datetime import datetime as _dt
-            parent_as_of = _dt.fromisoformat(parent_as_of_raw) \
-                if isinstance(parent_as_of_raw, str) else parent_as_of_raw
+            parent_as_of = None
+            if isinstance(parent_as_of_raw, _dt):
+                parent_as_of = parent_as_of_raw
+            elif isinstance(parent_as_of_raw, str):
+                try:
+                    parent_as_of = _dt.fromisoformat(parent_as_of_raw)
+                except ValueError:
+                    parent_as_of = None
+            if parent_as_of is None or \
+                    parent_as_of.tzinfo is None or \
+                    parent_as_of.utcoffset() is None:
+                # Round-3 item 18: an unparseable, wrongly-typed or
+                # timezone-naive parent_ledger_as_of used to escape
+                # execute() as a bare TypeError / ValueError with no
+                # audited terminal state.  It now receives the same
+                # deterministic-rejection finalisation as every other
+                # SS5.3 input failure: attempt + failure audit +
+                # BLOCKED result + COMMAND_BLOCKED_TERMINAL, inside
+                # this locked transaction (no requeue -- requeue is
+                # reserved for CAS_CONFLICT, SS10.6).
+                attempt = self._register_attempt(
+                    draft=draft, approval=approval, executor=executor)
+                outcome = self._finalise_blocked_in_tx(
+                    draft=draft, attempt=attempt, auditor=auditor,
+                    failure_code="INVALID_PARENT_LEDGER_AS_OF",
+                    detail_ref="SS5.3:parent-ledger-as-of-invalid")
+                outcome["failure_code"] = "INVALID_PARENT_LEDGER_AS_OF"
+                return outcome
             for prior_ref in payload.get("known_prior_command_refs") or ():
                 prior_row = self._store.fetch_one(
                     "command_ledger", {"command_id": prior_ref})
@@ -2121,6 +2544,12 @@ class CmdChainService:
         with self._store.transaction():
             self._store.acquire_environment_lock(
                 environment_lock_key(self._binding.binding_digest))
+            # Round-3 item 18: decisive state re-verified inside the
+            # lock before the attempt is registered (queue state,
+            # approval not withdrawn, no prior attempt under this
+            # execution key).
+            self._recheck_decisive_state_in_lock(
+                draft=draft, approval=approval)
             attempt = self._register_attempt(
                 draft=draft, approval=approval, executor=executor)
             return self._finalise_blocked_in_tx(
