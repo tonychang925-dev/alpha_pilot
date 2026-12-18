@@ -726,8 +726,18 @@ class ExactProposalKey:
                 frozenset({"M08", "M09", "M10", "M11", "MANUAL_PROPOSER",
                            "AI_OP"}),
                 "producer_module_or_source")
-        if not self.proposal_id or not self.pinned_version_ref:
-            raise CmdContractError("ExactProposalKey fields must be non-empty")
+        # Round-5 group 9 (issue #15 comment 7838017353): every
+        # component is a STRICT non-empty str.  Rounds 1-4 tested
+        # truthiness only, so an int proposal_id (truthy) or an int
+        # pinned_version_ref passed construction and could collide
+        # with a genuine string component at replay.
+        for _field in ("producer_module_or_source", "proposal_id",
+                       "pinned_version_ref"):
+            _value = getattr(self, _field)
+            if type(_value) is not str or not _value:
+                raise CmdContractError(
+                    f"ExactProposalKey {_field} must be a non-empty "
+                    f"str, got {_value!r}")
         if self.pinned_version_ref == "latest":
             raise CmdContractError("pinned_version_ref must not be 'latest'")
 

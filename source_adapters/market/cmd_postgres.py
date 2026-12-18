@@ -56,7 +56,15 @@ _PINNED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # already carries either bypass variable.
 _PINNED_HOSTADDR = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1",
                     "::1": "::1"}
-_PG_BYPASS_ENV_VARS = ("PGHOSTADDR", "PGSERVICE")
+# Round-5 group 7 (issue #15 comment 7838017353): PGPASSWORD joins
+# the bypass set -- with pgpassfile=None round 4 left the process
+# environment's PGPASSFILE / PGPASSWORD in play, and libpq consults
+# PGPASSWORD BEFORE any passfile, so an environment credential could
+# silently override the pinned file.  PGSERVICEFILE is rechecked at
+# connect time (below) alongside these.
+_PG_BYPASS_ENV_VARS = ("PGHOSTADDR", "PGSERVICE", "PGPASSWORD")
+_PG_CONNECT_RECHECK_VARS = ("PGHOSTADDR", "PGSERVICE",
+                            "PGSERVICEFILE", "PGPASSWORD")
 
 
 def _validate_connection_target(*, host: str, port: int,
@@ -191,7 +199,9 @@ _DDL = (
                 = 'string'
             AND (exact_proposal_key->>'producer_module_or_source') <> ''
             AND (exact_proposal_key->>'proposal_id') <> ''
-            AND (exact_proposal_key->>'pinned_version_ref') <> '')
+            AND (exact_proposal_key->>'pinned_version_ref') <> ''
+            AND (exact_proposal_key - 'producer_module_or_source'
+                 - 'proposal_id' - 'pinned_version_ref') = '{{}}'::jsonb)
     )
     """,
     """
@@ -714,6 +724,20 @@ class CmdLedgerStore:
                     "would let it reroute the pinned connection "
                     "target, so construction is refused until it is "
                     "unset (round-4 group 7)")
+        # Round-5 group 7: a PGPASSFILE already present in the
+        # process environment must name EXACTLY the pinned file this
+        # store will use.  Round 4 silently overwrote it when a file
+        # was pinned and silently honoured it when pgpassfile=None,
+        # so an environment-supplied credential file could supply
+        # the password behind the pin's back.
+        _env_passfile = os.environ.get("PGPASSFILE")
+        if _env_passfile and _env_passfile != pgpassfile:
+            raise CmdContractError(
+                "PGPASSFILE is set in the process environment to a "
+                "file other than the pinned passfile for this "
+                f"store ({_env_passfile!r} != {pgpassfile!r}); "
+                "construction is refused until it is unset "
+                "(round-5 group 7)")
         self._schema = schema
         self._connect_params = {"host": host, "port": port,
                                 "dbname": dbname, "user": user}
@@ -730,11 +754,32 @@ class CmdLedgerStore:
         return f'"{self._schema}"."{name}"'
 
     def _open_connection(self):
+        # Round-5 group 7: the environment is RE-CHECKED at connect
+        # time, not only at construction -- a bypass variable
+        # injected between construction and connect (or a
+        # PGSERVICEFILE appearing meanwhile) must not reach libpq.
+        for var in _PG_CONNECT_RECHECK_VARS:
+            if os.environ.get(var):
+                raise CmdStoreError(
+                    f"{var} is set in the process environment at "
+                    "connect time; the CMD store refuses to open a "
+                    "connection libpq could reroute or credential "
+                    "from the environment (round-5 group 7)")
         if self._pgpassfile is not None:
             # Round-4 group 7: the pinned file always wins; the
             # round-3 condition let a preset environment value (or a
             # caller file) silently take precedence.
             os.environ["PGPASSFILE"] = self._pgpassfile
+            passfile = self._pgpassfile
+        else:
+            # Round-5 group 7: pgpassfile=None means NO password
+            # file at all.  Round 4 left libpq's own default
+            # (~/.pgpass, or an environment PGPASSFILE) in play;
+            # the connect now pins the passfile parameter to
+            # /dev/null, a file that can never yield a credential,
+            # and clears the environment leg for this process.
+            os.environ["PGPASSFILE"] = "/dev/null"
+            passfile = "/dev/null"
         import psycopg2  # type: ignore[import-not-found]
 
         options = ("-c statement_timeout=30000 -c lock_timeout=10000 "
@@ -747,8 +792,12 @@ class CmdLedgerStore:
         # passes NO service parameter at all and construction
         # refuses a process environment carrying PGSERVICE (above),
         # leaving libpq no service definition to substitute.
+        # Round-5 group 7: the passfile is ALSO pinned explicitly in
+        # the connect parameters, so the parameter -- not the
+        # environment -- decides which file libpq reads.
         params = dict(self._connect_params)
         params["hostaddr"] = _PINNED_HOSTADDR[self._connect_params["host"]]
+        params["passfile"] = passfile
         return psycopg2.connect(options=options, **params)
 
     @contextmanager
@@ -890,6 +939,19 @@ class CmdLedgerStore:
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "
                     f"proposal_registration_exact_key_idx ON {preg} "
                     f"(environment_binding_digest, exact_proposal_key)")
+                # Round-5 group 9: a MANUAL registration consumes
+                # exactly one ManualProposal; the physical backstop
+                # is a partial unique index over the pinned
+                # manual_proposal_id for MANUAL rows (the service
+                # performs the consumption check inside the SS5.5
+                # environment-lock transaction; this index is the
+                # database-side guarantee behind it).
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"proposal_registration_manual_pinned_idx "
+                    f"ON {preg} (environment_binding_digest, "
+                    f"(exact_proposal_key->>'pinned_version_ref')) "
+                    f"WHERE proposal_source_kind = 'MANUAL'")
                 far = self._table("failed_attempt_audit_record")
                 cursor.execute(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "

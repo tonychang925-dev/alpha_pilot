@@ -594,6 +594,19 @@ class AiOpExactKeyTest(unittest.TestCase):
         with self.assertRaises(CmdContractError):
             ExactProposalKey("AI_OP_TYPO", "prop-op", "asset-v1")
 
+    def test_components_strict_non_empty_str(self):
+        # Round-5 group 9 (comment 7838017353): every component is a
+        # strict non-empty str -- an int proposal_id or a float
+        # pinned_version_ref passed construction in rounds 1-4.
+        with self.assertRaises(CmdContractError):
+            ExactProposalKey("M09", 123, "asset-v1")
+        with self.assertRaises(CmdContractError):
+            ExactProposalKey("M09", "prop-x", 1.9)
+        with self.assertRaises(CmdContractError):
+            ExactProposalKey("M09", "prop-x", "")
+        with self.assertRaises(CmdContractError):
+            ExactProposalKey(123, "prop-x", "asset-v1")
+
 
 class StoreConstructorGuardTest(unittest.TestCase):
     """Round-4 group 7: constructor-time connection pinning.  The
@@ -641,6 +654,40 @@ class StoreConstructorGuardTest(unittest.TestCase):
                     self._construct()
             finally:
                 del os.environ[var]
+
+    def test_pgpassword_env_refused(self):
+        # Round-5 group 7: PGPASSWORD joins the bypass set -- libpq
+        # consults it before any passfile.
+        import os
+        os.environ["PGPASSWORD"] = "bypass"
+        try:
+            with self.assertRaises(CmdContractError):
+                self._construct()
+            with self.assertRaises(CmdContractError):
+                self._construct(pgpassfile=None)
+        finally:
+            del os.environ["PGPASSWORD"]
+
+    def test_pgpassfile_env_mismatch_refused(self):
+        # Round-5 group 7: an environment PGPASSFILE naming a file
+        # other than the pinned one refuses construction; naming
+        # exactly the pinned file is accepted.
+        import os
+        from source_adapters.market.cmd_postgres import (
+            DEFAULT_PGPASSFILE)
+        os.environ["PGPASSFILE"] = "/tmp/env-pgpass"
+        try:
+            with self.assertRaises(CmdContractError):
+                self._construct()
+            with self.assertRaises(CmdContractError):
+                self._construct(pgpassfile=None)
+        finally:
+            del os.environ["PGPASSFILE"]
+        os.environ["PGPASSFILE"] = DEFAULT_PGPASSFILE
+        try:
+            self._construct()
+        finally:
+            del os.environ["PGPASSFILE"]
 
 
 class ResultEventPairingTest(unittest.TestCase):
