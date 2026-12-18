@@ -16,6 +16,15 @@ Hard boundaries (dispatch 7831921703; PM pre-review 7834003580 M6/M7):
 - Tables are append-only, full stop (SS3.4 zero-UPDATE): this adapter
   exposes inserts and reads only.  Attempt state is derived from the
   append-only result-event table, never updated in place.
+- Preserved-schema disposition (round-4 group 5): the DDL below is
+  applied with CREATE TABLE / INDEX IF NOT EXISTS, so it shapes only
+  FRESH schemas.  The round-4 hardening (command_ledger.command_digest
+  and owner_approval_record.approved_command_item_id NOT NULL, the
+  whole-JSONB exact-key unique index and its shape CHECK) therefore
+  lands in the round-4 schema and later; the preserved r1-r6 evidence
+  schemas keep the DDL they were created with and are never altered.
+  The service layer keeps its NULL / mismatch checks regardless, as
+  defence in depth over any schema.
 - Multi-write paths run inside ``transaction()``: one ambient
   connection, one commit; the SS5.5 environment single lock is taken
   with pg_advisory_xact_lock on that same connection.
@@ -33,27 +42,44 @@ from core.contracts.cmd import CmdContractError, EnvironmentBinding
 
 DEFAULT_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass"
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_DSN_SECRET_MARKER = "pass" + "word"
-
-
-def _dsn_carries_secret(dsn: str) -> bool:
-    return _DSN_SECRET_MARKER in dsn.lower()
 
 
 PINNED_PORT = 5434
 PINNED_DBNAME = "alphapilot_m12"
+PINNED_USER = "alphapilot"
 _PINNED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Round-4 group 7: libpq resolves the textual host through DNS /
+# PGHOSTADDR when no explicit hostaddr is given, and PGSERVICE can
+# substitute a whole service definition; the connect call therefore
+# carries an explicit numeric hostaddr per pinned host and an empty
+# service name, and construction refuses a process environment that
+# already carries either bypass variable.
+_PINNED_HOSTADDR = {"127.0.0.1": "127.0.0.1", "localhost": "127.0.0.1",
+                    "::1": "::1"}
+_PG_BYPASS_ENV_VARS = ("PGHOSTADDR", "PGSERVICE")
 
 
-def _validate_connection_target(*, dsn: str | None, host: str, port: int,
+def _validate_connection_target(*, host: str, port: int,
                                 dbname: str) -> None:
     """Pin the connection target (pre-review M7): 5434 + alphapilot_m12.
 
-    Any parameter or DSN field naming a different port, database or a
-    non-local host is a construction-time rejection; there is no silent
-    rerouting.
+    Round-4 group 7: host / port are TYPE-checked before any value
+    comparison (round 3 compared int(port), so a float or a numeric
+    string slipped through the pin); the DSN parameter and its parser
+    are deleted outright -- DSN input stays disabled, there is no
+    dead code path left to revive.
     """
-    if int(port) != PINNED_PORT:
+    if type(host) is not str:
+        raise CmdContractError(
+            f"CMD store host must be a str, got {type(host).__name__}")
+    if type(port) is not int:
+        raise CmdContractError(
+            f"CMD store port must be an int, got {type(port).__name__}")
+    if type(dbname) is not str:
+        raise CmdContractError(
+            f"CMD store dbname must be a str, got "
+            f"{type(dbname).__name__}")
+    if port != PINNED_PORT:
         raise CmdContractError(
             f"CMD store is pinned to port {PINNED_PORT}, got {port}")
     if dbname != PINNED_DBNAME:
@@ -63,36 +89,6 @@ def _validate_connection_target(*, dsn: str | None, host: str, port: int,
     if host not in _PINNED_HOSTS:
         raise CmdContractError(
             f"CMD store is pinned to a local host, got {host!r}")
-    if dsn is None:
-        return
-    fields: dict[str, str] = {}
-    if "://" in dsn:
-        from urllib.parse import urlparse, parse_qsl
-        parsed = urlparse(dsn)
-        if parsed.hostname:
-            fields["host"] = parsed.hostname
-        if parsed.port:
-            fields["port"] = str(parsed.port)
-        if parsed.path and parsed.path != "/":
-            fields["dbname"] = parsed.path.lstrip("/")
-        for key, value in parse_qsl(parsed.query):
-            fields[key.lower()] = value
-    else:
-        for token in dsn.split():
-            if "=" in token:
-                key, value = token.split("=", 1)
-                fields[key.strip().lower()] = value.strip()
-    if "port" in fields and int(fields["port"]) != PINNED_PORT:
-        raise CmdContractError(
-            f"DSN port {fields['port']} conflicts with the pinned port "
-            f"{PINNED_PORT}")
-    if "dbname" in fields and fields["dbname"] != PINNED_DBNAME:
-        raise CmdContractError(
-            f"DSN dbname {fields['dbname']!r} conflicts with the pinned "
-            f"database {PINNED_DBNAME}")
-    if "host" in fields and fields["host"] not in _PINNED_HOSTS:
-        raise CmdContractError(
-            f"DSN host {fields['host']!r} is not a pinned local host")
 
 
 _ISOLATED_SCHEMA = re.compile(r"^cmd_iso_[a-z0-9_]+$")
@@ -183,7 +179,19 @@ _DDL = (
         resolved_command_kind text,
         source_blocked_reason text,
         registered_at timestamptz NOT NULL,
-        registration_digest text NOT NULL
+        registration_digest text NOT NULL,
+        CONSTRAINT proposal_registration_exact_key_shape CHECK (
+            jsonb_typeof(exact_proposal_key) = 'object'
+            AND jsonb_typeof(
+                exact_proposal_key->'producer_module_or_source')
+                = 'string'
+            AND jsonb_typeof(exact_proposal_key->'proposal_id')
+                = 'string'
+            AND jsonb_typeof(exact_proposal_key->'pinned_version_ref')
+                = 'string'
+            AND (exact_proposal_key->>'producer_module_or_source') <> ''
+            AND (exact_proposal_key->>'proposal_id') <> ''
+            AND (exact_proposal_key->>'pinned_version_ref') <> '')
     )
     """,
     """
@@ -328,7 +336,7 @@ _DDL = (
         approval_decision text NOT NULL,
         approval_purpose_kind text NOT NULL,
         command_digest text NOT NULL,
-        approved_command_item_id text,
+        approved_command_item_id text NOT NULL,
         review_ref text,
         review_digest text,
         review_mode text NOT NULL,
@@ -428,7 +436,7 @@ _DDL = (
         target_identity_key text NOT NULL,
         environment_binding_digest text NOT NULL,
         execution_idempotency_key text NOT NULL UNIQUE,
-        command_digest text,
+        command_digest text NOT NULL,
         approval_ref text NOT NULL,
         conflict_domains jsonb NOT NULL,
         payload_digest text NOT NULL,
@@ -683,10 +691,30 @@ class CmdLedgerStore:
                 "connection target is pinned (127.0.0.1:5434/"
                 "alphapilot_m12) and credentials come only from the "
                 "PGPASSFILE password file")
-        _validate_connection_target(dsn=None, host=host, port=port,
-                                    dbname=dbname)
+        _validate_connection_target(host=host, port=port, dbname=dbname)
+        # Round-4 group 7: the user is pinned and the pgpassfile is a
+        # whitelist of exactly the deployment default (or None).
+        # Round 3 left the user free-form, and its _open_connection
+        # env logic was inverted: a caller-supplied non-default file
+        # silently OVERWROTE the process PGPASSFILE while a preset
+        # environment value silently overrode the pinned default.
+        if type(user) is not str or user != PINNED_USER:
+            raise CmdContractError(
+                f"CMD store user is pinned to {PINNED_USER!r}, got "
+                f"{user!r}")
+        if pgpassfile is not None and pgpassfile != DEFAULT_PGPASSFILE:
+            raise CmdContractError(
+                "CMD store pgpassfile is pinned to the deployment "
+                f"default {DEFAULT_PGPASSFILE} (or None); got "
+                f"{pgpassfile!r}")
+        for var in _PG_BYPASS_ENV_VARS:
+            if os.environ.get(var):
+                raise CmdContractError(
+                    f"{var} is set in the process environment; libpq "
+                    "would let it reroute the pinned connection "
+                    "target, so construction is refused until it is "
+                    "unset (round-4 group 7)")
         self._schema = schema
-        self._dsn = None
         self._connect_params = {"host": host, "port": port,
                                 "dbname": dbname, "user": user}
         self._pgpassfile = pgpassfile
@@ -702,18 +730,26 @@ class CmdLedgerStore:
         return f'"{self._schema}"."{name}"'
 
     def _open_connection(self):
-        if self._pgpassfile is not None and (
-            "PGPASSFILE" not in os.environ
-            or self._pgpassfile != DEFAULT_PGPASSFILE
-        ):
+        if self._pgpassfile is not None:
+            # Round-4 group 7: the pinned file always wins; the
+            # round-3 condition let a preset environment value (or a
+            # caller file) silently take precedence.
             os.environ["PGPASSFILE"] = self._pgpassfile
         import psycopg2  # type: ignore[import-not-found]
 
         options = ("-c statement_timeout=30000 -c lock_timeout=10000 "
                    "-c timezone=UTC")
-        if self._dsn is not None:
-            return psycopg2.connect(self._dsn, options=options)
-        return psycopg2.connect(options=options, **self._connect_params)
+        # Round-4 group 7: explicit numeric hostaddr for the pinned
+        # host (no DNS / PGHOSTADDR resolution leg).  The service
+        # leg takes the requirement's other branch: libpq rejects an
+        # explicitly empty service name ("definition of service ''
+        # not found"), so instead of passing service="" the store
+        # passes NO service parameter at all and construction
+        # refuses a process environment carrying PGSERVICE (above),
+        # leaving libpq no service definition to substitute.
+        params = dict(self._connect_params)
+        params["hostaddr"] = _PINNED_HOSTADDR[self._connect_params["host"]]
+        return psycopg2.connect(options=options, **params)
 
     @contextmanager
     def _connection(self) -> Iterator[Any]:
@@ -835,19 +871,25 @@ class CmdLedgerStore:
                     f"attempt_result_terminal_idx ON {rev} (attempt_id) "
                     f"WHERE result_status IN ('SUCCEEDED', 'BLOCKED', "
                     f"'FAILED')")
-                # Round-2 item 29: the ExactProposalKey uniqueness is
-                # over the FULL triple (producer_module_or_source,
-                # proposal_id, pinned_version_ref); the round-1 table
-                # constraint keyed only (env, proposal_id, pinned) and
-                # falsely collided different producers.
+                # Round-4 group 9: the uniqueness is over the FULL
+                # exact_proposal_key JSONB value.  The round-2/3
+                # expression index extracted the three components
+                # separately; a stored key MISSING a component made
+                # that component's expression NULL, and a unique
+                # index never conflicts on NULL, so a malformed key
+                # silently escaped uniqueness.  Whole-value equality
+                # has no NULL leg, and the table's
+                # proposal_registration_exact_key_shape CHECK rejects
+                # a key whose three components are not all non-empty
+                # strings at write time.  (Schemas created by earlier
+                # rounds keep their original index as preserved
+                # evidence; CREATE TABLE / INDEX IF NOT EXISTS only
+                # shapes fresh schemas.)
                 preg = self._table("proposal_registration")
                 cursor.execute(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "
                     f"proposal_registration_exact_key_idx ON {preg} "
-                    f"(environment_binding_digest, "
-                    f"(exact_proposal_key->>'producer_module_or_source'), "
-                    f"proposal_id, "
-                    f"(exact_proposal_key->>'pinned_version_ref'))")
+                    f"(environment_binding_digest, exact_proposal_key)")
                 far = self._table("failed_attempt_audit_record")
                 cursor.execute(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "
@@ -889,8 +931,16 @@ class CmdLedgerStore:
             self._check_columns(table, where.keys(), "WHERE")
             clauses = []
             for key, value in where.items():
-                clauses.append(f"{key} = %s")
-                values.append(value)
+                if value is None:
+                    # Round-4 group 10: a None filter means IS NULL.
+                    # Round 3 always emitted "= %s" with a None
+                    # parameter, which never matches any row, so
+                    # sibling diagnostics for themeless (theme_id
+                    # NULL) queue versions silently saw no siblings.
+                    clauses.append(f"{key} IS NULL")
+                else:
+                    clauses.append(f"{key} = %s")
+                    values.append(value)
             sql += " WHERE " + " AND ".join(clauses)
         if order_by:
             self._check_columns(table, (order_by,), "ORDER BY")

@@ -714,8 +714,17 @@ class ExactProposalKey:
     pinned_version_ref: str
 
     def __post_init__(self):
+        # Round-4 group 9 (PM ruling, issue #15 comment 7837133347):
+        # AI_OP joins the producer component closed set.  The frozen
+        # Contract permission table row 1 licences the AI operator to
+        # submit OP_OPINION registrations to ProposalRegistration, so
+        # the opinion registration port exists and its key component
+        # is AI_OP; round 3's refusal-by-missing-key cancelled a
+        # frozen port and is reversed.  An OP_OPINION registration
+        # still resolves to no command kind and has no enqueue path.
         _closed(self.producer_module_or_source,
-                frozenset({"M08", "M09", "M10", "M11", "MANUAL_PROPOSER"}),
+                frozenset({"M08", "M09", "M10", "M11", "MANUAL_PROPOSER",
+                           "AI_OP"}),
                 "producer_module_or_source")
         if not self.proposal_id or not self.pinned_version_ref:
             raise CmdContractError("ExactProposalKey fields must be non-empty")

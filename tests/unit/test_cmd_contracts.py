@@ -584,5 +584,121 @@ class ExactKeyAndBindingTest(unittest.TestCase):
             execution_idempotency_key("", "cmd-1")
 
 
+class AiOpExactKeyTest(unittest.TestCase):
+    def test_ai_op_component_in_closed_set(self):
+        # Round-4 group 9 (PM ruling 7837133347): AI_OP is a legal
+        # ExactProposalKey producer component (the OP_OPINION
+        # registration port); a garbage component is still refused.
+        key = ExactProposalKey("AI_OP", "prop-op", "asset-v1")
+        self.assertEqual("AI_OP", key.producer_module_or_source)
+        with self.assertRaises(CmdContractError):
+            ExactProposalKey("AI_OP_TYPO", "prop-op", "asset-v1")
+
+
+class StoreConstructorGuardTest(unittest.TestCase):
+    """Round-4 group 7: constructor-time connection pinning.  The
+    store never connects at construction, so these are pure
+    real-code-path checks (no doubles)."""
+
+    def _construct(self, **kwargs):
+        from source_adapters.market.cmd_postgres import CmdLedgerStore
+        kwargs.setdefault("schema", "cmd_iso_unit_guard")
+        return CmdLedgerStore(**kwargs)
+
+    def test_valid_construction(self):
+        self.assertEqual("cmd_iso_unit_guard",
+                         self._construct().schema)
+
+    def test_port_type_checked(self):
+        with self.assertRaises(CmdContractError):
+            self._construct(port=5434.0)
+        with self.assertRaises(CmdContractError):
+            self._construct(port="5434")
+        with self.assertRaises(CmdContractError):
+            self._construct(port=True)
+
+    def test_host_and_dbname_type_checked(self):
+        with self.assertRaises(CmdContractError):
+            self._construct(host=123)
+        with self.assertRaises(CmdContractError):
+            self._construct(dbname=123)
+
+    def test_user_pinned(self):
+        with self.assertRaises(CmdContractError):
+            self._construct(user="postgres")
+
+    def test_pgpassfile_whitelist(self):
+        with self.assertRaises(CmdContractError):
+            self._construct(pgpassfile="/tmp/other-pgpass")
+        self._construct(pgpassfile=None)
+
+    def test_pg_bypass_env_refused(self):
+        import os
+        for var in ("PGHOSTADDR", "PGSERVICE"):
+            os.environ[var] = "bypass"
+            try:
+                with self.assertRaises(CmdContractError):
+                    self._construct()
+            finally:
+                del os.environ[var]
+
+
+class ResultEventPairingTest(unittest.TestCase):
+    """Round-4 group 4: the three SS3.4 pairings round 3 missed.
+    Pairing violations raise before any store write, so the service
+    is exercised against a real (unconnected) store object."""
+
+    def _service(self):
+        from engines.cmd_engine.ledger_service import CmdChainService
+        from source_adapters.market.cmd_postgres import CmdLedgerStore
+        store = CmdLedgerStore(schema="cmd_iso_unit_guard")
+        binding = EnvironmentBinding.derive(
+            1, 2, 3, "cmd_iso_unit_guard", "ISOLATED", "unit")
+        return CmdChainService(store, binding)
+
+    def _attempt(self):
+        return {
+            "attempt_id": "att-unit", "command_group_id": None,
+            "command_id": "cmd-unit",
+            "execution_idempotency_key": "key-unit",
+            "executor_principal_id": "executor-1",
+            "executor_principal_kind": "CMD_EXECUTOR",
+            "executor_verified_identity_ref": "idir-executor",
+            "group_attempt_id": None,
+        }
+
+    def _auditor(self):
+        return {"principal_id": "auditor-1",
+                "principal_kind": "CMD_FAILURE_AUDITOR",
+                "identity_registration_id": "idir-auditor"}
+
+    def _executor(self):
+        return {"principal_id": "executor-1",
+                "principal_kind": "CMD_EXECUTOR",
+                "identity_registration_id": "idir-executor"}
+
+    def test_failed_requires_failure_audit_ref(self):
+        with self.assertRaises(CmdContractError):
+            self._service()._result_event(
+                attempt=self._attempt(), result_status="FAILED",
+                termination_kind="TECHNICAL_FAILURE",
+                failure_audit_ref=None, recorded_by=self._auditor())
+
+    def test_non_succeeded_requires_receipt_none(self):
+        with self.assertRaises(CmdContractError):
+            self._service()._result_event(
+                attempt=self._attempt(), result_status="BLOCKED",
+                termination_kind="DETERMINISTIC_REJECTION",
+                failure_audit_ref="fa-1", receipt_ref="rcpt-1",
+                recorded_by=self._auditor())
+
+    def test_commit_unknown_requires_failure_audit_none(self):
+        with self.assertRaises(CmdContractError):
+            self._service()._result_event(
+                attempt=self._attempt(), result_status="COMMIT_UNKNOWN",
+                termination_kind=None, failure_audit_ref="fa-1",
+                recorded_by=self._executor())
+
+
 if __name__ == "__main__":
     unittest.main()
