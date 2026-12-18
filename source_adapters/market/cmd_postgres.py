@@ -197,6 +197,9 @@ _DDL = (
                 = 'string'
             AND jsonb_typeof(exact_proposal_key->'pinned_version_ref')
                 = 'string'
+            AND exact_proposal_key ? 'producer_module_or_source'
+            AND exact_proposal_key ? 'proposal_id'
+            AND exact_proposal_key ? 'pinned_version_ref'
             AND (exact_proposal_key->>'producer_module_or_source') <> ''
             AND (exact_proposal_key->>'proposal_id') <> ''
             AND (exact_proposal_key->>'pinned_version_ref') <> ''
@@ -240,6 +243,7 @@ _DDL = (
         proposal_version int NOT NULL,
         proposal_digest text NOT NULL,
         queue_generation int NOT NULL,
+        subject_key_digest text,
         prior_queue_version_id text,
         requeue_reason text,
         registered_at timestamptz NOT NULL,
@@ -573,6 +577,7 @@ _TABLE_COLUMNS: dict[str, frozenset] = {
     "queue_version_registration": frozenset({
         "queue_version_id", "theme_id", "environment_binding_digest",
         "proposal_ref", "proposal_version", "proposal_digest",
+        "subject_key_digest",
         "queue_generation", "prior_queue_version_id", "requeue_reason",
         "registered_at"}),
     "queue_version_event": frozenset({

@@ -747,5 +747,58 @@ class ResultEventPairingTest(unittest.TestCase):
                 recorded_by=self._executor())
 
 
+
+
+class Round6SchemaShapeTest(unittest.TestCase):
+    """Round-6 groups 9/10 (comment 7839082217): the exact-key CHECK
+    carries key-existence legs, and queue_version_registration
+    carries subject_key_digest end to end (DDL + whitelist)."""
+
+    def test_exact_key_check_has_existence_legs(self):
+        from source_adapters.market.cmd_postgres import _DDL
+        stmt = next(s for s in _DDL
+                    if "proposal_registration_exact_key_shape" in s)
+        for leg in ("exact_proposal_key ? "
+                    "'producer_module_or_source'",
+                    "exact_proposal_key ? 'proposal_id'",
+                    "exact_proposal_key ? 'pinned_version_ref'"):
+            self.assertIn(leg, stmt)
+
+    def test_queue_version_subject_digest_column(self):
+        from source_adapters.market.cmd_postgres import (
+            _DDL, _TABLE_COLUMNS)
+        stmt = next(s for s in _DDL
+                    if "queue_version_id text PRIMARY KEY" in s)
+        self.assertIn("subject_key_digest", stmt)
+        self.assertIn("subject_key_digest",
+                      _TABLE_COLUMNS["queue_version_registration"])
+
+
+
+class Round6SupplementTest(unittest.TestCase):
+    """Round-6 supplement (comment 7839640833): replay redaction is
+    a pure copy transform; the malformed determination is a
+    structured subclass, not a substring match."""
+
+    def test_replay_row_redaction(self):
+        from engines.cmd_engine.ledger_service import (
+            _redacted_replay_row)
+        row = {"command_id": "cmd-x",
+               "owner_verified_identity_ref": "idir-owner",
+               "executor_verified_identity_ref": "idir-exec",
+               "approval_ref": "appr-1"}
+        out = _redacted_replay_row(row)
+        self.assertIsNone(out["owner_verified_identity_ref"])
+        self.assertIsNone(out["executor_verified_identity_ref"])
+        self.assertEqual("appr-1", out["approval_ref"])
+        self.assertEqual("idir-owner",
+                         row["owner_verified_identity_ref"])
+
+    def test_malformed_error_is_structured(self):
+        from engines.cmd_engine.ledger_service import (
+            _MalformedStoredKeyError)
+        self.assertTrue(issubclass(_MalformedStoredKeyError,
+                                   CmdContractError))
+
 if __name__ == "__main__":
     unittest.main()
