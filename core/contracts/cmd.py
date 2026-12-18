@@ -770,7 +770,13 @@ def review_subject_key(command_kind: str, **parts) -> tuple:
                 "FORMAL_ZHONGJUN role commands are UNKNOWN / BLOCKED "
                 "until UB-04 is decided (SS3.5); fail-closed at the "
                 "subject-key entry (round-2 item 3)")
-        return role
+        # Round-7 supplement item 5 (issue #15 comment 7840250862):
+        # the component is NORMALISED to its string value before it
+        # enters the key.  Rounds 1-6 returned the caller's object
+        # verbatim, so an enum member encoded under the E tag and
+        # the equal string under the S tag, and one logical subject
+        # split into two digests / two themes around the HELD gate.
+        return value
 
     if command_kind == "ESTABLISH_MAINLINE":
         roots = tuple(sorted(set(need("canonical_member_root_ids"))))
@@ -802,8 +808,32 @@ def review_subject_key(command_kind: str, **parts) -> tuple:
                 need("target_qualification_segment_id"), command_kind)
     if command_kind == "CORRECT_FORMAL_HISTORY":
         if "original_effect_target_ref" in parts:
-            return (need("original_effect_target_ref"),
-                    tuple(sorted(set(need("group_member_subject_keys")))),
+            # Round-7 supplement item 5 (issue #15 comment
+            # 7840250862): group elements are NORMALISED to tuples
+            # before they enter the key -- a bare string element
+            # and the equal one-element tuple used to mint two
+            # different keys for one logical group.  A list element
+            # is refused here as a contract error (rounds 1-6 let
+            # set() raise a bare TypeError on the unhashable list),
+            # and the sort key tolerates None components inside a
+            # member key (str / None in one position used to raise
+            # a bare TypeError from sorted()).
+            def _norm_member(element):
+                if type(element) is str:
+                    return (element,)
+                if isinstance(element, tuple):
+                    return tuple(element)
+                raise CmdContractError(
+                    "group_member_subject_keys elements must be "
+                    "subject keys (str or key tuple), got "
+                    f"{type(element).__name__} (SS10.3, round-7 "
+                    "supplement item 5)")
+            members = tuple(sorted(
+                {_norm_member(e)
+                 for e in need("group_member_subject_keys")},
+                key=lambda t: tuple(
+                    (c is None, "" if c is None else c) for c in t)))
+            return (need("original_effect_target_ref"), members,
                     command_kind)
         return (need("target_object_kind"), need("target_object_key"),
                 need("original_record_ref"), need("correction_kind"),

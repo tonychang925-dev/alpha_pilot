@@ -24,6 +24,7 @@ from core.contracts.cmd import (
     object_digest,
     primary_held_diagnostic,
     review_subject_key,
+    subject_key_digest,
 )
 from core.contracts.m12 import SnapshotDomain
 
@@ -149,6 +150,60 @@ class SubjectKeyTest(unittest.TestCase):
             review_subject_key(
                 "REVOKE_ROLE", mainline_id="m1", identity_cycle_id="c1",
                 role_type="SOMETHING_ELSE", target_tenure_id="t1")
+
+    def test_role_type_enum_and_str_normalise_to_one_key(self):
+        # Round-7 supplement item 5 (issue #15 comment 7840250862):
+        # an enum role_type and the equal string must produce the
+        # SAME subject key and digest (rounds 1-6 split them across
+        # the E / S canonical tags).
+        import enum
+
+        class _Role(enum.Enum):
+            FORMAL_LEADER = "FORMAL_LEADER"
+
+        by_str = review_subject_key(
+            "APPOINT_ROLE", mainline_id="m1", identity_cycle_id="c1",
+            role_type="FORMAL_LEADER", previous_tenure_id=None)
+        by_enum = review_subject_key(
+            "APPOINT_ROLE", mainline_id="m1", identity_cycle_id="c1",
+            role_type=_Role.FORMAL_LEADER, previous_tenure_id=None)
+        self.assertEqual(by_str, by_enum)
+        self.assertEqual("FORMAL_LEADER", by_enum[2])
+        self.assertEqual(subject_key_digest(by_str),
+                         subject_key_digest(by_enum))
+
+    def test_group_elements_normalise_str_and_single_tuple(self):
+        # Round-7 supplement item 5: a bare string group element
+        # and the equal one-element tuple are one logical member.
+        by_str = review_subject_key(
+            "CORRECT_FORMAL_HISTORY", original_effect_target_ref="t1",
+            group_member_subject_keys=["key-a", ("key-b", None)])
+        by_tuple = review_subject_key(
+            "CORRECT_FORMAL_HISTORY", original_effect_target_ref="t1",
+            group_member_subject_keys=[("key-a",), ("key-b", None)])
+        self.assertEqual(by_str, by_tuple)
+        self.assertEqual(subject_key_digest(by_str),
+                         subject_key_digest(by_tuple))
+
+    def test_group_list_element_refused_not_bare_type_error(self):
+        # Round-7 item 6 / supplement item 5: a list element is a
+        # contract refusal, never a bare TypeError from set().
+        with self.assertRaises(CmdContractError):
+            review_subject_key(
+                "CORRECT_FORMAL_HISTORY",
+                original_effect_target_ref="t1",
+                group_member_subject_keys=[["key-a"]])
+
+    def test_group_sort_tolerates_none_components(self):
+        # Round-7 supplement item 5: member keys holding None in a
+        # position where a sibling holds a string sort
+        # deterministically instead of raising TypeError.
+        key = review_subject_key(
+            "CORRECT_FORMAL_HISTORY", original_effect_target_ref="t1",
+            group_member_subject_keys=[("b", None), ("a", "x"),
+                                       ("a", None)])
+        self.assertEqual(
+            (("a", "x"), ("a", None), ("b", None)), key[1])
 
 
 class Section54Test(unittest.TestCase):

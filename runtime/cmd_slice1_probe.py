@@ -6,7 +6,13 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r18_20261218`` (round-6 repair run;
+the isolated schema ``cmd_iso_slice1_r20_20261218`` (round-7 repair run;
+r19 is the round-7 first attempt's record -- it reached the
+legacy-schema supplement-2 step, where the planted non-dict
+exact_proposal_key was passed to the store unencoded and
+PostgreSQL rejected it as invalid JSON; every main-schema step
+before that point had passed -- and r18 is the round-6 repair
+run, and
 the r1/r2 schemas are preserved untouched as earlier delivery evidence,
 r3 remains as the aborted first repair attempt's record, r4 as a
 complete run whose two review rejections fired at the evidence gate
@@ -55,7 +61,25 @@ redacted, terminal attempts are executor-identity- and
 digest-verified before replay (FAILED evidence principals
 likewise), withdrawal events are also scanned on the command_id
 axis, and the submit_review three checks precede the unaudited
-exits with structured malformed determination.  Round 5
+exits with structured malformed determination.  Round 7
+(issue #15 comments 7840228757 / 7840250862): the step-3 scan
+reads attempt_termination_kind and covers the NOT_APPROVED +
+withdrawal pair; the APPLIED / withdrawn closures and the
+decisive recheck re-verify withdrawals on both axes, terminal
+kinds, terminal-attempt identity / binding / pairing and FAILED
+evidence in-lock; step 3 also scans the approval_ref axis;
+identity checks are scope- and role-pinned; the MANUAL
+consumption scan shape-checks stored keys (evidenced against a
+legacy-shaped scratch schema, cmd_iso_slice1_r20_legacykey,
+whose exact-key CHECK is dropped by the step itself to stand in
+for an old-schema store; the scratch schema is left in place as
+evidence); roots shape precedes the empty-Root check; parts
+keys are all strings; scalar parts are non-empty and group
+elements are str / tuple only; subject components are
+normalised (role_type / group elements); and the probe adds
+the withdrawn-residue closure replay, the planted CHANGE_SCOPE
+submit_review refusal, the themeless empty-Root REPLAY branch
+and BLOCKED replay redaction steps.  Round 5
 (issue #15
 comment 7838017353): the registrar row is SEEDED by this probe's
 setup -- the deployment-DDL analogue -- because register_identity
@@ -97,13 +121,15 @@ from core.contracts.cmd import (
     ExactProposalKey,
     digest_of,
     execution_idempotency_key,
+    review_subject_key,
+    subject_key_digest,
 )
 from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r18_20261218"
-RUN_SCOPE = "slice1-r18-20261218"
+SCHEMA = "cmd_iso_slice1_r20_20261218"
+RUN_SCOPE = "slice1-r20-20261218"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -2190,9 +2216,10 @@ def run_probe() -> dict:
     assert store.fetch_rows(
         "proposal_registration", {"proposal_id": "prop-bad-key"}) == []
     results.append(("exact-key-check-existence-legs", "OK",
-                    "the r17 CHECK refuses {} and single-key "
-                    "exact_proposal_key rows (missing keys make "
-                    "jsonb_typeof NULL; existence legs close it)"))
+                    "the fresh-schema CHECK refuses {} and "
+                    "single-key exact_proposal_key rows (missing "
+                    "keys make jsonb_typeof NULL; existence legs "
+                    "close it)"))
 
     # -- round-6 group 6: NOT_APPROVED carrying APPLIED objects --------------
     prop_na = svc.register_proposal(
@@ -2893,6 +2920,468 @@ def run_probe() -> dict:
                     "WRONG digest are still refused by the three "
                     "checks WITH audits; the unaudited digest exit "
                     "no longer fires first"))
+
+    # -- round-7 item 1: withdrawn residue closure replays WITHDRAWN ---------
+    prop_wc = svc.register_proposal(
+        exact_key=ExactProposalKey("M11", "prop-admit-wc", "asset-v1"),
+        proposal_kind="ADMISSION_PROPOSED",
+        proposal_source_kind="SYSTEM", proposal_version=1,
+        proposal_digest="a" * 64, producer_module="M11",
+        producer=producer, qualification_domain="MAINLINE")
+    enq_wc = svc.enqueue(
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_ref=prop_wc["registration_id"], proposal_version=1,
+        proposal_digest="a" * 64, actor=builder,
+        subject_key_parts={"qualification_key": "qual-probe-wc",
+                           "previous_qualification_segment_id": None})
+    draft_wc = svc.register_draft(
+        draft_fields=_draft_fields(
+            command_id="cmd-admit-wc",
+            command_kind="ADMIT_POOL_QUALIFICATION",
+            queue_version_id=enq_wc["queue_version_id"],
+            proposal_ref=prop_wc["registration_id"], proposal_version=1,
+            proposal_digest="a" * 64, submitter=builder, binding=binding,
+            target_domain=SnapshotDomain.ACTIVE_POOL_T_MINUS_1,
+            affected_domains=(SnapshotDomain.ACTIVE_POOL_T_MINUS_1,
+                              SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                              SnapshotDomain.LIVE_SCOPE)),
+        builder=builder)
+    approval_wc = svc.approve(
+        command_id="cmd-admit-wc", owner=approver, decision="APPROVED",
+        review_mode="OWNER_DIRECT_RULING",
+        direct_ruling_basis_refs=("basis-admit-wc",),
+        direct_ruling_declaration="pool major matter direct ruling")
+    svc.withdraw_approval(command_id="cmd-admit-wc", owner=approver,
+                          reason_ref="probe-withdraw-wc")
+    key_wc = execution_idempotency_key(approval_wc["approval_id"],
+                                       "cmd-admit-wc")
+    _wc_started = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    store.insert_row("command_attempt", {
+        "attempt_id": "att-wc-applying",
+        "group_attempt_id": None,
+        "command_group_id": None,
+        "command_id": "cmd-admit-wc",
+        "execution_idempotency_key": key_wc,
+        "command_digest": draft_wc["command_digest"],
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "environment_binding_digest": binding.binding_digest,
+        "attempt_started_at": _wc_started,
+        "attempt_digest": digest_of("CommandAttempt", {
+            "attempt_id": "att-wc-applying",
+            "attempt_started_at": _wc_started,
+            "command_digest": draft_wc["command_digest"],
+            "command_group_id": None,
+            "command_id": "cmd-admit-wc",
+            "environment_binding": binding,
+            "execution_idempotency_key": key_wc,
+            "executor_principal_id": executor["principal_id"],
+            "executor_principal_kind": "CMD_EXECUTOR",
+            "executor_verified_identity_ref":
+                executor["identity_registration_id"],
+            "group_attempt_id": None,
+        }),
+    })
+    out = svc.execute(command_id="cmd-admit-wc", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "WITHDRAWN"
+    _wc_terminal = store.fetch_rows(
+        "command_attempt_result_event",
+        {"attempt_id": "att-wc-applying"})
+    assert len(_wc_terminal) == 1 and \
+        _wc_terminal[0]["attempt_termination_kind"] == \
+        "WITHDRAWN_BEFORE_COMMIT", _wc_terminal
+    out = svc.execute(command_id="cmd-admit-wc", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "WITHDRAWN"
+    assert out["idempotent_replay"] is True
+    results.append(("withdrawn-residue-closure-replay", "OK",
+                    "the withdrawn residue closure writes the "
+                    "WITHDRAWN_BEFORE_COMMIT terminal and a second "
+                    "execute REPLAYS WITHDRAWN (round-7 item 1: "
+                    "the step-3 scan reads "
+                    "attempt_termination_kind, not the "
+                    "non-existent termination_kind)"))
+
+    # -- round-7 item 1: NOT_APPROVED + WITHDRAWN pair is refused ------------
+    prop_nw = svc.register_proposal(
+        exact_key=ExactProposalKey("M09", "prop-fade-nw", "asset-v1"),
+        proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+        proposal_version=1, proposal_digest="b" * 64,
+        producer_module="M09", producer=producer)
+    enq_nw = svc.enqueue(
+        command_kind="CONFIRM_FADE",
+        proposal_ref=prop_nw["registration_id"], proposal_version=1,
+        proposal_digest="b" * 64, actor=builder,
+        subject_key_parts={"mainline_id": "mainline-probe-nw",
+                           "identity_cycle_id": "cycle-nw"})
+    review_nw = svc.submit_review(
+        proposal_ref=prop_nw["registration_id"], proposal_version=1,
+        proposal_digest="b" * 64, decision="CONFIRMED",
+        reviewer=analyst, evidence_refs=("ev-nw",))
+    draft_nw = svc.register_draft(
+        draft_fields=_draft_fields(
+            command_id="cmd-fade-nw", command_kind="CONFIRM_FADE",
+            queue_version_id=enq_nw["queue_version_id"],
+            proposal_ref=prop_nw["registration_id"], proposal_version=1,
+            proposal_digest="b" * 64, submitter=builder, binding=binding,
+            target_domain=SnapshotDomain.FORMAL_FADE_CMD,
+            affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                              SnapshotDomain.LIVE_SCOPE,
+                              SnapshotDomain.FORMAL_FADE_CMD),
+            review_ref=review_nw["review_id"]),
+        builder=builder)
+    approval_nw = svc.approve(command_id="cmd-fade-nw", owner=approver,
+                              decision="NOT_APPROVED")
+    svc._decision_event(
+        approval_ref=approval_nw["approval_id"],
+        command_id="cmd-fade-nw",
+        command_digest=draft_nw["command_digest"],
+        decision_kind="WITHDRAW_BEFORE_EXECUTION", owner=approver,
+        reason_ref="probe-planted-nw")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-nw", executor=executor,
+                            auditor=auditor, builder=builder),
+        "not-approved-withdrawn-masked", results,
+        must_contain="NOT_APPROVED command carries a WITHDRAW")
+    results.append(("not-approved-withdrawn-scan", "OK",
+                    "a NOT_APPROVED command carrying only a "
+                    "withdrawal event (no attempts) is refused by "
+                    "the step-3 scan instead of replaying "
+                    "WITHDRAWN"))
+
+    # -- round-7 supplement item 1: approval_ref-axis scan --------------------
+    enq_b1, draft_b1, approval_b1 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-b1",
+        command_id="cmd-fade-b1", mainline_id="mainline-probe-b1",
+        digest="c" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    store.insert_row("command_ledger", {
+        "command_id": "cmd-foreign-b1",
+        "command_group_id": None,
+        "command_kind": "CONFIRM_FADE",
+        "target_domain": "FORMAL_FADE_CMD",
+        "target_identity_key": "mainline-probe-b1",
+        "environment_binding_digest": binding.binding_digest,
+        "execution_idempotency_key": "key-foreign-b1",
+        "command_digest": draft_b1["command_digest"],
+        "approval_ref": approval_b1["approval_id"],
+        "conflict_domains": ["FORMAL_FADE_CMD"],
+        "payload_digest": "3" * 64,
+        "payload_ref": "draft-foreign-b1",
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "row_payload": {"conflict_domains": ["FORMAL_FADE_CMD"]},
+        "command_ledger_digest": "4" * 64,
+    })
+    store.insert_row("applied_command_receipt", {
+        "receipt_id": "rcpt-foreign-b1",
+        "command_id": "cmd-foreign-b1",
+        "command_group_id": None,
+        "approval_ref": approval_b1["approval_id"],
+        "command_digest": draft_b1["command_digest"],
+        "execution_idempotency_key": "key-foreign-b1",
+        "publication_set_ref": "pubset-foreign-b1",
+        "environment_binding_digest": binding.binding_digest,
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "row_payload": {},
+        "receipt_digest": "5" * 64,
+    })
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-b1", executor=executor,
+                            auditor=auditor, builder=builder),
+        "approval-axis-invisible-applied", results,
+        must_contain="approval_ref")
+    results.append(("approval-axis-scan", "OK",
+                    "an APPLIED pair planted under this approval "
+                    "with a foreign command_id / execution key is "
+                    "caught by the approval_ref-axis scan in "
+                    "step 3"))
+
+    # -- round-7 supplement item 3: roots shape precedes the empty check -----
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="ESTABLISH_MAINLINE",
+            proposal_ref=prop6["registration_id"], proposal_version=1,
+            proposal_digest="6" * 64, actor=builder,
+            root_identity_refs=123),
+        "establish-roots-int-refused", results,
+        must_contain="tuple/list of non-empty")
+    results.append(("roots-shape-before-empty-check", "OK",
+                    "root_identity_refs=123 is refused by the "
+                    "strict shape check, not by a bare TypeError "
+                    "from tuple() at the ESTABLISH empty check"))
+
+    # -- round-7 supplement item 4: parts keys must all be strings ------------
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="CONFIRM_FADE",
+            proposal_ref=part_prop["registration_id"],
+            proposal_version=1, proposal_digest="b" * 64,
+            actor=builder,
+            subject_key_parts={123: "x",
+                               "mainline_id": "mainline-parts",
+                               "identity_cycle_id": "cycle-parts"}),
+        "enqueue-parts-int-key-refused", results,
+        must_contain="keys must all be strings")
+    results.append(("parts-keys-all-strings", "OK",
+                    "a subject_key_parts dict carrying an int key "
+                    "is refused at enqueue instead of escaping as "
+                    "a bare TypeError at the subject-key splat"))
+
+    # -- round-7 item 6/7: subject-part negatives on the new rules ------------
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="CONFIRM_FADE",
+            proposal_ref=part_prop["registration_id"],
+            proposal_version=1, proposal_digest="b" * 64,
+            actor=builder,
+            subject_key_parts={
+                "group_member_subject_keys": [["key-a"]]}),
+        "enqueue-group-list-element-refused", results,
+        must_contain="str or key tuple")
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="CONFIRM_FADE",
+            proposal_ref=part_prop["registration_id"],
+            proposal_version=1, proposal_digest="b" * 64,
+            actor=builder,
+            subject_key_parts={"group_member_subject_keys": [()]}),
+        "enqueue-group-empty-tuple-refused", results,
+        must_contain="non-empty")
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="CONFIRM_FADE",
+            proposal_ref=part_prop["registration_id"],
+            proposal_version=1, proposal_digest="b" * 64,
+            actor=builder,
+            subject_key_parts={"role_type": 123}),
+        "enqueue-role-type-non-str-refused", results,
+        must_contain="role_type")
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="CONFIRM_FADE",
+            proposal_ref=part_prop["registration_id"],
+            proposal_version=1, proposal_digest="b" * 64,
+            actor=builder,
+            subject_key_parts={"mainline_id": ""}),
+        "enqueue-scalar-empty-refused", results,
+        must_contain="non-empty str")
+    results.append(("subject-parts-round7-negatives", "OK",
+                    "group list elements, empty group tuples, a "
+                    "non-str role_type and an empty scalar part "
+                    "are all refused at enqueue"))
+
+    # -- round-7 item 7: themeless empty-Root REPLAY branch -------------------
+    prop_te = svc.register_proposal(
+        exact_key=ExactProposalKey("M09", "prop-fade-te", "asset-v1"),
+        proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+        proposal_version=1, proposal_digest="d" * 64,
+        producer_module="M09", producer=producer)
+    _te_key = review_subject_key(
+        "CONFIRM_FADE", mainline_id="mainline-te",
+        identity_cycle_id="cycle-te")
+    store.insert_row("queue_version_registration", {
+        "queue_version_id": "qver-te-themeless",
+        "theme_id": None,
+        "environment_binding_digest": binding.binding_digest,
+        "proposal_ref": prop_te["registration_id"],
+        "proposal_version": 1,
+        "proposal_digest": "d" * 64,
+        "subject_key_digest": subject_key_digest(_te_key),
+        "queue_generation": 1,
+        "prior_queue_version_id": None,
+        "requeue_reason": None,
+        "registered_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    })
+    _expect_error(
+        lambda: svc.enqueue(
+            command_kind="CONFIRM_FADE",
+            proposal_ref=prop_te["registration_id"],
+            proposal_version=1, proposal_digest="d" * 64,
+            actor=builder,
+            subject_key_parts={"mainline_id": "mainline-te",
+                               "identity_cycle_id": "cycle-te"}),
+        "themeless-empty-root-replay-branch", results,
+        must_contain="empty Root set cannot replay")
+    results.append(("themeless-empty-root-replay", "OK",
+                    "a themeless generation whose digest and "
+                    "subject match is still refused on the REPLAY "
+                    "branch when the call carries an empty Root "
+                    "set (the round-6 step only hit the ESTABLISH "
+                    "front gate)"))
+
+    # -- round-7 item 7: planted CHANGE_SCOPE registration at submit_review ---
+    _cs_before = len([r for r in store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"failure_code": "PROPOSAL_SOURCE_REJECTED"})
+        if "submit_review:CHANGE_SCOPE" in r["failure_detail_ref"]])
+    store.insert_row("proposal_registration", {
+        "registration_id": "reg-cs-planted",
+        "environment_binding_digest": binding.binding_digest,
+        "exact_proposal_key": {
+            "producer_module_or_source": "M09",
+            "proposal_id": "prop-cs-planted",
+            "pinned_version_ref": "asset-v1"},
+        "proposal_id": "prop-cs-planted",
+        "proposal_kind": "E3_FADE_R1",
+        "proposal_source_kind": "SYSTEM",
+        "proposal_version": 1,
+        "proposal_digest": "9" * 64,
+        "pinned_version_ref": "asset-v1",
+        "producer_module": "M09",
+        "producer_principal_id": producer["principal_id"],
+        "producer_principal_kind": "SYSTEM_PROPOSAL_PRODUCER",
+        "producer_verified_identity_ref":
+            producer["identity_registration_id"],
+        "original_trade_date": None,
+        "target_identity_key": None,
+        "resolved_command_kind": "CHANGE_SCOPE",
+        "source_blocked_reason": None,
+        "registered_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+        "registration_digest": "0" * 64})
+    _expect_error(
+        lambda: svc.submit_review(
+            proposal_ref="reg-cs-planted", proposal_version=1,
+            proposal_digest="9" * 64, decision="CONFIRMED",
+            reviewer=analyst, evidence_refs=("ev-cs",)),
+        "submit-review-change-scope-planted", results,
+        must_contain="CHANGE_SCOPE")
+    _cs_after = len([r for r in store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"failure_code": "PROPOSAL_SOURCE_REJECTED"})
+        if "submit_review:CHANGE_SCOPE" in r["failure_detail_ref"]])
+    assert _cs_after == _cs_before + 1, \
+        "planted CHANGE_SCOPE submit_review audit not written"
+    results.append(("submit-review-change-scope-planted", "OK",
+                    "a proposal row planted with "
+                    "resolved_command_kind=CHANGE_SCOPE (the "
+                    "registration path cannot mint one) is refused "
+                    "at submit_review by the third check, WITH "
+                    "the ADMISSION_REJECTION audit"))
+
+    # -- round-7 item 7: BLOCKED replay returns are redacted ------------------
+    out = svc.execute(command_id="cmd-fade-3", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["idempotent_replay"] is True
+    assert out["result"]["executor_verified_identity_ref"] is None
+    assert out["result"]["recorded_by_verified_identity_ref"] is None
+    _stored_blocked = store.fetch_rows(
+        "command_attempt_result_event", {"command_id": "cmd-fade-3"})
+    assert _stored_blocked and \
+        _stored_blocked[0]["executor_verified_identity_ref"] == \
+        executor["identity_registration_id"]
+    results.append(("replay-redaction-blocked", "OK",
+                    "the BLOCKED replay returns the terminal row "
+                    "with every *_verified_identity_ref=None; the "
+                    "stored row keeps the real refs"))
+
+    # -- round-7 supplement item 2: MANUAL scan malformed stored key ---------
+    # The fresh-schema CHECK makes a non-dict exact_proposal_key
+    # unplantable in THIS schema, so the negative runs against a
+    # legacy-shaped scratch schema whose exact-key CHECK the step
+    # drops itself (the old-schema store stand-in).  The scratch
+    # schema is left in place as evidence.
+    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r20_legacykey")
+    assert not legacy_store.schema_exists()
+    legacy_store.create_schema_and_tables()
+    with legacy_store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'ALTER TABLE "cmd_iso_slice1_r20_legacykey".'
+                '"proposal_registration" DROP CONSTRAINT '
+                "proposal_registration_exact_key_shape")
+    legacy_binding = legacy_store.derive_environment_binding(
+        "ISOLATED", "slice1-r20-legacykey")
+    legacy_svc = CmdChainService(legacy_store, legacy_binding)
+    legacy_scope = legacy_binding.binding_digest
+    _lseed_fields = {
+        "allowed_formal_history_domains": (),
+        "credential_binding_ref": "cred-registrar-legacy",
+        "db_role_name": "role_registrar-legacy",
+        "environment_scope": legacy_scope,
+        "identity_provider_ref": "isolated-probe-idp",
+        "identity_registration_id": "idir-seed-registrar-legacy",
+        "principal_id": "registrar-legacy",
+        "principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "verified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    _lseed_row = dict(_lseed_fields)
+    _lseed_row["allowed_formal_history_domains"] = []
+    _lseed_row["registration_digest"] = digest_of(
+        "TrustedIdentityRegistration", _lseed_fields)
+    legacy_store.insert_row("trusted_identity_registration",
+                            _lseed_row)
+    legacy_registrar = {
+        "principal_id": "registrar-legacy",
+        "principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "identity_registration_id": "idir-seed-registrar-legacy"}
+    legacy_manual = legacy_svc.register_identity(
+        principal_id="manual-legacy", principal_kind="MANUAL_PROPOSER",
+        environment_scope=legacy_scope,
+        db_role_name="role_manual-legacy",
+        credential_binding_ref="cred-manual-legacy",
+        identity_provider_ref="isolated-probe-idp",
+        registrar=legacy_registrar)
+    legacy_mp = legacy_svc.register_manual_proposal(
+        command_kind="ANNOTATE_MAINLINE", proposer=legacy_manual,
+        physical_subject_ref="subject-legacy-1", payload={},
+        payload_digest="f" * 64, evidence_refs=("ev-legacy",))
+    legacy_store.insert_row("proposal_registration", {
+        "registration_id": "reg-legacy-malformed",
+        "environment_binding_digest": legacy_scope,
+        # The store JSON-encodes only dict / list values; the
+        # planted JSON string scalar is passed pre-encoded so the
+        # jsonb column stores a string, not an object.
+        "exact_proposal_key": '"not-a-dict"',
+        "proposal_id": "prop-legacy-other",
+        "proposal_kind": "ANNOTATE_MAINLINE",
+        "proposal_source_kind": "MANUAL",
+        "proposal_version": 1,
+        "proposal_digest": "e" * 64,
+        "pinned_version_ref": None,
+        "producer_module": None,
+        "producer_principal_id": legacy_manual["principal_id"],
+        "producer_principal_kind": "MANUAL_PROPOSER",
+        "producer_verified_identity_ref":
+            legacy_manual["identity_registration_id"],
+        "original_trade_date": None,
+        "target_identity_key": "subject-legacy-1",
+        "resolved_command_kind": "ANNOTATE_MAINLINE",
+        "source_blocked_reason": None,
+        "registered_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+        "registration_digest": "0" * 64})
+    _expect_error(
+        lambda: legacy_svc.register_proposal(
+            exact_key=ExactProposalKey(
+                "MANUAL_PROPOSER", "prop-legacy-manual",
+                legacy_mp["manual_proposal_id"]),
+            proposal_kind="ANNOTATE_MAINLINE",
+            proposal_source_kind="MANUAL", proposal_version=1,
+            proposal_digest="f" * 64,
+            producer_module="MANUAL_PROPOSER", producer=legacy_manual,
+            target_identity_key="subject-legacy-1"),
+        "manual-scan-malformed-stored-key", results,
+        must_contain="malformed")
+    _lm_audits = [r for r in legacy_store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"failure_code": "PROPOSAL_SOURCE_REJECTED"})
+        if "stored-key-malformed" in r["failure_detail_ref"]]
+    assert len(_lm_audits) == 1, _lm_audits
+    results.append(("manual-scan-malformed-key-audited", "OK",
+                    "a MANUAL registration whose stored "
+                    "exact_proposal_key is a non-dict (legacy "
+                    "schema) is refused by the consumption scan "
+                    "as _MalformedStoredKeyError WITH the "
+                    "ADMISSION_REJECTION audit, not a bare "
+                    "AttributeError"))
 
     # -- public 0/0/0 + pre-existing tables untouched ---------------------------
     public_after = _public_snapshot(store)
