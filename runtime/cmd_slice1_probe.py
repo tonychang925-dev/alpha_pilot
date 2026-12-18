@@ -6,11 +6,16 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r2_20261218``.  The probe NEVER
-drops or recreates an existing schema: if the schema already exists it
-refuses to run, so a completed run's evidence stays intact for PM /
-Codex inspection (pre-review M7).  No doubles at any layer: every step
-goes through CmdChainService -> CmdLedgerStore -> real PostgreSQL.
+the isolated schema ``cmd_iso_slice1_r5_20261218`` (round-2 repair run;
+the r1/r2 schemas are preserved untouched as earlier delivery evidence,
+r3 remains as the aborted first repair attempt's record, and r4 as a
+complete run whose two review rejections fired at the evidence gate
+rather than the labelled gate).
+The probe NEVER drops or recreates an existing schema: if the schema
+already exists it refuses to run, so a completed run's evidence stays
+intact for PM / Codex inspection (pre-review M7).  No doubles at any
+layer: every step goes through CmdChainService -> CmdLedgerStore ->
+real PostgreSQL.
 
 Coverage honesty: APPLIED write-set rows (CMD-T01a etc.) need slice-2
 domain executors and stay NOT_RUN; this probe asserts the skeleton
@@ -34,16 +39,18 @@ import os
 from datetime import date, datetime, timezone
 
 from core.contracts.cmd import (
+    DIGEST_KEY_SETS,
     CmdContractError,
     ExactProposalKey,
+    digest_of,
     execution_idempotency_key,
 )
 from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r2_20261218"
-RUN_SCOPE = "slice1-r2-20261218"
+SCHEMA = "cmd_iso_slice1_r5_20261218"
+RUN_SCOPE = "slice1-r5-20261218"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -77,7 +84,7 @@ def _draft_fields(*, command_id, command_kind, queue_version_id,
                   expected_effect_keys=(), parent_ledger_as_of=None,
                   known_prior_command_refs=(),
                   typed_payload=(("fade_source_kind", "FORMAL"),)):
-    return {
+    fields = {
         "affected_domains": tuple(affected_domains),
         "business_effective_date": date(2026, 12, 18),
         "command_group_id": None,
@@ -115,6 +122,25 @@ def _draft_fields(*, command_id, command_kind, queue_version_id,
         "created_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
         "draft_digest": "0" * 64,
     }
+    # Round-2 item 11: draft_digest must be the real computed
+    # CMD-COMMAND-DIGEST-v1 value; the service rejects a placeholder.
+    included, _excluded = DIGEST_KEY_SETS["CMD-COMMAND-DIGEST-v1"]
+    fields["draft_digest"] = digest_of(
+        "CMD-COMMAND-DIGEST-v1", {k: fields[k] for k in included})
+    return fields
+
+
+# SS3.1.2 fixed probe entry for the permanently blocked kinds: one
+# entry, target domain, command-path readback context, BLOCKED
+# expectation with empty key sets (round-2 item 4 typed shape).
+_PROBE_MATRIX_ENTRY = (
+    "REGISTRY_LIVE_IDENTITY",
+    "M09",
+    ("REGISTRY_LIVE_IDENTITY", "PRODUCED_IN_TRANSACTION", None,
+     "APPLIED_LOCAL_DATE", None, "REGISTRY_LEDGER_AS_OF",
+     "EQ_LEDGER_AS_OF", None, None, None),
+    ("BLOCKED", "UNKNOWN", (), (), (), None),
+)
 
 
 def _public_snapshot(store) -> dict:
@@ -165,11 +191,22 @@ def run_probe() -> dict:
     svc = CmdChainService(store, binding)
     scope = binding.binding_digest
 
+    registrar_holder: list = []
+
     def ident(pid, kind):
-        return svc.register_identity(
+        # Round-2 item 26: the first registration is the registrar
+        # bootstrap; every later registration is performed BY the
+        # verified registrar.
+        kwargs = {}
+        if registrar_holder:
+            kwargs["registrar"] = registrar_holder[0]
+        row = svc.register_identity(
             principal_id=pid, principal_kind=kind, environment_scope=scope,
             db_role_name=f"role_{pid}", credential_binding_ref=f"cred-{pid}",
-            identity_provider_ref="isolated-probe-idp")
+            identity_provider_ref="isolated-probe-idp", **kwargs)
+        if kind == "CMD_IDENTITY_REGISTRAR" and not registrar_holder:
+            registrar_holder.append(row)
+        return row
 
     registrar = ident("registrar-1", "CMD_IDENTITY_REGISTRAR")
     producer = ident("producer-1", "SYSTEM_PROPOSAL_PRODUCER")
@@ -213,18 +250,18 @@ def run_probe() -> dict:
         lambda: svc.register_manual_proposal(
             command_kind="CONFIRM_FADE", proposer=manual,
             physical_subject_ref="subject-manual-1", payload={},
-            payload_digest="f" * 64),
+            payload_digest="f" * 64, evidence_refs=("ev-manual-0",)),
         "manual-proposal-confirm-fade", results)
     _expect_error(
         lambda: svc.register_manual_proposal(
             command_kind="APPOINT_ROLE", proposer=manual,
             physical_subject_ref="subject-manual-1", payload={},
-            payload_digest="f" * 64),
+            payload_digest="f" * 64, evidence_refs=("ev-manual-0",)),
         "manual-proposal-appoint-role", results)
     mp = svc.register_manual_proposal(
         command_kind="ANNOTATE_MAINLINE", proposer=manual,
         physical_subject_ref="subject-manual-1", payload={"note": "probe"},
-        payload_digest="f" * 64)
+        payload_digest="f" * 64, evidence_refs=("ev-manual-1",))
     results.append(("manual-proposal-legal-six", "OK",
                     mp["manual_proposal_id"]))
 
@@ -292,7 +329,8 @@ def run_probe() -> dict:
     _expect_error(
         lambda: svc.submit_review(
             proposal_ref=pref, proposal_version=1,
-            proposal_digest="a" * 64, decision="REJECTED", reviewer=analyst),
+            proposal_digest="a" * 64, decision="REJECTED", reviewer=analyst,
+            evidence_refs=("ev-late",)),
         "review-after-confirmed", results)
 
     draft = svc.register_draft(
@@ -354,6 +392,7 @@ def run_probe() -> dict:
                     "no attempt/ledger residue before write-set stage"))
 
     # SS3.13 step 3: an APPLYING residue forbids any new attempt.
+    _residue_started = datetime(2026, 12, 18, tzinfo=timezone.utc)
     store.insert_row("command_attempt", {
         "attempt_id": "att-residue-1",
         "group_attempt_id": None,
@@ -366,7 +405,22 @@ def run_probe() -> dict:
         "executor_principal_kind": "CMD_EXECUTOR",
         "executor_verified_identity_ref": executor["identity_registration_id"],
         "environment_binding_digest": binding.binding_digest,
-        "started_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+        "attempt_started_at": _residue_started,
+        "attempt_digest": digest_of("CommandAttempt", {
+            "attempt_id": "att-residue-1",
+            "attempt_started_at": _residue_started,
+            "command_digest": draft["command_digest"],
+            "command_group_id": None,
+            "command_id": "cmd-fade-1",
+            "environment_binding": binding,
+            "execution_idempotency_key": execution_idempotency_key(
+                approval["approval_id"], "cmd-fade-1"),
+            "executor_principal_id": executor["principal_id"],
+            "executor_principal_kind": "CMD_EXECUTOR",
+            "executor_verified_identity_ref":
+                executor["identity_registration_id"],
+            "group_attempt_id": None,
+        }),
     })
     _expect_error(
         lambda: svc.execute(command_id="cmd-fade-1", executor=executor,
@@ -389,7 +443,8 @@ def run_probe() -> dict:
                            "previous_tenure_id": None})
     svc.submit_review(
         proposal_ref=prop_r["registration_id"], proposal_version=1,
-        proposal_digest="d" * 64, decision="REJECTED", reviewer=analyst)
+        proposal_digest="d" * 64, decision="REJECTED", reviewer=analyst,
+        evidence_refs=("ev-t21",))
     state, _ = svc.derive_queue_state(enq_r["queue_version_id"])
     assert state == "ANALYST_REJECTED"
     results.append(("CMD-T21", "OK", "analyst rejection terminates version"))
@@ -399,7 +454,8 @@ def run_probe() -> dict:
         svc.register_manual_proposal(
             command_kind=kind, proposer=manual,
             physical_subject_ref="subject-manual-1",
-            payload={"note": "probe"}, payload_digest="e" * 64)
+            payload={"note": "probe"}, payload_digest="e" * 64,
+            evidence_refs=("ev-manual-probe",))
         prop_b = svc.register_proposal(
             exact_key=ExactProposalKey("MANUAL_PROPOSER",
                                        f"prop-{kind.lower()}", "asset-v1"),
@@ -423,14 +479,14 @@ def run_probe() -> dict:
                 binding=binding,
                 target_domain=SnapshotDomain.REGISTRY_LIVE_IDENTITY,
                 affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,),
-                review_matrix=(("REGISTRY_LIVE_IDENTITY", "BLOCKED"),),
-                readback_matrix=(("REGISTRY_LIVE_IDENTITY", "BLOCKED"),)),
+                review_matrix=(_PROBE_MATRIX_ENTRY,),
+                readback_matrix=(_PROBE_MATRIX_ENTRY,)),
             builder=builder)
         _expect_error(
             lambda: svc.submit_review(
                 proposal_ref=prop_b["registration_id"], proposal_version=1,
                 proposal_digest="e" * 64, decision="CONFIRMED",
-                reviewer=analyst),
+                reviewer=analyst, evidence_refs=("ev-probe",)),
             f"probe-review-confirm-{kind}", results)
         _expect_error(
             lambda: svc.approve(command_id=cmd_b, owner=approver,
@@ -494,7 +550,8 @@ def run_probe() -> dict:
                            "identity_cycle_id": "cycle-1"})
     review3 = svc.submit_review(
         proposal_ref=prop3["registration_id"], proposal_version=1,
-        proposal_digest="1" * 64, decision="CONFIRMED", reviewer=analyst)
+        proposal_digest="1" * 64, decision="CONFIRMED", reviewer=analyst,
+        evidence_refs=("ev-3",))
     svc.register_draft(
         draft_fields=_draft_fields(
             command_id="cmd-fade-2", command_kind="CONFIRM_FADE",
@@ -514,13 +571,29 @@ def run_probe() -> dict:
                 f'UPDATE "{SCHEMA}"."owner_approval_record" '
                 "SET command_digest = %s WHERE command_id = %s",
                 ("9" * 64, "cmd-fade-2"))
-    out = svc.execute(command_id="cmd-fade-2", executor=executor,
-                      auditor=auditor, builder=builder)
-    assert out["state"] == "BLOCKED"
+    # Round-2 item 14: the tampered approval digest is caught by the
+    # SS3.13 step-2 foreign-digest scan -- which now includes the
+    # approval record and the decision events -- BEFORE any step-3
+    # short-circuit or the step-5 equality gate.  The refusal writes an
+    # ADMISSION_REJECTION audit and leaves the original objects
+    # untouched (no attempt, no trio, queue state unchanged).
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-2", executor=executor,
+                            auditor=auditor, builder=builder),
+        "execution-digest-mismatch", results)
+    refusals = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-2",
+         "failure_class": "ADMISSION_REJECTION",
+         "failure_code": "FOREIGN_DIGEST_REFUSAL"})
+    assert refusals, "step-2 foreign-digest refusal audit missing"
+    assert store.fetch_rows(
+        "command_attempt", {"command_id": "cmd-fade-2"}) == []
     state, _ = svc.derive_queue_state(enq3["queue_version_id"])
-    assert state == "COMMAND_BLOCKED"
+    assert state == "OWNER_APPROVED"
     results.append(("execution-digest-mismatch", "OK",
-                    "tampered approval rejected with auditor trio"))
+                    "tampered approval digest refused at SS3.13 step 2 "
+                    "(foreign-digest), original objects untouched"))
 
     # -- CAS conflict -> requeue (guard domains derived from the draft) -------
     key4 = ExactProposalKey("M09", "prop-fade-3", "asset-v1")
@@ -535,7 +608,8 @@ def run_probe() -> dict:
                            "identity_cycle_id": "cycle-1"})
     review4 = svc.submit_review(
         proposal_ref=prop4["registration_id"], proposal_version=1,
-        proposal_digest="2" * 64, decision="CONFIRMED", reviewer=analyst)
+        proposal_digest="2" * 64, decision="CONFIRMED", reviewer=analyst,
+        evidence_refs=("ev-4",))
     parent_as_of = datetime(2026, 12, 17, tzinfo=timezone.utc)
     svc.register_draft(
         draft_fields=_draft_fields(
@@ -658,7 +732,8 @@ def run_probe() -> dict:
         root_identity_refs=("root-probe-1",))
     review6 = svc.submit_review(
         proposal_ref=prop6["registration_id"], proposal_version=1,
-        proposal_digest="6" * 64, decision="CONFIRMED", reviewer=analyst)
+        proposal_digest="6" * 64, decision="CONFIRMED", reviewer=analyst,
+        evidence_refs=("ev-6",))
     svc.register_draft(
         draft_fields=_draft_fields(
             command_id="cmd-establish-1", command_kind="ESTABLISH_MAINLINE",

@@ -371,6 +371,32 @@ DIGEST_KEY_SETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ),
         ("audit_digest",),
     ),
+    # SS3.4 / SS7.4.1 true list (round-2 item 23): the attempt and its
+    # result event carry their own registered digests; round 1 computed
+    # ad-hoc digests under non-frozen field names instead.
+    "CommandAttempt": (
+        (
+            "attempt_id", "attempt_started_at", "command_digest",
+            "command_group_id", "command_id", "environment_binding",
+            "execution_idempotency_key", "executor_principal_id",
+            "executor_principal_kind", "executor_verified_identity_ref",
+            "group_attempt_id",
+        ),
+        ("attempt_digest",),
+    ),
+    "CommandAttemptResultEvent": (
+        (
+            "attempt_id", "attempt_result_event_id",
+            "attempt_termination_kind", "command_group_id", "command_id",
+            "execution_idempotency_key", "executor_principal_id",
+            "executor_principal_kind", "executor_verified_identity_ref",
+            "failure_audit_ref", "finished_at", "group_attempt_id",
+            "receipt_ref", "recorded_by_principal_id",
+            "recorded_by_principal_kind",
+            "recorded_by_verified_identity_ref", "result_status",
+        ),
+        ("result_digest",),
+    ),
 }
 
 
@@ -410,7 +436,13 @@ PERMANENTLY_BLOCKED_KINDS = frozenset({
     "CHANGE_SCOPE", "REVOKE_MAINLINE", "DELIST_MAINLINE",
 })
 
-PROPOSAL_SOURCE_KINDS = frozenset({"SYSTEM", "MANUAL", "DERIVATION"})
+# SS3.5 / SS4.4.1 proposal_source_kind closed set: exactly the four
+# frozen values (round-2 item 1).  Round 1 carried DERIVATION, which is
+# not a frozen source kind at all; OP_OPINION and ANALYST_R2_PROMOTION
+# were missing.
+PROPOSAL_SOURCE_KINDS = frozenset({
+    "SYSTEM", "MANUAL", "OP_OPINION", "ANALYST_R2_PROMOTION",
+})
 
 # SS3.5 closed proposal-source mapping (upstream proposal_kind literal ->
 # command_kind), copied verbatim from the SS3.5 table and the SS10.7.1
@@ -459,6 +491,13 @@ PRINCIPAL_KINDS = frozenset({
 REVIEW_DECISIONS = frozenset({"CONFIRMED", "REJECTED"})
 APPROVAL_DECISIONS = frozenset({"APPROVED", "NOT_APPROVED"})
 
+# SS10.3 / M10 FormalRoleType: the role_type component of the four role
+# commands closes at exactly these two values.  FORMAL_ZHONGJUN is in
+# the set but every zhongjun role command is UNKNOWN / BLOCKED until
+# UB-04 is decided (round-2 item 3): the closed-set check and the
+# zhongjun block both live at the mechanical subject-key entry.
+ROLE_TYPES = frozenset({"FORMAL_LEADER", "FORMAL_ZHONGJUN"})
+
 # SS3.3 approval_purpose_kind closed set (verbatim).
 APPROVAL_PURPOSE_KINDS = frozenset({
     "NORMAL_COMMAND_EXECUTION", "CORRECTION_REGISTRATION_ERROR",
@@ -476,15 +515,17 @@ DECISION_KINDS = frozenset({
     "WITHDRAW_BEFORE_EXECUTION", "CONFIRM_R2_FADE_CANDIDATE",
 })
 
-# SS10.7 derived queue states.  The design text closes eleven values; the
-# eleventh (R2_CANDIDATE_CONFIRMED_AWAITING_R1) belongs to the UB-16
-# appendix item (design point 23) and is outside the slice-1 baseline
-# confirmed by the PM pre-review (10 values).  R2 promotion therefore has
-# no state here and fails closed everywhere in slice 1.
+# SS10.7 derived queue states: exactly the eleven frozen values.
+# Round-2 ruling (issue #15 comment 7835315400): the frozen text's 11/13
+# sets (incl. R2_CANDIDATE_CONFIRMED_AWAITING_R1) govern; the round-1
+# pre-review's 10/12 count was the PM side's error.  Completing the set
+# does NOT unlock the R2 path: the R2 entry stays fail-closed in this
+# slice (definition completed, entry not opened).
 QUEUE_DERIVED_STATES = frozenset({
     "PENDING_REVIEW", "REVIEW_CONFIRMED", "ANALYST_REJECTED",
     "OWNER_APPROVED", "OWNER_NOT_APPROVED", "WITHDRAWN", "APPLIED",
     "COMMAND_BLOCKED", "HELD_FOR_REVIEW", "NOT_SELECTED",
+    "R2_CANDIDATE_CONFIRMED_AWAITING_R1",
 })
 
 # SS10.7.1 HELD primary diagnostics, priority order fixed by the design:
@@ -498,21 +539,24 @@ HELD_DIAGNOSTIC_PRIORITY = (
 )
 HELD_DIAGNOSTICS = frozenset(HELD_DIAGNOSTIC_PRIORITY)
 
-# SS10.6 QueueVersionEvent.event_kind closed set.  The design text closes
-# thirteen values; the thirteenth (OWNER_CONFIRMED_R2_FADE_CANDIDATE)
-# belongs to the UB-16 appendix item (design point 23) and is outside the
-# slice-1 baseline confirmed by the PM pre-review (12 values).
+# SS10.6 QueueVersionEvent.event_kind closed set: exactly the thirteen
+# frozen values (incl. OWNER_CONFIRMED_R2_FADE_CANDIDATE; see the ruling
+# note on QUEUE_DERIVED_STATES above).
 QUEUE_EVENT_KINDS = frozenset({
     "ENQUEUED_PENDING", "ENQUEUED_HELD", "HELD_RELEASED_TO_PRIOR_STATE",
     "MARKED_NOT_SELECTED", "ANALYST_CONFIRMED", "ANALYST_REJECTED",
     "OWNER_APPROVED", "OWNER_APPROVED_DIRECT", "OWNER_NOT_APPROVED",
     "WITHDRAWN", "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL",
+    "OWNER_CONFIRMED_R2_FADE_CANDIDATE",
 })
 
 # Queue event kinds after which a queue version is terminal (SS10.7).
+# OWNER_CONFIRMED_R2_FADE_CANDIDATE is terminal for its generation per
+# SS10.7.1: the derived state awaits the separate R1 promotion path.
 TERMINAL_QUEUE_EVENTS = frozenset({
     "ANALYST_REJECTED", "OWNER_NOT_APPROVED", "WITHDRAWN",
     "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL", "MARKED_NOT_SELECTED",
+    "OWNER_CONFIRMED_R2_FADE_CANDIDATE",
 })
 
 # SS3.4 CommandAttemptResultEvent.result_status closed set (verbatim);
@@ -695,6 +739,20 @@ def review_subject_key(command_kind: str, **parts) -> tuple:
             raise CmdContractError(f"ReviewSubjectKey[{command_kind}] missing {name}")
         return parts.get(name)
 
+    def need_role_type():
+        role = need("role_type")
+        value = role.value if hasattr(role, "value") else role
+        if value not in ROLE_TYPES:
+            raise CmdContractError(
+                f"role_type={value!r} outside closed set "
+                f"{sorted(ROLE_TYPES)} (SS10.3)")
+        if value == "FORMAL_ZHONGJUN":
+            raise CmdContractError(
+                "FORMAL_ZHONGJUN role commands are UNKNOWN / BLOCKED "
+                "until UB-04 is decided (SS3.5); fail-closed at the "
+                "subject-key entry (round-2 item 3)")
+        return role
+
     if command_kind == "ESTABLISH_MAINLINE":
         roots = tuple(sorted(set(need("canonical_member_root_ids"))))
         return (roots, command_kind)
@@ -712,10 +770,11 @@ def review_subject_key(command_kind: str, **parts) -> tuple:
                 need("annotation_kind"), command_kind)
     if command_kind == "APPOINT_ROLE":
         return (need("mainline_id"), need("identity_cycle_id"),
-                need("role_type"), parts.get("previous_tenure_id"), command_kind)
+                need_role_type(), parts.get("previous_tenure_id"),
+                command_kind)
     if command_kind in ("REPLACE_ROLE", "REVOKE_ROLE", "NORMAL_END_ROLE"):
         return (need("mainline_id"), need("identity_cycle_id"),
-                need("role_type"), need("target_tenure_id"), command_kind)
+                need_role_type(), need("target_tenure_id"), command_kind)
     if command_kind == "ADMIT_POOL_QUALIFICATION":
         return (need("qualification_key"),
                 parts.get("previous_qualification_segment_id"), command_kind)
@@ -770,10 +829,30 @@ def resolve_proposal_source(*, proposal_kind: str, proposal_source_kind: str,
                 f"MANUAL_PROPOSAL does not allow {proposal_kind}; the "
                 f"closed licence is {sorted(MANUAL_PROPOSAL_KINDS)} (SS3.5)")
         return proposal_kind, None
-    if proposal_source_kind == "DERIVATION":
+    if proposal_source_kind == "OP_OPINION":
+        # SS3.5 / SS4.4.1: an OP_OPINION registration records an AI_OP
+        # opinion only.  It never resolves to a command kind (resolved
+        # stays None) and the enqueue entry refuses it explicitly
+        # (round-2 item 1).
+        if producer_module != "AI_OP":
+            raise CmdContractError(
+                "OP_OPINION proposals require producer_module=AI_OP "
+                "(SS3.5)")
+        if proposal_kind != "OP_OPINION":
+            raise CmdContractError(
+                "OP_OPINION source requires proposal_kind=OP_OPINION "
+                "(SS3.5)")
+        return None, (
+            "OP_OPINION registers an opinion only; it never resolves "
+            "to a command and has no enqueue path (SS3.5)")
+    if proposal_source_kind == "ANALYST_R2_PROMOTION":
+        # SS3.5 / UB-16: the R2 promotion registration entry is defined
+        # by the frozen set but stays fail-closed in this slice; the
+        # definition is completed, the entry is not unlocked (round-2
+        # items 1 and 6).
         raise CmdContractError(
-            "DERIVATION proposals are not a CMD command source in slice 1 "
-            "(SS3.5); fail-closed")
+            "ANALYST_R2_PROMOTION registration entry is fail-closed in "
+            "slice 1 (SS3.5 / UB-16); definition completed, not unlocked")
     # SYSTEM sources: upstream literal mapping with per-module binding.
     if proposal_kind not in PROPOSAL_SOURCE_MAP:
         raise CmdContractError(
@@ -827,6 +906,15 @@ def resolve_proposal_source(*, proposal_kind: str, proposal_source_kind: str,
             raise CmdContractError(
                 "EXIT_POOL_QUALIFICATION requires producer_module=M11 "
                 "(SS3.5)")
+        if qualification_domain == "INDEPENDENT_TWO_BOARD":
+            # Round-2 item 2: the UB-15 block is symmetric -- the exit
+            # side is blocked exactly like the admission side (the
+            # SS3.5 EXIT_POOL_QUALIFICATION row marks the independent
+            # two-board qualification NOT_COVERED while the UB-15
+            # entry is closed).
+            raise CmdContractError(
+                "INDEPENDENT_TWO_BOARD exit entry stays BLOCKED until "
+                "the UB-15 appendix design is approved (SS3.5)")
     blocked = None
     if proposal_kind in SOURCE_BLOCKED_PROPOSAL_KINDS:
         blocked = "UB-04 zhongjun cardinality undecided; APPOINT_ROLE via " \
@@ -897,6 +985,16 @@ _SECTION54_ROWS: dict[str, tuple] = {
     "CONFIRM_FADE": (
         _D.FORMAL_FADE_CMD, (_D.FORMAL_FADE_CMD,), (_D.FORMAL_FADE_CMD,),
         (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE)),
+    # SS5.4 EXIT_LIVE row (round-2 item 32): round 1 omitted this row,
+    # so derive_section54_row("EXIT_LIVE") raised a bare KeyError.  The
+    # UB-14 variant (non-fade exit while the parent watermark holds an
+    # active pool segment) adds ACTIVE_POOL_T_MINUS_1 to the ledger set
+    # only; produced stays as here.
+    "EXIT_LIVE": (
+        _D.REGISTRY_LIVE_IDENTITY,
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+        (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE, _D.FORMAL_FADE_CMD),
+        ()),
     "ANNOTATE_MAINLINE": (
         _D.FORMAL_ANNOTATION, (_D.FORMAL_ANNOTATION,),
         (_D.FORMAL_ANNOTATION,),
@@ -1028,6 +1126,10 @@ def derive_section54_row(command_kind: str, *,
         return Section54Shape(
             target, _sorted_domains(ledger + produced + carried),
             ledger, produced, carried)
+    if command_kind not in _SECTION54_ROWS:
+        raise CmdContractError(
+            f"no SS5.4 row for {command_kind} (round-2 item 32: a "
+            "missing row is a contract rejection, never a bare KeyError)")
     target, ledger, produced, carried = _SECTION54_ROWS[command_kind]
     if command_kind == "EXIT_LIVE" and exit_live_non_fade_with_active_pool:
         ledger = (_D.REGISTRY_LIVE_IDENTITY, _D.LIVE_SCOPE,
@@ -1098,6 +1200,142 @@ def derive_conflict_domains(command_kind: str, affected_domains) -> tuple:
             "(SS5.3)")
     guards = derive_cas_guard_domains(command_kind)
     return _sorted_domains(affected + guards)
+
+
+# ---------------------------------------------------------------------------
+# SS3.1.2 ReviewMatrixEntry typed shape (round-2 item 4).  Round 1
+# checked probe matrix entries as free 2-tuples; the frozen shape is the
+# 4-tuple (domain, consumer, TypedReadbackContext,
+# TypedExpectedSemantics) with the SS3.1.2 field tables, discriminant
+# pairings and per-domain fixed as-of literals enforced mechanically.
+# ---------------------------------------------------------------------------
+
+REVIEW_MATRIX_CONSUMERS = frozenset({"M09", "M10", "M11", "M13", "M14"})
+_READBACK_VERSION_KINDS = frozenset({
+    "PRODUCED_IN_TRANSACTION", "CARRIED_EXPLICIT_VERSION"})
+_READBACK_TRADE_DATE_KINDS = frozenset({
+    "APPLIED_LOCAL_DATE", "MANIFEST_TRADE_DATE", "EXPLICIT_DATE"})
+_READBACK_CUTOFF_RELATIONS = frozenset({
+    "EQ_LEDGER_AS_OF", "GE_LEDGER_AS_OF"})
+EXPECTED_READ_STATUSES = frozenset({
+    "COMPLETE", "PARTIAL", "UNKNOWN", "BLOCKED"})
+EXPECTED_ENUMERATION_STATUSES = frozenset({"VERIFIED", "UNKNOWN"})
+_MATRIX_DOMAIN_FILTERS = frozenset({"MAINLINE", "INDEPENDENT_TWO_BOARD"})
+
+# SS1.4.1 / SS1.4.2-B: expected_as_of_basis is a per-domain fixed literal.
+SNAPSHOT_AS_OF_BASIS_BY_DOMAIN = {
+    "PRIOR_ROLE_T_MINUS_1": "T_MINUS_1_PRIOR_ANCHOR",
+    "ACTIVE_POOL_T_MINUS_1": "T_MINUS_1_POOL_BASELINE",
+    "OBSERVATION_POOL_T_MINUS_1": "T_MINUS_1_POOL_BASELINE",
+    "SAME_DAY_ROLE_AS_OF_T": "LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T",
+    "REGISTRY_LIVE_IDENTITY": "REGISTRY_LEDGER_AS_OF",
+    "LIVE_SCOPE": "LIVE_SCOPE_LEDGER_AS_OF",
+    "FORMAL_FADE_CMD": "FORMAL_FADE_LEDGER_AS_OF",
+    "FORMAL_ANNOTATION": "FORMAL_ANNOTATION_LEDGER_AS_OF",
+}
+
+
+def validate_review_matrix_entry(entry) -> tuple:
+    """Validate one SS3.1.2 ReviewMatrixEntry; return it normalized.
+
+    entry = (domain, consumer, request_context, expected_semantics);
+    request_context is the 10-field TypedReadbackContext tuple and
+    expected_semantics the 6-field TypedExpectedSemantics tuple, both in
+    SS3.1.2 table order.  Any shape, closed-set, pairing or
+    fixed-literal violation raises CmdContractError.
+    """
+    if not isinstance(entry, (tuple, list)) or len(entry) != 4:
+        raise CmdContractError(
+            "ReviewMatrixEntry must be the SS3.1.2 4-tuple (domain, "
+            "consumer, request_context, expected_semantics)")
+    domain_raw, consumer, context, semantics = entry
+    domain = _domain_value(domain_raw)
+    if domain not in SNAPSHOT_AS_OF_BASIS_BY_DOMAIN:
+        raise CmdContractError(
+            f"ReviewMatrixEntry domain {domain!r} is not a snapshot domain")
+    _closed(consumer, REVIEW_MATRIX_CONSUMERS, "ReviewMatrixEntry consumer")
+    if not isinstance(context, (tuple, list)) or len(context) != 10:
+        raise CmdContractError(
+            "TypedReadbackContext must be the SS3.1.2 10-field tuple")
+    (ctx_domain, version_kind, carried_version, trade_date_kind,
+     explicit_date, as_of_basis, cutoff_relation, mainline_filter,
+     root_filter, domain_filter) = context
+    if _domain_value(ctx_domain) != domain:
+        raise CmdContractError(
+            "TypedReadbackContext.snapshot_domain must equal the entry "
+            "domain (SS3.1.2)")
+    _closed(version_kind, _READBACK_VERSION_KINDS, "expected_version_kind")
+    _closed(trade_date_kind, _READBACK_TRADE_DATE_KINDS,
+            "expected_trade_date_kind")
+    _closed(cutoff_relation, _READBACK_CUTOFF_RELATIONS, "cutoff_relation")
+    if version_kind == "PRODUCED_IN_TRANSACTION":
+        if carried_version is not None:
+            raise CmdContractError(
+                "PRODUCED_IN_TRANSACTION forbids carried_snapshot_version "
+                "(SS3.1.2)")
+        if trade_date_kind not in ("APPLIED_LOCAL_DATE",
+                                   "MANIFEST_TRADE_DATE"):
+            raise CmdContractError(
+                "the command path pairs PRODUCED_IN_TRANSACTION with "
+                "APPLIED_LOCAL_DATE / MANIFEST_TRADE_DATE (SS3.1.2)")
+        if explicit_date is not None:
+            raise CmdContractError(
+                "explicit_trade_date must be None unless the trade-date "
+                "kind is EXPLICIT_DATE (SS3.1.2)")
+    else:  # CARRIED_EXPLICIT_VERSION
+        if type(carried_version) is not str or not carried_version \
+                or carried_version == "latest":
+            raise CmdContractError(
+                "CARRIED_EXPLICIT_VERSION requires an explicit "
+                "carried_snapshot_version, never 'latest' (SS3.1.2)")
+        if trade_date_kind != "EXPLICIT_DATE" \
+                or type(explicit_date) is not date:
+            raise CmdContractError(
+                "CARRIED_EXPLICIT_VERSION pairs with EXPLICIT_DATE and "
+                "a concrete explicit_trade_date (SS3.1.2)")
+    if as_of_basis != SNAPSHOT_AS_OF_BASIS_BY_DOMAIN[domain]:
+        raise CmdContractError(
+            f"expected_as_of_basis for {domain} is fixed to "
+            f"{SNAPSHOT_AS_OF_BASIS_BY_DOMAIN[domain]!r} (SS1.4.1)")
+    for name, value in (("mainline_id_filter", mainline_filter),
+                        ("root_id_filter", root_filter)):
+        if value is not None and (type(value) is not str or not value):
+            raise CmdContractError(
+                f"{name} must be None or a non-empty str (SS3.1.2)")
+    if domain_filter is not None:
+        _closed(domain_filter, _MATRIX_DOMAIN_FILTERS, "domain_filter")
+    if not isinstance(semantics, (tuple, list)) or len(semantics) != 6:
+        raise CmdContractError(
+            "TypedExpectedSemantics must be the SS3.1.2 6-field tuple")
+    (read_status, enumeration_status, present_keys, absent_keys,
+     unknown_keys, legal_empty) = semantics
+    _closed(read_status, EXPECTED_READ_STATUSES, "expected_read_status")
+    _closed(enumeration_status, EXPECTED_ENUMERATION_STATUSES,
+            "expected_enumeration_status")
+    key_sets = []
+    for name, keys in (("expected_present_object_keys", present_keys),
+                       ("expected_absent_object_keys", absent_keys),
+                       ("expected_unknown_object_keys", unknown_keys)):
+        if not isinstance(keys, (tuple, list)):
+            raise CmdContractError(
+                f"{name} must be a tuple of object keys (SS3.1.2)")
+        key_sets.append({canonical_encode(k) for k in keys})
+    if key_sets[0] & key_sets[1] or key_sets[0] & key_sets[2] \
+            or key_sets[1] & key_sets[2]:
+        raise CmdContractError(
+            "expected present / absent / unknown object key sets must "
+            "be pairwise disjoint (SS2.2.3)")
+    if legal_empty is not None and type(legal_empty) is not bool:
+        raise CmdContractError(
+            "expected_is_verified_legal_empty must be bool or None "
+            "(SS3.1.2)")
+    if read_status != "COMPLETE" and legal_empty is not None:
+        raise CmdContractError(
+            "expected_is_verified_legal_empty must be None unless "
+            "expected_read_status is COMPLETE (SS3.1.2)")
+    return (domain, consumer, tuple(context),
+            (read_status, enumeration_status, tuple(present_keys),
+             tuple(absent_keys), tuple(unknown_keys), legal_empty))
 
 
 # ---------------------------------------------------------------------------

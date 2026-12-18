@@ -102,6 +102,8 @@ class DigestKeySetsTest(unittest.TestCase):
             "AppliedCommandReceipt": (13, 1),
             "PublicationSet": (8, 1),
             "FailedAttemptAuditRecord": (16, 1),
+            "CommandAttempt": (11, 1),
+            "CommandAttemptResultEvent": (17, 1),
         }
         for name, (inc, exc) in expected.items():
             included, excluded = DIGEST_KEY_SETS[name]
@@ -135,6 +137,18 @@ class SubjectKeyTest(unittest.TestCase):
             role_type="FORMAL_LEADER", previous_tenure_id=None)
         self.assertEqual(("m1", "c1", "FORMAL_LEADER", None, "APPOINT_ROLE"),
                          key)
+
+    def test_zhongjun_role_type_blocked_at_subject_key(self):
+        # Round-2 item 3: role_type closed set enforced at the
+        # mechanical entry; FORMAL_ZHONGJUN is in the set but blocked.
+        with self.assertRaises(CmdContractError):
+            review_subject_key(
+                "APPOINT_ROLE", mainline_id="m1", identity_cycle_id="c1",
+                role_type="FORMAL_ZHONGJUN", previous_tenure_id=None)
+        with self.assertRaises(CmdContractError):
+            review_subject_key(
+                "REVOKE_ROLE", mainline_id="m1", identity_cycle_id="c1",
+                role_type="SOMETHING_ELSE", target_tenure_id="t1")
 
 
 class Section54Test(unittest.TestCase):
@@ -179,6 +193,24 @@ class Section54Test(unittest.TestCase):
         self.assertEqual("FORMAL_FADE_CMD", row.target_domain)
         self.assertEqual(3, len(row.ledger_write_domains))
 
+    def test_full_row_exit_live(self):
+        # Round-2 item 32: the EXIT_LIVE row exists (round 1 raised a
+        # bare KeyError); the UB-14 variant widens the ledger set only.
+        from core.contracts.cmd import derive_section54_row
+        row = derive_section54_row("EXIT_LIVE")
+        self.assertEqual("REGISTRY_LIVE_IDENTITY", row.target_domain)
+        self.assertEqual(
+            ("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE", "FORMAL_FADE_CMD"),
+            row.ledger_write_domains)
+        self.assertEqual(row.ledger_write_domains,
+                         row.produced_snapshot_domains)
+        self.assertEqual((), row.carried_companion_domains)
+        wide = derive_section54_row(
+            "EXIT_LIVE", exit_live_non_fade_with_active_pool=True)
+        self.assertEqual(4, len(wide.ledger_write_domains))
+        self.assertIn("ACTIVE_POOL_T_MINUS_1", wide.ledger_write_domains)
+        self.assertEqual(3, len(wide.produced_snapshot_domains))
+
 
 class ClosedSetsTest(unittest.TestCase):
     """Pre-review M5: every closed set asserted value-by-value against
@@ -196,15 +228,18 @@ class ClosedSetsTest(unittest.TestCase):
             "RW_OBSERVATION_PRODUCER", "TEMP_ASSET_ASSEMBLER",
         }, set(PRINCIPAL_KINDS))
 
-    def test_queue_derived_states_10(self):
+    def test_queue_derived_states_11(self):
+        # Round-2 ruling (7835315400): the frozen 11 values govern;
+        # the round-1 10-value count was the pre-review side's error.
         from core.contracts.cmd import QUEUE_DERIVED_STATES
         self.assertEqual({
             "PENDING_REVIEW", "REVIEW_CONFIRMED", "ANALYST_REJECTED",
             "OWNER_APPROVED", "OWNER_NOT_APPROVED", "WITHDRAWN", "APPLIED",
             "COMMAND_BLOCKED", "HELD_FOR_REVIEW", "NOT_SELECTED",
+            "R2_CANDIDATE_CONFIRMED_AWAITING_R1",
         }, set(QUEUE_DERIVED_STATES))
 
-    def test_queue_event_kinds_12(self):
+    def test_queue_event_kinds_13(self):
         from core.contracts.cmd import QUEUE_EVENT_KINDS
         self.assertEqual({
             "ENQUEUED_PENDING", "ENQUEUED_HELD",
@@ -212,7 +247,15 @@ class ClosedSetsTest(unittest.TestCase):
             "ANALYST_CONFIRMED", "ANALYST_REJECTED", "OWNER_APPROVED",
             "OWNER_APPROVED_DIRECT", "OWNER_NOT_APPROVED", "WITHDRAWN",
             "COMMAND_APPLIED", "COMMAND_BLOCKED_TERMINAL",
+            "OWNER_CONFIRMED_R2_FADE_CANDIDATE",
         }, set(QUEUE_EVENT_KINDS))
+
+    def test_proposal_source_kinds_four(self):
+        # SS3.5 / SS4.4.1 frozen four; DERIVATION is not a source kind.
+        from core.contracts.cmd import PROPOSAL_SOURCE_KINDS
+        self.assertEqual({
+            "SYSTEM", "MANUAL", "OP_OPINION", "ANALYST_R2_PROMOTION",
+        }, set(PROPOSAL_SOURCE_KINDS))
 
     def test_attempt_sets(self):
         from core.contracts.cmd import (
@@ -326,6 +369,88 @@ class SourceMapTest(unittest.TestCase):
             proposal_source_kind="SYSTEM", producer_module="M10")
         self.assertEqual("APPOINT_ROLE", kind)
         self.assertIsNotNone(blocked)
+
+    def test_op_opinion_registers_opinion_only(self):
+        from core.contracts.cmd import resolve_proposal_source
+        kind, blocked = resolve_proposal_source(
+            proposal_kind="OP_OPINION", proposal_source_kind="OP_OPINION",
+            producer_module="AI_OP")
+        self.assertIsNone(kind)
+        self.assertIsNotNone(blocked)
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="OP_OPINION",
+                proposal_source_kind="OP_OPINION", producer_module="M09")
+
+    def test_analyst_r2_promotion_entry_fail_closed(self):
+        from core.contracts.cmd import resolve_proposal_source
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="ANALYST_R2_PROMOTION",
+                proposal_source_kind="ANALYST_R2_PROMOTION",
+                producer_module="M09")
+
+    def test_exit_pool_two_board_symmetrically_blocked(self):
+        from core.contracts.cmd import resolve_proposal_source
+        with self.assertRaises(CmdContractError):
+            resolve_proposal_source(
+                proposal_kind="EXIT_RECOMMENDED_MA10_BREAK",
+                proposal_source_kind="SYSTEM", producer_module="M11",
+                qualification_domain="INDEPENDENT_TWO_BOARD")
+
+
+class ReviewMatrixEntryTest(unittest.TestCase):
+    """Round-2 item 4: SS3.1.2 typed ReviewMatrixEntry validation."""
+
+    _CTX = ("REGISTRY_LIVE_IDENTITY", "PRODUCED_IN_TRANSACTION", None,
+            "APPLIED_LOCAL_DATE", None, "REGISTRY_LEDGER_AS_OF",
+            "EQ_LEDGER_AS_OF", None, None, None)
+    _SEM = ("BLOCKED", "UNKNOWN", (), (), (), None)
+
+    def test_probe_shape_accepted(self):
+        from core.contracts.cmd import validate_review_matrix_entry
+        entry = validate_review_matrix_entry(
+            ("REGISTRY_LIVE_IDENTITY", "M09", self._CTX, self._SEM))
+        self.assertEqual("REGISTRY_LIVE_IDENTITY", entry[0])
+        self.assertEqual("BLOCKED", entry[3][0])
+
+    def test_free_two_tuple_rejected(self):
+        from core.contracts.cmd import validate_review_matrix_entry
+        with self.assertRaises(CmdContractError):
+            validate_review_matrix_entry(
+                ("REGISTRY_LIVE_IDENTITY", "BLOCKED"))
+
+    def test_pairing_and_fixed_literal_enforced(self):
+        from core.contracts.cmd import validate_review_matrix_entry
+        bad_ctx = ("REGISTRY_LIVE_IDENTITY", "PRODUCED_IN_TRANSACTION",
+                   "snap-v1", "APPLIED_LOCAL_DATE", None,
+                   "REGISTRY_LEDGER_AS_OF", "EQ_LEDGER_AS_OF",
+                   None, None, None)
+        with self.assertRaises(CmdContractError):
+            validate_review_matrix_entry(
+                ("REGISTRY_LIVE_IDENTITY", "M09", bad_ctx, self._SEM))
+        bad_basis = ("REGISTRY_LIVE_IDENTITY",
+                     "PRODUCED_IN_TRANSACTION", None,
+                     "APPLIED_LOCAL_DATE", None, "WRONG_BASIS",
+                     "EQ_LEDGER_AS_OF", None, None, None)
+        with self.assertRaises(CmdContractError):
+            validate_review_matrix_entry(
+                ("REGISTRY_LIVE_IDENTITY", "M09", bad_basis, self._SEM))
+        bad_sem = ("BLOCKED", "UNKNOWN", (), (), (), True)
+        with self.assertRaises(CmdContractError):
+            validate_review_matrix_entry(
+                ("REGISTRY_LIVE_IDENTITY", "M09", self._CTX, bad_sem))
+
+    def test_carried_explicit_version_shape(self):
+        from core.contracts.cmd import validate_review_matrix_entry
+        ctx = ("LIVE_SCOPE", "CARRIED_EXPLICIT_VERSION", "snap-v7",
+               "EXPLICIT_DATE", date(2026, 12, 17),
+               "LIVE_SCOPE_LEDGER_AS_OF", "GE_LEDGER_AS_OF",
+               None, None, None)
+        sem = ("COMPLETE", "VERIFIED", (), (), (), True)
+        entry = validate_review_matrix_entry(
+            ("LIVE_SCOPE", "M11", ctx, sem))
+        self.assertEqual("LIVE_SCOPE", entry[0])
 
 
 class CasGuardTest(unittest.TestCase):

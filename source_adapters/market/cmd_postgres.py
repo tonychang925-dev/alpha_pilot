@@ -106,7 +106,26 @@ class CmdStoreError(RuntimeError):
     """Store I/O failure surfaced explicitly (never swallowed)."""
 
 
+class CmdUniqueViolation(CmdStoreError):
+    """A UNIQUE constraint fired (pgcode 23505).
+
+    Round-2 item 13: the service layer resolves a submission-key
+    collision explicitly -- same digest replays, different digest is
+    rejected -- so the store must surface the violation distinctly
+    instead of folding it into a generic I/O error.
+    """
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    return getattr(exc, "pgcode", None) == "23505"
+
+
 def require_isolated_schema(schema: str) -> str:
+    # Round-2 item 25: a non-str schema is a contract rejection, not a
+    # TypeError leaking out of the regex match.
+    if type(schema) is not str:
+        raise CmdContractError(
+            f"schema must be a str, got {type(schema).__name__}")
     if not _IDENTIFIER.match(schema) or len(schema) > 63:
         raise CmdContractError(f"invalid schema identifier: {schema!r}")
     if schema in _FORBIDDEN_SCHEMAS or not _ISOLATED_SCHEMA.match(schema):
@@ -154,18 +173,17 @@ _DDL = (
         proposal_source_kind text NOT NULL,
         proposal_version int NOT NULL,
         proposal_digest text NOT NULL,
-        pinned_version_ref text NOT NULL,
-        producer_module text NOT NULL,
+        pinned_version_ref text,
+        producer_module text,
         producer_principal_id text NOT NULL,
         producer_principal_kind text NOT NULL,
         producer_verified_identity_ref text NOT NULL,
         original_trade_date date,
         target_identity_key text,
-        resolved_command_kind text NOT NULL,
+        resolved_command_kind text,
         source_blocked_reason text,
         registered_at timestamptz NOT NULL,
-        registration_digest text NOT NULL,
-        UNIQUE (environment_binding_digest, proposal_id, pinned_version_ref)
+        registration_digest text NOT NULL
     )
     """,
     """
@@ -179,6 +197,7 @@ _DDL = (
         physical_subject_ref text NOT NULL,
         payload jsonb NOT NULL,
         payload_digest text NOT NULL,
+        evidence_refs jsonb NOT NULL DEFAULT '[]'::jsonb,
         created_at timestamptz NOT NULL
     )
     """,
@@ -197,7 +216,7 @@ _DDL = (
     """
     CREATE TABLE IF NOT EXISTS {t} (
         queue_version_id text PRIMARY KEY,
-        theme_id text NOT NULL,
+        theme_id text,
         environment_binding_digest text NOT NULL,
         proposal_ref text NOT NULL,
         proposal_version int NOT NULL,
@@ -309,6 +328,7 @@ _DDL = (
         approval_decision text NOT NULL,
         approval_purpose_kind text NOT NULL,
         command_digest text NOT NULL,
+        approved_command_item_id text,
         review_ref text,
         review_digest text,
         review_mode text NOT NULL,
@@ -352,12 +372,13 @@ _DDL = (
         executor_principal_kind text NOT NULL,
         executor_verified_identity_ref text NOT NULL,
         environment_binding_digest text NOT NULL,
-        started_at timestamptz NOT NULL
+        attempt_started_at timestamptz NOT NULL,
+        attempt_digest text NOT NULL
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS {t} (
-        result_event_id text PRIMARY KEY,
+        attempt_result_event_id text PRIMARY KEY,
         attempt_id text NOT NULL,
         group_attempt_id text,
         command_group_id text,
@@ -366,11 +387,15 @@ _DDL = (
         result_status text NOT NULL,
         attempt_termination_kind text,
         failure_audit_ref text,
+        receipt_ref text,
+        executor_principal_id text NOT NULL,
+        executor_principal_kind text NOT NULL,
+        executor_verified_identity_ref text NOT NULL,
         recorded_by_principal_id text NOT NULL,
         recorded_by_principal_kind text NOT NULL,
         recorded_by_verified_identity_ref text NOT NULL,
         finished_at timestamptz NOT NULL,
-        event_digest text NOT NULL
+        result_digest text NOT NULL
     )
     """,
     """
@@ -403,6 +428,7 @@ _DDL = (
         target_identity_key text NOT NULL,
         environment_binding_digest text NOT NULL,
         execution_idempotency_key text NOT NULL UNIQUE,
+        command_digest text,
         approval_ref text NOT NULL,
         conflict_domains jsonb NOT NULL,
         payload_digest text NOT NULL,
@@ -494,6 +520,142 @@ _TABLES = (
     "snapshot_version_registry", "formal_history_snapshot",
 )
 
+# Round-2 item 31: per-table column whitelist.  insert_row / fetch_rows
+# interpolate column names into SQL; round 1 passed caller keys through
+# unchecked.  Every row key, WHERE key and ORDER BY term must belong to
+# the table's frozen column set.
+_TABLE_COLUMNS: dict[str, frozenset] = {
+    "trusted_identity_registration": frozenset({
+        "identity_registration_id", "principal_id", "principal_kind",
+        "environment_scope", "db_role_name", "credential_binding_ref",
+        "identity_provider_ref", "allowed_formal_history_domains",
+        "verified_at", "registration_digest"}),
+    "identity_revocation_event": frozenset({
+        "revocation_event_id", "identity_registration_id", "revoked_at",
+        "revoker_principal_id", "revoker_principal_kind",
+        "revoker_verified_identity_ref", "event_digest"}),
+    "proposal_registration": frozenset({
+        "registration_id", "environment_binding_digest",
+        "exact_proposal_key", "proposal_id", "proposal_kind",
+        "proposal_source_kind", "proposal_version", "proposal_digest",
+        "pinned_version_ref", "producer_module", "producer_principal_id",
+        "producer_principal_kind", "producer_verified_identity_ref",
+        "original_trade_date", "target_identity_key",
+        "resolved_command_kind", "source_blocked_reason", "registered_at",
+        "registration_digest"}),
+    "manual_proposal": frozenset({
+        "manual_proposal_id", "environment_binding_digest", "command_kind",
+        "proposer_principal_id", "proposer_principal_kind",
+        "proposer_verified_identity_ref", "physical_subject_ref",
+        "payload", "payload_digest", "evidence_refs", "created_at"}),
+    "queue_theme_registration": frozenset({
+        "theme_id", "environment_binding_digest", "subject_key_digest",
+        "subject_key", "root_identity_refs", "group_member_subject_keys",
+        "registered_at"}),
+    "queue_version_registration": frozenset({
+        "queue_version_id", "theme_id", "environment_binding_digest",
+        "proposal_ref", "proposal_version", "proposal_digest",
+        "queue_generation", "prior_queue_version_id", "requeue_reason",
+        "registered_at"}),
+    "queue_version_event": frozenset({
+        "seq", "event_id", "queue_version_id",
+        "environment_binding_digest", "theme_id", "event_kind",
+        "actor_principal_id", "actor_principal_kind",
+        "actor_verified_identity_ref", "held_diagnostics",
+        "linked_record_kind", "linked_record_ref",
+        "prior_queue_version_id", "requeue_reason", "occurred_at",
+        "event_digest"}),
+    "queue_theme_assignment_event": frozenset({
+        "assignment_event_id", "proposal_ref", "proposal_version",
+        "from_theme_id", "to_theme_id", "queue_version_id",
+        "actor_principal_id", "actor_principal_kind",
+        "actor_verified_identity_ref", "occurred_at", "event_digest"}),
+    "analyst_review_record": frozenset({
+        "review_id", "environment_binding_digest", "proposal_ref",
+        "proposal_version", "proposal_digest", "review_decision",
+        "review_evidence_refs", "reviewer_principal_id",
+        "reviewer_principal_kind", "reviewer_verified_identity_ref",
+        "reviewed_at", "review_digest"}),
+    "command_draft": frozenset({
+        "command_id", "command_group_id", "command_kind", "target_domain",
+        "target_identity_key", "queue_version_id", "proposal_ref",
+        "proposal_version", "proposal_digest",
+        "environment_binding_digest", "submission_idempotency_key",
+        "submitter_principal_id", "submitter_principal_kind",
+        "submitter_verified_identity_ref", "payload", "command_digest",
+        "draft_digest", "created_at"}),
+    "command_group": frozenset({
+        "command_group_id", "environment_binding_digest",
+        "group_proposal_ref", "group_proposal_digest", "member_command_ids",
+        "execution_order", "builder_principal_id", "builder_principal_kind",
+        "builder_verified_identity_ref", "group_digest", "created_at"}),
+    "owner_approval_record": frozenset({
+        "approval_id", "command_id", "command_group_id",
+        "approval_decision", "approval_purpose_kind", "command_digest",
+        "approved_command_item_id", "review_ref", "review_digest",
+        "review_mode", "direct_ruling_basis_refs",
+        "direct_ruling_declaration", "owner_principal_id",
+        "owner_principal_kind", "owner_verified_identity_ref",
+        "environment_binding_digest", "approved_at", "approval_digest"}),
+    "owner_decision_event": frozenset({
+        "decision_event_id", "approval_ref", "command_id",
+        "command_digest", "decision_kind", "owner_principal_id",
+        "owner_principal_kind", "owner_verified_identity_ref",
+        "environment_binding_digest", "reason_ref", "decided_at",
+        "decision_digest"}),
+    "command_attempt": frozenset({
+        "attempt_id", "group_attempt_id", "command_group_id", "command_id",
+        "execution_idempotency_key", "command_digest",
+        "executor_principal_id", "executor_principal_kind",
+        "executor_verified_identity_ref", "environment_binding_digest",
+        "attempt_started_at", "attempt_digest"}),
+    "command_attempt_result_event": frozenset({
+        "attempt_result_event_id", "attempt_id", "group_attempt_id",
+        "command_group_id", "command_id", "execution_idempotency_key",
+        "result_status", "attempt_termination_kind", "failure_audit_ref",
+        "receipt_ref", "executor_principal_id", "executor_principal_kind",
+        "executor_verified_identity_ref", "recorded_by_principal_id",
+        "recorded_by_principal_kind", "recorded_by_verified_identity_ref",
+        "finished_at", "result_digest"}),
+    "failed_attempt_audit_record": frozenset({
+        "failed_audit_id", "attempt_id", "command_id", "attempt_kind",
+        "failure_class", "failure_code", "failure_outcome",
+        "failure_detail_ref", "request_ref", "production_manifest_ref",
+        "rollback_confirmed", "principal_id", "principal_kind",
+        "principal_verified_identity_ref", "environment_binding_digest",
+        "observed_at", "audit_digest"}),
+    "command_ledger": frozenset({
+        "command_id", "command_group_id", "command_kind", "target_domain",
+        "target_identity_key", "environment_binding_digest",
+        "execution_idempotency_key", "command_digest", "approval_ref",
+        "conflict_domains", "payload_digest", "payload_ref",
+        "cmd_applied_at", "executor_principal_id", "executor_principal_kind",
+        "executor_verified_identity_ref", "row_payload",
+        "command_ledger_digest"}),
+    "domain_event_ledger": frozenset({
+        "domain_event_id", "command_id", "command_group_id",
+        "snapshot_domain", "object_key", "event_kind",
+        "event_mutation_kind", "event_body", "environment_binding_digest",
+        "cmd_applied_at", "executor_principal_id", "executor_principal_kind",
+        "executor_verified_identity_ref", "group_execution_order",
+        "event_digest"}),
+    "applied_command_receipt": frozenset({
+        "receipt_id", "command_id", "command_group_id", "approval_ref",
+        "command_digest", "execution_idempotency_key",
+        "publication_set_ref", "environment_binding_digest",
+        "cmd_applied_at", "row_payload", "receipt_digest"}),
+    "publication_set": frozenset({
+        "publication_set_id", "command_group_id", "command_ids",
+        "environment_binding_digest", "cmd_applied_at", "row_payload",
+        "publication_digest"}),
+    "snapshot_version_registry": frozenset({
+        "environment_binding_digest", "snapshot_domain",
+        "snapshot_version", "revision", "registration_digest"}),
+    "formal_history_snapshot": frozenset({
+        "environment_binding_digest", "snapshot_domain",
+        "snapshot_version", "content_digest", "snapshot"}),
+}
+
 
 class CmdLedgerStore:
     """Append-only CMD ledger store bound to one isolated schema."""
@@ -510,15 +672,21 @@ class CmdLedgerStore:
         pgpassfile: str | None = DEFAULT_PGPASSFILE,
     ) -> None:
         require_isolated_schema(schema)
-        if dsn is not None and _dsn_carries_secret(dsn):
+        if dsn is not None:
+            # Round-2 item 24: DSN input is disabled outright in this
+            # slice -- the connection target is pinned by the discrete
+            # parameters and credentials come only from PGPASSFILE.
+            # Round 1 validated DSN fields yet still connected through
+            # the DSN; that half-open path is closed.
             raise CmdContractError(
-                "DSN must not carry a password; credentials come only from "
-                "the PGPASSFILE password file"
-            )
-        _validate_connection_target(dsn=dsn, host=host, port=port,
+                "DSN is disabled for the CMD slice-1 store; the "
+                "connection target is pinned (127.0.0.1:5434/"
+                "alphapilot_m12) and credentials come only from the "
+                "PGPASSFILE password file")
+        _validate_connection_target(dsn=None, host=host, port=port,
                                     dbname=dbname)
         self._schema = schema
-        self._dsn = dsn
+        self._dsn = None
         self._connect_params = {"host": host, "port": port,
                                 "dbname": dbname, "user": user}
         self._pgpassfile = pgpassfile
@@ -566,6 +734,9 @@ class CmdLedgerStore:
         except Exception as exc:
             if connection is not None:
                 connection.rollback()
+            if _is_unique_violation(exc):
+                raise CmdUniqueViolation(
+                    f"unique constraint violated: {exc}") from exc
             raise CmdStoreError(
                 f"CMD store I/O failed: {type(exc).__name__}: {exc}"
             ) from exc
@@ -597,6 +768,9 @@ class CmdLedgerStore:
         except Exception as exc:
             if connection is not None:
                 connection.rollback()
+            if _is_unique_violation(exc):
+                raise CmdUniqueViolation(
+                    f"unique constraint violated: {exc}") from exc
             raise CmdStoreError(
                 f"CMD store I/O failed: {type(exc).__name__}: {exc}"
             ) from exc
@@ -661,6 +835,19 @@ class CmdLedgerStore:
                     f"attempt_result_terminal_idx ON {rev} (attempt_id) "
                     f"WHERE result_status IN ('SUCCEEDED', 'BLOCKED', "
                     f"'FAILED')")
+                # Round-2 item 29: the ExactProposalKey uniqueness is
+                # over the FULL triple (producer_module_or_source,
+                # proposal_id, pinned_version_ref); the round-1 table
+                # constraint keyed only (env, proposal_id, pinned) and
+                # falsely collided different producers.
+                preg = self._table("proposal_registration")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"proposal_registration_exact_key_idx ON {preg} "
+                    f"(environment_binding_digest, "
+                    f"(exact_proposal_key->>'producer_module_or_source'), "
+                    f"proposal_id, "
+                    f"(exact_proposal_key->>'pinned_version_ref'))")
                 far = self._table("failed_attempt_audit_record")
                 cursor.execute(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "
@@ -670,7 +857,18 @@ class CmdLedgerStore:
 
     # -- generic row helpers (static SQL, bound values only) ----------------
 
+    def _check_columns(self, table: str, keys, what: str) -> None:
+        allowed = _TABLE_COLUMNS[table]
+        unknown = set(keys) - allowed
+        if unknown:
+            raise CmdContractError(
+                f"{table}: {what} columns outside the table whitelist: "
+                f"{sorted(unknown)} (round-2 item 31)")
+
     def insert_row(self, table: str, row: dict) -> None:
+        self._check_columns(table, row.keys(), "row")
+        if not row:
+            raise CmdContractError(f"{table}: empty row rejected")
         columns = tuple(row.keys())
         placeholders = ", ".join(["%s"] * len(columns))
         sql = (f"INSERT INTO {self._table(table)} "
@@ -688,12 +886,14 @@ class CmdLedgerStore:
         sql = f"SELECT * FROM {self._table(table)}"
         values: list = []
         if where:
+            self._check_columns(table, where.keys(), "WHERE")
             clauses = []
             for key, value in where.items():
                 clauses.append(f"{key} = %s")
                 values.append(value)
             sql += " WHERE " + " AND ".join(clauses)
         if order_by:
+            self._check_columns(table, (order_by,), "ORDER BY")
             sql += f" ORDER BY {order_by}"
         with self._connection() as connection:
             with connection.cursor() as cursor:
@@ -723,18 +923,22 @@ class CmdLedgerStore:
 
     def next_revision(self, binding_digest: str, snapshot_domain: str,
                       snapshot_version: str) -> int:
-        """SS5.5 revision allocation: max(existing)+1, first is 1."""
-        with self._connection() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    f"SELECT max(revision) FROM "
-                    f"{self._table('snapshot_version_registry')} WHERE "
-                    "environment_binding_digest = %s AND snapshot_domain = %s "
-                    "AND snapshot_version = %s",
-                    (binding_digest, snapshot_domain, snapshot_version),
-                )
-                current = cursor.fetchone()[0]
-        return 1 if current is None else int(current) + 1
+        """Disabled in slice 1 (round-2 item 22).
+
+        SS5.5 allocates a snapshot revision by the key
+        (environment_binding_digest, snapshot_domain, trade_date,
+        snapshot_as_of_basis), max+1 inside the environment single
+        lock.  This round-1 helper keyed on snapshot_version instead
+        and took no lock; slice 1 produces no snapshots, so the helper
+        fails closed rather than allocating by the wrong key.
+        """
+        raise CmdContractError(
+            "next_revision is disabled in slice 1: SS5.5 revision "
+            "allocation keys on (environment_binding_digest, "
+            "snapshot_domain, trade_date, snapshot_as_of_basis) under "
+            "the environment lock; this helper's snapshot_version key "
+            "is the wrong key and no snapshot is produced in slice 1 "
+            "(round-2 item 22)")
 
     def acquire_environment_lock(self, lock_key_64: int) -> None:
         """SS5.5 environment single lock (pg_advisory_xact_lock).

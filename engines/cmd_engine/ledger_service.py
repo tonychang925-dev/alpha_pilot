@@ -34,6 +34,30 @@ PM pre-review 7834003580 (M1-M8) repair pass, 2026-12-18:
 - Group drafts are not constructible in slice 1 (SS3.2 assembly is a
   later slice): any group-shaped draft field fails closed at draft
   registration, so a half-built group can never reach approval (M8).
+
+PM second-review repair pass, 2026-12-18 (issue #15 comments 7835232002
+/ 7835255873 / 7835315400; the execution list is the 32 items plus
+supplements S1-S4 of the clarification comment, which governs all
+conflicts):
+- SS3.5 source kinds are the frozen four (SYSTEM / MANUAL / OP_OPINION
+  / ANALYST_R2_PROMOTION); OP_OPINION registers an opinion only and is
+  refused at enqueue, ANALYST_R2_PROMOTION registration fails closed,
+  and source-class refusals at register_proposal / enqueue /
+  register_draft all leave an ADMISSION_REJECTION audit row (S1).
+- Execution step 2 also compares the approval record and every owner
+  decision event; step 3 derives attempt state from ALL result events
+  (residue outranks terminal replay), closes APPLYING residue on the
+  APPLIED and withdrawn paths, and treats ledger-XOR-receipt as a
+  partial-object reconciliation case, never as APPLIED.
+- approve / enqueue / submit_review / register_draft take the SS5.5
+  environment single lock inside their write transactions and re-check
+  state inside the lock; the execute CAS stage (predicate, attempt
+  registration, auditor finalisation, requeue) runs as ONE locked
+  transaction with environment-filtered ledger reads (S4).
+- CommandAttempt / CommandAttemptResultEvent use the SS7.4.1
+  registered digest key sets and frozen field names; result events
+  enforce the SS3.4 status / termination / audit-ref / receipt /
+  recorded-by pairing table at the write entry.
 """
 
 from __future__ import annotations
@@ -44,6 +68,7 @@ from datetime import datetime, timezone
 from core.contracts.cmd import (
     APPROVAL_DECISIONS,
     APPROVAL_PURPOSE_KINDS,
+    ATTEMPT_TERMINAL_STATUSES,
     AUDIT_ATTEMPT_KINDS,
     COMMAND_KINDS,
     DECISION_KINDS,
@@ -74,10 +99,14 @@ from core.contracts.cmd import (
     review_subject_key,
     sha256_hex,
     subject_key_digest,
+    validate_review_matrix_entry,
     _closed,
     _domain_value,
 )
-from source_adapters.market.cmd_postgres import CmdLedgerStore
+from source_adapters.market.cmd_postgres import (
+    CmdLedgerStore,
+    CmdUniqueViolation,
+)
 
 _POOL_KINDS = frozenset({
     "ADMIT_POOL_QUALIFICATION", "EXIT_POOL_QUALIFICATION",
@@ -135,7 +164,8 @@ class CmdChainService:
                           environment_scope: str, db_role_name: str,
                           credential_binding_ref: str,
                           identity_provider_ref: str,
-                          allowed_formal_history_domains: tuple = ()) -> dict:
+                          allowed_formal_history_domains: tuple = (),
+                          registrar: dict | None = None) -> dict:
         _closed(principal_kind, PRINCIPAL_KINDS, "principal_kind")
         existing = self._store.fetch_one(
             "trusted_identity_registration",
@@ -148,6 +178,37 @@ class CmdChainService:
                 raise CmdContractError(
                     "identity registration key reused with a different kind")
             return existing
+        # Round-2 item 26: registration is registrar-gated.  Round 1 let
+        # any caller self-register any principal kind (including
+        # OWNER_APPROVER).  Bootstrap is fixed: while the environment
+        # scope has no registration at all, the only registrable kind
+        # is CMD_IDENTITY_REGISTRAR itself; afterwards every new
+        # registration must be performed by a verified registrar.
+        scope_rows = self._store.fetch_rows(
+            "trusted_identity_registration",
+            {"environment_scope": environment_scope})
+        if not scope_rows:
+            if principal_kind != "CMD_IDENTITY_REGISTRAR":
+                raise CmdContractError(
+                    "identity bootstrap: the first registration in an "
+                    "environment scope must be a CMD_IDENTITY_REGISTRAR "
+                    "(SS4.2); self-registration of other kinds is "
+                    "rejected")
+        else:
+            if registrar is None:
+                raise CmdContractError(
+                    "register_identity requires a verified "
+                    "CMD_IDENTITY_REGISTRAR actor (SS4.2)")
+            reg_row = self.verify_identity(
+                principal_id=registrar.get("principal_id"),
+                principal_kind="CMD_IDENTITY_REGISTRAR",
+                environment_scope=environment_scope)
+            if reg_row["identity_registration_id"] != \
+                    registrar.get("identity_registration_id"):
+                raise CmdContractError(
+                    "registrar identity_registration_id does not match "
+                    "the registered registrar; forged registrar rejected "
+                    "(SS4.2)")
         fields = {
             "allowed_formal_history_domains": tuple(allowed_formal_history_domains),
             "credential_binding_ref": credential_binding_ref,
@@ -193,6 +254,23 @@ class CmdChainService:
     def revoke_identity(self, *, identity_registration_id: str,
                         revoker: dict) -> dict:
         revoker = self._verify(revoker, "CMD_IDENTITY_REGISTRAR")
+        # Round-2 item 26: the target must exist and revocation is
+        # single-use; round 1 inserted a revocation event for unknown
+        # or already-revoked registrations without complaint.
+        target = self._store.fetch_one(
+            "trusted_identity_registration",
+            {"identity_registration_id": identity_registration_id})
+        if target is None:
+            raise CmdContractError(
+                "revocation target identity registration does not exist "
+                "(SS4.2)")
+        prior = self._store.fetch_rows(
+            "identity_revocation_event",
+            {"identity_registration_id": identity_registration_id})
+        if prior:
+            raise CmdContractError(
+                "identity already revoked; revocation is single-use "
+                "(SS4.2)")
         fields = {
             "revocation_event_id": _uid("irev"),
             "identity_registration_id": identity_registration_id,
@@ -219,33 +297,64 @@ class CmdChainService:
                           qualification_domain: str | None = None) -> dict:
         _closed(proposal_source_kind, PROPOSAL_SOURCE_KINDS,
                 "proposal_source_kind")
+        # SS3.5 / SS4.4.1 producer binding for the frozen four source
+        # kinds (round-2 item 1).
         expected_producer_kind = {
             "SYSTEM": "SYSTEM_PROPOSAL_PRODUCER",
             "MANUAL": "MANUAL_PROPOSER",
-        }.get(proposal_source_kind)
-        if expected_producer_kind is None:
-            raise CmdContractError(
-                "DERIVATION proposals are not a CMD command source in "
-                "slice 1 (SS3.5); fail-closed")
+            "OP_OPINION": "AI_OP",
+            "ANALYST_R2_PROMOTION": "ANALYST_REVIEWER",
+        }[proposal_source_kind]
         producer = self._verify(producer, expected_producer_kind)
-        command_kind, blocked_reason = resolve_proposal_source(
-            proposal_kind=proposal_kind,
-            proposal_source_kind=proposal_source_kind,
-            producer_module=producer_module,
-            identity_classification=identity_classification,
-            recommendation_action=recommendation_action,
-            qualification_domain=qualification_domain)
-        existing = self._store.fetch_one(
-            "proposal_registration",
-            {"environment_binding_digest": self._binding.binding_digest,
-             "proposal_id": exact_key.proposal_id,
-             "pinned_version_ref": exact_key.pinned_version_ref},
-        )
-        if existing is not None:
-            if existing["proposal_digest"] != proposal_digest:
+        try:
+            command_kind, blocked_reason = resolve_proposal_source(
+                proposal_kind=proposal_kind,
+                proposal_source_kind=proposal_source_kind,
+                producer_module=producer_module,
+                identity_classification=identity_classification,
+                recommendation_action=recommendation_action,
+                qualification_domain=qualification_domain)
+        except CmdContractError:
+            # S1: a source-class refusal at this entry leaves an
+            # ADMISSION_REJECTION audit row before the error propagates.
+            self._source_refusal_audit(
+                principal=producer,
+                detail_ref=f"SS3.5:register_proposal:{proposal_source_kind}")
+            raise
+        # SS4.4.1 field discipline: MANUAL and OP_OPINION registrations
+        # carry producer_module / pinned_version_ref = None; the full
+        # ExactProposalKey triple still lives in exact_proposal_key.
+        if proposal_source_kind in ("MANUAL", "OP_OPINION"):
+            stored_module = None
+            stored_pinned = None
+        else:
+            stored_module = producer_module
+            stored_pinned = exact_key.pinned_version_ref
+        if proposal_source_kind == "MANUAL":
+            # Round-2 item 29: the registration must bind an existing
+            # ManualProposal row (same kind, same proposer, same
+            # payload digest); a bare registration call is rejected.
+            bound = self._store.fetch_rows(
+                "manual_proposal",
+                {"environment_binding_digest": self._binding.binding_digest,
+                 "command_kind": proposal_kind,
+                 "proposer_principal_id": producer["principal_id"],
+                 "payload_digest": proposal_digest})
+            if not bound:
                 raise CmdContractError(
-                    "ExactProposalKey collision with different digest (SS10.2)"
-                )
+                    "MANUAL registration must bind an existing "
+                    "ManualProposal row with the same kind, proposer "
+                    "and payload digest (SS3.5.1 / SS4.4.1)")
+        existing = self._find_proposal_by_exact_key(exact_key)
+        if existing is not None:
+            self._check_proposal_reuse(
+                existing, proposal_digest=proposal_digest,
+                proposal_kind=proposal_kind,
+                proposal_source_kind=proposal_source_kind,
+                proposal_version=proposal_version,
+                stored_module=stored_module,
+                producer_principal_id=producer["principal_id"],
+                target_identity_key=target_identity_key)
             return existing
         fields = {
             "environment_binding": self._binding,
@@ -254,8 +363,8 @@ class CmdChainService:
                 exact_key.pinned_version_ref,
             ),
             "original_trade_date": original_trade_date,
-            "pinned_version_ref": exact_key.pinned_version_ref,
-            "producer_module": producer_module,
+            "pinned_version_ref": stored_pinned,
+            "producer_module": stored_module,
             "producer_principal_id": producer["principal_id"],
             "producer_principal_kind": producer["principal_kind"],
             "producer_verified_identity_ref": producer["identity_registration_id"],
@@ -282,8 +391,8 @@ class CmdChainService:
             "proposal_source_kind": proposal_source_kind,
             "proposal_version": proposal_version,
             "proposal_digest": proposal_digest,
-            "pinned_version_ref": exact_key.pinned_version_ref,
-            "producer_module": producer_module,
+            "pinned_version_ref": stored_pinned,
+            "producer_module": stored_module,
             "producer_principal_id": producer["principal_id"],
             "producer_principal_kind": producer["principal_kind"],
             "producer_verified_identity_ref": producer["identity_registration_id"],
@@ -294,12 +403,96 @@ class CmdChainService:
             "registered_at": fields["registered_at"],
             "registration_digest": digest,
         }
-        self._store.insert_row("proposal_registration", row)
+        try:
+            self._store.insert_row("proposal_registration", row)
+        except CmdUniqueViolation:
+            # Round-2 item 13/29: a concurrent registration of the same
+            # exact key resolves to replay-or-reject, never to a raw
+            # store error.
+            raced = self._find_proposal_by_exact_key(exact_key)
+            if raced is not None:
+                self._check_proposal_reuse(
+                    raced, proposal_digest=proposal_digest,
+                    proposal_kind=proposal_kind,
+                    proposal_source_kind=proposal_source_kind,
+                    proposal_version=proposal_version,
+                    stored_module=stored_module,
+                    producer_principal_id=producer["principal_id"],
+                    target_identity_key=target_identity_key)
+                return raced
+            raise CmdContractError(
+                "proposal registration hit a uniqueness conflict that "
+                "does not resolve to the same ExactProposalKey (SS10.2)")
         return row
+
+    def _find_proposal_by_exact_key(self, exact_key: ExactProposalKey):
+        """Full-triple ExactProposalKey lookup (round-2 item 29).
+
+        Round 1 queried (env, proposal_id, pinned) only, so a second
+        producer reusing a proposal_id collided falsely.  The stored
+        exact_proposal_key JSONB carries the full triple; match on all
+        three components.
+        """
+        candidates = self._store.fetch_rows(
+            "proposal_registration",
+            {"environment_binding_digest": self._binding.binding_digest,
+             "proposal_id": exact_key.proposal_id})
+        for cand in candidates:
+            stored = cand.get("exact_proposal_key") or {}
+            if stored.get("producer_module_or_source") == \
+                    exact_key.producer_module_or_source and \
+                    stored.get("proposal_id") == exact_key.proposal_id and \
+                    stored.get("pinned_version_ref") == \
+                    exact_key.pinned_version_ref:
+                return cand
+        return None
+
+    @staticmethod
+    def _check_proposal_reuse(existing: dict, *, proposal_digest: str,
+                              proposal_kind: str, proposal_source_kind: str,
+                              proposal_version: int,
+                              stored_module: str | None,
+                              producer_principal_id: str,
+                              target_identity_key: str | None) -> None:
+        """Same exact key, ALL registered facts must agree (item 29);
+        round 1 compared the digest only."""
+        mismatches = []
+        if existing["proposal_digest"] != proposal_digest:
+            mismatches.append("proposal_digest")
+        if existing["proposal_kind"] != proposal_kind:
+            mismatches.append("proposal_kind")
+        if existing["proposal_source_kind"] != proposal_source_kind:
+            mismatches.append("proposal_source_kind")
+        if int(existing["proposal_version"]) != int(proposal_version):
+            mismatches.append("proposal_version")
+        if existing["producer_module"] != stored_module:
+            mismatches.append("producer_module")
+        if existing["producer_principal_id"] != producer_principal_id:
+            mismatches.append("producer_principal_id")
+        if existing["target_identity_key"] != target_identity_key:
+            mismatches.append("target_identity_key")
+        if mismatches:
+            raise CmdContractError(
+                "ExactProposalKey reused with different registered "
+                f"facts: {mismatches} (SS10.2)")
+
+    def _source_refusal_audit(self, *, principal: dict,
+                              detail_ref: str) -> dict:
+        """S1: source-class refusals at register_proposal / enqueue /
+        register_draft leave an ADMISSION_REJECTION audit row (SS8.2),
+        written by the entry's verified principal."""
+        return self._failed_audit(
+            command_id=None, attempt_id=None, attempt_kind="NONE",
+            failure_class="ADMISSION_REJECTION",
+            failure_code="PROPOSAL_SOURCE_REJECTED",
+            failure_outcome="BLOCKED",
+            failure_detail_ref=detail_ref,
+            principal=principal, rollback_confirmed=True)
 
     def register_manual_proposal(self, *, command_kind: str, proposer: dict,
                                  physical_subject_ref: str,
-                                 payload: dict, payload_digest: str) -> dict:
+                                 payload: dict, payload_digest: str,
+                                 evidence_refs: tuple = ()) -> dict:
         proposer = self._verify(proposer, "MANUAL_PROPOSER")
         if command_kind not in MANUAL_PROPOSAL_KINDS:
             raise CmdContractError(
@@ -307,6 +500,14 @@ class CmdChainService:
                 f"the closed licence is {sorted(MANUAL_PROPOSAL_KINDS)}"
             )
         require_sha256_hex(payload_digest, "payload_digest")
+        # Round-2 item 27: SS3.5.1 evidence_refs is a non-empty,
+        # ascending, de-duplicated ref set; round 1 did not carry the
+        # field at all.
+        refs = tuple(sorted(set(evidence_refs)))
+        if len(refs) < 1:
+            raise CmdContractError(
+                "ManualProposal evidence_refs must be non-empty "
+                "(SS3.5.1); fail-closed")
         row = {
             "manual_proposal_id": _uid("mprop"),
             "environment_binding_digest": self._binding.binding_digest,
@@ -317,6 +518,7 @@ class CmdChainService:
             "physical_subject_ref": physical_subject_ref,
             "payload": payload,
             "payload_digest": payload_digest,
+            "evidence_refs": list(refs),
             "created_at": _now(),
         }
         self._store.insert_row("manual_proposal", row)
@@ -396,6 +598,11 @@ class CmdChainService:
                 state, held = "OWNER_APPROVED", None
             elif kind == "OWNER_NOT_APPROVED":
                 state, held = "OWNER_NOT_APPROVED", None
+            elif kind == "OWNER_CONFIRMED_R2_FADE_CANDIDATE":
+                # SS10.7.1 (round-2 item 6): the event is terminal for
+                # its generation; the derived state awaits the separate
+                # R1 promotion path, which stays closed in this slice.
+                state, held = "R2_CANDIDATE_CONFIRMED_AWAITING_R1", None
             elif kind == "WITHDRAWN":
                 state, held = "WITHDRAWN", None
             elif kind == "COMMAND_APPLIED":
@@ -428,6 +635,34 @@ class CmdChainService:
                 f"no queue version for {proposal_ref} v{proposal_version}")
         return rows[-1]
 
+    def _sibling_diagnostics(self, theme_id: str,
+                             exclude_queue_version_id: str | None = None
+                             ) -> list[str]:
+        """SS10.7.1 sibling-state diagnostics for one theme.
+
+        Shared by the initial enqueue and by the CAS-conflict requeue
+        (round-2 item 9: a requeued generation's first event is judged
+        by the same sibling diagnosis, not hard-wired to PENDING).
+        Round-2 item 7: the already-rejected set contains BOTH
+        ANALYST_REJECTED and OWNER_NOT_APPROVED siblings; both map to
+        REJECTED_REAPPEARANCE.
+        """
+        diagnostics: list[str] = []
+        siblings = self._store.fetch_rows(
+            "queue_version_registration", {"theme_id": theme_id})
+        for sibling in siblings:
+            if sibling["queue_version_id"] == exclude_queue_version_id:
+                continue
+            state, _ = self.derive_queue_state(sibling["queue_version_id"])
+            if state in ("PENDING_REVIEW", "REVIEW_CONFIRMED",
+                         "HELD_FOR_REVIEW"):
+                diagnostics.append("VERSION_COEXISTENCE")
+            elif state in ("OWNER_APPROVED", "APPLIED"):
+                diagnostics.append("APPROVED_OR_APPLIED_COEXISTENCE")
+            elif state in ("ANALYST_REJECTED", "OWNER_NOT_APPROVED"):
+                diagnostics.append("REJECTED_REAPPEARANCE")
+        return diagnostics
+
     def enqueue(self, *, command_kind: str, proposal_ref: str,
                 proposal_version: int, proposal_digest: str, actor: dict,
                 root_identity_refs: tuple = (),
@@ -435,15 +670,29 @@ class CmdChainService:
         actor = self._verify(actor, "CMD_DRAFT_BUILDER")
         _closed(command_kind, COMMAND_KINDS, "command_kind")
         if command_kind == "CHANGE_SCOPE":
+            # S1: source-class refusal leaves an admission audit row.
+            self._source_refusal_audit(
+                principal=actor, detail_ref="SS3.5:enqueue:CHANGE_SCOPE")
             raise CmdContractError(
                 "CHANGE_SCOPE has no enqueue path (UB-09, SS3.5); "
                 "fail-closed")
         proposal = self._proposal_for(proposal_ref)
+        if proposal["proposal_source_kind"] == "OP_OPINION":
+            # Round-2 item 1: opinions are refused at enqueue
+            # explicitly (S1 audit first).
+            self._source_refusal_audit(
+                principal=actor, detail_ref="SS3.5:enqueue:OP_OPINION")
+            raise CmdContractError(
+                "OP_OPINION registrations hold an opinion only and "
+                "have no enqueue path (SS3.5)")
         if proposal["resolved_command_kind"] != command_kind:
             raise CmdContractError(
                 f"SS3.5 resolves proposal {proposal_ref} to "
                 f"{proposal['resolved_command_kind']}, not {command_kind}")
         if proposal["source_blocked_reason"]:
+            self._source_refusal_audit(
+                principal=actor,
+                detail_ref="SS3.5:enqueue:source-blocked")
             raise CmdContractError(
                 f"proposal {proposal_ref} is source-blocked: "
                 f"{proposal['source_blocked_reason']}")
@@ -451,67 +700,86 @@ class CmdChainService:
                 int(proposal["proposal_version"]) != int(proposal_version):
             raise CmdContractError(
                 "enqueue facts do not match the registered proposal")
+        if command_kind == "ESTABLISH_MAINLINE" and \
+                not tuple(root_identity_refs or ()):
+            # Round-2 item 30 (companion): an ESTABLISH enqueue with an
+            # empty Root set is refused outright.
+            raise CmdContractError(
+                "ESTABLISH_MAINLINE enqueue requires a non-empty "
+                "root_identity_refs set (SS10.4); empty Root refused")
         parts = dict(subject_key_parts or {})
         if command_kind == "ESTABLISH_MAINLINE":
             parts.setdefault("canonical_member_root_ids", root_identity_refs)
         key = review_subject_key(command_kind, **parts)
         key_digest = subject_key_digest(key)
-        theme = self._store.fetch_one(
-            "queue_theme_registration",
-            {"environment_binding_digest": self._binding.binding_digest,
-             "subject_key_digest": key_digest},
-        )
-        diagnostics: list[str] = []
-        if theme is None:
-            # Root intersection subset: another theme whose registered Root
-            # set intersects this proposal's Root set (SS10.4 full grid is
-            # slice 2; registered-theme intersection is the skeleton part).
-            if root_identity_refs:
-                others = self._store.fetch_rows(
-                    "queue_theme_registration",
-                    {"environment_binding_digest": self._binding.binding_digest},
-                )
-                mine = set(root_identity_refs)
-                for other in others:
-                    if mine.intersection(other["root_identity_refs"] or []):
-                        diagnostics.append("ROOT_CONFLICT")
-                        break
-            theme_id = _uid("theme")
-            self._store.insert_row("queue_theme_registration", {
-                "theme_id": theme_id,
-                "environment_binding_digest": self._binding.binding_digest,
-                "subject_key_digest": key_digest,
-                "subject_key": {"parts": [str(p) for p in key]},
-                "root_identity_refs": list(root_identity_refs),
-                "group_member_subject_keys": [],
-                "registered_at": _now(),
-            })
-            theme = {"theme_id": theme_id}
-        else:
-            theme_id = theme["theme_id"]
-            siblings = self._store.fetch_rows(
-                "queue_version_registration", {"theme_id": theme_id})
-            for sibling in siblings:
-                if sibling["proposal_ref"] == proposal_ref and \
-                        int(sibling["proposal_version"]) == int(proposal_version):
-                    latest = self._latest_queue_version(
-                        proposal_ref, proposal_version)
-                    state, _ = self.derive_queue_state(
-                        latest["queue_version_id"])
-                    return {"queue_version_id": latest["queue_version_id"],
-                            "theme_id": theme_id, "state": state,
-                            "idempotent_replay": True}
-                state, _ = self.derive_queue_state(sibling["queue_version_id"])
-                if state in ("PENDING_REVIEW", "REVIEW_CONFIRMED",
-                             "HELD_FOR_REVIEW"):
-                    diagnostics.append("VERSION_COEXISTENCE")
-                elif state in ("OWNER_APPROVED", "APPLIED"):
-                    diagnostics.append("APPROVED_OR_APPLIED_COEXISTENCE")
-                elif state == "ANALYST_REJECTED":
-                    diagnostics.append("REJECTED_REAPPEARANCE")
-        queue_version_id = _uid("qver")
-        primary = primary_held_diagnostic(diagnostics)
+        # Round-2 items 19/21: theme creation, sibling diagnosis, the
+        # queue-version row and its first event all run inside ONE
+        # transaction under the SS5.5 environment single lock, with the
+        # state checks performed inside the lock.  Round 1 created the
+        # theme outside the transaction and checked state lock-free.
         with self._store.transaction():
+            self._store.acquire_environment_lock(
+                environment_lock_key(self._binding.binding_digest))
+            theme = self._store.fetch_one(
+                "queue_theme_registration",
+                {"environment_binding_digest": self._binding.binding_digest,
+                 "subject_key_digest": key_digest},
+            )
+            diagnostics: list[str] = []
+            if theme is None:
+                # Root intersection subset: another theme whose
+                # registered Root set intersects this proposal's Root
+                # set (SS10.4 full grid is slice 2; registered-theme
+                # intersection is the skeleton part).
+                if root_identity_refs:
+                    others = self._store.fetch_rows(
+                        "queue_theme_registration",
+                        {"environment_binding_digest":
+                         self._binding.binding_digest},
+                    )
+                    mine = set(root_identity_refs)
+                    for other in others:
+                        if mine.intersection(
+                                other["root_identity_refs"] or []):
+                            diagnostics.append("ROOT_CONFLICT")
+                            break
+                if "ROOT_CONFLICT" in diagnostics:
+                    # Round-2 item 30: a Root-conflict (or multi-theme)
+                    # enqueue belongs to no theme -- theme_id stays
+                    # None on the registration and on its first event;
+                    # round 1 created a fresh theme row anyway.
+                    theme_id = None
+                else:
+                    theme_id = _uid("theme")
+                    self._store.insert_row("queue_theme_registration", {
+                        "theme_id": theme_id,
+                        "environment_binding_digest":
+                            self._binding.binding_digest,
+                        "subject_key_digest": key_digest,
+                        "subject_key": {"parts": [str(p) for p in key]},
+                        "root_identity_refs": list(root_identity_refs),
+                        "group_member_subject_keys": [],
+                        "registered_at": _now(),
+                    })
+            else:
+                theme_id = theme["theme_id"]
+                siblings = self._store.fetch_rows(
+                    "queue_version_registration", {"theme_id": theme_id})
+                for sibling in siblings:
+                    if sibling["proposal_ref"] == proposal_ref and \
+                            int(sibling["proposal_version"]) == \
+                            int(proposal_version):
+                        latest = self._latest_queue_version(
+                            proposal_ref, proposal_version)
+                        state, _ = self.derive_queue_state(
+                            latest["queue_version_id"])
+                        return {"queue_version_id":
+                                latest["queue_version_id"],
+                                "theme_id": theme_id, "state": state,
+                                "idempotent_replay": True}
+                diagnostics = self._sibling_diagnostics(theme_id)
+            queue_version_id = _uid("qver")
+            primary = primary_held_diagnostic(diagnostics)
             self._store.insert_row("queue_version_registration", {
                 "queue_version_id": queue_version_id,
                 "theme_id": theme_id,
@@ -546,6 +814,14 @@ class CmdChainService:
                       evidence_refs: tuple = ()) -> dict:
         reviewer = self._verify(reviewer, "ANALYST_REVIEWER")
         _closed(decision, REVIEW_DECISIONS, "review_decision")
+        # Round-2 item 27: SS3.6 review_evidence_refs is a non-empty,
+        # ascending, de-duplicated ref set; round 1 let an empty tuple
+        # through.
+        refs = tuple(sorted(set(evidence_refs)))
+        if len(refs) < 1:
+            raise CmdContractError(
+                "review_evidence_refs must be non-empty (SS3.6); "
+                "fail-closed")
         proposal = self._proposal_for(proposal_ref)
         if proposal["proposal_digest"] != proposal_digest:
             raise CmdContractError("review digest does not match proposal")
@@ -560,18 +836,12 @@ class CmdChainService:
                 "entry is permanently BLOCKED (SS3.5 / SS10.7.1); the "
                 "probe draft never reaches REVIEW_CONFIRMED and no "
                 "approval is burned")
-        qv = self._latest_queue_version(proposal_ref, proposal_version)
-        state, _ = self.derive_queue_state(qv["queue_version_id"])
-        if state != "PENDING_REVIEW":
-            raise CmdContractError(
-                f"review requires queue state PENDING_REVIEW, got {state} "
-                "(SS10.7.1)")
         fields = {
             "proposal_digest": proposal_digest,
             "proposal_ref": proposal_ref,
             "proposal_version": proposal_version,
             "review_decision": decision,
-            "review_evidence_refs": tuple(evidence_refs),
+            "review_evidence_refs": refs,
             "review_id": _uid("rev"),
             "reviewed_at": _now(),
             "reviewer_principal_id": reviewer["principal_id"],
@@ -581,9 +851,20 @@ class CmdChainService:
         digest = digest_of("AnalystReviewRecord", fields)
         row = dict(fields)
         row["environment_binding_digest"] = self._binding.binding_digest
-        row["review_evidence_refs"] = list(evidence_refs)
+        row["review_evidence_refs"] = list(refs)
         row["review_digest"] = digest
+        # Round-2 item 21: the queue-state check moves INSIDE the
+        # locked write transaction; round 1 derived state lock-free
+        # before opening the transaction.
         with self._store.transaction():
+            self._store.acquire_environment_lock(
+                environment_lock_key(self._binding.binding_digest))
+            qv = self._latest_queue_version(proposal_ref, proposal_version)
+            state, _ = self.derive_queue_state(qv["queue_version_id"])
+            if state != "PENDING_REVIEW":
+                raise CmdContractError(
+                    f"review requires queue state PENDING_REVIEW, got "
+                    f"{state} (SS10.7.1)")
             self._store.insert_row("analyst_review_record", row)
             self._queue_event(
                 queue_version_id=qv["queue_version_id"],
@@ -617,69 +898,50 @@ class CmdChainService:
         command_kind = draft_fields["command_kind"]
         _closed(command_kind, COMMAND_KINDS, "command_kind")
         if command_kind == "CHANGE_SCOPE":
+            # S1: source-class refusal leaves an admission audit row.
+            self._source_refusal_audit(
+                principal=builder,
+                detail_ref="SS3.5:register_draft:CHANGE_SCOPE")
             raise CmdContractError(
                 "CHANGE_SCOPE has no draft-registration path (UB-09, "
                 "SS3.5 / SS5.4); only the pure payload shape check exists")
+        # Round-2 item 28 + S3: the group-shape fail-closed test covers
+        # EVERY group-dependency field.  Round 1's four-field test let
+        # a draft carrying only in_group_dependency_refs (or a
+        # catchup_locked draft) through as if it were a single draft.
         if draft_fields["command_group_id"] is not None or \
                 draft_fields["group_proposal_ref"] is not None or \
                 draft_fields["member_order"] is not None or \
-                draft_fields["member_proposal_ref"] is not None:
+                draft_fields["member_proposal_ref"] is not None or \
+                tuple(draft_fields["in_group_dependency_refs"] or ()):
             raise CmdContractError(
                 "group-shaped drafts are not constructible in slice 1 "
                 "(SS3.2 group assembly is a later slice); fail-closed so "
                 "no half-built group can reach approval")
-        qv = self._store.fetch_one(
-            "queue_version_registration",
-            {"queue_version_id": draft_fields["queue_version_id"]})
-        if qv is None:
+        if draft_fields["catchup_locked"]:
             raise CmdContractError(
-                f"unknown queue version {draft_fields['queue_version_id']}")
-        if qv["proposal_ref"] != draft_fields["proposal_ref"] or \
-                int(qv["proposal_version"]) != \
-                int(draft_fields["proposal_version"]) or \
-                qv["proposal_digest"] != draft_fields["proposal_digest"]:
+                "catchup_locked drafts fail closed in slice 1 (SS3.3: "
+                "a CatchupPlan-locked draft is BLOCKED; the catchup "
+                "machinery is later-slice material)")
+        # Round-2 item 12: the draft's environment_binding must equal
+        # the service binding exactly (all fields, digest included);
+        # round 1 never compared them.
+        if draft_fields["environment_binding"] != self._binding:
             raise CmdContractError(
-                "draft (proposal_ref, proposal_version, proposal_digest) "
-                "does not exactly match its queue version (SS3.1)")
-        proposal = self._proposal_for(draft_fields["proposal_ref"])
-        if proposal["resolved_command_kind"] != command_kind:
-            raise CmdContractError(
-                f"SS3.5 resolves this proposal to "
-                f"{proposal['resolved_command_kind']}, not {command_kind}")
-        # SS5.4 mechanical affected-domain check: the draft may not
-        # shrink the frozen row.
-        row54 = self._section54_for_draft(draft_fields)
-        if _domain_value(draft_fields["target_domain"]) != \
-                row54.target_domain:
-            raise CmdContractError(
-                f"SS5.4 fixes target_domain={row54.target_domain} "
-                f"for {command_kind}")
-        draft_affected = {_domain_value(d)
-                          for d in draft_fields["affected_domains"]}
-        if draft_affected != set(row54.affected_domains):
-            raise CmdContractError(
-                f"draft affected_domains {sorted(draft_affected)} "
-                f"!= SS5.4 derived {sorted(row54.affected_domains)}; "
-                "drafts may not shrink the frozen row (SS5.4)")
-        state, _ = self.derive_queue_state(qv["queue_version_id"])
-        self._check_draft_form(draft_fields, proposal=proposal, state=state,
-                               queue_version_id=qv["queue_version_id"])
+                "draft environment_binding does not exactly equal the "
+                "service environment binding (SS3.1 / SS9.2.1)")
         # SS3.1.1: draft_digest IS the 27-key command_digest.
         command_digest = digest_of(
             "CMD-COMMAND-DIGEST-v1",
             {k: draft_fields[k] for k in included})
-        existing = self._store.fetch_one(
-            "command_draft",
-            {"submitter_principal_id": draft_fields["submitter_principal_id"],
-             "submission_idempotency_key":
-                 draft_fields["submission_idempotency_key"]},
-        )
-        if existing is not None:
-            if existing["command_digest"] != command_digest:
-                raise CmdContractError(
-                    "submission idempotency key reused with a different "
-                    "command digest (SS3.1 / SS3.13)")
-            return existing
+        # Round-2 item 11: a caller-supplied draft_digest that differs
+        # from the computed command_digest is rejected; round 1
+        # silently overwrote it.
+        if draft_fields["draft_digest"] != command_digest:
+            raise CmdContractError(
+                "draft_digest does not equal the computed "
+                "CMD-COMMAND-DIGEST-v1 command_digest (SS3.1.1); "
+                "mismatched caller digests are rejected, not overwritten")
         row = {
             "command_id": draft_fields["command_id"],
             "command_group_id": draft_fields["command_group_id"],
@@ -704,8 +966,84 @@ class CmdChainService:
             "draft_digest": command_digest,
             "created_at": _now(),
         }
-        self._store.insert_row("command_draft", row)
-        return row
+        # Round-2 items 13/21: all state checks and the insert run
+        # inside one transaction under the environment single lock; a
+        # concurrent same-key insert resolves to replay-or-reject
+        # after rollback instead of surfacing as a raw store error.
+        try:
+            with self._store.transaction():
+                self._store.acquire_environment_lock(
+                    environment_lock_key(self._binding.binding_digest))
+                qv = self._store.fetch_one(
+                    "queue_version_registration",
+                    {"queue_version_id": draft_fields["queue_version_id"]})
+                if qv is None:
+                    raise CmdContractError(
+                        f"unknown queue version "
+                        f"{draft_fields['queue_version_id']}")
+                if qv["proposal_ref"] != draft_fields["proposal_ref"] or \
+                        int(qv["proposal_version"]) != \
+                        int(draft_fields["proposal_version"]) or \
+                        qv["proposal_digest"] != \
+                        draft_fields["proposal_digest"]:
+                    raise CmdContractError(
+                        "draft (proposal_ref, proposal_version, "
+                        "proposal_digest) does not exactly match its "
+                        "queue version (SS3.1)")
+                proposal = self._proposal_for(draft_fields["proposal_ref"])
+                if proposal["resolved_command_kind"] != command_kind:
+                    raise CmdContractError(
+                        f"SS3.5 resolves this proposal to "
+                        f"{proposal['resolved_command_kind']}, not "
+                        f"{command_kind}")
+                # SS5.4 mechanical affected-domain check: the draft
+                # may not shrink the frozen row.
+                row54 = self._section54_for_draft(draft_fields)
+                if _domain_value(draft_fields["target_domain"]) != \
+                        row54.target_domain:
+                    raise CmdContractError(
+                        f"SS5.4 fixes target_domain={row54.target_domain} "
+                        f"for {command_kind}")
+                draft_affected = {_domain_value(d)
+                                  for d in draft_fields["affected_domains"]}
+                if draft_affected != set(row54.affected_domains):
+                    raise CmdContractError(
+                        f"draft affected_domains {sorted(draft_affected)} "
+                        f"!= SS5.4 derived {sorted(row54.affected_domains)}; "
+                        "drafts may not shrink the frozen row (SS5.4)")
+                state, _ = self.derive_queue_state(qv["queue_version_id"])
+                self._check_draft_form(
+                    draft_fields, proposal=proposal, state=state,
+                    queue_version_id=qv["queue_version_id"])
+                existing = self._store.fetch_one(
+                    "command_draft",
+                    {"submitter_principal_id":
+                     draft_fields["submitter_principal_id"],
+                     "submission_idempotency_key":
+                         draft_fields["submission_idempotency_key"]},
+                )
+                if existing is not None:
+                    if existing["command_digest"] != command_digest:
+                        raise CmdContractError(
+                            "submission idempotency key reused with a "
+                            "different command digest (SS3.1 / SS3.13)")
+                    return existing
+                self._store.insert_row("command_draft", row)
+                return row
+        except CmdUniqueViolation:
+            existing = self._store.fetch_one(
+                "command_draft",
+                {"submitter_principal_id":
+                 draft_fields["submitter_principal_id"],
+                 "submission_idempotency_key":
+                     draft_fields["submission_idempotency_key"]},
+            )
+            if existing is not None and \
+                    existing["command_digest"] == command_digest:
+                return existing
+            raise CmdContractError(
+                "submission idempotency key reused with a different "
+                "command digest (SS3.1 / SS3.13)")
 
     def _section54_for_draft(self, draft_fields: dict):
         command_kind = draft_fields["command_kind"]
@@ -755,13 +1093,23 @@ class CmdChainService:
                     raise CmdContractError(
                         f"probe draft {matrix_name} must carry exactly "
                         "one BLOCKED probe entry (SS3.1)")
-                item = tuple(matrix[0])
-                if not item or item[0] != target_value or \
-                        item[-1] != "BLOCKED":
+                # Round-2 item 4: the entry is validated against the
+                # full SS3.1.2 typed shape (4-tuple, typed context,
+                # typed semantics); round 1 accepted free 2-tuples.
+                entry = validate_review_matrix_entry(matrix[0])
+                if entry[0] != target_value:
+                    raise CmdContractError(
+                        f"probe draft {matrix_name} entry domain must "
+                        "be the command target domain (SS3.1.2)")
+                semantics = entry[3]
+                if semantics[0] != "BLOCKED" or tuple(semantics[2]) or \
+                        tuple(semantics[3]) or tuple(semantics[4]) or \
+                        semantics[5] is not None:
                     raise CmdContractError(
                         f"probe draft {matrix_name} entry must be the "
-                        "single target-domain expected_read_status="
-                        "BLOCKED probe item (SS3.1)")
+                        "fixed probe shape: expected_read_status="
+                        "BLOCKED, all three object key sets empty, "
+                        "expected_is_verified_legal_empty None (SS3.1.2)")
             return
         if review_ref is None:
             # Form 2: pool major direct-ruling exception (SS3.1 fractal 2).
@@ -808,12 +1156,44 @@ class CmdChainService:
         if draft is None:
             raise CmdContractError(f"unknown draft {command_id}")
         command_kind = draft["command_kind"]
-        if command_kind in _PROBE_KINDS:
+        if command_kind in PERMANENTLY_BLOCKED_KINDS:
+            # Round-2 item 5: the refusal covers the FULL permanently
+            # blocked set.  Round 1 refused only the two probe kinds
+            # here, leaving CHANGE_SCOPE to be caught by accident of
+            # the missing draft path; the depth check now names all
+            # three kinds at this entry too.
             raise CmdContractError(
                 f"{command_kind} approval entry (APPROVED and "
                 "NOT_APPROVED alike) is permanently BLOCKED (SS3.5 / "
-                "SS10.7.1); no OwnerApprovalRecord is written and no "
-                "approval is burned")
+                "SS5.4 / SS10.7.1); no OwnerApprovalRecord is written "
+                "and no approval is burned")
+        # Round-2 item 8: SS3.3 approval_purpose_kind discriminator.
+        # The RESERVED purpose blocks the ordinary entry outright; a
+        # correction command requires CORRECTION_REGISTRATION_ERROR
+        # (and its registration_error_proof, unimplemented in this
+        # slice, so correction approvals fail closed); every other
+        # command requires NORMAL_COMMAND_EXECUTION.
+        if approval_purpose_kind == \
+                "EXPLICIT_NEW_BUSINESS_RULING_RESERVED":
+            raise CmdContractError(
+                "approval_purpose_kind="
+                "EXPLICIT_NEW_BUSINESS_RULING_RESERVED: the ordinary "
+                "approval entry is BLOCKED until the reserved ruling "
+                "exists (SS3.3)")
+        if command_kind == "CORRECT_FORMAL_HISTORY":
+            if approval_purpose_kind != "CORRECTION_REGISTRATION_ERROR":
+                raise CmdContractError(
+                    "CORRECT_FORMAL_HISTORY approval requires "
+                    "approval_purpose_kind="
+                    "CORRECTION_REGISTRATION_ERROR (SS3.3)")
+            raise CmdContractError(
+                "registration_error_proof is not implemented in "
+                "slice 1; CORRECT_FORMAL_HISTORY approval fails closed "
+                "until the proof object lands (SS3.3)")
+        if approval_purpose_kind != "NORMAL_COMMAND_EXECUTION":
+            raise CmdContractError(
+                "non-correction commands require approval_purpose_kind="
+                "NORMAL_COMMAND_EXECUTION (SS3.3)")
         if draft["command_group_id"] is not None:
             raise CmdContractError(
                 "group commands cannot be approved from a single member "
@@ -948,6 +1328,10 @@ class CmdChainService:
             "approval_decision": decision,
             "approval_purpose_kind": approval_purpose_kind,
             "command_digest": draft["command_digest"],
+            # S2: approved_command_item_id is a persisted column read
+            # back by the execution key derivation, not a value carried
+            # only inside the digest fields.
+            "approved_command_item_id": command_id,
             "review_ref": fields["review_ref"],
             "review_digest": fields["review_digest"],
             "review_mode": review_mode,
@@ -963,7 +1347,32 @@ class CmdChainService:
         qv = self._store.fetch_one(
             "queue_version_registration",
             {"queue_version_id": draft["queue_version_id"]})
+        # Round-2 item 21: the write transaction takes the SS5.5
+        # environment single lock and re-checks the decisive state
+        # (no racing approval; queue state unchanged) inside the lock
+        # before writing.  Round 1 checked state lock-free and wrote
+        # under a bare transaction.
         with self._store.transaction():
+            self._store.acquire_environment_lock(
+                environment_lock_key(self._binding.binding_digest))
+            raced = self._store.fetch_one(
+                "owner_approval_record",
+                {"environment_binding_digest": self._binding.binding_digest,
+                 "command_id": command_id})
+            if raced is not None:
+                if raced["approval_decision"] == decision:
+                    return raced
+                raise CmdContractError(
+                    "an approval record appeared under the environment "
+                    "lock (SS3.3: one approval record per (environment, "
+                    "command_id))")
+            locked_state, _ = self.derive_queue_state(
+                draft["queue_version_id"])
+            if locked_state != state:
+                raise CmdContractError(
+                    f"queue state changed under the environment lock: "
+                    f"{state} -> {locked_state}; approval refused "
+                    "(SS3.9 / SS5.5)")
             self._store.insert_row("owner_approval_record", row)
             self._queue_event(
                 queue_version_id=draft["queue_version_id"],
@@ -1038,11 +1447,11 @@ class CmdChainService:
             attempts = self._store.fetch_rows(
                 "command_attempt", {"command_id": command_id})
             for attempt in attempts:
-                result = self._store.fetch_one(
-                    "command_attempt_result_event",
-                    {"attempt_id": attempt["attempt_id"]})
-                if result is None or \
-                        result["result_status"] == "COMMIT_UNKNOWN":
+                # Round-2 item 16: derive from ALL result events of
+                # the attempt; round 1 fetch_one raised on multi-row
+                # attempts and misread the state.
+                derived, _, _ = self._derive_attempt(attempt["attempt_id"])
+                if derived in ("APPLYING", "COMMIT_UNKNOWN"):
                     raise CmdContractError(
                         "unclosed COMMIT_UNKNOWN / APPLYING attempt "
                         "residue; withdrawal is forbidden until SS7.11 "
@@ -1070,6 +1479,26 @@ class CmdChainService:
         return event
 
     # -- stage 4: execution entry (SS3.13 / SS4.5 / SS7.3) --------------------
+
+    def _derive_attempt(self, attempt_id: str):
+        """Derive one attempt's state from ALL its result events
+        (round-2 item 16).
+
+        Returns (derived_status, terminal_row_or_None, all_rows):
+        any terminal result (SUCCEEDED / BLOCKED / FAILED) closes the
+        attempt; otherwise an unclosed COMMIT_UNKNOWN event outranks
+        the bare APPLYING residue.  Round 1 read a single row with
+        fetch_one and raised on multi-event attempts.
+        """
+        rows = self._store.fetch_rows(
+            "command_attempt_result_event", {"attempt_id": attempt_id})
+        terminal = [r for r in rows
+                    if r["result_status"] in ATTEMPT_TERMINAL_STATUSES]
+        if terminal:
+            return terminal[-1]["result_status"], terminal[-1], rows
+        if any(r["result_status"] == "COMMIT_UNKNOWN" for r in rows):
+            return "COMMIT_UNKNOWN", None, rows
+        return "APPLYING", None, rows
 
     def _failed_audit(self, *, command_id: str | None, attempt_id: str | None,
                       attempt_kind: str, failure_class: str,
@@ -1163,7 +1592,10 @@ class CmdChainService:
         if draft is None:
             raise CmdContractError(f"unknown draft {command_id}")
         command_kind = draft["command_kind"]
-        if command_kind in _PROBE_KINDS:
+        if command_kind in PERMANENTLY_BLOCKED_KINDS:
+            # Round-2 item 5: the full permanently blocked set is
+            # refused at this entry too (CHANGE_SCOPE in depth, not
+            # only the two probe kinds).
             self._failed_audit(
                 command_id=command_id, attempt_id=None, attempt_kind="NONE",
                 failure_class="ADMISSION_REJECTION",
@@ -1187,9 +1619,19 @@ class CmdChainService:
             raise CmdContractError(
                 "no approval record; execution admission rejected "
                 "(SS4.5 step 1)")
-        key = execution_idempotency_key(approval["approval_id"], command_id)
-        # Step 2: foreign-digest refusal by execution key.
-        registered = []
+        # S2: the execution key derives from the approval record's
+        # persisted approved_command_item_id column (read back), not
+        # from a caller-side assumption that it equals command_id.
+        key = execution_idempotency_key(
+            approval["approval_id"], approval["approved_command_item_id"])
+        # Step 2: foreign-digest refusal.  Round-2 item 14: the scan
+        # covers the approval record and every owner decision event as
+        # well as the ledger / attempts / receipt, and it runs BEFORE
+        # every step-3 terminal short-circuit.  Round 1 never compared
+        # the approval or decision ledgers, and its command_ledger
+        # branch compared a column the ledger row did not carry (a
+        # dead leg: row.get returned None and the check skipped).
+        registered = [("owner_approval_record", approval)]
         ledger_row = self._store.fetch_one(
             "command_ledger", {"execution_idempotency_key": key})
         if ledger_row is not None:
@@ -1202,10 +1644,12 @@ class CmdChainService:
             {"execution_idempotency_key": key})
         if receipt is not None:
             registered.append(("applied_command_receipt", receipt))
+        for event in self._store.fetch_rows(
+                "owner_decision_event",
+                {"approval_ref": approval["approval_id"]}):
+            registered.append(("owner_decision_event", event))
         for source, row in registered:
             row_digest = row.get("command_digest")
-            if source == "applied_command_receipt":
-                row_digest = row["command_digest"]
             if row_digest is not None and \
                     row_digest != draft["command_digest"]:
                 self._failed_audit(
@@ -1220,40 +1664,110 @@ class CmdChainService:
                     "execution key already registered with a different "
                     "command digest; foreign-digest refusal, original "
                     "objects untouched (SS3.13 step 2)")
-        # Step 3: idempotent close-out.
-        if ledger_row is not None:
+        # Step 3: idempotent close-out (SS3.13 table order; round-2
+        # items 15/16).  Attempt state derives from ALL result events;
+        # residue (unclosed COMMIT_UNKNOWN / APPLYING) outranks the
+        # terminal replays below.
+        attempts = self._store.fetch_rows(
+            "command_attempt", {"command_id": command_id})
+        derived = []
+        for attempt in attempts:
+            status, terminal_row, _rows = self._derive_attempt(
+                attempt["attempt_id"])
+            derived.append((attempt, status, terminal_row))
+        residue = [d for d in derived if d[1] == "APPLYING"]
+        unclosed_cu = [d for d in derived if d[1] == "COMMIT_UNKNOWN"]
+        if ledger_row is not None and receipt is not None:
+            # SS3.13 row 2: APPLIED with residue -- the residue is
+            # closed by a SUCCEEDED result event written by the
+            # original executor against the applied receipt, then the
+            # original receipt is replayed.
+            if unclosed_cu:
+                raise CmdContractError(
+                    "APPLIED objects coexist with an unclosed "
+                    "COMMIT_UNKNOWN attempt; SS7.11 reconciliation is "
+                    "mandatory, fail-closed (SS3.13 step 3)")
+            for attempt, _status, _row in residue:
+                self._result_event(
+                    attempt=attempt, result_status="SUCCEEDED",
+                    termination_kind="NORMAL_COMPLETION",
+                    failure_audit_ref=None,
+                    receipt_ref=receipt["receipt_id"],
+                    recorded_by=executor)
             return {"state": "APPLIED", "idempotent_replay": True,
                     "ledger": ledger_row, "receipt": receipt}
+        if (ledger_row is None) != (receipt is None):
+            # Round-2 item 15: exactly one of ledger / receipt exists
+            # is a partial-object case for SS7.11 reconciliation;
+            # round 1 returned APPLIED on the ledger row alone.
+            raise CmdContractError(
+                "partial applied objects (CommandLedger XOR "
+                "AppliedCommandReceipt); SS7.11 reconciliation is "
+                "mandatory and APPLIED must not be replayed (SS3.13 "
+                "step 3)")
         withdrawn = self._store.fetch_rows(
             "owner_decision_event",
             {"approval_ref": approval["approval_id"],
              "decision_kind": "WITHDRAW_BEFORE_EXECUTION"})
         if withdrawn:
+            if unclosed_cu:
+                raise CmdContractError(
+                    "a withdrawn command carries an unclosed "
+                    "COMMIT_UNKNOWN attempt; SS7.11 reconciliation is "
+                    "mandatory and no closure may be written during it "
+                    "(SS3.10 / SS3.13 step 3)")
+            if residue:
+                # SS3.9.2 / SS3.10 withdrawn-residue closure: the
+                # failure auditor closes each APPLYING residue with a
+                # WITHDRAWN_BEFORE_COMMIT result event under the
+                # environment lock; no COMMAND_BLOCKED_TERMINAL event
+                # is written for a withdrawn command.
+                qv = self._store.fetch_one(
+                    "queue_version_registration",
+                    {"queue_version_id": draft["queue_version_id"]})
+                with self._store.transaction():
+                    self._store.acquire_environment_lock(
+                        environment_lock_key(
+                            self._binding.binding_digest))
+                    for attempt, _status, _row in residue:
+                        audit = self._failed_audit(
+                            command_id=command_id,
+                            attempt_id=attempt["attempt_id"],
+                            attempt_kind="COMMAND_ATTEMPT",
+                            failure_class="EXECUTION_FAILURE",
+                            failure_code="WITHDRAWN_BEFORE_COMMIT_RECONCILED",
+                            failure_outcome="BLOCKED",
+                            failure_detail_ref="SS3.10:withdrawn-residue",
+                            principal=auditor, rollback_confirmed=True)
+                        self._result_event(
+                            attempt=attempt, result_status="BLOCKED",
+                            termination_kind="WITHDRAWN_BEFORE_COMMIT",
+                            failure_audit_ref=audit["failed_audit_id"],
+                            receipt_ref=None, recorded_by=auditor)
             return {"state": "WITHDRAWN", "idempotent_replay": True,
                     "decision_event": withdrawn[-1]}
         if approval["approval_decision"] == "NOT_APPROVED":
+            if residue or unclosed_cu:
+                raise CmdContractError(
+                    "a NOT_APPROVED command carries attempt residue; "
+                    "consistency violation, fail-closed (SS3.13 step 3)")
             return {"state": "NOT_APPROVED", "idempotent_replay": True,
                     "approval": approval}
+        if unclosed_cu:
+            raise CmdContractError(
+                "an unclosed COMMIT_UNKNOWN attempt exists; SS7.11 "
+                "reconciliation is mandatory and no new attempt may "
+                "start (SS3.13 step 3)")
+        if residue:
+            raise CmdContractError(
+                "an APPLYING attempt residue exists with no result "
+                "event; SS7.11 reconciliation is mandatory and no "
+                "new attempt may start (SS3.13 step 3)")
         retry_allowed = False
-        for attempt in self._store.fetch_rows(
-                "command_attempt", {"command_id": command_id}):
-            result = self._store.fetch_one(
-                "command_attempt_result_event",
-                {"attempt_id": attempt["attempt_id"]})
-            if result is None:
-                raise CmdContractError(
-                    "an APPLYING attempt residue exists with no result "
-                    "event; SS7.11 reconciliation is mandatory and no "
-                    "new attempt may start (SS3.13 step 3)")
-            status = result["result_status"]
-            if status == "COMMIT_UNKNOWN":
-                raise CmdContractError(
-                    "an unclosed COMMIT_UNKNOWN attempt exists; SS7.11 "
-                    "reconciliation is mandatory and no new attempt may "
-                    "start (SS3.13 step 3)")
+        for attempt, status, terminal_row in derived:
             if status == "BLOCKED":
                 return {"state": "BLOCKED", "idempotent_replay": True,
-                        "result": result}
+                        "result": terminal_row}
             if status == "SUCCEEDED":
                 raise CmdContractError(
                     "attempt SUCCEEDED but no CommandLedger row exists; "
@@ -1289,161 +1803,116 @@ class CmdChainService:
                 raise CmdContractError(
                     "OWNER_DIRECT_RULING execution requires review_ref "
                     "None on draft and approval (SS4.5 step 4)")
-        # Step 5: digest equality, then CAS with draft-derived guards.
+            # Round-2 item 17: the OWNER_DIRECT branch must ALSO
+            # re-check that no analyst review event is bound to this
+            # queue version; round 1 checked only the review_ref fields
+            # (approve's direct branch had the event check, execute's
+            # did not).
+            review_events = self._store.fetch_rows(
+                "queue_version_event",
+                {"queue_version_id": draft["queue_version_id"]})
+            if any(e["event_kind"] in ("ANALYST_CONFIRMED",
+                                       "ANALYST_REJECTED")
+                   for e in review_events):
+                raise CmdContractError(
+                    "OWNER_DIRECT_RULING execution requires no bound "
+                    "review event on the queue version (SS4.5 step 4 / "
+                    "SS10.7.1)")
+        # Step 5: digest equality, then the CAS stage.
         if approval["command_digest"] != draft["command_digest"]:
             return self._deterministic_rejection(
                 draft=draft, approval=approval, executor=executor,
                 auditor=auditor, failure_code="DIGEST_MISMATCH",
                 detail_ref="SS3.13:approval-digest-differs-from-draft")
+        return self._cas_stage(
+            draft=draft, approval=approval, executor=executor,
+            auditor=auditor, builder=builder)
+
+    def _cas_stage(self, *, draft: dict, approval: dict, executor: dict,
+                   auditor: dict, builder: dict) -> dict:
+        """SS5.3 CAS stage as ONE environment-lock transaction (S4;
+        round-2 items 18/20).
+
+        Inside a single locked transaction: parent-aware known-prior
+        verification, the environment-filtered ledger scan, the CAS
+        predicate, and -- on conflict -- attempt registration, the
+        auditor finalisation trio and the generation g+1 requeue with
+        its sibling-diagnosed first event.  Round 1 ran the predicate
+        lock-free over an unfiltered ledger scan, registered the
+        attempt outside any transaction, and requeued in a third
+        transaction; a crash between the pieces left torn state.
+        """
+        command_kind = draft["command_kind"]
         payload = draft["payload"]
-        parent_as_of_raw = payload.get("parent_ledger_as_of")
-        if parent_as_of_raw is None:
-            raise CmdContractError(
-                "draft parent_ledger_as_of is missing; CAS derivation "
-                "input absent, fail-closed (SS5.3)")
-        from datetime import datetime as _dt
-        parent_as_of = _dt.fromisoformat(parent_as_of_raw) \
-            if isinstance(parent_as_of_raw, str) else parent_as_of_raw
-        for prior_ref in payload.get("known_prior_command_refs") or ():
-            prior_row = self._store.fetch_one(
-                "command_ledger", {"command_id": prior_ref})
-            if prior_row is None:
-                raise CmdContractError(
-                    f"known prior command {prior_ref} has no "
-                    "CommandLedger row; CAS input unverifiable, "
-                    "fail-closed (SS5.3)")
-            if prior_row["cmd_applied_at"] > parent_as_of:
-                raise CmdContractError(
-                    "parent_ledger_as_of precedes a known prior command "
-                    "(SS5.3 tightened CAS)")
-        affected = tuple(payload["affected_domains"])
-        conflict_domains = derive_conflict_domains(command_kind, affected)
-        ledger_rows = self._store.fetch_rows("command_ledger")
-        shaped = [{
-            "conflict_domains": list(r["conflict_domains"] or []),
-            "cmd_applied_at": r["cmd_applied_at"],
-        } for r in ledger_rows]
-        if has_newer_conflicting_command(
-                shaped, conflict_domains=conflict_domains,
-                parent_ledger_as_of=parent_as_of):
-            return self._cas_conflict_requeue(
-                draft=draft, approval=approval, executor=executor,
-                auditor=auditor, builder=builder)
-        raise CmdContractError(
-            "no domain executor registered for the write-set stage; "
-            "APPLIED write sets are slice-2 material and are not faked "
-            "by the skeleton (fail-closed before attempt registration)")
-
-    def _register_attempt(self, *, draft: dict, approval: dict,
-                          executor: dict) -> dict:
-        key = execution_idempotency_key(approval["approval_id"],
-                                        draft["command_id"])
-        row = {
-            "attempt_id": _uid("att"),
-            "group_attempt_id": None,
-            "command_group_id": draft["command_group_id"],
-            "command_id": draft["command_id"],
-            "execution_idempotency_key": key,
-            "command_digest": draft["command_digest"],
-            "executor_principal_id": executor["principal_id"],
-            "executor_principal_kind": executor["principal_kind"],
-            "executor_verified_identity_ref":
-                executor["identity_registration_id"],
-            "environment_binding_digest": self._binding.binding_digest,
-            "started_at": _now(),
-        }
-        self._store.insert_row("command_attempt", row)
-        return row
-
-    def _result_event(self, *, attempt: dict, result_status: str,
-                      termination_kind: str | None,
-                      failure_audit_ref: str | None,
-                      recorded_by: dict) -> dict:
-        _closed(result_status, {"SUCCEEDED", "BLOCKED", "FAILED",
-                                "COMMIT_UNKNOWN"}, "result_status")
-        fields = {
-            "result_event_id": _uid("arev"),
-            "attempt_id": attempt["attempt_id"],
-            "group_attempt_id": attempt["group_attempt_id"],
-            "command_group_id": attempt["command_group_id"],
-            "command_id": attempt["command_id"],
-            "execution_idempotency_key":
-                attempt["execution_idempotency_key"],
-            "result_status": result_status,
-            "attempt_termination_kind": termination_kind,
-            "failure_audit_ref": failure_audit_ref,
-            "recorded_by_principal_id": recorded_by["principal_id"],
-            "recorded_by_principal_kind": recorded_by["principal_kind"],
-            "recorded_by_verified_identity_ref":
-                recorded_by["identity_registration_id"],
-            "finished_at": _now(),
-        }
-        fields["event_digest"] = sha256_hex(canonical_encode(
-            tuple(sorted((k, v) for k, v in fields.items()
-                          if k != "event_digest"))))
-        self._store.insert_row("command_attempt_result_event", fields)
-        return fields
-
-    def _auditor_finalise_blocked(self, *, draft: dict, attempt: dict,
-                                  auditor: dict, failure_code: str,
-                                  detail_ref: str) -> dict:
-        """SS7.3 step 4: the failure auditor, under the same environment
-        lock, writes audit -> result event -> COMMAND_BLOCKED_TERMINAL
-        in one transaction."""
         qv = self._store.fetch_one(
             "queue_version_registration",
             {"queue_version_id": draft["queue_version_id"]})
         with self._store.transaction():
             self._store.acquire_environment_lock(
                 environment_lock_key(self._binding.binding_digest))
-            audit = self._failed_audit(
-                command_id=draft["command_id"],
-                attempt_id=attempt["attempt_id"],
-                attempt_kind="COMMAND_ATTEMPT",
-                failure_class="EXECUTION_FAILURE",
-                failure_code=failure_code, failure_outcome="BLOCKED",
-                failure_detail_ref=detail_ref, principal=auditor,
-                rollback_confirmed=True)
-            result = self._result_event(
-                attempt=attempt, result_status="BLOCKED",
-                termination_kind="DETERMINISTIC_REJECTION",
-                failure_audit_ref=audit["failed_audit_id"],
-                recorded_by=auditor)
-            self._queue_event(
-                queue_version_id=draft["queue_version_id"],
-                theme_id=qv["theme_id"],
-                event_kind="COMMAND_BLOCKED_TERMINAL", actor=auditor,
-                linked_record_kind="SINGLE_ATTEMPT_RESULT_EVENT",
-                linked_record_ref=result["result_event_id"])
-        return {"state": "BLOCKED", "result": result, "audit": audit}
-
-    def _deterministic_rejection(self, *, draft: dict, approval: dict,
-                                 executor: dict, auditor: dict,
-                                 failure_code: str,
-                                 detail_ref: str) -> dict:
-        attempt = self._register_attempt(draft=draft, approval=approval,
-                                         executor=executor)
-        return self._auditor_finalise_blocked(
-            draft=draft, attempt=attempt, auditor=auditor,
-            failure_code=failure_code, detail_ref=detail_ref)
-
-    def _cas_conflict_requeue(self, *, draft: dict, approval: dict,
-                              executor: dict, auditor: dict,
-                              builder: dict) -> dict:
-        attempt = self._register_attempt(draft=draft, approval=approval,
-                                         executor=executor)
-        outcome = self._auditor_finalise_blocked(
-            draft=draft, attempt=attempt, auditor=auditor,
-            failure_code="CAS_CONFLICT",
-            detail_ref="SS5.3:IsCasConflict")
-        # SS10.6: only a CAS-conflict COMMAND_BLOCKED_TERMINAL ending
-        # may open generation g+1, created by CMD_DRAFT_BUILDER, with
-        # zero inheritance of review / draft / approval.
-        qv = self._store.fetch_one(
-            "queue_version_registration",
-            {"queue_version_id": draft["queue_version_id"]})
-        new_qv_id = _uid("qver")
-        with self._store.transaction():
+            parent_as_of_raw = payload.get("parent_ledger_as_of")
+            if parent_as_of_raw is None:
+                raise CmdContractError(
+                    "draft parent_ledger_as_of is missing; CAS "
+                    "derivation input absent, fail-closed (SS5.3)")
+            from datetime import datetime as _dt
+            parent_as_of = _dt.fromisoformat(parent_as_of_raw) \
+                if isinstance(parent_as_of_raw, str) else parent_as_of_raw
+            for prior_ref in payload.get("known_prior_command_refs") or ():
+                prior_row = self._store.fetch_one(
+                    "command_ledger", {"command_id": prior_ref})
+                if prior_row is None:
+                    raise CmdContractError(
+                        f"known prior command {prior_ref} has no "
+                        "CommandLedger row; CAS input unverifiable, "
+                        "fail-closed (SS5.3)")
+                if prior_row["environment_binding_digest"] != \
+                        self._binding.binding_digest:
+                    raise CmdContractError(
+                        f"known prior command {prior_ref} belongs to a "
+                        "different environment binding; CAS input "
+                        "unverifiable, fail-closed (SS5.3)")
+                if prior_row["cmd_applied_at"] > parent_as_of:
+                    raise CmdContractError(
+                        "parent_ledger_as_of precedes a known prior "
+                        "command (SS5.3 tightened CAS)")
+            affected = tuple(payload["affected_domains"])
+            conflict_domains = derive_conflict_domains(
+                command_kind, affected)
+            ledger_rows = self._store.fetch_rows(
+                "command_ledger",
+                {"environment_binding_digest":
+                 self._binding.binding_digest})
+            shaped = [{
+                "conflict_domains": list(r["conflict_domains"] or []),
+                "cmd_applied_at": r["cmd_applied_at"],
+            } for r in ledger_rows]
+            if not has_newer_conflicting_command(
+                    shaped, conflict_domains=conflict_domains,
+                    parent_ledger_as_of=parent_as_of):
+                raise CmdContractError(
+                    "no domain executor registered for the write-set "
+                    "stage; APPLIED write sets are slice-2 material "
+                    "and are not faked by the skeleton (fail-closed "
+                    "before attempt registration)")
+            attempt = self._register_attempt(
+                draft=draft, approval=approval, executor=executor)
+            outcome = self._finalise_blocked_in_tx(
+                draft=draft, attempt=attempt, auditor=auditor,
+                failure_code="CAS_CONFLICT",
+                detail_ref="SS5.3:IsCasConflict")
+            # SS10.6: only a CAS-conflict COMMAND_BLOCKED_TERMINAL
+            # ending may open generation g+1, created by
+            # CMD_DRAFT_BUILDER, with zero inheritance of review /
+            # draft / approval.  Round-2 item 9: the new generation's
+            # first event is judged by the same sibling diagnosis as
+            # an initial enqueue (excluding the just-blocked original
+            # generation), not hard-wired to ENQUEUED_PENDING.
+            diagnostics = self._sibling_diagnostics(
+                qv["theme_id"],
+                exclude_queue_version_id=qv["queue_version_id"])
+            primary = primary_held_diagnostic(diagnostics)
+            new_qv_id = _uid("qver")
             self._store.insert_row("queue_version_registration", {
                 "queue_version_id": new_qv_id,
                 "theme_id": qv["theme_id"],
@@ -1456,14 +1925,207 @@ class CmdChainService:
                 "requeue_reason": "CAS_CONFLICT_REQUEUE",
                 "registered_at": _now(),
             })
-            self._queue_event(
-                queue_version_id=new_qv_id, theme_id=qv["theme_id"],
-                event_kind="ENQUEUED_PENDING", actor=builder,
-                prior_queue_version_id=qv["queue_version_id"],
-                requeue_reason="CAS_CONFLICT_REQUEUE")
-        outcome["failure_code"] = "CAS_CONFLICT"
-        outcome["new_queue_version_id"] = new_qv_id
-        return outcome
+            if primary is not None:
+                self._queue_event(
+                    queue_version_id=new_qv_id, theme_id=qv["theme_id"],
+                    event_kind="ENQUEUED_HELD", actor=builder,
+                    held_diagnostics=tuple(diagnostics),
+                    prior_queue_version_id=qv["queue_version_id"],
+                    requeue_reason="CAS_CONFLICT_REQUEUE")
+            else:
+                self._queue_event(
+                    queue_version_id=new_qv_id, theme_id=qv["theme_id"],
+                    event_kind="ENQUEUED_PENDING", actor=builder,
+                    prior_queue_version_id=qv["queue_version_id"],
+                    requeue_reason="CAS_CONFLICT_REQUEUE")
+            outcome["failure_code"] = "CAS_CONFLICT"
+            outcome["new_queue_version_id"] = new_qv_id
+            return outcome
+
+    def _register_attempt(self, *, draft: dict, approval: dict,
+                          executor: dict) -> dict:
+        # S2: the key derives from the persisted approved item id.
+        key = execution_idempotency_key(
+            approval["approval_id"], approval["approved_command_item_id"])
+        # Round-2 item 23: the attempt carries the SS7.4.1 registered
+        # attempt_digest over the frozen 11-key CommandAttempt set and
+        # the frozen attempt_started_at field name; round 1 stored an
+        # ad-hoc row with started_at and no digest.
+        fields = {
+            "attempt_id": _uid("att"),
+            "attempt_started_at": _now(),
+            "command_digest": draft["command_digest"],
+            "command_group_id": draft["command_group_id"],
+            "command_id": draft["command_id"],
+            "environment_binding": self._binding,
+            "execution_idempotency_key": key,
+            "executor_principal_id": executor["principal_id"],
+            "executor_principal_kind": executor["principal_kind"],
+            "executor_verified_identity_ref":
+                executor["identity_registration_id"],
+            "group_attempt_id": None,
+        }
+        row = {
+            "attempt_id": fields["attempt_id"],
+            "attempt_started_at": fields["attempt_started_at"],
+            "command_digest": fields["command_digest"],
+            "command_group_id": fields["command_group_id"],
+            "command_id": fields["command_id"],
+            "execution_idempotency_key": key,
+            "executor_principal_id": fields["executor_principal_id"],
+            "executor_principal_kind": fields["executor_principal_kind"],
+            "executor_verified_identity_ref":
+                fields["executor_verified_identity_ref"],
+            "group_attempt_id": None,
+            "environment_binding_digest": self._binding.binding_digest,
+            "attempt_digest": digest_of("CommandAttempt", fields),
+        }
+        self._store.insert_row("command_attempt", row)
+        return row
+
+    def _result_event(self, *, attempt: dict, result_status: str,
+                      termination_kind: str | None,
+                      failure_audit_ref: str | None,
+                      recorded_by: dict,
+                      receipt_ref: str | None = None) -> dict:
+        # Round-2 item 10: the SS3.4 pairing table is enforced at the
+        # write entry against the closed sets (round 1 checked the
+        # status against a literal set and the termination not at all):
+        #   COMMIT_UNKNOWN -> termination None;
+        #   SUCCEEDED -> NORMAL_COMPLETION, receipt_ref required,
+        #     failure_audit_ref None, recorded_by = the attempt's own
+        #     executor (CMD_EXECUTOR, same principal);
+        #   FAILED -> TECHNICAL_FAILURE, recorded_by = failure auditor;
+        #   BLOCKED -> termination in {DETERMINISTIC_REJECTION,
+        #     WITHDRAWN_BEFORE_COMMIT, CONSISTENCY_VIOLATION},
+        #     failure_audit_ref required, recorded_by = failure auditor.
+        from core.contracts.cmd import (
+            ATTEMPT_RESULT_STATUSES, ATTEMPT_TERMINATION_KINDS,
+        )
+        _closed(result_status, ATTEMPT_RESULT_STATUSES, "result_status")
+        if termination_kind is not None:
+            _closed(termination_kind, ATTEMPT_TERMINATION_KINDS,
+                    "attempt_termination_kind")
+        if result_status == "COMMIT_UNKNOWN":
+            if termination_kind is not None:
+                raise CmdContractError(
+                    "COMMIT_UNKNOWN requires attempt_termination_kind "
+                    "None (SS3.4)")
+        elif result_status == "SUCCEEDED":
+            if termination_kind != "NORMAL_COMPLETION":
+                raise CmdContractError(
+                    "SUCCEEDED requires attempt_termination_kind "
+                    "NORMAL_COMPLETION (SS3.4)")
+            if not receipt_ref:
+                raise CmdContractError(
+                    "SUCCEEDED requires receipt_ref (SS3.4)")
+            if failure_audit_ref is not None:
+                raise CmdContractError(
+                    "SUCCEEDED requires failure_audit_ref None (SS3.4)")
+        elif result_status == "FAILED":
+            if termination_kind != "TECHNICAL_FAILURE":
+                raise CmdContractError(
+                    "FAILED requires attempt_termination_kind "
+                    "TECHNICAL_FAILURE (SS3.4)")
+        elif result_status == "BLOCKED":
+            if termination_kind not in (
+                    "DETERMINISTIC_REJECTION", "WITHDRAWN_BEFORE_COMMIT",
+                    "CONSISTENCY_VIOLATION"):
+                raise CmdContractError(
+                    "BLOCKED requires attempt_termination_kind in "
+                    "{DETERMINISTIC_REJECTION, WITHDRAWN_BEFORE_COMMIT, "
+                    "CONSISTENCY_VIOLATION} (SS3.4)")
+            if not failure_audit_ref:
+                raise CmdContractError(
+                    "BLOCKED requires failure_audit_ref (SS3.4)")
+        if result_status in ("SUCCEEDED", "COMMIT_UNKNOWN"):
+            if recorded_by["principal_kind"] != "CMD_EXECUTOR" or \
+                    recorded_by["principal_id"] != \
+                    attempt["executor_principal_id"]:
+                raise CmdContractError(
+                    "SUCCEEDED / COMMIT_UNKNOWN result events are "
+                    "recorded by the attempt's own executor (SS3.4)")
+        else:
+            if recorded_by["principal_kind"] != "CMD_FAILURE_AUDITOR":
+                raise CmdContractError(
+                    "BLOCKED / FAILED result events are recorded by "
+                    "CMD_FAILURE_AUDITOR (SS3.4)")
+        # Round-2 item 23: the frozen 17-key CommandAttemptResultEvent
+        # set and result_digest; round 1 used result_event_id /
+        # event_digest and an ad-hoc sorted-field digest.
+        fields = {
+            "attempt_id": attempt["attempt_id"],
+            "attempt_result_event_id": _uid("arev"),
+            "attempt_termination_kind": termination_kind,
+            "command_group_id": attempt["command_group_id"],
+            "command_id": attempt["command_id"],
+            "execution_idempotency_key":
+                attempt["execution_idempotency_key"],
+            "executor_principal_id": attempt["executor_principal_id"],
+            "executor_principal_kind": attempt["executor_principal_kind"],
+            "executor_verified_identity_ref":
+                attempt["executor_verified_identity_ref"],
+            "failure_audit_ref": failure_audit_ref,
+            "finished_at": _now(),
+            "group_attempt_id": attempt["group_attempt_id"],
+            "receipt_ref": receipt_ref,
+            "recorded_by_principal_id": recorded_by["principal_id"],
+            "recorded_by_principal_kind": recorded_by["principal_kind"],
+            "recorded_by_verified_identity_ref":
+                recorded_by["identity_registration_id"],
+            "result_status": result_status,
+        }
+        row = dict(fields)
+        row["result_digest"] = digest_of(
+            "CommandAttemptResultEvent", fields)
+        self._store.insert_row("command_attempt_result_event", row)
+        return row
+
+    def _finalise_blocked_in_tx(self, *, draft: dict, attempt: dict,
+                                auditor: dict, failure_code: str,
+                                detail_ref: str) -> dict:
+        """SS7.3 step 4 trio, written inside the caller's locked
+        transaction: failure audit -> BLOCKED result event ->
+        COMMAND_BLOCKED_TERMINAL queue event."""
+        qv = self._store.fetch_one(
+            "queue_version_registration",
+            {"queue_version_id": draft["queue_version_id"]})
+        audit = self._failed_audit(
+            command_id=draft["command_id"],
+            attempt_id=attempt["attempt_id"],
+            attempt_kind="COMMAND_ATTEMPT",
+            failure_class="EXECUTION_FAILURE",
+            failure_code=failure_code, failure_outcome="BLOCKED",
+            failure_detail_ref=detail_ref, principal=auditor,
+            rollback_confirmed=True)
+        result = self._result_event(
+            attempt=attempt, result_status="BLOCKED",
+            termination_kind="DETERMINISTIC_REJECTION",
+            failure_audit_ref=audit["failed_audit_id"],
+            recorded_by=auditor)
+        self._queue_event(
+            queue_version_id=draft["queue_version_id"],
+            theme_id=qv["theme_id"],
+            event_kind="COMMAND_BLOCKED_TERMINAL", actor=auditor,
+            linked_record_kind="SINGLE_ATTEMPT_RESULT_EVENT",
+            linked_record_ref=result["attempt_result_event_id"])
+        return {"state": "BLOCKED", "result": result, "audit": audit}
+
+    def _deterministic_rejection(self, *, draft: dict, approval: dict,
+                                 executor: dict, auditor: dict,
+                                 failure_code: str,
+                                 detail_ref: str) -> dict:
+        # S4: attempt registration and the auditor finalisation run in
+        # the SAME locked transaction (round 1 registered the attempt
+        # outside the finalise transaction).
+        with self._store.transaction():
+            self._store.acquire_environment_lock(
+                environment_lock_key(self._binding.binding_digest))
+            attempt = self._register_attempt(
+                draft=draft, approval=approval, executor=executor)
+            return self._finalise_blocked_in_tx(
+                draft=draft, attempt=attempt, auditor=auditor,
+                failure_code=failure_code, detail_ref=detail_ref)
 
 
 def _to_jsonable(value):
