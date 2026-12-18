@@ -590,6 +590,19 @@ class EnvironmentBinding:
     def derive(system_identifier: int, database_oid: int,
                namespace_oid: int, schema_name: str,
                environment_kind: str, run_scope: str | None) -> "EnvironmentBinding":
+        # Input validation (issue #15 ruling, self-report item 4a): the
+        # "<number>:<name-or-oid>" splice format is accepted as-is; the
+        # numeric parts must be real non-negative ints from the live
+        # connection, never bools or strings.  Slice 3 reuses this same
+        # derivation unchanged.
+        for name, value in (("system_identifier", system_identifier),
+                            ("database_oid", database_oid),
+                            ("namespace_oid", namespace_oid)):
+            if type(value) is not int or value < 0:
+                raise CmdContractError(
+                    f"{name} must be a non-negative int, got {value!r}")
+        if type(schema_name) is not str or not schema_name:
+            raise CmdContractError("schema_name must be a non-empty str")
         _closed(environment_kind, ENVIRONMENT_KINDS, "environment_kind")
         if environment_kind == "ISOLATED" and not run_scope:
             raise CmdContractError("ISOLATED binding requires run_scope")
