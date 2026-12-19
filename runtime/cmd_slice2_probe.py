@@ -209,38 +209,47 @@ def run_probe(schema: str, run_scope: str) -> dict:
 
     hist_digest = source_asset_content_digest(
         hist_ref, _HIST_IDENTITIES)
+    # Fix round 5 item 1: baseline Registry records carry the
+    # design SS2.5.1 eight-field shape -- canonical_subject_key
+    # backfilled from each identity's representative Root,
+    # valid_from = the legacy original's issuance date, valid_to
+    # = the exit date for non-Live records (None for the Live
+    # one), current_scope_version None for non-Live records;
+    # member_root_ids / business_effective_date no longer exist
+    # on a Registry body.
     _registry_records = [{
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-hist-1",
+        "canonical_subject_key": "root-h1",
         "identity_cycle_id": "ml-hist-1:cycle-1",
         "is_live": False,
         "identity_status": "confirmed",
-        "current_scope_version":
-            "scope:ml-hist-1:ml-hist-1:cycle-1:v1",
-        "member_root_ids": ["root-h1", "root-h2"],
-        "business_effective_date": "2026-12-17",
+        "valid_from": "2026-12-16",
+        "valid_to": "2026-12-17",
+        "current_scope_version": None,
     }, {
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-base-live",
+        "canonical_subject_key": "root-bl1",
         "identity_cycle_id": "ml-base-live:cycle-1",
         "is_live": True,
         "identity_status": "confirmed",
+        "valid_from": "2026-12-17",
+        "valid_to": None,
         "current_scope_version":
             "scope:ml-base-live:ml-base-live:cycle-1:v1",
-        "member_root_ids": ["root-bl1", "root-bl2"],
-        "business_effective_date": "2026-12-17",
     }, {
         # Fix round 2 group 1: a baseline void_duplicate identity
         # -- RESTART against it must finalise BLOCKED (UB-06).
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-void-1",
+        "canonical_subject_key": "root-v1",
         "identity_cycle_id": "ml-void-1:cycle-1",
         "is_live": False,
         "identity_status": "void_duplicate",
-        "current_scope_version":
-            "scope:ml-void-1:ml-void-1:cycle-1:v1",
-        "member_root_ids": ["root-v1"],
-        "business_effective_date": "2026-12-17",
+        "valid_from": "2026-12-16",
+        "valid_to": "2026-12-17",
+        "current_scope_version": None,
     }]
     domain_specs = {
         "REGISTRY_LIVE_IDENTITY": {
@@ -292,7 +301,17 @@ def run_probe(schema: str, run_scope: str) -> dict:
                 "scope_version":
                     "scope:ml-base-live:ml-base-live:cycle-1:v1",
                 "member_root_ids": ["root-bl1", "root-bl2"],
-                "business_effective_date": "2026-12-17",
+                "member_stock_ids": ["600001.SH", "600002.SH"],
+                "scope_members_verified": True,
+                "member_overrides": [],
+                "source_asset_ref": "asset-scope-1",
+                "source_version_ref": "v1",
+                "source_digest": _asset_digest("asset-scope-1"),
+                "source_as_of": "2026-12-17T00:00:00+00:00",
+                "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+                "root_member_mapping_ref": "asset-scope-1:mapping",
+                "valid_from": "2026-12-17",
+                "valid_to": None,
             }],
             "source_asset_refs": ("asset-scope-1",),
             "source_digests": (_asset_digest("asset-scope-1"),),
@@ -409,11 +428,43 @@ def run_probe(schema: str, run_scope: str) -> dict:
             "CMD-COMMAND-DIGEST-v1", {k: fields[k] for k in _inc})
         return fields
 
+    # Fix round 5 item 1: ESTABLISH / RESTART payloads carry
+    # canonical_subject_key plus the six SS2.6.1 source fields
+    # flat (the review-side draft builder's fixed input asset).
+    # The probe's chain helpers supply the standard fixed-asset
+    # values when a step does not state them, exactly as the
+    # draft builder would; a step may always state its own
+    # values (the guard negatives do).
+    _SCOPE_SOURCE_DEFAULTS = (
+        ("source_asset_ref", "asset-scope-cmd-1"),
+        ("source_version_ref", "v1"),
+        ("source_digest", "cd" * 32),
+        ("source_as_of", "2026-12-18T00:00:00+00:00"),
+        ("source_cutoff_at", "2026-12-18T23:59:59+00:00"),
+        ("root_member_mapping_ref", "asset-scope-cmd-1:mapping"),
+    )
+
+    def _with_scope_defaults(command_kind, typed_payload):
+        if command_kind not in ("ESTABLISH_MAINLINE",
+                                "RESTART_MAINLINE"):
+            return typed_payload
+        have = {k for k, _v in typed_payload}
+        roots = dict(typed_payload).get("member_root_ids") or ()
+        extra = []
+        if "canonical_subject_key" not in have and roots:
+            extra.append(("canonical_subject_key", roots[0]))
+        for field, value in _SCOPE_SOURCE_DEFAULTS:
+            if field not in have:
+                extra.append((field, value))
+        return tuple(typed_payload) + tuple(extra)
+
     def chain(*, command_id, command_kind, proposal_kwargs, enqueue_kwargs,
               typed_payload, business_date=date(2026, 12, 18),
               direct_ruling=False, fade_pool_exit=False,
               non_fade_pool=False,
               target_identity_key="mainline-probe-1"):
+        typed_payload = _with_scope_defaults(
+            command_kind, typed_payload)
         prop = svc.register_proposal(**proposal_kwargs)
         enq = svc.enqueue(command_kind=command_kind,
                           proposal_ref=prop["registration_id"],
@@ -520,6 +571,34 @@ def run_probe(schema: str, run_scope: str) -> dict:
     results.append(("slice2-establish-applied", "OK",
                     "ESTABLISH applied; registry+scope snapshots "
                     "produced; SNAPSHOT_READBACK VERIFIED"))
+    # Fix round 5 item 1 guard negative: an ESTABLISH whose
+    # canonical_subject_key is not a member of its Root set
+    # finalises BLOCKED at the SS3.1.3 membership guard.
+    out = chain(
+        command_id="cmd-s5-badkey", command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal(
+            "prop-s5-badkey", "PROPOSE_NEW_MAINLINE", "M08", "5",
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="cmd-test-ml-badkey"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "5" * 64,
+            "root_identity_refs": ("root-k1", "root-k2")},
+        typed_payload=(
+            ("root_identity_refs", ("root-k1", "root-k2")),
+            ("member_root_ids", ("root-k1", "root-k2")),
+            ("member_stock_ids", ("000001.SZ", "000002.SZ")),
+            ("mainline_id", "cmd-test-ml-badkey"),
+            ("canonical_subject_key", "root-not-a-member"),
+            ("evidence_refs", ("ev-badkey",))),
+        target_identity_key="cmd-test-ml-badkey")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "CANONICAL_SUBJECT_KEY_NOT_IN_ROOTS", out
+    results.append(("slice2-fix5-canonical-key-guard", "OK",
+                    "ESTABLISH with canonical_subject_key "
+                    "outside member_root_ids finalised BLOCKED "
+                    "(SS3.1.3 membership guard)"))
 
     # -- domain 2: APPOINT_ROLE (FORMAL_LEADER) ------------------------------
     out = chain(
@@ -1567,8 +1646,13 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _reg_e = specs_e["REGISTRY_LIVE_IDENTITY"]
     _reg_e["historical_entries"][0][
         "canonical_member_root_ids"] = ["root-h1", "root-h9"]
-    _reg_e["records"][0]["member_root_ids"] = [
-        "root-h1", "root-h9"]
+    # Fix round 5 item 1.3: a Registry record no longer carries
+    # roots to tamper with; the caller's consistent tamper now
+    # rewrites the record's canonical_subject_key and rebuilds
+    # its SourceFactBody -- everything the caller controls --
+    # and only the source asset's attestation can still catch
+    # the entry's wrong roots.
+    _reg_e["records"][0]["canonical_subject_key"] = "root-h9"
     _reg_e["source_fact_bodies"][0] = _mk_fact(
         "REGISTRY_LIVE_IDENTITY", ("ml-hist-1",), "ml-hist-1",
         _reg_e["records"][0])
@@ -1650,13 +1734,13 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _hist_c0 = {
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-hist-1",
+        "canonical_subject_key": "root-h0",
         "identity_cycle_id": "ml-hist-1:cycle-0",
         "is_live": False,
         "identity_status": "confirmed",
-        "current_scope_version":
-            "scope:ml-hist-1:ml-hist-1:cycle-0:v1",
-        "member_root_ids": ["root-h0"],
-        "business_effective_date": "2026-12-16",
+        "valid_from": "2026-12-15",
+        "valid_to": "2026-12-16",
+        "current_scope_version": None,
     }
     _ASSETS["asset-hist-i"] = (
         {"mainline_id": "ml-hist-1",
@@ -1836,6 +1920,153 @@ def run_probe(schema: str, run_scope: str) -> dict:
             domain_specs=specs_p),
         "slice2-fix4-baselines-duplicate-source-refs-refused",
         results, must_contain="source_asset_refs carry duplicates")
+
+    # Fix round 5 item 1.5 / R3 registration negatives: the
+    # per-kind closed key sets, the Scope source-field guards,
+    # the QualificationKey internal closed set and the one-shot
+    # spec normalisation, each on its own fresh environment.
+    # (a) a legacy-shape Registry record (member_root_ids +
+    # business_effective_date, no canonical_subject_key /
+    # valid_from / valid_to) is refused on the closed key set.
+    specs_r = _copy.deepcopy(domain_specs)
+    specs_r["REGISTRY_LIVE_IDENTITY"]["records"][0] = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "ml-hist-1",
+        "identity_cycle_id": "ml-hist-1:cycle-1",
+        "is_live": False,
+        "identity_status": "confirmed",
+        "current_scope_version":
+            "scope:ml-hist-1:ml-hist-1:cycle-1:v1",
+        "member_root_ids": ["root-h1", "root-h2"],
+        "business_effective_date": "2026-12-17",
+    }
+    _neg_r, _neg_builder_r = _neg_svc("neg-oldshape")
+    _expect_error(
+        lambda: _neg_r.register_initialization_baselines(
+            actor=_neg_builder_r,
+            run_scope=f"{run_scope}-neg-oldshape",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-oldshape",
+            domain_specs=specs_r),
+        "slice2-fix5-baselines-legacy-registry-shape-refused",
+        results, must_contain="does not equal the design "
+                              "closed set")
+    # (b) a Scope record missing one source field is refused
+    # on the same closed set.
+    specs_s = _copy.deepcopy(domain_specs)
+    del specs_s["LIVE_SCOPE"]["records"][0]["source_digest"]
+    _neg_s, _neg_builder_s = _neg_svc("neg-scopefield")
+    _expect_error(
+        lambda: _neg_s.register_initialization_baselines(
+            actor=_neg_builder_s,
+            run_scope=f"{run_scope}-neg-scopefield",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-scopefield",
+            domain_specs=specs_s),
+        "slice2-fix5-baselines-scope-source-field-refused",
+        results, must_contain="does not equal the design "
+                              "closed set")
+    # (c) a Scope record whose source_version_ref is the
+    # implicit token 'latest' is refused field by field.
+    specs_t = _copy.deepcopy(domain_specs)
+    specs_t["LIVE_SCOPE"]["records"][0][
+        "source_version_ref"] = "latest"
+    _neg_t, _neg_builder_t = _neg_svc("neg-latest")
+    _expect_error(
+        lambda: _neg_t.register_initialization_baselines(
+            actor=_neg_builder_t,
+            run_scope=f"{run_scope}-neg-latest",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-latest",
+            domain_specs=specs_t),
+        "slice2-fix5-baselines-scope-latest-refused", results,
+        must_contain="'latest' is forbidden")
+    # (d) a flat-shape pool record (the four key fields spread
+    # over the body) is refused on the closed set.
+    _pool_flat = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg-flat",
+        "previous_qualification_segment_id": None,
+        "stock_id": "000001.SZ", "domain_type": "MAINLINE",
+        "domain_id": "ml-base-live", "path_id": "PATH_GENE",
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr",
+        "related_observation_ref": None,
+        "scope_version_ref":
+            "scope:ml-base-live:ml-base-live:cycle-1:v1",
+        "identity_cycle_id": "ml-base-live:cycle-1",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0",
+        "is_effective": True,
+    }
+    specs_u = _copy.deepcopy(domain_specs)
+    specs_u["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS", "records": [_pool_flat],
+        "source_asset_refs": ("asset-pool-1",),
+        "source_digests": (_asset_digest("asset-pool-1"),),
+        "baseline_coverage": _COVERAGE,
+    }
+    _neg_u, _neg_builder_u = _neg_svc("neg-poolflat")
+    _expect_error(
+        lambda: _neg_u.register_initialization_baselines(
+            actor=_neg_builder_u,
+            run_scope=f"{run_scope}-neg-poolflat",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-poolflat",
+            domain_specs=specs_u),
+        "slice2-fix5-baselines-pool-flat-shape-refused",
+        results, must_contain="does not equal the design "
+                              "closed set")
+    # (e) a qualification_key carrying a fifth field is refused
+    # on the internal four-field closed set.
+    _pool_key5 = dict(_pool_flat)
+    del _pool_key5["stock_id"], _pool_key5["domain_type"]
+    del _pool_key5["domain_id"], _pool_key5["path_id"]
+    _pool_key5["qualification_segment_id"] = "qseg-key5"
+    _pool_key5["qualification_key"] = {
+        "stock_id": "000001.SZ", "domain_type": "MAINLINE",
+        "domain_id": "ml-base-live", "path_id": "PATH_GENE",
+        "surplus_field": "x"}
+    specs_v = _copy.deepcopy(domain_specs)
+    specs_v["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS", "records": [_pool_key5],
+        "source_asset_refs": ("asset-pool-1",),
+        "source_digests": (_asset_digest("asset-pool-1"),),
+        "baseline_coverage": _COVERAGE,
+    }
+    _neg_v, _neg_builder_v = _neg_svc("neg-poolkey5")
+    _expect_error(
+        lambda: _neg_v.register_initialization_baselines(
+            actor=_neg_builder_v,
+            run_scope=f"{run_scope}-neg-poolkey5",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-poolkey5",
+            domain_specs=specs_v),
+        "slice2-fix5-baselines-pool-key-closed-set-refused",
+        results, must_contain="exactly the four fields")
+    # (f) R3 positive: REGISTRY records supplied as a generator
+    # are materialised once and the persisted baseline carries
+    # exactly the validated records (the round-4 shape validated
+    # the generator's contents and persisted the exhausted
+    # empty set).
+    specs_q = _copy.deepcopy(domain_specs)
+    specs_q["REGISTRY_LIVE_IDENTITY"]["records"] = (
+        r for r in specs_q["REGISTRY_LIVE_IDENTITY"]["records"])
+    _neg_q, _neg_builder_q = _neg_svc("neg-gen")
+    _rows_q = _neg_q.register_initialization_baselines(
+        actor=_neg_builder_q, run_scope=f"{run_scope}-neg-gen",
+        trade_date="2026-12-17",
+        initialization_manifest_id="init-manifest-neg-gen",
+        domain_specs=specs_q)
+    _reg_row_q = next(
+        r for r in _rows_q
+        if r["snapshot_domain"] == "REGISTRY_LIVE_IDENTITY")
+    assert len(_reg_row_q["baseline_payload"][
+        "baseline_records"]) == 3, _reg_row_q
+    results.append(("slice2-fix5-baselines-generator-materialised",
+                    "OK", "generator-supplied REGISTRY records "
+                    "materialised once; the persisted baseline "
+                    "carries the validated 3 records"))
 
     # Fix round 4 item 3: the three source-port fail-closed
     # legs have production code (round 3 item 4) but no probe
@@ -2441,6 +2672,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
                direct_ruling=False, fade_pool_exit=False,
                non_fade_pool=False,
                target_identity_key="mainline-probe-1"):
+        typed_payload = _with_scope_defaults(
+            command_kind, typed_payload)
         prop = svc3.register_proposal(**proposal_kwargs)
         enq = svc3.enqueue(
             command_kind=command_kind,
@@ -2925,18 +3158,21 @@ def run_probe(schema: str, run_scope: str) -> dict:
     auditor4 = ident4("auditor-4", "CMD_FAILURE_AUDITOR")
 
     def _mc_record(ml, n):
+        # Fix round 5 item 1: SS2.5.1 eight-field shape, as in
+        # the main baseline fixtures.
         return {
             "record_kind": "REGISTRY_RECORD",
             "mainline_id": ml,
+            "canonical_subject_key": _MC[ml][1][0],
             "identity_cycle_id": f"{ml}:cycle-{n}",
             "is_live": False,
             "identity_status": (
                 _MC[ml][0] if n == 2 else "confirmed"),
-            "current_scope_version":
-                f"scope:{ml}:{ml}:cycle-{n}:v1",
-            "member_root_ids": list(_MC[ml][1]),
-            "business_effective_date": (
+            "valid_from": (
+                "2026-12-16" if n == 2 else "2026-12-15"),
+            "valid_to": (
                 "2026-12-17" if n == 2 else "2026-12-16"),
+            "current_scope_version": None,
         }
 
     _records4 = [
@@ -3038,6 +3274,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
                enqueue_kwargs, typed_payload,
                business_date=date(2026, 12, 18),
                target_identity_key="mainline-probe-1"):
+        typed_payload = _with_scope_defaults(
+            command_kind, typed_payload)
         prop = svc4.register_proposal(**proposal_kwargs)
         enq = svc4.enqueue(
             command_kind=command_kind,

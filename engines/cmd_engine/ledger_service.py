@@ -645,28 +645,24 @@ class CmdChainService:
                 _select_current_registry_record)
             registry_body = _select_current_registry_record(
                 registry_candidates, mainline_id=mid)
-        if scope_candidates:
-            if registry_body is None:
-                raise CmdContractError(
-                    "SS2.11.1:baseline Scope records exist for "
-                    f"{mid} but no current Registry body can be "
-                    "selected; the derivation context fails "
-                    "closed")
-            paired = [
-                record for record in scope_candidates
-                if record.get("identity_cycle_id") ==
-                registry_body.get("identity_cycle_id")
-                and record.get("scope_version") ==
-                registry_body.get("current_scope_version")]
-            if len(paired) != 1:
-                raise CmdContractError(
-                    "SS2.11.1:baseline Scope records for "
-                    f"{mid} must pair exactly one-to-one with "
-                    "the current Registry body; a superseded "
-                    "cycle's Scope record is never the current "
-                    "Scope body and the derivation context "
-                    "fails closed")
-            scope_body = paired[0]
+        if registry_body is None and scope_candidates:
+            raise CmdContractError(
+                "SS2.11.1:baseline Scope records exist for "
+                f"{mid} but no current Registry body can be "
+                "selected; the derivation context fails "
+                "closed")
+        if registry_body is not None:
+            # Fix round 5 residual R2 (derivation side): the
+            # selected Live current body must pair with exactly
+            # one baseline Scope record -- including when there
+            # are NO Scope candidates at all, which the round-4
+            # shape never checked.  The pairing rule is the
+            # shared _paired_scope_record of the write set, so
+            # derivation and reduction read the same truth.
+            from engines.cmd_engine.write_set import (
+                _paired_scope_record)
+            scope_body = _paired_scope_record(
+                registry_body, scope_candidates, mainline_id=mid)
         events = store.fetch_rows(
             "domain_event_ledger",
             {"environment_binding_digest": env})
@@ -731,8 +727,9 @@ class CmdChainService:
                        typed.get("domain_id"), typed.get("path_id"))
             previous = None
             for segment_id, body in segments.items():
-                if (body["stock_id"], body["domain_type"],
-                        body["domain_id"], body["path_id"]) == \
+                _qk = body["qualification_key"]
+                if (_qk["stock_id"], _qk["domain_type"],
+                        _qk["domain_id"], _qk["path_id"]) == \
                         seg_key and segment_id in exit_segment_ids:
                     if previous is None or \
                             body["entry_trade_date"] > \

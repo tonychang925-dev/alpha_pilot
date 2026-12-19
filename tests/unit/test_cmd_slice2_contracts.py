@@ -45,11 +45,11 @@ class SpecDerivationTest(unittest.TestCase):
         "identity_cycle_id": "ml-a:cycle-1",
         "current_registry_body": {
             "record_kind": "REGISTRY_RECORD", "mainline_id": "ml-a",
+            "canonical_subject_key": "root-a1",
             "identity_cycle_id": "ml-a:cycle-1", "is_live": True,
             "identity_status": None,
             "current_scope_version": "scope:ml-a:ml-a:cycle-1:v1",
-            "member_root_ids": ("root-a1",),
-            "business_effective_date": "2026-12-17"},
+            "valid_from": "2026-12-17", "valid_to": None},
         "current_scope_body": {
             "record_kind": "SCOPE_RECORD", "mainline_id": "ml-a",
             "identity_cycle_id": "ml-a:cycle-1",
@@ -57,7 +57,13 @@ class SpecDerivationTest(unittest.TestCase):
             "member_root_ids": ("root-a1",),
             "member_stock_ids": ("000001.SZ",),
             "scope_members_verified": True, "member_overrides": (),
-            "business_effective_date": "2026-12-17"},
+            "source_asset_ref": "asset-scope-a",
+            "source_version_ref": "v1",
+            "source_digest": "a" * 64,
+            "source_as_of": "2026-12-17T00:00:00+00:00",
+            "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+            "root_member_mapping_ref": "asset-scope-a:mapping",
+            "valid_from": "2026-12-17", "valid_to": None},
         "pool_segment_keys": {
             "seg-1": ("000001.SZ", "MAINLINE", "ml-a", "PATH_GENE"),
             "seg-2": ("000002.SZ", "MAINLINE", "ml-a", "PATH_GENE")},
@@ -216,6 +222,163 @@ class SpecDerivationTest(unittest.TestCase):
         self.assertEqual(
             spec_object_kinds("EXIT_POOL_QUALIFICATION"),
             ("POOL_EXIT_EVENT",))
+
+
+class SelectionAndSpecNormalisationTest(unittest.TestCase):
+    """Fix round 5 residuals R1 / R2 / R3 as pure-function
+    tests (no database, no doubles): the current-body
+    selection, the Live Scope pairing and the registrar spec
+    normalisation are pure functions over record dicts."""
+
+    @staticmethod
+    def _registry(cycle, *, is_live, status="confirmed"):
+        return {
+            "record_kind": "REGISTRY_RECORD",
+            "mainline_id": "ml-t",
+            "canonical_subject_key": "root-t1",
+            "identity_cycle_id": cycle,
+            "identity_status": status,
+            "is_live": is_live,
+            "valid_from": "2026-12-16",
+            "valid_to": None if is_live else "2026-12-17",
+            "current_scope_version": (
+                f"scope:ml-t:{cycle}:v1" if is_live else None)}
+
+    def test_ghost_plus_old_confirmed_fails_closed(self):
+        # R1 / UB-06 resurrection shape: [cycle-2 ghost,
+        # cycle-1 confirmed] must NOT select the old confirmed
+        # body -- any non-bool is_live fails the selection.
+        from engines.cmd_engine.write_set import (
+            Slice2Blocked, _select_current_registry_record)
+        ghost = self._registry("ml-t:cycle-2", is_live=False)
+        ghost["is_live"] = None
+        old = self._registry("ml-t:cycle-1", is_live=False)
+        with self.assertRaises(Slice2Blocked):
+            _select_current_registry_record(
+                [ghost, old], mainline_id="ml-t")
+        ghost["is_live"] = "yes"
+        with self.assertRaises(Slice2Blocked):
+            _select_current_registry_record(
+                [ghost, old], mainline_id="ml-t")
+
+    def test_live_without_scope_fails_closed(self):
+        # R2: a selected Live body with no Scope records at all
+        # fails closed; exactly one paired Scope returns it; a
+        # non-Live body with no Scope records pairs with None.
+        from engines.cmd_engine.write_set import (
+            Slice2Blocked, _paired_scope_record)
+        live = self._registry("ml-t:cycle-1", is_live=True)
+        with self.assertRaises(Slice2Blocked):
+            _paired_scope_record(live, [], mainline_id="ml-t")
+        scope = {
+            "record_kind": "SCOPE_RECORD", "mainline_id": "ml-t",
+            "identity_cycle_id": "ml-t:cycle-1",
+            "scope_version": "scope:ml-t:ml-t:cycle-1:v1"}
+        self.assertIs(
+            _paired_scope_record(live, [scope], mainline_id="ml-t"),
+            scope)
+        with self.assertRaises(Slice2Blocked):
+            _paired_scope_record(
+                live, [scope, dict(scope)], mainline_id="ml-t")
+        dead = self._registry("ml-t:cycle-1", is_live=False)
+        self.assertIsNone(
+            _paired_scope_record(dead, [], mainline_id="ml-t"))
+
+    def test_same_cycle_live_and_non_live_fails_closed(self):
+        # R1: one cycle listed both Live and exited is a
+        # duplicate, never a Live win; two Live cycles likewise.
+        from engines.cmd_engine.write_set import (
+            Slice2Blocked, _select_current_registry_record)
+        live = self._registry("ml-t:cycle-1", is_live=True)
+        dead = self._registry("ml-t:cycle-1", is_live=False)
+        with self.assertRaises(Slice2Blocked):
+            _select_current_registry_record(
+                [live, dead], mainline_id="ml-t")
+        live2 = self._registry("ml-t:cycle-2", is_live=True)
+        with self.assertRaises(Slice2Blocked):
+            _select_current_registry_record(
+                [live, live2], mainline_id="ml-t")
+
+    def test_tied_or_underivable_ordinal_fails_closed(self):
+        # R1: tied newness (cycle-1 vs cycle-01), an underivable
+        # ordinal, a Unicode-digit tail and a foreign-prefix
+        # cycle id all fail closed / derive no ordinal.
+        from engines.cmd_engine.write_set import (
+            Slice2Blocked, _cycle_ordinal,
+            _select_current_registry_record)
+        first = self._registry("ml-t:cycle-1", is_live=False)
+        tied = self._registry("ml-t:cycle-01", is_live=False)
+        with self.assertRaises(Slice2Blocked):
+            _select_current_registry_record(
+                [first, tied], mainline_id="ml-t")
+        alien = self._registry("ml-t:cycle-x", is_live=False)
+        with self.assertRaises(Slice2Blocked):
+            _select_current_registry_record(
+                [first, alien], mainline_id="ml-t")
+        self.assertIsNone(_cycle_ordinal(
+            "ml-t:cycle-\u00b2", mainline_id="ml-t"))
+        self.assertIsNone(_cycle_ordinal(
+            "other:cycle-3", mainline_id="ml-t"))
+        self.assertEqual(_cycle_ordinal(
+            "ml-t:cycle-3", mainline_id="ml-t"), 3)
+        # The newest non-Live cycle still wins when derivable.
+        newer = self._registry("ml-t:cycle-2", is_live=False)
+        self.assertIs(
+            _select_current_registry_record(
+                [newer, first], mainline_id="ml-t"), newer)
+
+    def test_generator_records_materialise_once(self):
+        # R3: a generator spec is materialised once by the
+        # normaliser and the materialised list is what the shape
+        # validation sees -- duplicate keys inside a generator
+        # are caught, and the type faults (non-dict record,
+        # string refs, unhashable key, None Tenure key) raise
+        # CmdContractError, never bare TypeError / AttributeError.
+        from engines.cmd_engine.write_set import (
+            _normalize_domain_specs, _validate_baseline_record_shapes)
+        record = self._registry("ml-t:cycle-1", is_live=True)
+
+        def _gen():
+            yield record
+            yield dict(record)
+        specs = _normalize_domain_specs({
+            "REGISTRY_LIVE_IDENTITY": {
+                "kind": "CONSTRUCTED_RECORDS", "records": _gen(),
+                "source_asset_refs": ("asset-1",),
+                "source_digests": ("a" * 64,)}})
+        materialised = specs["REGISTRY_LIVE_IDENTITY"]["records"]
+        self.assertEqual(len(materialised), 2)
+        with self.assertRaises(CmdContractError):
+            _validate_baseline_record_shapes(
+                "REGISTRY_LIVE_IDENTITY",
+                specs["REGISTRY_LIVE_IDENTITY"])
+        with self.assertRaises(CmdContractError):
+            _normalize_domain_specs({
+                "REGISTRY_LIVE_IDENTITY": {
+                    "records": ["not-a-dict"]}})
+        with self.assertRaises(CmdContractError):
+            _normalize_domain_specs({
+                "REGISTRY_LIVE_IDENTITY": {
+                    "records": [], "source_asset_refs": "asset-1"}})
+        unhashable = dict(record)
+        unhashable["mainline_id"] = ["ml-t"]
+        with self.assertRaises(CmdContractError):
+            _validate_baseline_record_shapes(
+                "REGISTRY_LIVE_IDENTITY",
+                {"records": [unhashable]})
+        tenure = {
+            "record_kind": "ROLE_TENURE", "role_record_id": None,
+            "mainline_id": "ml-t",
+            "identity_cycle_id": "ml-t:cycle-1",
+            "role_type": "FORMAL_LEADER", "stock_id": "000001.SZ",
+            "valid_from": "2026-12-18", "valid_to": None,
+            "effective_from": "2026-12-18",
+            "revoked_or_replaced_trade_date": None,
+            "revoked_cmd_applied_at": None,
+            "ended_trade_date": None, "ended_cmd_applied_at": None}
+        with self.assertRaises(CmdContractError):
+            _validate_baseline_record_shapes(
+                "SAME_DAY_ROLE_AS_OF_T", {"records": [tenure]})
 
 
 class RootGridTest(unittest.TestCase):

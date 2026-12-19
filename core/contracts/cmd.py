@@ -1671,10 +1671,11 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
             ("ESTABLISH_TARGET", "REGISTRY_LIVE_IDENTITY", roots,
              ref, version), None,
             {"record_kind": "REGISTRY_RECORD", "mainline_id": None,
+             "canonical_subject_key":
+                 payload.get("canonical_subject_key"),
              "identity_cycle_id": None, "is_live": True,
              "identity_status": None, "current_scope_version": None,
-             "member_root_ids": roots,
-             "business_effective_date": bed},
+             "valid_from": bed, "valid_to": None},
             ("allocated_mainline_id", "identity_cycle_id",
              "current_scope_version"))
         add("SCOPE_RECORD", "LIVE_SCOPE",
@@ -1685,7 +1686,15 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
              "member_root_ids": roots,
              "member_stock_ids": refs("member_stock_ids"),
              "scope_members_verified": True, "member_overrides": (),
-             "business_effective_date": bed},
+             "source_asset_ref": payload.get("source_asset_ref"),
+             "source_version_ref":
+                 payload.get("source_version_ref"),
+             "source_digest": payload.get("source_digest"),
+             "source_as_of": payload.get("source_as_of"),
+             "source_cutoff_at": payload.get("source_cutoff_at"),
+             "root_member_mapping_ref":
+                 payload.get("root_member_mapping_ref"),
+             "valid_from": bed, "valid_to": None},
             ("allocated_mainline_id", "identity_cycle_id",
              "scope_version"))
     elif command_kind == "RESTART_MAINLINE":
@@ -1693,11 +1702,12 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
         add("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
             ("REGISTRY_LIVE_IDENTITY", (mid,)), None,
             {"record_kind": "REGISTRY_RECORD", "mainline_id": mid,
+             "canonical_subject_key":
+                 payload.get("canonical_subject_key"),
              "identity_cycle_id": None, "is_live": True,
              "identity_status": _restart_identity_status(ctx),
              "current_scope_version": None,
-             "member_root_ids": roots,
-             "business_effective_date": bed},
+             "valid_from": bed, "valid_to": None},
             ("identity_cycle_id", "current_scope_version"))
         add("SCOPE_RECORD", "LIVE_SCOPE",
             ("LIVE_SCOPE", (mid,)), None,
@@ -1706,7 +1716,15 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
              "member_root_ids": roots,
              "member_stock_ids": refs("member_stock_ids"),
              "scope_members_verified": True, "member_overrides": (),
-             "business_effective_date": bed},
+             "source_asset_ref": payload.get("source_asset_ref"),
+             "source_version_ref":
+                 payload.get("source_version_ref"),
+             "source_digest": payload.get("source_digest"),
+             "source_as_of": payload.get("source_as_of"),
+             "source_cutoff_at": payload.get("source_cutoff_at"),
+             "root_member_mapping_ref":
+                 payload.get("root_member_mapping_ref"),
+             "valid_from": bed, "valid_to": None},
             ("identity_cycle_id", "scope_version"))
     elif command_kind == "CONFIRM_FADE":
         cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
@@ -1748,9 +1766,17 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
         cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
         registry_body = dict(_ctx_value(
             ctx, "current_registry_body", command_kind))
+        # SS2.5.1 / SS2.6.1 exit value rules (fix round 5 item
+        # 1.2, derivation side of the two-place change): the
+        # exited Registry body keeps valid_from, gains valid_to
+        # = the exit business date and current_scope_version
+        # None; the companion Scope body gains the same valid_to.
         registry_body["is_live"] = False
+        registry_body["valid_to"] = bed
+        registry_body["current_scope_version"] = None
         scope_body = dict(_ctx_value(
             ctx, "current_scope_body", command_kind))
+        scope_body["valid_to"] = bed
         add("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
             ("REGISTRY_LIVE_IDENTITY", (mid,)), mid, registry_body, ())
         add("SCOPE_RECORD", "LIVE_SCOPE",
@@ -1807,9 +1833,11 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
                     {"record_kind": "POOL_EXIT_EVENT",
                      "pool_exit_event_id": None,
                      "qualification_segment_id": segment_id,
-                     "stock_id": seg_key[0],
-                     "domain_type": seg_key[1],
-                     "domain_id": seg_key[2], "path_id": seg_key[3],
+                     "qualification_key": {
+                         "stock_id": seg_key[0],
+                         "domain_type": seg_key[1],
+                         "domain_id": seg_key[2],
+                         "path_id": seg_key[3]},
                      "exit_trade_date": bed,
                      "exit_reason":
                          "EXIT_MAINLINE_NON_FADE_LIVE_EXIT",
@@ -1953,8 +1981,9 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
              "qualification_segment_id": None,
              "previous_qualification_segment_id":
                  ctx.get("previous_qualification_segment_id"),
-             "stock_id": seg_key[0], "domain_type": seg_key[1],
-             "domain_id": seg_key[2], "path_id": seg_key[3],
+             "qualification_key": {
+                 "stock_id": seg_key[0], "domain_type": seg_key[1],
+                 "domain_id": seg_key[2], "path_id": seg_key[3]},
              "entry_trade_date": bed, "admitted_trade_date": bed,
              "origin_attribution": payload.get("origin_attribution"),
              "related_observation_ref": None,
@@ -1975,8 +2004,9 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
              "pool_exit_event_id": None,
              "qualification_segment_id":
                  payload.get("target_qualification_segment_id"),
-             "stock_id": seg_key[0], "domain_type": seg_key[1],
-             "domain_id": seg_key[2], "path_id": seg_key[3],
+             "qualification_key": {
+                 "stock_id": seg_key[0], "domain_type": seg_key[1],
+                 "domain_id": seg_key[2], "path_id": seg_key[3]},
              "exit_trade_date": bed,
              "exit_reason": payload.get("exit_reason"),
              "related_fade_event_ref":
