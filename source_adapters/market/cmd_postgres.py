@@ -16,15 +16,23 @@ Hard boundaries (dispatch 7831921703; PM pre-review 7834003580 M6/M7):
 - Tables are append-only, full stop (SS3.4 zero-UPDATE): this adapter
   exposes inserts and reads only.  Attempt state is derived from the
   append-only result-event table, never updated in place.
-- Preserved-schema disposition (round-4 group 5): the DDL below is
-  applied with CREATE TABLE / INDEX IF NOT EXISTS, so it shapes only
-  FRESH schemas.  The round-4 hardening (command_ledger.command_digest
-  and owner_approval_record.approved_command_item_id NOT NULL, the
-  whole-JSONB exact-key unique index and its shape CHECK) therefore
-  lands in the round-4 schema and later; the preserved r1-r6 evidence
-  schemas keep the DDL they were created with and are never altered.
-  The service layer keeps its NULL / mismatch checks regardless, as
-  defence in depth over any schema.
+- Preserved-schema disposition (round-4 group 5, wording corrected
+  in the slice-2 fix round, issue #15 comment 7860223810 item 9):
+  the DDL below is applied with CREATE TABLE / INDEX IF NOT EXISTS
+  plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS for the columns the
+  fix round added (SnapshotVersionRegistry.content_digest /
+  trade_date / snapshot_as_of_basis / companion_refs,
+  PostCommitReadbackRecord.result_set_ref,
+  ActivePoolSegmentProjection.qualification_key /
+  last_maintenance_ref), so create_schema_and_tables CONVERGES both
+  fresh and already-existing isolated schemas -- it does not shape
+  only fresh schemas.  The round-4 hardening
+  (command_ledger.command_digest and
+  owner_approval_record.approved_command_item_id NOT NULL, the
+  whole-JSONB exact-key unique index and its shape CHECK) still
+  lands only where the CREATE TABLE leg first runs.  The service
+  layer keeps its NULL / mismatch checks regardless, as defence in
+  depth over any schema.
 - Multi-write paths run inside ``transaction()``: one ambient
   connection, one commit; the SS5.5 environment single lock is taken
   with pg_advisory_xact_lock on that same connection.
@@ -514,6 +522,10 @@ _DDL = (
         snapshot_domain text NOT NULL,
         snapshot_version text NOT NULL,
         revision bigint NOT NULL,
+        content_digest text,
+        trade_date date,
+        snapshot_as_of_basis text,
+        companion_refs jsonb,
         registration_digest text NOT NULL,
         PRIMARY KEY (environment_binding_digest, snapshot_domain, snapshot_version)
     )
@@ -533,6 +545,7 @@ _DDL = (
         projection_id text PRIMARY KEY,
         environment_binding_digest text NOT NULL,
         qualification_segment_id text NOT NULL UNIQUE,
+        qualification_key text,
         stock_id text NOT NULL,
         domain_type text NOT NULL,
         domain_id text NOT NULL,
@@ -541,6 +554,7 @@ _DDL = (
         scope_version_ref text,
         entry_trade_date date NOT NULL,
         segment_payload jsonb NOT NULL,
+        last_maintenance_ref jsonb,
         projected_at timestamptz NOT NULL,
         projection_digest text NOT NULL
     )
@@ -626,6 +640,7 @@ _DDL = (
         environment_binding_digest text NOT NULL,
         readback_kind text NOT NULL,
         snapshot_domain text,
+        result_set_ref text,
         readback_status text NOT NULL,
         verified_ledger_event_refs jsonb NOT NULL,
         reduction_preview_digest text,
@@ -783,15 +798,19 @@ _TABLE_COLUMNS: dict[str, frozenset] = {
         "publication_digest"}),
     "snapshot_version_registry": frozenset({
         "environment_binding_digest", "snapshot_domain",
-        "snapshot_version", "revision", "registration_digest"}),
+        "snapshot_version", "revision", "content_digest", "trade_date",
+        "snapshot_as_of_basis", "companion_refs",
+        "registration_digest"}),
     "formal_history_snapshot": frozenset({
         "environment_binding_digest", "snapshot_domain",
         "snapshot_version", "content_digest", "snapshot"}),
     "active_pool_segment_projection": frozenset({
         "projection_id", "environment_binding_digest",
-        "qualification_segment_id", "stock_id", "domain_type",
+        "qualification_segment_id", "qualification_key", "stock_id",
+        "domain_type",
         "domain_id", "path_id", "identity_cycle_id", "scope_version_ref",
-        "entry_trade_date", "segment_payload", "projected_at",
+        "entry_trade_date", "segment_payload", "last_maintenance_ref",
+        "projected_at",
         "projection_digest"}),
     "intermediate_state_registration": frozenset({
         "intermediate_state_id", "environment_binding_digest",
@@ -820,7 +839,8 @@ _TABLE_COLUMNS: dict[str, frozenset] = {
         "cmd_applied_at", "production_digest"}),
     "post_commit_readback_record": frozenset({
         "readback_id", "command_id", "environment_binding_digest",
-        "readback_kind", "snapshot_domain", "readback_status",
+        "readback_kind", "snapshot_domain", "result_set_ref",
+        "readback_status",
         "verified_ledger_event_refs", "reduction_preview_digest",
         "cmd_applied_at", "readback_payload", "readback_digest"}),
 }
@@ -1109,6 +1129,65 @@ class CmdLedgerStore:
                     f"failed_audit_attempt_class_idx ON {far} "
                     f"(attempt_id, failure_class) "
                     f"WHERE attempt_id IS NOT NULL")
+                # Slice-2 fix round items 6 / 9 / 14 (SS5.2): the
+                # added columns converge onto existing isolated
+                # schemas too (ALTER ... IF NOT EXISTS), and the
+                # SS5.2 business uniqueness keys land as unique
+                # indexes.
+                svr = self._table("snapshot_version_registry")
+                for column, ddl_type in (
+                        ("content_digest", "text"),
+                        ("trade_date", "date"),
+                        ("snapshot_as_of_basis", "text"),
+                        ("companion_refs", "jsonb")):
+                    cursor.execute(
+                        f"ALTER TABLE {svr} ADD COLUMN IF NOT EXISTS "
+                        f"{column} {ddl_type}")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"snapshot_version_registry_env_domain_date_basis_rev_idx "
+                    f"ON {svr} (environment_binding_digest, "
+                    f"snapshot_domain, trade_date, "
+                    f"snapshot_as_of_basis, revision)")
+                pcr = self._table("post_commit_readback_record")
+                cursor.execute(
+                    f"ALTER TABLE {pcr} ADD COLUMN IF NOT EXISTS "
+                    f"result_set_ref text")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"post_commit_readback_env_resultset_domain_idx "
+                    f"ON {pcr} (environment_binding_digest, "
+                    f"result_set_ref, snapshot_domain)")
+                mfst = self._table("cmd_manifest")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"cmd_manifest_env_command_idx ON {mfst} "
+                    f"(environment_binding_digest, command_id)")
+                spr = self._table("snapshot_production_registration")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"snapshot_production_initialization_idx "
+                    f"ON {spr} (environment_binding_digest, "
+                    f"snapshot_domain) "
+                    f"WHERE production_kind = 'INITIALIZATION'")
+                isr = self._table("intermediate_state_registration")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"intermediate_state_env_kind_cycle_origin_idx "
+                    f"ON {isr} (environment_binding_digest, "
+                    f"state_kind, mainline_id, identity_cycle_id, "
+                    f"origin_command_ref)")
+                proj = self._table("active_pool_segment_projection")
+                cursor.execute(
+                    f"ALTER TABLE {proj} ADD COLUMN IF NOT EXISTS "
+                    f"qualification_key text")
+                cursor.execute(
+                    f"ALTER TABLE {proj} ADD COLUMN IF NOT EXISTS "
+                    f"last_maintenance_ref jsonb")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"active_pool_projection_env_qkey_idx ON {proj} "
+                    f"(environment_binding_digest, qualification_key)")
 
     # -- generic row helpers (static SQL, bound values only) ----------------
 
@@ -1218,3 +1297,44 @@ class CmdLedgerStore:
         with self._ambient.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(%s)",
                            (lock_key_64,))
+
+
+# ---------------------------------------------------------------------------
+# SS2.9.3 / SS6.1 fixed-calendar port (slice-2 fix round item 4):
+# backed by the REAL M01 PostgresM01Adapter.read_calendar over the
+# 5432 trade_calendar (the design's pinned source "trade_calendar:
+# SSE").  The port returns (is_open, prev_trade_date_iso) for one
+# date, or None when the calendar cannot answer (missing row,
+# blocked read, conflicting source) -- callers fail closed on None.
+# ---------------------------------------------------------------------------
+
+CMD_CALENDAR_PURPOSE = "CMD_FIXED_CALENDAR"
+CMD_CALENDAR_SOURCE_DSN = "dbname=stock_data_test host=127.0.0.1 port=5432"
+
+
+def build_m01_calendar_port(*, purpose: str = CMD_CALENDAR_PURPOSE,
+                            source_dsn: str = CMD_CALENDAR_SOURCE_DSN):
+    from datetime import date as _date
+
+    from source_adapters.market.m01_postgres import (
+        PostgresM01Adapter,
+        psycopg2_connection_factory,
+    )
+    adapter = PostgresM01Adapter(
+        psycopg2_connection_factory(source_dsn),
+        allowed_all_purposes={purpose})
+
+    def _port(trade_date_iso: str):
+        day = _date.fromisoformat(str(trade_date_iso))
+        result = adapter.read_calendar(
+            exchange="SSE", start_date=day, end_date=day,
+            purpose=purpose)
+        rows = [r for r in result.rows if r.trade_date == day]
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        return (bool(row.is_open),
+                row.prev_trade_date.isoformat()
+                if row.prev_trade_date is not None else None)
+
+    return _port

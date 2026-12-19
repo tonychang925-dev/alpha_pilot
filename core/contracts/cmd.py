@@ -1488,10 +1488,10 @@ _SPEC_DERIVATION_ROWS: dict[str, tuple] = {
           "related_event_refs", "created_at", "registration_digest")),
     ),
     "EXIT_LIVE": (
-        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD", ("live_exit_event_id",)),
         ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
          ("current_scope_version",)),
         ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
+        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD", ("live_exit_event_id",)),
     ),
     "ANNOTATE_MAINLINE": (
         ("MAINLINE_ANNOTATION", "FORMAL_ANNOTATION", ("annotation_id",)),
@@ -1597,19 +1597,30 @@ def derive_spec_derivation(command_kind: str, typed_payload=()) -> tuple:
             raise CmdContractError(
                 "EXIT_LIVE active_pool_segment_ids must be a tuple of "
                 "segment ids (SS2.11.1)")
+        for segment_id in segment_ids:
+            if type(segment_id) is not str or not segment_id:
+                raise CmdContractError(
+                    "EXIT_LIVE active_pool_segment_ids entries "
+                    "must be non-empty strings (SS2.11.1)")
         if payload.get("exit_basis_kind") == "CONFIRMED_FORMAL_FADE":
-            # The fade form registers LIVE_EXITED_POOL_PENDING
-            # instead of writing pool exit events (SS2.11.1 /
-            # SS2.13.2), so its spec set never gains pool items;
-            # the declared segment set is checked against the
-            # in-lock reduction by the executor, not here.
-            pass
+            # SS2.11.1 item 4 / SS2.13.2 (slice-2 fix round, issue
+            # #15 comment 7860223810 item 2): the fade form carries a
+            # fourth spec -- the LIVE_EXITED_POOL_PENDING
+            # intermediate-state registration, whose event domain is
+            # REGISTRY_LIVE_IDENTITY (SS2.13.1 state-kind binding) --
+            # exactly when P_active is non-empty; with an empty
+            # P_active no registration is derived or written.
+            if segment_ids:
+                specs.append({
+                    "object_kind": "INTERMEDIATE_STATE_REGISTRATION",
+                    "domain": "REGISTRY_LIVE_IDENTITY",
+                    "spec_ordinal": len(specs),
+                    "lock_derived_keys": (
+                        "intermediate_state_id", "origin_command_ref",
+                        "related_event_refs", "created_at",
+                        "registration_digest")})
         else:
-            for segment_id in segment_ids:
-                if type(segment_id) is not str or not segment_id:
-                    raise CmdContractError(
-                        "EXIT_LIVE active_pool_segment_ids entries "
-                        "must be non-empty strings (SS2.11.1)")
+            for segment_id in sorted(segment_ids):
                 specs.append({
                     "object_kind": "POOL_EXIT_EVENT",
                     "domain": "ACTIVE_POOL_T_MINUS_1",
@@ -1626,53 +1637,357 @@ def spec_object_kinds(command_kind: str, typed_payload=()) -> tuple:
                      command_kind, typed_payload))
 
 
-def classify_root_overlap(*, queue_root_refs, baseline_root_refs) -> dict:
-    """SS10.4 Root three-way grid, single-cell classification.
+# ---------------------------------------------------------------------------
+# SS2.11.1 ExpectedEffectSpec full binding (slice-2 fix round, issue
+# #15 comment 7860223810 item 3): a spec is the 8-tuple
+# (object_kind, domain, spec_ordinal, expected_key, expected_object_id,
+# typed_body, body_digest, lock_derived_keys).  typed_body carries
+# every draft-stage-determinable field of the effect body; fields the
+# design derives inside the lock stay out of typed_body equality and
+# are named in lock_derived_keys.  body_digest is
+# SHA-256(CMD-CANONICAL-ENCODING-v1(typed_body)).  The signature-only
+# (kind, domain, ordinal) triple is NOT a spec any more: drafts
+# carrying it are refused, never upgraded silently.
+# ---------------------------------------------------------------------------
 
-    queue_root_refs: the enqueue-side Root set (QueueThemeRegistration
-    root_identity_refs union the ledger-reduced Scope member roots is
-    assembled by the caller; this pure function classifies one queue
-    set against the baseline historical set).
-    baseline_root_refs: InitializationBaseline
-    historical_identity_root_sets for the identity domain, or None
-    when the baseline is missing -- the design's baseline-missing gate
-    (SS10.4) then fails closed UNKNOWN/BLOCKED.
 
-    Returns a dict with the frozen disposition vocabulary:
-    status in {NEW, RESTART_SAME_SET, HELD_UB18, UNKNOWN_BLOCKED},
-    diagnostics naming UB-17 / UB-18 precedence where applicable.
+def _spec_norm(value):
+    """Normalise a spec value to its canonical comparable form
+    (JSON round-trip stable: lists become tuples, dates become ISO
+    strings, mappings become sorted key tuples)."""
+    if isinstance(value, Mapping):
+        return tuple(sorted(
+            (str(k), _spec_norm(v)) for k, v in value.items()))
+    if isinstance(value, (tuple, list)):
+        return tuple(_spec_norm(v) for v in value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if hasattr(value, "value"):
+        return value.value
+    return value
+
+
+def normalize_effect_specs(specs) -> tuple:
+    """Normalise carried ExpectedEffectSpec entries (tuple, list or
+    JSON-round-tripped shapes) to the derived 8-tuple form.  A
+    legacy 3-field signature entry is a contract rejection."""
+    out = []
+    for spec in specs or ():
+        if isinstance(spec, Mapping):
+            raise CmdContractError(
+                "expected_effect_specs entries must be positional "
+                "8-tuples (SS2.11.1 ExpectedEffectSpec)")
+        items = tuple(spec)
+        if len(items) == 3:
+            raise CmdContractError(
+                "expected_effect_specs carries a signature-only "
+                "(object_kind, domain, spec_ordinal) triple; the "
+                "SS2.11.1 ExpectedEffectSpec full binding "
+                "(expected_key / expected_object_id / typed_body / "
+                "body_digest) is required (slice-2 fix round item 3)")
+        if len(items) != 8:
+            raise CmdContractError(
+                "expected_effect_specs entries must have exactly 8 "
+                f"fields, got {len(items)} (SS2.11.1)")
+        (object_kind, domain, ordinal, expected_key, expected_object_id,
+         typed_body, body_digest, lock_keys) = items
+        out.append((
+            str(object_kind), str(domain), int(ordinal),
+            _spec_norm(expected_key), expected_object_id,
+            _spec_norm(typed_body), str(body_digest),
+            tuple(str(k) for k in lock_keys)))
+    return tuple(out)
+
+
+def derive_expected_effect_specs(command_kind: str, typed_payload=(), *,
+                                 business_effective_date=None,
+                                 calendar_prev=None) -> tuple:
+    """Derive the full SS2.11.1 ExpectedEffectSpec tuple set.
+
+    ``business_effective_date`` is the draft's frozen business date;
+    ``calendar_prev`` is the M01 fixed-calendar previous trading day
+    of that date (REPLACE_ROLE old-tenure valid_to).  When the
+    calendar value is not supplied, valid_to joins lock_derived_keys
+    instead of being guessed (SS2.9.3: never derived from natural
+    days or from the payload's self-report)."""
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    payload = _payload_mapping(typed_payload)
+    bed = _spec_norm(business_effective_date)
+    change_kind = {
+        "APPOINT_ROLE": "APPOINT", "REPLACE_ROLE": "REPLACE",
+        "REVOKE_ROLE": "REVOKE", "NORMAL_END_ROLE": "NORMAL_END",
+    }.get(command_kind)
+    specs = []
+    for spec in derive_spec_derivation(command_kind, typed_payload):
+        object_kind = spec["object_kind"]
+        domain = spec["domain"]
+        ordinal = spec["spec_ordinal"]
+        lock_keys = list(spec["lock_derived_keys"])
+        body: dict = {}
+        object_id = None
+        key_parts: tuple = ()
+        mid = payload.get("mainline_id")
+
+        def _refs(name):
+            value = payload.get(name) or ()
+            if isinstance(value, str) or \
+                    not isinstance(value, (tuple, list)):
+                raise CmdContractError(
+                    f"typed_payload.{name} must be a tuple of refs "
+                    "(SS3.1)")
+            return tuple(value)
+
+        if object_kind == "REGISTRY_RECORD" and \
+                command_kind in ("ESTABLISH_MAINLINE",
+                                 "RESTART_MAINLINE"):
+            body = {"mainline_id": mid,
+                    "member_root_ids": _refs("member_root_ids"),
+                    "business_effective_date": bed, "is_live": True}
+            if command_kind == "RESTART_MAINLINE":
+                body["identity_cycle_id"] = \
+                    payload.get("identity_cycle_id")
+            object_id = mid
+            key_parts = (mid,)
+        elif object_kind == "SCOPE_RECORD" and \
+                command_kind in ("ESTABLISH_MAINLINE",
+                                 "RESTART_MAINLINE"):
+            body = {"mainline_id": mid,
+                    "member_root_ids": _refs("member_root_ids"),
+                    "member_stock_ids": _refs("member_stock_ids"),
+                    "business_effective_date": bed}
+            key_parts = (mid,)
+        elif object_kind == "REGISTRY_RECORD" and \
+                command_kind == "EXIT_LIVE":
+            body = {"mainline_id": mid, "is_live": False}
+            object_id = mid
+            key_parts = (mid,)
+        elif object_kind == "SCOPE_RECORD" and \
+                command_kind == "EXIT_LIVE":
+            body = {"mainline_id": mid}
+            key_parts = (mid,)
+        elif object_kind == "LIVE_EXIT_EVENT":
+            body = {"mainline_id": mid,
+                    "exit_basis_kind": payload.get("exit_basis_kind"),
+                    "related_fade_event_ref":
+                        payload.get("related_fade_event_ref"),
+                    "evidence_refs": _refs("evidence_refs"),
+                    "business_effective_date": bed}
+            key_parts = (mid,)
+        elif object_kind == "FADE_CONFIRMATION_EVENT":
+            body = {"mainline_id": mid,
+                    "candidate_asset_ref":
+                        payload.get("candidate_asset_ref"),
+                    "candidate_version_ref":
+                        payload.get("candidate_version_ref"),
+                    "candidate_digest": payload.get("candidate_digest"),
+                    "candidate_scope_version":
+                        payload.get("candidate_scope_version"),
+                    "candidate_live_snapshot_version":
+                        payload.get("candidate_live_snapshot_version"),
+                    "evidence_refs": _refs("evidence_refs"),
+                    "business_effective_date": bed}
+            key_parts = (mid,)
+        elif object_kind == "INTERMEDIATE_STATE_REGISTRATION":
+            body = {"state_kind":
+                    "FADE_CONFIRMED_NOT_EXITED"
+                    if command_kind == "CONFIRM_FADE"
+                    else "LIVE_EXITED_POOL_PENDING",
+                    "mainline_id": mid}
+            key_parts = (mid,)
+        elif object_kind == "MAINLINE_ANNOTATION":
+            body = {"mainline_id": mid,
+                    "annotation_kind": payload.get("annotation_kind"),
+                    "proposal_ref": payload.get("proposal_ref"),
+                    "proposal_digest": payload.get("proposal_digest"),
+                    "evidence_refs": _refs("evidence_refs"),
+                    "business_effective_date": bed}
+            key_parts = (mid,)
+        elif object_kind == "ROLE_TENURE":
+            role_type = payload.get("role_type")
+            if command_kind == "APPOINT_ROLE":
+                body = {"mainline_id": mid, "role_type": role_type,
+                        "stock_id": payload.get("new_stock_id"),
+                        "valid_from": bed, "valid_to": None}
+            elif command_kind == "REPLACE_ROLE" and ordinal == 0:
+                body = {"role_record_id":
+                        payload.get("old_role_record_id"),
+                        "valid_to": calendar_prev}
+                object_id = payload.get("old_role_record_id")
+                if calendar_prev is None:
+                    lock_keys.append("valid_to")
+            elif command_kind == "REPLACE_ROLE":
+                body = {"mainline_id": mid, "role_type": role_type,
+                        "stock_id": payload.get("new_stock_id"),
+                        "valid_from": bed, "valid_to": None}
+            else:  # REVOKE_ROLE / NORMAL_END_ROLE closing tenure
+                body = {"role_record_id":
+                        payload.get("old_role_record_id")}
+                object_id = payload.get("old_role_record_id")
+            key_parts = (mid, role_type)
+        elif object_kind == "ROLE_CHANGE_EVENT":
+            body = {"change_kind": change_kind, "mainline_id": mid,
+                    "role_type": payload.get("role_type"),
+                    "business_effective_date": bed}
+            if command_kind == "APPOINT_ROLE":
+                body["new_stock_id"] = payload.get("new_stock_id")
+                body["old_stock_id"] = None
+            elif command_kind == "REPLACE_ROLE":
+                body["old_role_record_id"] = \
+                    payload.get("old_role_record_id")
+                body["new_stock_id"] = payload.get("new_stock_id")
+            else:
+                body["old_role_record_id"] = \
+                    payload.get("old_role_record_id")
+                body["new_stock_id"] = None
+            key_parts = (mid, payload.get("role_type"))
+        elif object_kind == "POOL_QUALIFICATION_RECORD":
+            body = {"stock_id": payload.get("stock_id"),
+                    "domain_type": payload.get("domain_type"),
+                    "domain_id": payload.get("domain_id"),
+                    "path_id": payload.get("path_id"),
+                    "identity_cycle_id":
+                        payload.get("identity_cycle_id"),
+                    "scope_version_ref":
+                        payload.get("scope_version_ref"),
+                    "registry_identity_ref":
+                        payload.get("registry_identity_ref"),
+                    "origin_attribution":
+                        payload.get("origin_attribution"),
+                    "entry_trade_date": bed}
+            key_parts = (payload.get("stock_id"),
+                         payload.get("domain_type"),
+                         payload.get("domain_id"),
+                         payload.get("path_id"))
+        elif object_kind == "POOL_EXIT_EVENT":
+            if command_kind == "EXIT_LIVE":
+                body = {"qualification_segment_id":
+                        spec.get("segment_id"),
+                        "exit_reason":
+                            "EXIT_MAINLINE_NON_FADE_LIVE_EXIT"}
+                key_parts = (spec.get("segment_id"),)
+            else:
+                body = {"qualification_segment_id":
+                        payload.get("target_qualification_segment_id"),
+                        "stock_id": payload.get("stock_id"),
+                        "domain_type": payload.get("domain_type"),
+                        "domain_id": payload.get("domain_id"),
+                        "path_id": payload.get("path_id"),
+                        "exit_reason": payload.get("exit_reason"),
+                        "related_fade_event_ref":
+                            payload.get("related_fade_event_ref"),
+                        "exit_trade_date": bed}
+                key_parts = (payload.get("stock_id"),
+                             payload.get("domain_type"),
+                             payload.get("domain_id"),
+                             payload.get("path_id"))
+        else:
+            raise CmdContractError(
+                f"no ExpectedEffectSpec typed_body derivation for "
+                f"{command_kind}/{object_kind} (SS2.11.1)")
+        body_tuple = tuple(sorted(
+            (k, _spec_norm(v)) for k, v in body.items()))
+        specs.append((
+            object_kind, domain, ordinal, (domain, key_parts),
+            object_id, body_tuple,
+            sha256_hex(canonical_encode(body_tuple)),
+            tuple(lock_keys)))
+    return tuple(specs)
+
+
+def classify_root_overlap(*, queue_root_refs, baseline_root_refs=None,
+                          live_root_sets=(), historical_sets=(),
+                          approved_pending_sets=()) -> dict:
+    """SS10.4 Root grid, full-cell classification (slice-2 fix round,
+    issue #15 comment 7860223810 item 1).
+
+    The candidate Root set is classified against EVERY leg of the
+    grid, with the frozen synthesis priority UB-17 > UB-18 > same-set
+    restart (SS10.4 / R18-06):
+
+    - any intersection with a Live identity's Root set, or with an
+      approved-but-not-yet-executed ESTABLISH/RESTART command's Root
+      set, is HELD_UB17 (dual-Live is forbidden, UB-17 as ruled);
+    - any non-same-set intersection with ANY historical non-Live
+      identity's Root set is HELD_UB18 -- even when the candidate
+      also equals another historical set exactly;
+    - exact equality with a historical set (and no UB-17 / UB-18
+      hit) is RESTART_SAME_SET;
+    - no intersection at all is NEW;
+    - a missing baseline historical source (baseline_root_refs None
+      and no historical / live sets supplied) fails closed
+      UNKNOWN_BLOCKED.
+
+    ``baseline_root_refs`` remains accepted for the single historical
+    set shape; it is folded into ``historical_sets``.
     """
     queue_set = frozenset(queue_root_refs or ())
     if any(type(r) is not str or not r for r in queue_set):
         raise CmdContractError(
             "Root refs must be non-empty strings (SS10.4)")
-    if baseline_root_refs is None:
+
+    def _set_of(refs, what):
+        out = frozenset(refs or ())
+        if any(type(r) is not str or not r for r in out):
+            raise CmdContractError(
+                f"{what} Root refs must be non-empty strings (SS10.4)")
+        return out
+
+    hist_sets = [_set_of(s, "historical") for s in historical_sets]
+    if baseline_root_refs is not None:
+        hist_sets.append(_set_of(baseline_root_refs, "baseline"))
+    live_sets = [_set_of(s, "live") for s in live_root_sets]
+    pending_sets = [_set_of(s, "approved-pending")
+                    for s in approved_pending_sets]
+    if baseline_root_refs is None and not hist_sets and \
+            not live_sets and not pending_sets:
         return {"status": "UNKNOWN_BLOCKED",
                 "diagnostic": "UB-18:BASELINE_HISTORICAL_ROOT_SET_MISSING",
                 "queue_root_refs": tuple(sorted(queue_set)),
                 "baseline_root_refs": None,
                 "overlap_root_refs": ()}
-    baseline_set = frozenset(baseline_root_refs)
-    if any(type(r) is not str or not r for r in baseline_set):
-        raise CmdContractError(
-            "baseline Root refs must be non-empty strings (SS10.4)")
-    overlap = queue_set & baseline_set
-    if not overlap:
-        return {"status": "NEW", "diagnostic": None,
+    for live_set in live_sets:
+        overlap = queue_set & live_set
+        if overlap:
+            return {"status": "HELD_UB17",
+                    "diagnostic": "UB-17:LIVE_ROOT_OVERLAP",
+                    "queue_root_refs": tuple(sorted(queue_set)),
+                    "baseline_root_refs": None,
+                    "overlap_root_refs": tuple(sorted(overlap))}
+    for pending_set in pending_sets:
+        overlap = queue_set & pending_set
+        if overlap:
+            return {"status": "HELD_UB17",
+                    "diagnostic":
+                        "UB-17:APPROVED_PENDING_ROOT_OVERLAP",
+                    "queue_root_refs": tuple(sorted(queue_set)),
+                    "baseline_root_refs": None,
+                    "overlap_root_refs": tuple(sorted(overlap))}
+    same_set = False
+    for hist_set in hist_sets:
+        overlap = queue_set & hist_set
+        if not overlap:
+            continue
+        if queue_set == hist_set:
+            same_set = True
+            continue
+        return {"status": "HELD_UB18",
+                "diagnostic":
+                    "UB-18:HISTORICAL_ROOT_OVERLAP_NON_SAME_SET",
                 "queue_root_refs": tuple(sorted(queue_set)),
-                "baseline_root_refs": tuple(sorted(baseline_set)),
-                "overlap_root_refs": ()}
-    if queue_set == baseline_set:
+                "baseline_root_refs": tuple(sorted(hist_set)),
+                "overlap_root_refs": tuple(sorted(overlap))}
+    if same_set:
         return {"status": "RESTART_SAME_SET",
                 "diagnostic": "SS10.4:SAME_SET_RESTART",
                 "queue_root_refs": tuple(sorted(queue_set)),
-                "baseline_root_refs": tuple(sorted(baseline_set)),
-                "overlap_root_refs": tuple(sorted(overlap))}
-    return {"status": "HELD_UB18",
-            "diagnostic": "UB-18:HISTORICAL_ROOT_OVERLAP_NON_SAME_SET",
+                "baseline_root_refs": None,
+                "overlap_root_refs": tuple(sorted(queue_set))}
+    return {"status": "NEW", "diagnostic": None,
             "queue_root_refs": tuple(sorted(queue_set)),
-            "baseline_root_refs": tuple(sorted(baseline_set)),
-            "overlap_root_refs": tuple(sorted(overlap))}
+            "baseline_root_refs": None,
+            "overlap_root_refs": ()}
 
 
 def root_grid_union(*, queue_root_refs, ledger_scope_root_refs,
@@ -1716,15 +2031,24 @@ def build_readback_record(*, command_id: str, command_kind: str,
                           produced_snapshot_domains, snapshot_digests,
                           recomputed_digests, ledger_event_refs,
                           reduction_preview_digest: str | None,
-                          cmd_applied_at) -> dict:
+                          cmd_applied_at, registry_digests=None,
+                          snapshot_refs=(), result_set_ref=None,
+                          snapshot_domain=None) -> dict:
     """Assemble one PostCommitReadbackRecord body (AC-06 dual shape).
 
-    SNAPSHOT_READBACK verifies per-domain: the persisted snapshot
-    digest recomputed in-repository equals the digest recorded at
-    production time.  LEDGER_ONLY_READBACK binds the receipt
+    SNAPSHOT_READBACK verifies per-domain (SS7.5 three-way, slice-2
+    fix round item 6): the digest recomputed from the persisted
+    envelope, the envelope's own content_digest and the
+    SnapshotVersionRegistry content_digest must all three agree --
+    when ``registry_digests`` is supplied the registry leg is part
+    of the verdict, never skipped.  SS7.10: SNAPSHOT records are
+    per-domain (``snapshot_domain`` names the one domain this
+    record certifies).  LEDGER_ONLY_READBACK binds the receipt
     watermark: the verified ledger event refs and the reduction
-    preview digest must both be present.  Any mismatch is reported
-    as BLOCKED in the record itself -- never silently VERIFIED.
+    preview digest must both be present (the caller re-derives both
+    from the persisted ledger / PublicationSet, never from memory).
+    Any mismatch is reported as BLOCKED in the record itself --
+    never silently VERIFIED.
     """
     shape = derive_readback_shape(command_kind, produced_snapshot_domains)
     record = {
@@ -1737,12 +2061,29 @@ def build_readback_record(*, command_id: str, command_kind: str,
         "snapshot_domains": tuple(sorted(
             {_domain_value(d) for d in (produced_snapshot_domains or ())},
             key=lambda d: DOMAIN_ORDER.index(d))),
+        "snapshot_domain": _domain_value(snapshot_domain)
+        if snapshot_domain is not None else None,
+        "snapshot_refs": tuple(
+            (_domain_value(d), v) for d, v in (snapshot_refs or ())),
+        "result_set_ref": result_set_ref,
+        "registry_digests": dict(registry_digests or {}),
     }
     if shape == "SNAPSHOT_READBACK":
+        check_domains = (record["snapshot_domain"],) \
+            if record["snapshot_domain"] is not None \
+            else record["snapshot_domains"]
+
+        def _domain_mismatch(d):
+            if snapshot_digests.get(d) is None or \
+                    snapshot_digests.get(d) != recomputed_digests.get(d):
+                return True
+            if registry_digests is not None and \
+                    registry_digests.get(d) != snapshot_digests.get(d):
+                return True
+            return False
+
         mismatched = tuple(sorted(
-            d for d in record["snapshot_domains"]
-            if snapshot_digests.get(d) is None
-            or snapshot_digests.get(d) != recomputed_digests.get(d)))
+            d for d in check_domains if _domain_mismatch(d)))
         record["mismatched_domains"] = mismatched
         record["readback_status"] = "BLOCKED" if mismatched else "VERIFIED"
     else:
@@ -1754,7 +2095,9 @@ def build_readback_record(*, command_id: str, command_kind: str,
     record["readback_digest"] = sha256_hex(canonical_encode((
         record["command_id"], record["command_kind"],
         record["readback_kind"], record["readback_status"],
-        record["snapshot_domains"], record["mismatched_domains"],
+        record["snapshot_domains"], record["snapshot_domain"],
+        record["snapshot_refs"], record["result_set_ref"],
+        record["mismatched_domains"],
         record["verified_ledger_event_refs"],
         record["reduction_preview_digest"],
         record["cmd_applied_at"])))

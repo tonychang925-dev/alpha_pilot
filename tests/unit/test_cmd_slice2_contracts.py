@@ -39,14 +39,34 @@ class SpecDerivationTest(unittest.TestCase):
         self.assertEqual(
             kinds, ("ROLE_TENURE", "ROLE_TENURE", "ROLE_CHANGE_EVENT"))
 
-    def test_exit_live_fade_form_has_no_pool_items(self):
+    def test_exit_live_fade_form_spec_order_and_fourth_item(self):
+        # SS2.11.1 (fix round item 2): the derivation order is
+        # REGISTRY_RECORD, SCOPE_RECORD, LIVE_EXIT_EVENT, and the
+        # fade form with P_active non-empty carries a fourth item,
+        # the INTERMEDIATE_STATE_REGISTRATION of
+        # LIVE_EXITED_POOL_PENDING on REGISTRY_LIVE_IDENTITY.
+        specs = derive_spec_derivation(
+            "EXIT_LIVE",
+            (("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
+             ("active_pool_segment_ids", ("seg-1",)),
+             ("mainline_id", "ml-a"),
+             ("identity_cycle_id", "ml-a:cycle-1")))
+        self.assertEqual(
+            [s["object_kind"] for s in specs],
+            ["REGISTRY_RECORD", "SCOPE_RECORD", "LIVE_EXIT_EVENT",
+             "INTERMEDIATE_STATE_REGISTRATION"])
+        self.assertEqual(specs[3]["domain"], "REGISTRY_LIVE_IDENTITY")
+        self.assertIn("intermediate_state_id",
+                      specs[3]["lock_derived_keys"])
+
+    def test_exit_live_fade_form_without_pool_has_three_items(self):
         kinds = spec_object_kinds(
             "EXIT_LIVE",
             (("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
-             ("active_pool_segment_ids", ("seg-1",))))
+             ("active_pool_segment_ids", ())))
         self.assertEqual(
             kinds,
-            ("LIVE_EXIT_EVENT", "REGISTRY_RECORD", "SCOPE_RECORD"))
+            ("REGISTRY_RECORD", "SCOPE_RECORD", "LIVE_EXIT_EVENT"))
 
     def test_exit_live_non_fade_appends_pool_items(self):
         specs = derive_spec_derivation(
@@ -55,28 +75,47 @@ class SpecDerivationTest(unittest.TestCase):
              ("active_pool_segment_ids", ("seg-1", "seg-2"))))
         self.assertEqual(
             [s["object_kind"] for s in specs],
-            ["LIVE_EXIT_EVENT", "REGISTRY_RECORD", "SCOPE_RECORD",
+            ["REGISTRY_RECORD", "SCOPE_RECORD", "LIVE_EXIT_EVENT",
              "POOL_EXIT_EVENT", "POOL_EXIT_EVENT"])
         self.assertEqual(specs[-1]["segment_id"], "seg-2")
-
-    def test_exit_live_fade_form_ignores_pool_segments_in_specs(self):
-        specs = derive_spec_derivation(
-            "EXIT_LIVE",
-            (("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
-             ("active_pool_segment_ids", ("seg-1",))))
-        self.assertNotIn(
-            "POOL_EXIT_EVENT", [s["object_kind"] for s in specs])
 
     def test_blocked_kinds_derive_empty(self):
         for kind in ("REVOKE_MAINLINE", "DELIST_MAINLINE",
                      "CHANGE_SCOPE", "CORRECT_FORMAL_HISTORY"):
             self.assertEqual(derive_spec_derivation(kind), ())
 
-    def test_signature_ordinals(self):
-        sig = spec_signature("APPOINT_ROLE", ())
-        self.assertEqual(
-            sig, (("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", 0),
-                  ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T", 1)))
+    def test_signature_full_binding_shape(self):
+        # SS2.11.1 (fix round item 3): the signature is the full
+        # ExpectedEffectSpec -- (object_kind, domain, spec_ordinal,
+        # expected_key, expected_object_id, typed_body, body_digest,
+        # lock_derived_keys) -- never a bare (kind, domain, ordinal)
+        # triple.
+        from core.contracts.cmd import canonical_encode, sha256_hex
+        sig = spec_signature(
+            "APPOINT_ROLE",
+            (("mainline_id", "ml-a"), ("role_type", "FORMAL_LEADER"),
+             ("new_stock_id", "000001.SZ"),
+             ("evidence_refs", ("ev-1",))),
+            business_effective_date="2026-12-18")
+        self.assertEqual(len(sig), 2)
+        for spec in sig:
+            self.assertEqual(len(spec), 8)
+            self.assertEqual(
+                spec[6], sha256_hex(canonical_encode(spec[5])))
+        self.assertEqual(sig[0][0], "ROLE_TENURE")
+        self.assertEqual(sig[0][1], "SAME_DAY_ROLE_AS_OF_T")
+        self.assertEqual(sig[0][2], 0)
+        self.assertEqual(sig[0][3],
+                         ("SAME_DAY_ROLE_AS_OF_T",
+                          ("ml-a", "FORMAL_LEADER")))
+        self.assertEqual(sig[1][0], "ROLE_CHANGE_EVENT")
+        self.assertIn("role_record_id", sig[0][7])
+
+    def test_signature_rejects_signature_only_triples(self):
+        from core.contracts.cmd import normalize_effect_specs
+        with self.assertRaises(CmdContractError):
+            normalize_effect_specs(
+                (("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", 0),))
 
     def test_pool_kinds_single_item(self):
         self.assertEqual(
@@ -110,6 +149,46 @@ class RootGridTest(unittest.TestCase):
             baseline_root_refs=("r1", "r2"))
         self.assertEqual(verdict["status"], "HELD_UB18")
         self.assertIn("UB-18", verdict["diagnostic"])
+
+    def test_live_overlap_held_ub17(self):
+        verdict = classify_root_overlap(
+            queue_root_refs=("r1", "r2"),
+            baseline_root_refs=("r1", "r2"),
+            live_root_sets=(("r1",),))
+        self.assertEqual(verdict["status"], "HELD_UB17")
+        self.assertIn("UB-17", verdict["diagnostic"])
+
+    def test_ub17_outranks_same_set(self):
+        # SS10.4 composition order UB-17 > UB-18 > same-set: even an
+        # exact same-set match against one historical cycle is HELD
+        # when any Live Scope shares a Root.
+        verdict = classify_root_overlap(
+            queue_root_refs=("r1", "r2"),
+            baseline_root_refs=("r1", "r2"),
+            live_root_sets=(("r2",),),
+            historical_sets=(("r1", "r2"),))
+        self.assertEqual(verdict["status"], "HELD_UB17")
+
+    def test_ub18_outranks_same_set(self):
+        verdict = classify_root_overlap(
+            queue_root_refs=("r1", "r2"),
+            historical_sets=(("r1", "r2"), ("r2", "r3")))
+        self.assertEqual(verdict["status"], "HELD_UB18")
+
+    def test_same_set_via_historical_entries(self):
+        verdict = classify_root_overlap(
+            queue_root_refs=("r2", "r1"),
+            historical_sets=(("r1", "r2"),))
+        self.assertEqual(verdict["status"], "RESTART_SAME_SET")
+
+    def test_approved_pending_overlap_held_ub17(self):
+        # An approved-but-not-yet-executed ESTABLISH holding r6 is a
+        # Live-side claim: overlap is HELD_UB17, not UB-18.
+        verdict = classify_root_overlap(
+            queue_root_refs=("r5", "r6"),
+            baseline_root_refs=("r1",),
+            approved_pending_sets=(("r6", "r7"),))
+        self.assertEqual(verdict["status"], "HELD_UB17")
 
     def test_union_requires_baseline(self):
         with self.assertRaises(CmdContractError):
@@ -165,6 +244,29 @@ class ReadbackShapeTest(unittest.TestCase):
         self.assertEqual(record["readback_status"], "BLOCKED")
         self.assertEqual(record["mismatched_domains"],
                          ("FORMAL_FADE_CMD",))
+
+    def test_snapshot_three_way_with_registry_leg(self):
+        # SS7.5 (fix round item 6): recomputed == envelope ==
+        # registry is required once registry_digests are supplied.
+        base = dict(
+            command_id="cmd-1", command_kind="CONFIRM_FADE",
+            produced_snapshot_domains=("FORMAL_FADE_CMD",),
+            snapshot_digests={"FORMAL_FADE_CMD": "a" * 64},
+            recomputed_digests={"FORMAL_FADE_CMD": "a" * 64},
+            ledger_event_refs=("dev-1",),
+            reduction_preview_digest="b" * 64,
+            cmd_applied_at=datetime(2026, 12, 19,
+                                    tzinfo=timezone.utc))
+        record = build_readback_record(
+            **base, registry_digests={"FORMAL_FADE_CMD": "a" * 64})
+        self.assertEqual(record["readback_status"], "VERIFIED")
+        record = build_readback_record(
+            **base, registry_digests={"FORMAL_FADE_CMD": "c" * 64})
+        self.assertEqual(record["readback_status"], "BLOCKED")
+        self.assertEqual(record["mismatched_domains"],
+                         ("FORMAL_FADE_CMD",))
+        record = build_readback_record(**base, registry_digests={})
+        self.assertEqual(record["readback_status"], "BLOCKED")
 
     def test_ledger_only_record_requires_refs_and_digest(self):
         record = build_readback_record(

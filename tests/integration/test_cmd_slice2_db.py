@@ -19,17 +19,19 @@ from pathlib import Path
 
 
 def _head_short_sha() -> str:
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--short=12", "HEAD"],
-            cwd=Path(__file__).resolve().parents[2],
-            capture_output=True, text=True, timeout=30)
-        sha = out.stdout.strip()
-        if out.returncode == 0 and sha:
-            return sha
-    except Exception:
-        pass
-    return f"nogit{int(time.time())}"
+    # Slice-2 fix round item 15: fail-closed -- a run that cannot
+    # bind its evidence schema to the current HEAD must not run at
+    # all (the old nogit timestamp fallback silently unbound it).
+    out = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True, text=True, timeout=30)
+    sha = out.stdout.strip()
+    if out.returncode != 0 or not sha:
+        raise RuntimeError(
+            "git rev-parse HEAD failed; the slice-2 probe evidence "
+            "schema cannot be bound to the current HEAD (fail-closed)")
+    return sha
 
 
 @unittest.skipUnless(os.environ.get("ALPHAPILOT_CMD_SLICE2_PROBE") == "1",
@@ -45,22 +47,40 @@ class CmdSlice2DbTest(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["schema"], schema)
         labels = [step[0] for step in out["steps"]]
-        for required in ("initialization-baselines",
+        for required in ("identity-chain",
+                         "initialization-baselines",
                          "slice2-establish-applied",
                          "slice2-appoint-applied",
                          "slice2-admit-applied",
                          "slice2-fade-applied",
-                         "slice2-exitpool-applied",
+                         "slice2-exitpool-fade-blocked",
                          "slice2-exitlive-applied",
+                         "slice2-exitpool-applied",
                          "slice2-restart-applied",
                          "slice2-annotate-applied",
+                         "slice2-appoint2-applied",
                          "slice2-replace-applied",
                          "slice2-revoke-applied",
+                         "slice2-establish3-applied",
+                         "slice2-appoint4-applied",
+                         "slice2-normalend-applied",
+                         "slice2-establish2-applied",
+                         "slice2-admit2-applied",
+                         "slice2-exitlive-nonfade-applied",
                          "slice2-ub04-zhongjun-blocked",
                          "slice2-ub15-blocked",
                          "slice2-ub09-blocked",
                          "slice2-ub18-held",
                          "slice2-spec-mismatch-refused",
+                         "slice2-annotate-duplicate-blocked",
+                         "slice2-annotate-duplicate-held",
+                         "slice2-exitpool-repeat-blocked",
+                         "slice2-catchup-locked-refused",
+                         "slice2-ub17-approve-blocked",
+                         "slice2-ub17-draft-unburned",
+                         "slice2-group-execute-blocked",
+                         "slice2-baselines-duplicate-refused",
+                         "slice2-baselines-formal-refused",
                          "slice2-tallies", "public-0/0/0"):
             self.assertIn(required, labels)
         store = CmdLedgerStore(schema=schema)

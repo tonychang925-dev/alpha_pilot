@@ -409,12 +409,14 @@ from core.contracts.cmd import (
     ExactProposalKey,
     canonical_encode,
     derive_conflict_domains,
+    derive_expected_effect_specs,
     derive_section54_row,
     derive_spec_derivation,
     digest_of,
     environment_lock_key,
     execution_idempotency_key,
     has_newer_conflicting_command,
+    normalize_effect_specs,
     primary_held_diagnostic,
     require_sha256_hex,
     resolve_proposal_source,
@@ -554,9 +556,30 @@ def _redacted_replay_row(row: dict) -> dict:
 
 
 class CmdChainService:
-    def __init__(self, store: CmdLedgerStore, binding: EnvironmentBinding):
+    def __init__(self, store: CmdLedgerStore, binding: EnvironmentBinding,
+                 calendar_port=None):
         self._store = store
         self._binding = binding
+        # SS2.9.3 / SS6.1 fixed-calendar port (slice-2 fix round
+        # item 4): callable(iso_date) -> (is_open, prev_trade_date)
+        # backed by the real M01 read_calendar adapter, or None.
+        # None fails closed wherever the design requires the pinned
+        # calendar (role commands, initialization trade_date).
+        self._calendar_port = calendar_port
+
+    def _calendar_prev_for(self, command_kind, draft_fields):
+        """Previous trading day for REPLACE_ROLE spec derivation,
+        from the injected M01 calendar port only."""
+        if command_kind != "REPLACE_ROLE" or \
+                self._calendar_port is None:
+            return None
+        bed = draft_fields["business_effective_date"]
+        if isinstance(bed, datetime):
+            bed = bed.date().isoformat()
+        elif not isinstance(bed, str):
+            bed = bed.isoformat()
+        day = self._calendar_port(bed)
+        return day[1] if day is not None else None
 
     # -- identity (SS4.2 / SS4.5 step 1) ------------------------------------
 
@@ -2296,34 +2319,38 @@ class CmdChainService:
         _check_refs_shape(
             draft_fields["prior_applied_dependency_refs"],
             "prior_applied_dependency_refs")
-        # Slice 2 (SS2.11.1): a draft that CARRIES expected_effect_
-        # specs must carry exactly the SpecDerivation of its kind and
-        # typed_payload -- the draft-stage derivation is frozen into
-        # the command digest, and the write-set stage recomputes
-        # W_lock and requires exact equality.  A mismatched carried
-        # set is refused here, never silently overwritten.
+        # Slice 2 (SS2.11.1, fix round item 3): a draft that CARRIES
+        # expected_effect_specs must carry exactly the FULL
+        # ExpectedEffectSpec derivation of its kind and typed_payload
+        # -- expected_key / expected_object_id / typed_body /
+        # body_digest included.  The draft-stage derivation is frozen
+        # into the command digest, and the write-set stage recomputes
+        # W_lock and requires exact equality.  A mismatched or
+        # signature-only carried set is refused here, never silently
+        # overwritten or upgraded.
         _carried_specs = draft_fields["expected_effect_specs"]
         if _carried_specs:
             try:
-                _carried_sig = tuple(
-                    (str(_s[0]), str(_s[1]), int(_s[2]))
-                    for _s in _carried_specs)
+                _carried_full = normalize_effect_specs(_carried_specs)
+            except CmdContractError:
+                raise
             except (TypeError, ValueError, IndexError) as _exc:
                 raise CmdContractError(
-                    "expected_effect_specs must be (object_kind, "
-                    f"domain, spec_ordinal) triples (SS2.11.1): {_exc}")
-            _derived_sig = tuple(
-                (spec["object_kind"], spec["domain"],
-                 spec["spec_ordinal"])
-                for spec in derive_spec_derivation(
-                    command_kind, draft_fields["typed_payload"]))
-            if _carried_sig != _derived_sig:
+                    "expected_effect_specs must be SS2.11.1 "
+                    f"ExpectedEffectSpec 8-tuples: {_exc}")
+            _derived_full = derive_expected_effect_specs(
+                command_kind, draft_fields["typed_payload"],
+                business_effective_date=draft_fields[
+                    "business_effective_date"],
+                calendar_prev=self._calendar_prev_for(
+                    command_kind, draft_fields))
+            if _carried_full != _derived_full:
                 raise CmdContractError(
                     "expected_effect_specs do not equal the SS2.11.1 "
-                    f"SpecDerivation for {command_kind}: carried "
-                    f"{_carried_sig} != derived {_derived_sig}; "
-                    "less-or-more spec sets are BLOCKED, never "
-                    "rewritten")
+                    f"ExpectedEffectSpec derivation for {command_kind}: "
+                    f"carried {_carried_full} != derived "
+                    f"{_derived_full}; less-or-more or body-divergent "
+                    "spec sets are BLOCKED, never rewritten")
         # Round-2 item 12: the draft's environment_binding must equal
         # the service binding exactly (all fields, digest included);
         # round 1 never compared them.
@@ -2877,6 +2904,37 @@ class CmdChainService:
                     f"queue state changed under the environment lock: "
                     f"{state} -> {locked_state}; approval refused "
                     "(SS3.9 / SS5.5)")
+            if command_kind in _GATED_KINDS and decision == "APPROVED":
+                # SS10.4 C5.5 (slice-2 fix round item 1): the
+                # approval entry is the serialised authority under
+                # the environment single lock.  The UB-17 leg (Live
+                # overlap / approved-unexecuted overlap) and the
+                # baseline-missing UNKNOWN leg are refused HERE --
+                # the draft stays DRAFT, the queue version stays
+                # REVIEW_CONFIRMED, no approval is burned.  UB-18
+                # and same-set cells remain deterministic
+                # execute-side BLOCKED verdicts (their enqueue /
+                # planner handling is unchanged).
+                from core.contracts.cmd import _payload_mapping
+                from engines.cmd_engine.write_set import (
+                    evaluate_root_grid)
+                _typed = _payload_mapping(
+                    payload.get("typed_payload") or ())
+                _roots = _typed.get("root_identity_refs") or \
+                    _typed.get("restart_root_ids") or ()
+                _verdict = evaluate_root_grid(
+                    self._store, self._binding.binding_digest,
+                    root_refs=tuple(_roots),
+                    exclude_command_id=command_id,
+                    exclude_group_id=draft["command_group_id"])
+                if _verdict["status"] in (
+                        "HELD_UB17", "UNKNOWN_BLOCKED"):
+                    raise CmdContractError(
+                        f"SS10.4 approval-entry Root guard refuses "
+                        f"{command_kind}: {_verdict['status']} "
+                        f"({_verdict['diagnostic']}); approval "
+                        "refused under the environment lock, draft "
+                        "not burned")
             self._store.insert_row("owner_approval_record", row)
             self._queue_event(
                 queue_version_id=draft["queue_version_id"],
@@ -3718,6 +3776,22 @@ class CmdChainService:
                 f"{approval['approved_command_item_id']!r} does not "
                 f"equal command_id {command_id!r}; execution key "
                 "derivation refused (SS3.13 / round-3 S2)")
+        # Slice-2 fix round item 12 (comment 7860352069): the
+        # execution entry refuses group-shaped and catchup-locked
+        # drafts in plain text, through the audited deterministic
+        # rejection trio.  register_draft / approve refuse these
+        # shapes at their entries, but a planted or stored row must
+        # not slip past execute and be APPLIED as a single command
+        # with its group identity erased.
+        _draft_payload = draft.get("payload") or {}
+        if draft.get("command_group_id") is not None or \
+                _draft_payload.get("catchup_locked"):
+            return self._deterministic_rejection(
+                draft=draft, approval=approval, executor=executor,
+                auditor=auditor,
+                failure_code="GROUP_OR_CATCHUP_EXECUTION_FORBIDDEN",
+                detail_ref="SS3.2/SS3.12:group-or-catchup-execution-"
+                           "fail-closed")
         key = execution_idempotency_key(
             approval["approval_id"], approval["approved_command_item_id"])
         # Step 2: foreign-digest refusal.  Round-2 item 14: the scan
@@ -4845,18 +4919,29 @@ class CmdChainService:
     # -- slice 2: initialization baselines + AC-06 readback ------------
 
     def register_initialization_baselines(
-            self, *, actor: dict, historical_identity_root_sets: dict,
-            run_scope: str) -> list:
-        """SS2.14 / SS6.1 isolated-construction baselines for the
-        seven formal domains.  Formal-environment initialization
-        stays BLOCKED and has no entry here."""
+            self, *, actor: dict, run_scope: str, trade_date: str,
+            initialization_manifest_id: str,
+            domain_specs: dict) -> list:
+        """SS2.14 / SS6.1 initialization baselines for the seven
+        formal domains (slice-2 fix round item 5).  Formal-
+        environment initialization stays BLOCKED inside the
+        write-set registrar and has no entry here."""
+        if self._binding.environment_kind == "FORMAL":
+            # SS6.1: the formal-environment gate is an environment
+            # gate -- it fires before any actor verification, so a
+            # FORMAL binding is refused outright whoever calls.
+            raise CmdContractError(
+                "SS6.1:formal-environment initialization is BLOCKED "
+                "until the formal first order is separately approved; "
+                "no baseline may be written for a FORMAL binding")
         actor = self._verify(actor, "CMD_DRAFT_BUILDER")
         from engines.cmd_engine.write_set import (
             register_initialization_baselines as _register_baselines)
         return _register_baselines(
-            self, actor=actor,
-            historical_identity_root_sets=historical_identity_root_sets,
-            run_scope=run_scope)
+            self, actor=actor, run_scope=run_scope,
+            trade_date=trade_date,
+            initialization_manifest_id=initialization_manifest_id,
+            domain_specs=domain_specs)
 
     def _produce_post_commit_readback(self, outcome: dict) -> list:
         from engines.cmd_engine.write_set import (

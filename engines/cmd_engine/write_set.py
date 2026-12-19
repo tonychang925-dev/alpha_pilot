@@ -46,12 +46,15 @@ from core.contracts.cmd import (
     canonical_encode,
     classify_root_overlap,
     derive_conflict_domains,
+    derive_expected_effect_specs,
     derive_section54_row,
     derive_spec_derivation,
     digest_of,
     execution_idempotency_key,
+    normalize_effect_specs,
     sha256_hex,
     _payload_mapping,
+    _spec_norm,
 )
 
 SNAPSHOT_AS_OF_BASIS = {
@@ -128,11 +131,17 @@ def _db_now(store) -> datetime:
     return value
 
 
-def spec_signature(command_kind: str, typed_payload) -> tuple:
-    """(object_kind, domain, spec_ordinal) per SS2.11.1 spec."""
-    return tuple(
-        (spec["object_kind"], spec["domain"], spec["spec_ordinal"])
-        for spec in derive_spec_derivation(command_kind, typed_payload))
+def spec_signature(command_kind: str, typed_payload, *,
+                   business_effective_date=None,
+                   calendar_prev=None) -> tuple:
+    """The full SS2.11.1 ExpectedEffectSpec set (slice-2 fix round
+    item 3): 8-tuples with expected_key / expected_object_id /
+    typed_body / body_digest binding, never the signature-only
+    (object_kind, domain, spec_ordinal) triple."""
+    return derive_expected_effect_specs(
+        command_kind, typed_payload,
+        business_effective_date=business_effective_date,
+        calendar_prev=calendar_prev)
 
 
 def _refs(typed: dict, name: str, *, required: bool = True) -> tuple:
@@ -205,6 +214,24 @@ def _reduce(store, binding_digest: str) -> dict:
         "change_events": [], "pool_segments": {}, "pool_exits": {},
         "event_ids": [],
     }
+    # SS2.14: the reduction source is BaselineSource(d) + the domain
+    # event ledger.  Baseline records seed the state first (identity,
+    # scope and pool domains), ledger events then apply on top.
+    for domain, bucket in (("REGISTRY_LIVE_IDENTITY", "registry"),
+                           ("LIVE_SCOPE", "scopes"),
+                           ("ACTIVE_POOL_T_MINUS_1", "pool_segments")):
+        baseline_row = _baseline_payload(store, binding_digest, domain)
+        if baseline_row is None:
+            continue
+        for record in baseline_row["baseline_payload"].get(
+                "baseline_records") or []:
+            if bucket == "registry":
+                state["registry"][record["mainline_id"]] = record
+            elif bucket == "scopes":
+                state["scopes"][record["mainline_id"]] = record
+            else:
+                state["pool_segments"][
+                    record["qualification_segment_id"]] = record
     for row in rows:
         body = row["event_body"]
         if isinstance(body, list):
@@ -287,18 +314,151 @@ def _baseline_payload(store, binding_digest, domain):
     return rows[0]
 
 
-def _historical_root_sets(baseline_row):
-    """historical_identity_root_sets as {mainline_id: (roots, ...)}."""
+def _historical_entries(baseline_row):
+    """historical_identity_root_sets as a list of entry dicts
+    (SS2.14 HistoricalIdentityRootSetEntry six-field form), or None
+    when the identity baseline is missing / UNKNOWN_INITIAL -- the
+    SS10.4 baseline-missing gate.  The legacy {mainline_id: roots}
+    mapping shape is normalised with cycle/status/source None."""
     if baseline_row is None:
         return None
     payload = baseline_row["baseline_payload"]
+    if payload.get("baseline_kind") == "UNKNOWN_INITIAL":
+        return None
     sets = payload.get("historical_identity_root_sets")
     if sets is None:
         return None
-    out = {}
-    for mainline_id, roots in sets.items():
-        out[mainline_id] = tuple(roots)
+    if isinstance(sets, dict):
+        return [{
+            "mainline_id": mainline_id,
+            "identity_cycle_id": None,
+            "identity_status": None,
+            "canonical_member_root_ids": tuple(roots),
+            "source_ref": None,
+            "source_digest": None,
+        } for mainline_id, roots in sorted(sets.items())]
+    out = []
+    for entry in sets:
+        entry = dict(entry)
+        entry["canonical_member_root_ids"] = tuple(
+            entry["canonical_member_root_ids"])
+        out.append(entry)
     return out
+
+
+def _historical_root_sets(baseline_row):
+    """historical_identity_root_sets as {mainline_id: (roots, ...)}
+    (first entry per mainline; kept for the restart target lookup)."""
+    entries = _historical_entries(baseline_row)
+    if entries is None:
+        return None
+    out = {}
+    for entry in entries:
+        out.setdefault(
+            entry["mainline_id"], entry["canonical_member_root_ids"])
+    return out
+
+
+def _approved_pending_root_sets(store, binding_digest, *,
+                                exclude_command_id=None,
+                                exclude_group_id=None):
+    """Root sets of ESTABLISH/RESTART commands that are
+    OWNER_APPROVED but not yet APPLIED / WITHDRAWN / BLOCKED
+    (SS10.4 symmetric guard leg), excluding the command itself and
+    its own command-group members."""
+    applied_ids = {
+        r["command_id"] for r in store.fetch_rows(
+            "command_ledger",
+            {"environment_binding_digest": binding_digest})}
+    out = []
+    for draft in store.fetch_rows(
+            "command_draft",
+            {"environment_binding_digest": binding_digest}):
+        if draft["command_kind"] not in (
+                "ESTABLISH_MAINLINE", "RESTART_MAINLINE"):
+            continue
+        if draft["command_id"] == exclude_command_id:
+            continue
+        if exclude_group_id is not None and \
+                draft["command_group_id"] == exclude_group_id:
+            continue
+        if draft["command_id"] in applied_ids:
+            continue
+        approval = store.fetch_one(
+            "owner_approval_record",
+            {"environment_binding_digest": binding_digest,
+             "command_id": draft["command_id"]})
+        if approval is None or \
+                approval["approval_decision"] != "APPROVED":
+            continue
+        withdrawn = store.fetch_rows(
+            "owner_decision_event",
+            {"approval_ref": approval["approval_id"],
+             "decision_kind": "WITHDRAW_BEFORE_EXECUTION"})
+        if withdrawn:
+            continue
+        payload = draft["payload"] or {}
+        typed = _payload_mapping(payload.get("typed_payload") or ())
+        roots = typed.get("root_identity_refs") or \
+            typed.get("restart_root_ids")
+        if roots:
+            out.append(tuple(roots))
+    return out
+
+
+def evaluate_root_grid(store, binding_digest, *, root_refs,
+                       exclude_command_id=None, exclude_group_id=None,
+                       exclude_mainline_id=None) -> dict:
+    """SS10.4 full Root grid verdict for one candidate Root set,
+    shared by the approval entry (SS10.4 C5.5, environment-lock
+    serialised) and the in-lock execution planners (slice-2 fix
+    round item 1).  Legs: ledger-reduced Live Scope Root sets
+    (baseline identities included via the SS2.14 reduction seed),
+    historical non-Live sets (baseline entries + ledger-exited
+    cycles), and approved-but-unexecuted ESTABLISH/RESTART Root
+    sets with self / same-group exclusion."""
+    baseline_row = _baseline_payload(
+        store, binding_digest, "REGISTRY_LIVE_IDENTITY")
+    entries = _historical_entries(baseline_row)
+    if entries is None:
+        return {"status": "UNKNOWN_BLOCKED",
+                "diagnostic":
+                    "UB-18:BASELINE_HISTORICAL_ROOT_SET_MISSING",
+                "queue_root_refs": tuple(sorted(root_refs)),
+                "baseline_root_refs": None,
+                "overlap_root_refs": ()}
+    state = _reduce(store, binding_digest)
+    live_sets = []
+    for mainline_id, registry in state["registry"].items():
+        if registry.get("is_live") is not True:
+            continue
+        scope = state["scopes"].get(mainline_id)
+        if scope is None:
+            return {"status": "UNKNOWN_BLOCKED",
+                    "diagnostic":
+                        "UB-17:LIVE_SCOPE_MISSING_FOR_LIVE_IDENTITY",
+                    "queue_root_refs": tuple(sorted(root_refs)),
+                    "baseline_root_refs": None,
+                    "overlap_root_refs": ()}
+        live_sets.append(tuple(scope["member_root_ids"]))
+    historical_sets = [
+        tuple(e["canonical_member_root_ids"]) for e in entries
+        if e["mainline_id"] != exclude_mainline_id]
+    for mainline_id, registry in state["registry"].items():
+        if registry.get("is_live") is True:
+            continue
+        if mainline_id == exclude_mainline_id:
+            continue
+        scope = state["scopes"].get(mainline_id)
+        if scope is not None:
+            historical_sets.append(tuple(scope["member_root_ids"]))
+    pending_sets = _approved_pending_root_sets(
+        store, binding_digest, exclude_command_id=exclude_command_id,
+        exclude_group_id=exclude_group_id)
+    return classify_root_overlap(
+        queue_root_refs=tuple(root_refs), live_root_sets=live_sets,
+        historical_sets=historical_sets,
+        approved_pending_sets=pending_sets)
 
 
 # ---------------------------------------------------------------------------
@@ -359,31 +519,52 @@ def _live_registry(state, typed):
     return mainline_id, body
 
 
-def _plan_establish(ctx):
-    typed, state = ctx["typed"], ctx["state"]
-    baseline_row = _baseline_payload(
-        ctx["store"], ctx["binding_digest"], "REGISTRY_LIVE_IDENTITY")
-    root_sets = _historical_root_sets(baseline_row)
-    if root_sets is None:
-        raise Slice2Blocked(
+def _root_grid_blocked(verdict):
+    """Map an SS10.4 grid verdict to the deterministic BLOCKED
+    failure for the execution planners (slice-2 fix round item 1)."""
+    status = verdict["status"]
+    if status == "UNKNOWN_BLOCKED":
+        return Slice2Blocked(
             "ROOT_GRID_BASELINE_MISSING",
             "SS10.4:baseline historical_identity_root_sets missing; "
-            "ESTABLISH fails closed UNKNOWN/BLOCKED")
-    queue_roots = _refs(typed, "root_identity_refs")
-    all_baseline_roots = tuple(sorted(
-        {r for roots in root_sets.values() for r in roots}))
-    verdict = classify_root_overlap(
-        queue_root_refs=queue_roots, baseline_root_refs=all_baseline_roots)
-    if verdict["status"] == "HELD_UB18":
-        raise Slice2Blocked(
+            "ESTABLISH/RESTART fail closed UNKNOWN/BLOCKED")
+    if status == "HELD_UB17":
+        return Slice2Blocked(
+            "ROOT_GRID_UB17_HELD",
+            f"SS10.4:{verdict['diagnostic']}; a Root shared with a "
+            "Live identity or an approved-unexecuted establish / "
+            "restart command is forbidden (UB-17)")
+    if status == "HELD_UB18":
+        return Slice2Blocked(
             "ROOT_GRID_UB18_HELD",
             "SS10.4:non-same-set historical Root overlap stays HELD "
             "under UB-18")
+    return Slice2Blocked(
+        "ROOT_GRID_VERDICT_UNEXPECTED", f"SS10.4:{status}")
+
+
+def _plan_establish(ctx):
+    typed, state = ctx["typed"], ctx["state"]
+    queue_roots = _refs(typed, "root_identity_refs")
+    member_roots = _refs(typed, "member_root_ids")
+    if queue_roots != member_roots:
+        raise Slice2Blocked(
+            "ROOT_SET_BINDING_MISMATCH",
+            "SS10.4/SS2.6.1:the checked Root set "
+            "(root_identity_refs) must exactly equal the persisted "
+            "Scope member set (member_root_ids); an unbound pair "
+            "fails closed")
+    verdict = evaluate_root_grid(
+        ctx["store"], ctx["binding_digest"], root_refs=queue_roots,
+        exclude_command_id=ctx["command_id"],
+        exclude_group_id=ctx.get("command_group_id"))
     if verdict["status"] == "RESTART_SAME_SET":
         raise Slice2Blocked(
             "ROOT_GRID_SAME_SET_USE_RESTART",
             "SS10.4:a Root set identical to a historical set must "
             "enter through RESTART_MAINLINE, not ESTABLISH_MAINLINE")
+    if verdict["status"] != "NEW":
+        raise _root_grid_blocked(verdict)
     mainline_id = _req_str(typed, "mainline_id")
     if mainline_id in state["registry"]:
         raise Slice2Blocked(
@@ -440,10 +621,21 @@ def _plan_restart(ctx):
             "ROOT_GRID_BASELINE_MISSING",
             "SS10.4:baseline historical_identity_root_sets missing; "
             "fail-closed UNKNOWN/BLOCKED")
-    # SS10.4 three-way grid: the historical Root set of the restart
-    # target comes from the baseline historical sets when the target
-    # is a baseline-era identity, and from the ledger-reduced Scope
-    # of its exited cycle otherwise (the grid's second leg).
+    # SS10.4 / C5.3: the restart Root set is mechanically extracted
+    # (restart_root_ids, falling back to root_identity_refs) and
+    # must EXACTLY equal the target's historical canonical set --
+    # from the baseline entries when the target is a baseline-era
+    # identity, else from the ledger-reduced Scope of its exited
+    # cycle.  A changed Root set is UB-18 UNKNOWN/BLOCKED.
+    queue_roots = _refs(typed, "restart_root_ids", required=False) or \
+        _refs(typed, "root_identity_refs")
+    member_roots = _refs(typed, "member_root_ids")
+    if queue_roots != member_roots:
+        raise Slice2Blocked(
+            "ROOT_SET_BINDING_MISMATCH",
+            "SS10.4/C5.3:restart_root_ids must exactly equal the "
+            "initial Scope member_root_ids; an unbound pair fails "
+            "closed")
     if mainline_id in root_sets:
         historical_roots = root_sets[mainline_id]
     else:
@@ -454,15 +646,23 @@ def _plan_restart(ctx):
                 "SS10.4:no historical Root set for the restart "
                 "target in baseline or ledger Scope; fail-closed")
         historical_roots = tuple(old_scope["member_root_ids"])
-    queue_roots = _refs(typed, "root_identity_refs")
-    verdict = classify_root_overlap(
-        queue_root_refs=queue_roots,
-        baseline_root_refs=historical_roots)
-    if verdict["status"] != "RESTART_SAME_SET":
+    if queue_roots != tuple(historical_roots):
         raise Slice2Blocked(
             "ROOT_GRID_NOT_SAME_SET",
-            f"SS10.4:RESTART requires the same-set cell, got "
-            f"{verdict['status']} ({verdict['diagnostic']})")
+            "SS10.4/C5.3:RESTART requires restart_root_ids == the "
+            "target historical canonical Root set; a changed Root "
+            "set is UB-18 UNKNOWN/BLOCKED")
+    # Symmetric guard (C5.3): against every OTHER Live identity,
+    # every other historical identity and every approved-unexecuted
+    # establish/restart command, excluding the target's own history,
+    # this command itself and its group members.
+    verdict = evaluate_root_grid(
+        ctx["store"], ctx["binding_digest"], root_refs=queue_roots,
+        exclude_command_id=ctx["command_id"],
+        exclude_group_id=ctx.get("command_group_id"),
+        exclude_mainline_id=mainline_id)
+    if verdict["status"] not in ("NEW", "RESTART_SAME_SET"):
+        raise _root_grid_blocked(verdict)
     cycle_id = _req_str(typed, "identity_cycle_id")
     if cycle_id == old["identity_cycle_id"]:
         raise Slice2Blocked(
@@ -661,22 +861,26 @@ def _plan_exit_live(ctx):
     registry_body = dict(state["registry"][mainline_id])
     registry_body["is_live"] = False
     scope_body = dict(state["scopes"][mainline_id])
+    # SS2.11.1 derivation order (slice-2 fix round item 2):
+    # REGISTRY_RECORD, SCOPE_RECORD, LIVE_EXIT_EVENT, then the
+    # conditional items.  Plan events / effect_refs follow the same
+    # order so the apply-stage full-equality check can bind them.
     events = [
-        ("FORMAL_FADE_CMD", ("FORMAL_FADE_CMD", (mainline_id, cycle_id)),
-         "LIVE_EXIT_EVENT", "CREATE", exit_body),
         ("REGISTRY_LIVE_IDENTITY", ("REGISTRY_LIVE_IDENTITY",
                                     (mainline_id,)),
          "REGISTRY_RECORD", "UPDATE", registry_body),
         ("LIVE_SCOPE", ("LIVE_SCOPE", (mainline_id,)),
          "SCOPE_RECORD", "UPDATE", scope_body),
+        ("FORMAL_FADE_CMD", ("FORMAL_FADE_CMD", (mainline_id, cycle_id)),
+         "LIVE_EXIT_EVENT", "CREATE", exit_body),
     ]
     effect_refs = [
-        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD", live_exit_event_id,
-         ("FORMAL_FADE_CMD", (mainline_id, cycle_id))),
         ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY", mainline_id,
          ("REGISTRY_LIVE_IDENTITY", (mainline_id,))),
         ("SCOPE_RECORD", "LIVE_SCOPE", scope_body["scope_version"],
          ("LIVE_SCOPE", (mainline_id,))),
+        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD", live_exit_event_id,
+         ("FORMAL_FADE_CMD", (mainline_id, cycle_id))),
     ]
     plan = {"events": events, "effect_refs": effect_refs,
             "bindings": (), "mainline_id": mainline_id,
@@ -723,18 +927,21 @@ def _plan_exit_live(ctx):
                 "related_event_refs": [live_exit_event_id],
                 "release_condition": "POOL_QUALIFICATIONS_RESOLVED",
             }
+            # SS2.13.1 (slice-2 fix round item 2): the
+            # LIVE_EXITED_POOL_PENDING registration event lives in
+            # REGISTRY_LIVE_IDENTITY, the state kind's bound domain.
             events.append((
-                "FORMAL_FADE_CMD",
-                ("FORMAL_FADE_CMD", (mainline_id, cycle_id)),
+                "REGISTRY_LIVE_IDENTITY",
+                ("REGISTRY_LIVE_IDENTITY", (mainline_id, cycle_id)),
                 "INTERMEDIATE_STATE_REGISTRATION", "CREATE", reg_body))
             effect_refs.append((
-                "INTERMEDIATE_STATE_REGISTRATION", "FORMAL_FADE_CMD",
+                "INTERMEDIATE_STATE_REGISTRATION",
+                "REGISTRY_LIVE_IDENTITY",
                 registration["intermediate_state_id"],
-                ("FORMAL_FADE_CMD", (mainline_id, cycle_id))))
+                ("REGISTRY_LIVE_IDENTITY", (mainline_id, cycle_id))))
             plan["intermediates_add"] = [registration]
     else:
-        plan["projections_delete"] = [
-            s["qualification_segment_id"] for s in p_active]
+        plan["projections_delete"] = list(p_active)
         for segment in p_active:
             pool_exit_id = _uid("pexit")
             pool_body = {
@@ -828,6 +1035,33 @@ def _plan_role(ctx):
             "COMPANION_SCOPE_MISSING",
             "SS2.9:no companion SCOPE_RECORD for the role target")
     business_date = ctx["business_date"]
+    # SS2.9.3 / SS7.3 step 6 (slice-2 fix round item 4, ruling on
+    # pending item 7): the business effective date of every role
+    # command is verified against the M01 read_calendar FIXED
+    # reference (trade_calendar:SSE) through the injected calendar
+    # port.  No port, a different calendar reference, or a
+    # non-trading day is BLOCKED; the payload's own prev_trading_day
+    # self-report is never trusted (REPLACE compares it against the
+    # calendar truth below).
+    calendar = ctx.get("calendar")
+    if calendar is None:
+        raise Slice2Blocked(
+            "CALENDAR_REF_MISSING",
+            "SS2.9.3:the M01 read_calendar fixed reference is not "
+            "supplied to this service; role commands fail closed, "
+            "never derived from natural days")
+    if typed.get("trading_calendar_ref") != "trade_calendar:SSE":
+        raise Slice2Blocked(
+            "CALENDAR_REF_MISSING",
+            "SS2.9.3:typed_payload.trading_calendar_ref must name "
+            "the pinned M01 reference trade_calendar:SSE")
+    calendar_day = calendar(business_date)
+    if calendar_day is None or calendar_day[0] is not True:
+        raise Slice2Blocked(
+            "BUSINESS_DATE_NOT_TRADING_DAY",
+            f"SS2.9.3:{business_date} is not a trading day in the "
+            "pinned M01 calendar (trade_calendar:SSE)")
+    ctx["calendar_prev"] = calendar_day[1]
     applied_iso = ctx["cmd_applied_at"].isoformat()
     active = _active_tenure(state, mainline_id, cycle_id, role_type)
     change_kind = {
@@ -956,11 +1190,14 @@ def _plan_role(ctx):
                 "SS2.9.3:prev_trading_day comes from the pinned M01 "
                 "read_calendar reference; unsupplied it is BLOCKED, "
                 "never derived from natural days")
-        if not prev_day < business_date:
+        if prev_day != ctx.get("calendar_prev"):
             raise Slice2Blocked(
-                "PREV_TRADING_DAY_INVALID",
-                "SS2.9.3:prev_trading_day must precede the business "
-                "effective date")
+                "PREV_TRADING_DAY_MISMATCH",
+                "SS2.9.3:the payload prev_trading_day self-report "
+                f"({prev_day}) does not equal the pinned M01 "
+                f"calendar prev_trading_day({business_date}) = "
+                f"{ctx.get('calendar_prev')}; the calendar is the "
+                "only truth, the self-report is never written")
         record_id = _uid("role")
         change_id = _uid("rchg")
         ended_old = _tenure_body(
@@ -1155,6 +1392,26 @@ def _plan_pool(ctx):
             "UB15_INDEPENDENT_TWO_BOARD_BLOCKED",
             "SS2.10.4:independent two-board exits are NOT_COVERED "
             "in the first period (UB-15 / UB-13)")
+    if segment["domain_type"] == "MAINLINE":
+        # SS2.2.6 per-command precondition table (design line 505;
+        # slice-2 fix round item 8): while the segment's mainline
+        # cycle sits in FADE_CONFIRMED_NOT_EXITED, no per-stock
+        # EXIT_POOL may run -- the pool stays frozen until
+        # EXIT_LIVE disposes of the cycle (the LIVE_EXITED_POOL_
+        # PENDING state, once registered, expressly allows the
+        # compliant exits that resolve it).
+        for registration in ctx["active_intermediates"]:
+            if registration["state_kind"] == \
+                    "FADE_CONFIRMED_NOT_EXITED" and \
+                    registration["mainline_id"] == \
+                    segment["domain_id"] and \
+                    registration["identity_cycle_id"] == \
+                    segment["identity_cycle_id"]:
+                raise Slice2Blocked(
+                    "POOL_EXIT_WHILE_FADE_CONFIRMED_NOT_EXITED",
+                    "SS2.2.6:EXIT_POOL is BLOCKED while the target "
+                    "mainline is FADE_CONFIRMED_NOT_EXITED; pool "
+                    "exits wait for EXIT_LIVE")
     key = (segment["stock_id"], segment["domain_type"],
            segment["domain_id"], segment["path_id"])
     declared_key = (_req_str(typed, "stock_id"),
@@ -1223,7 +1480,7 @@ def _plan_pool(ctx):
         "effect_refs": [("POOL_EXIT_EVENT", "ACTIVE_POOL_T_MINUS_1",
                          pool_exit_id, object_key)],
         "bindings": (),
-        "projections_delete": [segment_id],
+        "projections_delete": [segment],
         "mainline_id": segment["domain_id"],
         "cycle_id": segment["identity_cycle_id"],
     }
@@ -1295,14 +1552,30 @@ def _record_object_key(body):
 
 
 def _envelope_digest(domain, version, trade_date, basis, records,
-                     coverage):
+                     coverage, companion_refs=(),
+                     active_intermediate_refs=(),
+                     enumeration_status="VERIFIED"):
     return sha256_hex(canonical_encode((
         domain, version, trade_date, basis, _tuplify(records),
-        _tuplify(coverage))))
+        _tuplify(coverage), _tuplify(companion_refs),
+        _tuplify(active_intermediate_refs), enumeration_status)))
+
+
+def _baseline_coverage_status(store, binding_digest, domain):
+    """The domain baseline's coverage enumeration status (SS2.14),
+    or None when the domain has no baseline."""
+    baseline_row = _baseline_payload(store, binding_digest, domain)
+    if baseline_row is None:
+        return None
+    coverage = baseline_row["baseline_payload"].get(
+        "baseline_coverage") or {}
+    enumeration = coverage.get("coverage_enumeration") or {}
+    return enumeration.get("enumeration_status")
 
 
 def _produce_snapshot(store, binding, *, domain, records, trade_date,
-                      ledger_as_of, command_id, production_kind):
+                      ledger_as_of, command_id, production_kind,
+                      companion_refs=(), active_intermediate_refs=()):
     existing = store.fetch_rows(
         "snapshot_version_registry",
         {"environment_binding_digest": binding.binding_digest,
@@ -1310,11 +1583,33 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
     revision = len(existing) + 1
     version = f"{domain}:v{revision}"
     basis = SNAPSHOT_AS_OF_BASIS[domain]
-    coverage = [
-        {"object_key": list(_record_object_key(b)),
-         "coverage_state": "VERIFIED_PRESENT"} for b in records]
+    if records:
+        enumeration_status = "VERIFIED"
+        coverage = [
+            {"object_key": list(_record_object_key(b)),
+             "coverage_state": "VERIFIED_PRESENT"} for b in records]
+        is_verified_legal_empty = False
+    else:
+        # SS2.5 / SS6.5 (slice-2 fix round item 13): an empty section
+        # is VERIFIED_LEGAL_EMPTY only when the domain baseline's
+        # coverage enumeration is VERIFIED; otherwise the empty
+        # state stays UNKNOWN and is_verified_legal_empty is None,
+        # never a fabricated True.
+        baseline_status = _baseline_coverage_status(
+            store, binding.binding_digest, domain)
+        if baseline_status == "VERIFIED":
+            enumeration_status = "VERIFIED"
+            coverage = []
+            is_verified_legal_empty = True
+        else:
+            enumeration_status = "UNKNOWN"
+            coverage = []
+            is_verified_legal_empty = None
+    companion_refs = [dict(r) for r in companion_refs]
     content_digest = _envelope_digest(
-        domain, version, trade_date, basis, records, coverage)
+        domain, version, trade_date, basis, records, coverage,
+        companion_refs, tuple(active_intermediate_refs),
+        enumeration_status)
     envelope = {
         "snapshot_domain": domain,
         "snapshot_version": version,
@@ -1325,7 +1620,15 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
         "origin_kind": production_kind,
         "records": records,
         "coverage_items": coverage,
-        "is_verified_legal_empty": len(records) == 0,
+        "coverage_enumeration": {
+            "enumeration_status": enumeration_status},
+        "is_verified_legal_empty": is_verified_legal_empty,
+        # SS6.11.1 (fix round item 13): EnvelopeCompanionRef carries
+        # no counterpart digest; the intermediate disclosure lists
+        # the states active for this domain after the transaction.
+        "companion_snapshot_refs": companion_refs,
+        "active_intermediate_state_refs":
+            list(active_intermediate_refs),
         "content_digest": content_digest,
     }
     store.insert_row("formal_history_snapshot", {
@@ -1340,6 +1643,13 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
         "snapshot_domain": domain,
         "snapshot_version": version,
         "revision": revision,
+        # SS7.5 second storage leg (fix round item 6): the registry
+        # row itself carries the section content_digest, so the
+        # three-way comparison has a real third leg.
+        "content_digest": content_digest,
+        "trade_date": trade_date,
+        "snapshot_as_of_basis": basis,
+        "companion_refs": companion_refs,
         "registration_digest": sha256_hex(canonical_encode((
             binding.binding_digest, domain, version, revision))),
     })
@@ -1430,6 +1740,122 @@ def _release_intermediate(store, binding, *, registration,
     return row
 
 
+def _parse_companion_expectations(raw) -> list:
+    """Draft companion_expectations (SS6.11.1 nine-field tuples),
+    JSON-round-trip normalised.  Malformed shapes fail closed."""
+    out = []
+    for entry in raw or ():
+        items = tuple(entry)
+        if len(items) != 9:
+            raise Slice2Blocked(
+                "COMPANION_EXPECTATION_MALFORMED",
+                "SS6.11.1:CompanionExpectation entries must have "
+                f"exactly 9 fields, got {len(items)}")
+        out.append(tuple(
+            list(v) if isinstance(v, list) else v for v in items))
+    return out
+
+
+def _companion_bindings(store, binding, *, expectations, produced,
+                        pre_versions, approval_id, business_date):
+    """SS6.11.1 true binding (slice-2 fix round item 13): every
+    binding comes from a draft companion_expectation, exactly.
+    CARRIED_VERSION binds the expectation's pinned version (which
+    must exist in SnapshotVersionRegistry -- ``latest`` is never
+    consulted); PRODUCED_IN_TRANSACTION binds this transaction's
+    own produced version and checks expected_parent_version against
+    the pre-transaction latest.  Returns (bindings, refs_by_domain)
+    where bindings are CompanionBindingRecord tuples (the only
+    carrier of the counterpart content_digest and of
+    relation_authorization_ref = this approval_id) and
+    refs_by_domain maps each produced domain to its
+    EnvelopeCompanionRef list (no digests)."""
+    produced_map = {d: (v, dg) for d, v, dg in produced}
+    bindings = []
+    refs_by_domain = {}
+    for exp in expectations:
+        (domain, role, basis, expectation_kind, _tdk,
+         explicit_trade_date, carried_version, expected_parent,
+         temporal_mode) = exp
+        domain = str(domain)
+        if basis != SNAPSHOT_AS_OF_BASIS.get(domain):
+            raise Slice2Blocked(
+                "COMPANION_BASIS_MISMATCH",
+                f"SS6.11.1:companion basis for {domain} must equal "
+                f"the domain fixed basis {SNAPSHOT_AS_OF_BASIS.get(domain)}")
+        if expectation_kind == "CARRIED_VERSION":
+            if carried_version is None or carried_version == "latest":
+                raise Slice2Blocked(
+                    "COMPANION_CARRIED_VERSION_UNPINNED",
+                    "SS6.11.1:CARRIED_VERSION requires an explicit "
+                    "carried_snapshot_version; latest is forbidden")
+            if domain in produced_map:
+                raise Slice2Blocked(
+                    "COMPANION_KIND_DOMAIN_CONFLICT",
+                    f"SS6.11.1:{domain} is produced in this "
+                    "transaction and cannot also be carried")
+            registry_row = store.fetch_one(
+                "snapshot_version_registry",
+                {"environment_binding_digest": binding.binding_digest,
+                 "snapshot_domain": domain,
+                 "snapshot_version": carried_version})
+            if registry_row is None:
+                raise Slice2Blocked(
+                    "COMPANION_CARRIED_VERSION_MISSING",
+                    f"SS6.11.1:carried version {carried_version} of "
+                    f"{domain} does not exist in "
+                    "SnapshotVersionRegistry; binding fails closed")
+            stored = store.fetch_one(
+                "formal_history_snapshot",
+                {"environment_binding_digest": binding.binding_digest,
+                 "snapshot_domain": domain,
+                 "snapshot_version": carried_version})
+            if stored is None:
+                raise Slice2Blocked(
+                    "COMPANION_CARRIED_VERSION_MISSING",
+                    f"SS6.11.1:carried snapshot {domain} "
+                    f"{carried_version} is missing")
+            envelope = stored["snapshot"]
+            if explicit_trade_date is not None and                     str(explicit_trade_date) !=                     str(envelope["trade_date"]):
+                raise Slice2Blocked(
+                    "COMPANION_TRADE_DATE_MISMATCH",
+                    "SS6.11.1:explicit_trade_date must equal the "
+                    "carried version's envelope trade_date")
+            bound_version = carried_version
+            bound_digest = stored["content_digest"]
+            bound_trade_date = envelope["trade_date"]
+        elif expectation_kind == "PRODUCED_IN_TRANSACTION":
+            if domain not in produced_map:
+                raise Slice2Blocked(
+                    "COMPANION_PRODUCED_NOT_IN_TRANSACTION",
+                    f"SS6.11.1:{domain} is declared "
+                    "PRODUCED_IN_TRANSACTION but this transaction "
+                    "produced no such domain")
+            if expected_parent is not None and                     expected_parent != pre_versions.get(domain):
+                raise Slice2Blocked(
+                    "COMPANION_PARENT_VERSION_MISMATCH",
+                    f"SS6.11.1:expected_parent_version "
+                    f"{expected_parent} != the pre-transaction "
+                    f"latest {pre_versions.get(domain)} for {domain}")
+            bound_version, bound_digest = produced_map[domain]
+            bound_trade_date = business_date
+        else:
+            raise Slice2Blocked(
+                "COMPANION_KIND_OUT_OF_SET",
+                f"SS6.11.1:expectation_kind={expectation_kind}")
+        bindings.append((
+            domain, role, basis, bound_trade_date, bound_version,
+            bound_digest, temporal_mode, approval_id))
+        ref = {"domain": domain, "role_in_joint_read": role,
+               "basis": basis, "trade_date": bound_trade_date,
+               "snapshot_version": bound_version,
+               "temporal_binding_mode": temporal_mode}
+        for produced_domain, _v, _dg in produced:
+            if produced_domain != domain:
+                refs_by_domain.setdefault(produced_domain, []).append(ref)
+    return tuple(bindings), refs_by_domain
+
+
 def apply_write_set(service, *, draft, approval, executor) -> dict:
     """SS7.3 main-transaction write set.  Runs inside the caller's
     environment-lock transaction; Slice2Blocked raised during the
@@ -1441,8 +1867,34 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
     kind = draft["command_kind"]
     payload_fields = draft["payload"]
     typed = _payload_mapping(payload_fields.get("typed_payload") or ())
-    # SS2.11.1: W_lock recomputation must equal the draft's frozen
-    # spec set exactly -- less or more is BLOCKED.
+    # Slice-2 fix round item 12: the execution entry refuses
+    # group-shaped and catchup-locked drafts outright (the caller
+    # finalises the audited BLOCKED trio); the write set never
+    # silently rewrites command_group_id to None.
+    if draft.get("command_group_id") is not None:
+        raise Slice2Blocked(
+            "GROUP_COMMAND_EXECUTION_FORBIDDEN",
+            "SS3.2/SS3.8:CommandGroup execution stays fail-closed "
+            "in this slice; a group member draft cannot execute as "
+            "a single command")
+    if payload_fields.get("catchup_locked"):
+        raise Slice2Blocked(
+            "CATCHUP_LOCKED_EXECUTION_FORBIDDEN",
+            "SS3.12:a catchup_locked draft is BLOCKED at the "
+            "execution entry; catch-up production stays closed")
+    business_date = payload_fields["business_effective_date"]
+    if isinstance(business_date, datetime):
+        business_date = business_date.date().isoformat()
+    calendar = getattr(service, "_calendar_port", None)
+    calendar_prev = None
+    if calendar is not None and kind == "REPLACE_ROLE":
+        day = calendar(business_date)
+        if day is not None:
+            calendar_prev = day[1]
+    # SS2.11.1 full binding (fix round item 3): the draft's frozen
+    # ExpectedEffectSpec set must equal the in-lock derivation
+    # EXACTLY -- expected_key / expected_object_id / typed_body /
+    # body_digest included; less or more is BLOCKED.
     draft_specs_raw = payload_fields.get("expected_effect_specs") or []
     if not draft_specs_raw:
         raise Slice2Blocked(
@@ -1450,21 +1902,17 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
             "SS2.11.1:the draft carries no frozen expected_effect_"
             "specs; the write set cannot bind W_lock to W_draft")
     try:
-        draft_sig = tuple(
-            (str(s[0]), str(s[1]), int(s[2])) for s in draft_specs_raw)
-    except (TypeError, ValueError, IndexError) as exc:
-        raise Slice2Blocked(
-            "SPEC_DERIVATION_MALFORMED",
-            f"SS2.11.1:expected_effect_specs shape: {exc}")
-    lock_sig = spec_signature(kind, typed)
-    if draft_sig != lock_sig:
+        draft_specs = normalize_effect_specs(draft_specs_raw)
+    except CmdContractError as exc:
+        raise Slice2Blocked("SPEC_DERIVATION_MALFORMED", str(exc))
+    lock_specs = derive_expected_effect_specs(
+        kind, typed, business_effective_date=business_date,
+        calendar_prev=calendar_prev)
+    if draft_specs != lock_specs:
         raise Slice2Blocked(
             "SPEC_DERIVATION_MISMATCH",
-            f"SS2.11.1:W_lock {lock_sig} != W_draft {draft_sig}")
+            f"SS2.11.1:W_lock {lock_specs} != W_draft {draft_specs}")
     cmd_applied_at = _db_now(store)
-    business_date = payload_fields["business_effective_date"]
-    if isinstance(business_date, datetime):
-        business_date = business_date.date().isoformat()
     state = _reduce(store, binding.binding_digest)
     ctx = {
         "store": store, "binding_digest": binding.binding_digest,
@@ -1472,7 +1920,9 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
         "business_date": business_date,
         "cmd_applied_at": cmd_applied_at,
         "command_id": draft["command_id"],
+        "command_group_id": draft.get("command_group_id"),
         "command_kind": kind,
+        "calendar": calendar,
         "active_intermediates": _active_intermediates(
             store, binding.binding_digest),
         "latest_snapshot_version": lambda domain:
@@ -1480,6 +1930,43 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
                                      domain),
     }
     plan = _PLANNERS[kind](ctx)
+    # Fix round item 2: the plan's effect set must equal W_lock in
+    # count, order, kind, domain, draft-known object ids and every
+    # non-lock-derived typed_body field -- an APPLIED command can
+    # never land more (or fewer, or different) effects than its
+    # frozen spec set.
+    effect_refs = tuple(plan["effect_refs"])
+    plan_events = tuple(plan["events"])
+    if len(effect_refs) != len(lock_specs) or             len(plan_events) != len(lock_specs):
+        raise Slice2Blocked(
+            "EFFECT_SET_MISMATCH",
+            f"SS2.11.1:plan effects {len(effect_refs)} != W_lock "
+            f"{len(lock_specs)}")
+    for ordinal, (spec, effect, event) in enumerate(
+            zip(lock_specs, effect_refs, plan_events)):
+        (s_kind, s_domain, s_ordinal, _s_key, s_object_id,
+         s_body, _s_digest, s_lock_keys) = spec
+        if effect[0] != s_kind or effect[1] != s_domain or                 s_ordinal != ordinal:
+            raise Slice2Blocked(
+                "EFFECT_SET_MISMATCH",
+                f"SS2.11.1:plan effect {ordinal} is "
+                f"{effect[0]}/{effect[1]}, W_lock says "
+                f"{s_kind}/{s_domain}")
+        if s_object_id is not None and effect[2] != s_object_id:
+            raise Slice2Blocked(
+                "EFFECT_OBJECT_ID_MISMATCH",
+                f"SS2.11.1:plan effect {ordinal} object id "
+                f"{effect[2]} != expected_object_id {s_object_id}")
+        body = event[4]
+        for field, expected in s_body:
+            if field in s_lock_keys:
+                continue
+            if _spec_norm(body.get(field)) != expected:
+                raise Slice2Blocked(
+                    "EFFECT_BODY_MISMATCH",
+                    f"SS2.11.1:plan effect {ordinal} field {field} "
+                    f"is {body.get(field)!r}, typed_body binds "
+                    f"{expected!r}")
     # EXIT_POOL release leg (SS2.13.2 item 2): when the last active
     # segment of an exited cycle leaves, the pending state releases
     # in the same transaction.
@@ -1511,10 +1998,14 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
             condition=condition, command_id=draft["command_id"],
             cmd_applied_at=cmd_applied_at)
     for body in plan.get("projections_add", []):
+        qualification_key = (
+            f"{body['stock_id']}|{body['domain_type']}|"
+            f"{body['domain_id']}|{body['path_id']}")
         store.insert_row("active_pool_segment_projection", {
             "projection_id": _uid("proj"),
             "environment_binding_digest": binding.binding_digest,
             "qualification_segment_id": body["qualification_segment_id"],
+            "qualification_key": qualification_key,
             "stock_id": body["stock_id"],
             "domain_type": body["domain_type"],
             "domain_id": body["domain_id"],
@@ -1523,38 +2014,149 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
             "scope_version_ref": body["scope_version_ref"],
             "entry_trade_date": body["entry_trade_date"],
             "segment_payload": body,
+            "last_maintenance_ref": {
+                "kind": "COMMAND",
+                "command_id": draft["command_id"]},
             "projected_at": cmd_applied_at,
             "projection_digest": sha256_hex(canonical_encode(
                 _tuplify(body))),
         })
-    for segment_id in plan.get("projections_delete", []):
+    for segment in plan.get("projections_delete", []):
+        # SS5.0.3 (fix round item 14): the delete is keyed by
+        # (environment, qualification_key, active_segment_id) and
+        # must hit EXACTLY one row; 0 or 2+ rows is a projection
+        # drift and rolls the whole write set back BLOCKED.
+        qualification_key = (
+            f"{segment['stock_id']}|{segment['domain_type']}|"
+            f"{segment['domain_id']}|{segment['path_id']}")
         with store._connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f'DELETE FROM {store._table("active_pool_segment_projection")} '
-                    "WHERE qualification_segment_id = %s",
-                    (segment_id,))
+                    "WHERE environment_binding_digest = %s "
+                    "AND qualification_key = %s "
+                    "AND qualification_segment_id = %s",
+                    (binding.binding_digest, qualification_key,
+                     segment["qualification_segment_id"]))
+                deleted = cursor.rowcount
+        if deleted != 1:
+            raise CmdContractError(
+                f"SS5.0.3:projection delete for segment "
+                f"{segment['qualification_segment_id']} hit "
+                f"{deleted} rows, expected exactly 1; projection "
+                "drift, whole write set rolls back")
     # SS7.2 produced sections, built from the post-write reduction.
     row54 = service._section54_for_draft(payload_fields)
     state_after = _reduce(store, binding.binding_digest)
-    produced_refs = []
-    snapshot_digests = {}
+    expectations = _parse_companion_expectations(
+        payload_fields.get("companion_expectations"))
+    carried_domains = {
+        str(e[0]) for e in expectations if e[3] == "CARRIED_VERSION"}
+    produced_domains = {
+        str(e[0]) for e in expectations
+        if e[3] == "PRODUCED_IN_TRANSACTION"}
+    if carried_domains != set(row54.carried_companion_domains) or \
+            produced_domains != set(row54.produced_snapshot_domains):
+        raise Slice2Blocked(
+            "COMPANION_EXPECTATION_SET_MISMATCH",
+            "SS5.4/SS6.11.1:the draft companion_expectations "
+            "CARRIED / PRODUCED domain sets must exactly equal the "
+            "SS5.4 row sets; an undeclared or missing companion "
+            "fails closed, never binds latest")
+    pre_versions = {
+        domain: _latest_snapshot_version(
+            store, binding.binding_digest, domain)
+        for domain in row54.produced_snapshot_domains}
+    # Intermediate disclosure per produced envelope: states active
+    # after this transaction whose affected scopes include the
+    # domain (existing active minus released plus added).
+    released_ids = {
+        r["intermediate_state_id"]
+        for r, _c in plan.get("intermediates_release", [])}
+    active_after = [
+        r for r in ctx["active_intermediates"]
+        if r["intermediate_state_id"] not in released_ids]
+    active_after += plan.get("intermediates_add", [])
+
+    def _intermediate_refs_for(domain):
+        refs = []
+        for registration in active_after:
+            scopes = registration.get("affected_consumer_scopes") or []
+            if any(isinstance(s, dict) and s.get("domain") == domain
+                   for s in scopes):
+                refs.append(registration["intermediate_state_id"])
+        return tuple(sorted(refs))
+
+    # SS6.11.1 four-step order: (1) allocate this transaction's
+    # produced versions deterministically, (2) fix every
+    # EnvelopeCompanionRef (no counterpart digest, so no cycle),
+    # (3) produce the envelopes with their refs inside, (4) write
+    # the CompanionBindingRecords carrying the digests.
+    planned_versions = {}
+    for domain in row54.produced_snapshot_domains:
+        existing_rows = store.fetch_rows(
+            "snapshot_version_registry",
+            {"environment_binding_digest": binding.binding_digest,
+             "snapshot_domain": domain})
+        planned_versions[domain] = \
+            f"{domain}:v{len(existing_rows) + 1}"
+    refs_by_domain = {}
+    for exp in expectations:
+        (e_domain, e_role, e_basis, e_kind, _tdk, _explicit,
+         e_carried, _parent, e_mode) = exp
+        e_domain = str(e_domain)
+        if e_kind == "CARRIED_VERSION":
+            carried_env_row = store.fetch_one(
+                "formal_history_snapshot",
+                {"environment_binding_digest": binding.binding_digest,
+                 "snapshot_domain": e_domain,
+                 "snapshot_version": e_carried})
+            if carried_env_row is None:
+                raise Slice2Blocked(
+                    "COMPANION_CARRIED_VERSION_MISSING",
+                    f"SS6.11.1:carried snapshot {e_domain} "
+                    f"{e_carried} is missing")
+            ref_trade_date = carried_env_row["snapshot"]["trade_date"]
+            ref_version = e_carried
+        else:
+            ref_trade_date = business_date
+            ref_version = planned_versions[e_domain]
+        ref = {"domain": e_domain, "role_in_joint_read": e_role,
+               "basis": e_basis, "trade_date": ref_trade_date,
+               "snapshot_version": ref_version,
+               "temporal_binding_mode": e_mode}
+        for produced_domain in row54.produced_snapshot_domains:
+            if produced_domain != e_domain:
+                refs_by_domain.setdefault(produced_domain, []).append(ref)
+    produced = []
     for domain in row54.produced_snapshot_domains:
         records = _records_for_domain(state_after, domain, business_date)
         version, content_digest, _envelope = _produce_snapshot(
             store, binding, domain=domain, records=records,
             trade_date=business_date, ledger_as_of=cmd_applied_at,
             command_id=draft["command_id"],
-            production_kind="COMMAND")
-        produced_refs.append((domain, version))
-        snapshot_digests[domain] = content_digest
-    companion_bindings = tuple(
-        (domain, _latest_snapshot_version(
-            store, binding.binding_digest, domain))
-        for domain in row54.carried_companion_domains)
-    # SS7.5 in-transaction readback: re-read every produced section
-    # and recompute its digest from the persisted envelope; any
-    # divergence rolls the whole transaction back.
+            production_kind="COMMAND",
+            companion_refs=refs_by_domain.get(domain, ()),
+            active_intermediate_refs=_intermediate_refs_for(domain))
+        if version != planned_versions[domain]:
+            raise CmdContractError(
+                "SS6.11.1:produced version diverged from the "
+                "allocated version; whole write set rolls back")
+        produced.append((domain, version, content_digest))
+    produced_refs = [(d, v) for d, v, _dg in produced]
+    snapshot_digests = {d: dg for d, _v, dg in produced}
+    companion_bindings, _refs_again = _companion_bindings(
+        store, binding, expectations=expectations, produced=produced,
+        pre_versions=pre_versions, approval_id=approval["approval_id"],
+        business_date=business_date)
+    if _refs_again != refs_by_domain:
+        raise CmdContractError(
+            "SS6.11.1:companion binding refs diverged from the "
+            "envelope refs; whole write set rolls back")
+    # SS7.5 in-transaction readback, three-way (fix round item 6):
+    # recomputed digest == envelope content_digest == registry
+    # content_digest; any divergence rolls the whole transaction
+    # back.
     checklist = []
     for domain, version in produced_refs:
         stored = store.fetch_one(
@@ -1565,23 +2167,39 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
             raise CmdContractError(
                 f"SS7.5 readback: produced snapshot {domain} "
                 f"{version} missing in-transaction")
+        registry_row = store.fetch_one(
+            "snapshot_version_registry",
+            {"environment_binding_digest": binding.binding_digest,
+             "snapshot_domain": domain, "snapshot_version": version})
+        if registry_row is None:
+            raise CmdContractError(
+                f"SS7.5 readback: registry row {domain} {version} "
+                "missing in-transaction")
         envelope = stored["snapshot"]
         recomputed = _envelope_digest(
             domain, version, envelope["trade_date"],
             envelope["snapshot_as_of_basis"], envelope["records"],
-            envelope["coverage_items"])
+            envelope["coverage_items"],
+            envelope.get("companion_snapshot_refs") or (),
+            envelope.get("active_intermediate_state_refs") or (),
+            (envelope.get("coverage_enumeration") or {}).get(
+                "enumeration_status", "VERIFIED"))
         if recomputed != stored["content_digest"] or \
-                recomputed != snapshot_digests[domain]:
+                recomputed != snapshot_digests[domain] or \
+                registry_row.get("content_digest") != recomputed:
             raise CmdContractError(
-                f"SS7.5 readback: content digest divergence for "
-                f"{domain} {version}; whole write set rolls back")
+                f"SS7.5 three-way readback: content digest "
+                f"divergence for {domain} {version} (recomputed / "
+                "envelope / registry); whole write set rolls back")
         checklist.append((domain, version, recomputed))
     checklist_digest = sha256_hex(canonical_encode(tuple(checklist)))
-    effect_refs = tuple(plan["effect_refs"])
+    # The approved effect snapshot is the frozen W_draft spec set
+    # bound to the lock-derived object ids (fix round item 3) --
+    # never re-assembled from plan fragments.
     approved_snapshot = tuple(
-        (obj_kind, domain, ordinal, object_id)
-        for ordinal, (obj_kind, domain, object_id, _key)
-        in enumerate(effect_refs))
+        (spec[0], spec[1], spec[2], effect[2], spec[3], spec[5],
+         spec[6])
+        for spec, effect in zip(lock_specs, effect_refs))
     approved_snapshot_digest = sha256_hex(
         canonical_encode(approved_snapshot))
     publication_set_id = _uid("pubset")
@@ -1608,25 +2226,29 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
         },
         "publication_digest": digest_of("PublicationSet", pub_fields),
     })
-    manifest_id = _uid("mfst")
-    manifest_payload = {
-        "command_id": draft["command_id"],
-        "command_kind": kind,
-        "trade_date": business_date,
-        "domain_set": [d for d, _v in produced_refs],
-        "produced_snapshot_refs": [list(r) for r in produced_refs],
-        "ledger_event_refs": list(event_ids),
-        "formal_judgment": "NOT_RUN",
-    }
-    store.insert_row("cmd_manifest", {
-        "manifest_id": manifest_id,
-        "command_id": draft["command_id"],
-        "environment_binding_digest": binding.binding_digest,
-        "manifest_payload": manifest_payload,
-        "cmd_applied_at": cmd_applied_at,
-        "manifest_digest": sha256_hex(canonical_encode(
-            _tuplify(manifest_payload))),
-    })
+    # SS7.2 (fix round item 13): CMDManifest is inserted ONLY when
+    # this transaction produced snapshot sections.
+    manifest_id = None
+    if produced_refs:
+        manifest_id = _uid("mfst")
+        manifest_payload = {
+            "command_id": draft["command_id"],
+            "command_kind": kind,
+            "trade_date": business_date,
+            "domain_set": [d for d, _v in produced_refs],
+            "produced_snapshot_refs": [list(r) for r in produced_refs],
+            "ledger_event_refs": list(event_ids),
+            "formal_judgment": "NOT_RUN",
+        }
+        store.insert_row("cmd_manifest", {
+            "manifest_id": manifest_id,
+            "command_id": draft["command_id"],
+            "environment_binding_digest": binding.binding_digest,
+            "manifest_payload": manifest_payload,
+            "cmd_applied_at": cmd_applied_at,
+            "manifest_digest": sha256_hex(canonical_encode(
+                _tuplify(manifest_payload))),
+        })
     audit_id = _uid("caudit")
     audit_payload = {
         "command_id": draft["command_id"],
@@ -1671,7 +2293,7 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
             executor["identity_registration_id"],
         "expected_effect_keys": tuple(
             key_ for _k, _d, _o, key_ in effect_refs),
-        "expected_effect_specs": lock_sig,
+        "expected_effect_specs": lock_specs,
         "group_execution_order": 0,
         "ledger_write_domains": tuple(row54.ledger_write_domains),
         "payload_digest": sha256_hex(canonical_encode(
@@ -1778,65 +2400,323 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def register_initialization_baselines(service, *, actor,
-                                      historical_identity_root_sets,
-                                      run_scope: str) -> list:
-    """Persist the seven formal-domain InitializationBaseline rows
-    for one isolated environment.  The identity-domain baseline
-    carries historical_identity_root_sets (SS2.14 five-point
-    completeness is asserted by the caller-supplied constructed
-    sets); role domains share one DERIVED_SHARED_BASELINE rule and
-    the PRIOR domain baseline carries no role segments (SS2.14)."""
+def _validate_registry_baseline(store, binding, *, spec, scope_spec):
+    """SS2.14 five-point completeness verification for the identity
+    baseline (fix round item 5).  Raises CmdContractError on any
+    failure; returns the normalised payload pieces."""
+    records = spec.get("records") or []
+    entries = spec.get("historical_entries")
+    if entries is None:
+        raise CmdContractError(
+            "SS2.14:the REGISTRY_LIVE_IDENTITY baseline must carry "
+            "historical_identity_root_sets (empty tuple only with "
+            "the zero-history enumeration proof); None fails closed")
+    entries = [dict(e) for e in entries]
+    source_refs = tuple(spec.get("source_asset_refs") or ())
+    source_digests = tuple(spec.get("source_digests") or ())
+    if len(source_refs) != len(source_digests) or not source_refs:
+        raise CmdContractError(
+            "SS2.14:source_asset_refs / source_digests must be "
+            "non-empty and pairwise equal in length")
+    digest_by_ref = dict(zip(source_refs, source_digests))
+    for digest in source_digests:
+        if len(digest) != 64 or \
+                any(c not in "0123456789abcdef" for c in digest):
+            raise CmdContractError(
+                "SS2.14:source_digests must be 64 lowercase hex")
+    # Point 2 + entry shape: unique (mainline, cycle) keys, sorted
+    # unique non-empty Root sets, source pairing.
+    seen_keys = set()
+    for entry in entries:
+        key = (entry["mainline_id"], entry["identity_cycle_id"])
+        if key in seen_keys:
+            raise CmdContractError(
+                f"SS2.14:duplicate historical entry key {key}")
+        seen_keys.add(key)
+        roots = tuple(entry["canonical_member_root_ids"])
+        if not roots or tuple(sorted(set(roots))) != roots:
+            raise CmdContractError(
+                "SS2.14:canonical_member_root_ids must be non-empty "
+                "sorted unique (five-point check 2)")
+        entry["canonical_member_root_ids"] = roots
+        if entry.get("identity_status") not in (
+                "confirmed", "void_duplicate", None):
+            raise CmdContractError(
+                "SS2.14:identity_status outside the closed set")
+        if binding.environment_kind == "FORMAL" and \
+                entry.get("identity_status") is None:
+            raise CmdContractError(
+                "SS2.14:formal-environment historical entries "
+                "require an explicit identity_status")
+        if entry["source_ref"] not in digest_by_ref:
+            raise CmdContractError(
+                "SS2.14:entry source_ref must belong to "
+                "source_asset_refs (five-point check, source pairing)")
+        if entry["source_digest"] != digest_by_ref[entry["source_ref"]]:
+            raise CmdContractError(
+                "SS2.14:entry source_digest must equal the "
+                "source_digests item paired with its source_ref")
+    entries.sort(key=lambda e: (e["mainline_id"], e["identity_cycle_id"]))
+    # Point 1: entry keys == H_baseline_non_live U H_source_enum.
+    non_live_keys = {
+        (r["mainline_id"], r["identity_cycle_id"])
+        for r in records if r.get("is_live") is False}
+    source_enum_keys = {
+        tuple(k) for k in (spec.get("source_enum_keys") or [])}
+    if seen_keys != non_live_keys | source_enum_keys:
+        raise CmdContractError(
+            "SS2.14:entry key set must equal H_baseline_non_live "
+            "union H_source_enum exactly (five-point check 1, "
+            f"bijection); entries={sorted(seen_keys)} "
+            f"expected={sorted(non_live_keys | source_enum_keys)}")
+    # Point 3: entry cycle keys differ from every Live cycle key,
+    # and baseline Live identities are pairwise Root-disjoint via
+    # the cross-baseline LIVE_SCOPE pairing.
+    live_records = [r for r in records if r.get("is_live") is True]
+    live_keys = {
+        (r["mainline_id"], r["identity_cycle_id"]) for r in live_records}
+    if seen_keys & live_keys:
+        raise CmdContractError(
+            "SS2.14:a historical entry names a current Live cycle "
+            "(five-point check 3, cycle inequality)")
+    scope_records = (scope_spec or {}).get("records") or []
+    live_root_sets = []
+    for record in live_records:
+        matches = [
+            s for s in scope_records
+            if s.get("mainline_id") == record["mainline_id"]
+            and s.get("identity_cycle_id") ==
+            record["identity_cycle_id"]
+            and s.get("scope_version") ==
+            record["current_scope_version"]]
+        if len(matches) != 1:
+            raise CmdContractError(
+                "SS2.14:each baseline Live identity must pair with "
+                "exactly one LIVE_SCOPE baseline ScopeRecord by "
+                "(mainline_id, identity_cycle_id, "
+                "current_scope_version) (five-point check 3)")
+        live_root_sets.append(
+            (record["mainline_id"],
+             frozenset(matches[0]["member_root_ids"])))
+    for i, (mid_a, roots_a) in enumerate(live_root_sets):
+        for mid_b, roots_b in live_root_sets[i + 1:]:
+            if roots_a & roots_b:
+                raise CmdContractError(
+                    f"SS2.14/UB-17:baseline Live identities {mid_a} "
+                    f"and {mid_b} share Roots; dual-Live is "
+                    "forbidden (five-point check 3)")
+    # Point 4: the empty entry set needs the full zero-history
+    # enumeration proof.
+    if not entries:
+        coverage = spec.get("baseline_coverage") or {}
+        enumeration = coverage.get("coverage_enumeration") or {}
+        if non_live_keys or source_enum_keys or \
+                enumeration.get("enumeration_status") != "VERIFIED":
+            raise CmdContractError(
+                "SS2.14:an empty historical_identity_root_sets "
+                "requires H_baseline_non_live empty, "
+                "coverage_enumeration VERIFIED and H_source_enum "
+                "empty (five-point check 4)")
+    return entries
+
+
+def register_initialization_baselines(service, *, actor, run_scope,
+                                      trade_date,
+                                      initialization_manifest_id,
+                                      domain_specs) -> list:
+    """SS2.14 / SS6.1 initialization baselines (slice-2 fix round
+    item 5).  ``domain_specs`` maps each of the seven formal domains
+    to {"kind", "records", "source_asset_refs", "source_digests",
+    ...}; REGISTRY additionally carries historical_entries /
+    source_enum_keys / baseline_coverage and LIVE_SCOPE its paired
+    records.  Hard rules: FORMAL environments are refused outright
+    (formal initialization stays BLOCKED until separately
+    approved); a second registration in one environment is refused;
+    PRIOR_ROLE_T_MINUS_1 never carries role records and its
+    DERIVED_SHARED_BASELINE binds the SAME_DAY baseline created in
+    this same batch by its real baseline_id; trade_date is a
+    caller-supplied, calendar-verified trading day (never a
+    hardcoded literal)."""
     store = service._store
     binding = service._binding
+    if binding.environment_kind == "FORMAL":
+        raise CmdContractError(
+            "SS6.1:formal-environment initialization is BLOCKED "
+            "until the formal first order is separately approved; "
+            "no baseline may be written for a FORMAL binding")
+    if set(domain_specs or {}) != set(SEVEN_FORMAL_DOMAINS):
+        raise CmdContractError(
+            "SS6.1:initialization requires exactly the seven "
+            f"formal domains, got {sorted(domain_specs or {})}")
+    if type(trade_date) is not str or not trade_date:
+        raise CmdContractError(
+            "SS6.1:InitializationManifest.trade_date is required")
+    calendar = getattr(service, "_calendar_port", None)
+    if calendar is None:
+        raise CmdContractError(
+            "SS6.1:the M01 read_calendar fixed reference is not "
+            "supplied; InitializationManifest.trade_date cannot be "
+            "verified and initialization fails closed")
+    calendar_day = calendar(trade_date)
+    if calendar_day is None or calendar_day[0] is not True:
+        raise CmdContractError(
+            f"SS6.1:trade_date {trade_date} is not a trading day "
+            "in the pinned M01 calendar (trade_calendar:SSE)")
     rows = []
+    from core.contracts.cmd import environment_lock_key
     with store.transaction():
-        store.acquire_environment_lock(__import__(
-            "core.contracts.cmd", fromlist=["environment_lock_key"]
-        ).environment_lock_key(binding.binding_digest))
-        for domain in SEVEN_FORMAL_DOMAINS:
-            version = f"{domain}:v0-baseline"
-            if domain == "REGISTRY_LIVE_IDENTITY":
-                kind = "CONSTRUCTED_RECORDS"
-                payload = {
-                    "historical_identity_root_sets":
-                        {k: list(v) for k, v in
-                         historical_identity_root_sets.items()},
-                    "baseline_records": [],
-                    "run_scope": run_scope,
-                }
-            elif domain in ("PRIOR_ROLE_T_MINUS_1",
-                            "SAME_DAY_ROLE_AS_OF_T"):
-                kind = "DERIVED_SHARED_BASELINE"
-                payload = {
-                    "role_baseline_id":
-                        f"role-baseline:{binding.binding_digest[:16]}",
-                    "baseline_records": [],
-                    "run_scope": run_scope,
-                }
-            else:
-                kind = "VERIFIED_LEGAL_EMPTY"
-                payload = {"baseline_records": [], "run_scope": run_scope}
+        store.acquire_environment_lock(
+            environment_lock_key(binding.binding_digest))
+        existing = store.fetch_rows(
+            "initialization_baseline",
+            {"environment_binding_digest": binding.binding_digest})
+        if existing:
+            raise CmdContractError(
+                "SS6.1.3:a successful initialization result is "
+                "already registered for this environment; a second "
+                "initialization is BLOCKED (duplicate registration "
+                "guard)")
+        prior_registrations = [
+            r for r in store.fetch_rows(
+                "snapshot_production_registration",
+                {"environment_binding_digest": binding.binding_digest})
+            if r["production_kind"] == "INITIALIZATION"]
+        if prior_registrations:
+            raise CmdContractError(
+                "SS6.1.3:an INITIALIZATION production registration "
+                "already exists for this environment; a second "
+                "initialization is BLOCKED")
+        registry_spec = domain_specs["REGISTRY_LIVE_IDENTITY"]
+        if registry_spec.get("kind") not in (
+                "CONSTRUCTED_RECORDS", "VERIFIED_LEGAL_EMPTY"):
+            raise CmdContractError(
+                "SS2.14:the identity baseline kind must be "
+                "CONSTRUCTED_RECORDS or VERIFIED_LEGAL_EMPTY for "
+                "historical_identity_root_sets to be non-None")
+        entries = _validate_registry_baseline(
+            store, binding, spec=registry_spec,
+            scope_spec=domain_specs["LIVE_SCOPE"])
+        # SAME_DAY first: its real baseline_id is the one and only
+        # role_baseline_id the PRIOR domain may bind.
+        ordered = ["SAME_DAY_ROLE_AS_OF_T"] + [
+            d for d in SEVEN_FORMAL_DOMAINS
+            if d != "SAME_DAY_ROLE_AS_OF_T"]
+        baseline_ids = {}
+        for domain in ordered:
+            spec = domain_specs[domain]
+            kind = spec.get("kind")
+            if kind not in ("CONSTRUCTED_RECORDS",
+                            "VERIFIED_LEGAL_EMPTY", "UNKNOWN_INITIAL",
+                            "DERIVED_SHARED_BASELINE"):
+                raise CmdContractError(
+                    f"SS2.14:baseline_kind {kind!r} outside the "
+                    "four-value closed set")
+            records = list(spec.get("records") or [])
             baseline_id = _uid("base")
+            baseline_ids[domain] = baseline_id
+            payload = {
+                "initialization_manifest_id":
+                    initialization_manifest_id,
+                "trade_date": trade_date,
+                "run_scope": run_scope,
+                "baseline_records": records,
+                "source_asset_refs":
+                    list(spec.get("source_asset_refs") or ()),
+                "source_digests":
+                    list(spec.get("source_digests") or ()),
+                "source_fact_bodies":
+                    list(spec.get("source_fact_bodies") or ()),
+                "baseline_coverage":
+                    spec.get("baseline_coverage") or {
+                        "coverage_enumeration": {
+                            "enumeration_status": "VERIFIED"}},
+            }
+            if domain == "REGISTRY_LIVE_IDENTITY":
+                payload["historical_identity_root_sets"] = entries
+            if domain == "SAME_DAY_ROLE_AS_OF_T":
+                payload["role_baseline_id"] = baseline_id
+            if domain == "PRIOR_ROLE_T_MINUS_1":
+                if records:
+                    raise CmdContractError(
+                        "SS2.14:PRIOR_ROLE_T_MINUS_1 baselines never "
+                        "carry role records (baseline_records == ()); "
+                        "the shared role baseline lives only on "
+                        "SAME_DAY_ROLE_AS_OF_T")
+                if kind == "CONSTRUCTED_RECORDS":
+                    raise CmdContractError(
+                        "SS2.14:PRIOR_ROLE_T_MINUS_1 must not use "
+                        "CONSTRUCTED_RECORDS (single role-baseline "
+                        "landing rule)")
+                if kind == "DERIVED_SHARED_BASELINE":
+                    shared_ref = spec.get("shared_role_baseline_ref")
+                    created_ref = baseline_ids[
+                        "SAME_DAY_ROLE_AS_OF_T"]
+                    if shared_ref is not None and \
+                            shared_ref != created_ref:
+                        raise CmdContractError(
+                            "SS2.14:DERIVED_SHARED_BASELINE "
+                            "shared_role_baseline_ref must equal the "
+                            "SAME_DAY baseline_id of this same "
+                            "initialization batch (or an already "
+                            "committed SAME_DAY baseline); a caller-"
+                            "invented id is refused")
+                    # SS2.14: the shared ref binds the SAME_DAY
+                    # baseline included in this same manifest -- its
+                    # real baseline_id, minted in this batch, never
+                    # a caller-fabricated string.
+                    payload["shared_role_baseline_ref"] = created_ref
             row = {
                 "baseline_id": baseline_id,
                 "environment_binding_digest": binding.binding_digest,
                 "snapshot_domain": domain,
                 "baseline_kind": kind,
                 "baseline_payload": payload,
-                "snapshot_version": version,
+                "snapshot_version": f"{domain}:v0-baseline",
                 "created_at": _now(),
                 "baseline_digest": sha256_hex(canonical_encode(
                     _tuplify(payload))),
             }
             store.insert_row("initialization_baseline", row)
             version_out, _digest, _env = _produce_snapshot(
-                store, binding, domain=domain, records=[],
-                trade_date="2026-12-17",
-                ledger_as_of=_now(), command_id="initialization",
-                production_kind="INITIALIZATION_BASELINE")
+                store, binding, domain=domain, records=records,
+                trade_date=trade_date,
+                ledger_as_of=_now(),
+                command_id=initialization_manifest_id,
+                production_kind="INITIALIZATION")
             rows.append({**row, "snapshot_version_produced":
                          version_out})
+        # SS5.0.3 / SS2.14: baseline active pool segments project
+        # in the same transaction, maintenance-bound to the
+        # initialization manifest + baseline.
+        pool_spec = domain_specs["ACTIVE_POOL_T_MINUS_1"]
+        for record in pool_spec.get("records") or []:
+            qualification_key = (
+                f"{record['stock_id']}|{record['domain_type']}|"
+                f"{record['domain_id']}|{record['path_id']}")
+            store.insert_row("active_pool_segment_projection", {
+                "projection_id": _uid("proj"),
+                "environment_binding_digest": binding.binding_digest,
+                "qualification_segment_id":
+                    record["qualification_segment_id"],
+                "qualification_key": qualification_key,
+                "stock_id": record["stock_id"],
+                "domain_type": record["domain_type"],
+                "domain_id": record["domain_id"],
+                "path_id": record["path_id"],
+                "identity_cycle_id": record.get("identity_cycle_id"),
+                "scope_version_ref": record.get("scope_version_ref"),
+                "entry_trade_date": record["entry_trade_date"],
+                "segment_payload": record,
+                "last_maintenance_ref": {
+                    "kind": "INITIALIZATION_BASELINE",
+                    "initialization_manifest_id":
+                        initialization_manifest_id,
+                    "baseline_id":
+                        baseline_ids["ACTIVE_POOL_T_MINUS_1"]},
+                "projected_at": _now(),
+                "projection_digest": sha256_hex(canonical_encode(
+                    _tuplify(record))),
+            })
     return rows
 
 
@@ -1847,7 +2727,45 @@ def register_initialization_baselines(service, *, actor,
 # ---------------------------------------------------------------------------
 
 
-def produce_readback_records(service, *, outcome) -> list:
+def _readback_row(record, *, result_set_ref):
+    return {
+        "readback_id": _uid("rbk"),
+        "command_id": record["command_id"],
+        "environment_binding_digest": record[
+            "environment_binding_digest"],
+        "readback_kind": record["readback_kind"],
+        "snapshot_domain": record["snapshot_domain"],
+        "result_set_ref": result_set_ref,
+        "readback_status": record["readback_status"],
+        "verified_ledger_event_refs":
+            list(record["verified_ledger_event_refs"]),
+        "reduction_preview_digest":
+            record["reduction_preview_digest"],
+        "cmd_applied_at": record["cmd_applied_at"],
+        "readback_payload": {
+            "readback_kind": record["readback_kind"],
+            "readback_status": record["readback_status"],
+            "snapshot_domain": record["snapshot_domain"],
+            "snapshot_domains": list(record["snapshot_domains"]),
+            "snapshot_refs": [list(r) for r in
+                              record["snapshot_refs"]],
+            "mismatched_domains":
+                list(record["mismatched_domains"]),
+            "diagnostics": list(record.get("diagnostics") or ()),
+        },
+        "readback_digest": record["readback_digest"],
+    }
+
+
+def _build_readback_records(service, *, outcome) -> list:
+    """SS7.10 dual-shape verification from PERSISTED rows only
+    (slice-2 fix round item 7): receipt, CommandLedger and
+    PublicationSet are re-read from the store; snapshot domains are
+    verified per-domain against envelope + registry + recomputation;
+    the LEDGER_ONLY shape re-derives its event refs from the
+    PublicationSet and the full ledger reduction at the receipt
+    watermark -- nothing is taken from the in-memory outcome beyond
+    the receipt id."""
     store = service._store
     binding = service._binding
     receipt = store.fetch_one(
@@ -1863,54 +2781,197 @@ def produce_readback_records(service, *, outcome) -> list:
         raise CmdContractError(
             "AC-06 readback: the command ledger row is missing "
             "after commit")
+    pubset = store.fetch_one(
+        "publication_set",
+        {"publication_set_id": receipt["publication_set_ref"]})
+    if pubset is None:
+        raise CmdContractError(
+            "AC-06 readback: the PublicationSet is missing after "
+            "commit")
+    pub_payload = pubset["row_payload"]
     produced_refs = [tuple(r) for r in
-                     outcome["produced_snapshot_refs"]]
-    snapshot_digests, recomputed = {}, {}
-    for domain, version in produced_refs:
-        stored = store.fetch_one(
-            "formal_history_snapshot",
-            {"environment_binding_digest": binding.binding_digest,
-             "snapshot_domain": domain, "snapshot_version": version})
-        if stored is None:
-            raise CmdContractError(
-                f"AC-06 readback: persisted snapshot {domain} "
-                f"{version} missing after commit")
-        envelope = stored["snapshot"]
-        snapshot_digests[domain] = stored["content_digest"]
-        recomputed[domain] = _envelope_digest(
-            domain, version, envelope["trade_date"],
-            envelope["snapshot_as_of_basis"], envelope["records"],
-            envelope["coverage_items"])
+                     pub_payload["produced_snapshot_refs"]]
+    pub_event_refs = list(pub_payload["ledger_event_refs"])
+    result_set_ref = pubset["publication_set_id"]
+    command_kind = ledger_row["command_kind"]
+    watermark = receipt["cmd_applied_at"]
+    records = []
+    if produced_refs:
+        for domain, version in produced_refs:
+            stored = store.fetch_one(
+                "formal_history_snapshot",
+                {"environment_binding_digest": binding.binding_digest,
+                 "snapshot_domain": domain,
+                 "snapshot_version": version})
+            if stored is None:
+                raise CmdContractError(
+                    f"AC-06 readback: persisted snapshot {domain} "
+                    f"{version} missing after commit")
+            registry_row = store.fetch_one(
+                "snapshot_version_registry",
+                {"environment_binding_digest": binding.binding_digest,
+                 "snapshot_domain": domain,
+                 "snapshot_version": version})
+            if registry_row is None:
+                raise CmdContractError(
+                    f"AC-06 readback: registry row {domain} "
+                    f"{version} missing after commit")
+            envelope = stored["snapshot"]
+            recomputed = _envelope_digest(
+                domain, version, envelope["trade_date"],
+                envelope["snapshot_as_of_basis"], envelope["records"],
+                envelope["coverage_items"],
+                envelope.get("companion_snapshot_refs") or (),
+                envelope.get("active_intermediate_state_refs") or (),
+                (envelope.get("coverage_enumeration") or {}).get(
+                    "enumeration_status", "VERIFIED"))
+            record = build_readback_record(
+                command_id=receipt["command_id"],
+                command_kind=command_kind,
+                produced_snapshot_domains=(domain,),
+                snapshot_digests={domain: stored["content_digest"]},
+                recomputed_digests={domain: recomputed},
+                registry_digests={
+                    domain: registry_row.get("content_digest")},
+                snapshot_refs=((domain, version),),
+                result_set_ref=result_set_ref,
+                snapshot_domain=domain,
+                ledger_event_refs=tuple(pub_event_refs),
+                reduction_preview_digest=None,
+                cmd_applied_at=watermark)
+            record["environment_binding_digest"] =                 binding.binding_digest
+            record["diagnostics"] = ()
+            records.append(record)
+        return records
+    # LEDGER_ONLY_READBACK: verified_ledger_as_of is EXACTLY the
+    # receipt watermark; the verified refs are the PublicationSet's
+    # ledger_event_refs re-checked against the persisted domain
+    # event ledger, and the reduction preview digest is recomputed
+    # from the full ledger reduction at that watermark.
+    command_events = store.fetch_rows(
+        "domain_event_ledger",
+        {"environment_binding_digest": binding.binding_digest,
+         "command_id": receipt["command_id"]})
+    command_event_ids = [
+        r["domain_event_id"] for r in sorted(
+            command_events,
+            key=lambda r: (r["cmd_applied_at"], r["domain_event_id"]))]
+    all_events = store.fetch_rows(
+        "domain_event_ledger",
+        {"environment_binding_digest": binding.binding_digest})
+    reduced_ids = [
+        r["domain_event_id"] for r in sorted(
+            (r for r in all_events
+             if r["cmd_applied_at"] <= watermark),
+            key=lambda r: (r["cmd_applied_at"], r["domain_event_id"]))]
+    preview_digest = sha256_hex(canonical_encode(tuple(reduced_ids)))
+    refs_verified = bool(pub_event_refs) and         sorted(pub_event_refs) == sorted(command_event_ids) and         all(ref in reduced_ids for ref in pub_event_refs)
+    diagnostics = []
+    latest = store.fetch_rows(
+        "command_ledger",
+        {"environment_binding_digest": binding.binding_digest})
+    t_latest = max((r["cmd_applied_at"] for r in latest),
+                   default=None)
+    projection_ok = True
+    if t_latest is not None and watermark == t_latest:
+        state = _reduce(store, binding.binding_digest)
+        active = _active_pool_segments(state)
+        projections = store.fetch_rows(
+            "active_pool_segment_projection",
+            {"environment_binding_digest": binding.binding_digest})
+        expected_keys = {
+            (s["qualification_segment_id"],
+             f"{s['stock_id']}|{s['domain_type']}|{s['domain_id']}|"
+             f"{s['path_id']}") for s in active}
+        actual_keys = {
+            (p["qualification_segment_id"], p["qualification_key"])
+            for p in projections}
+        if expected_keys != actual_keys:
+            projection_ok = False
+            diagnostics.append(
+                "PROJECTION_DIVERGENCE:projection rows do not "
+                "exactly match the reduced active pool segments")
+    else:
+        diagnostics.append(
+            "PROJECTION_CHECK_SKIPPED_SUPERSEDED_BY_NEWER_LEDGER_"
+            "WATERMARK")
     record = build_readback_record(
         command_id=receipt["command_id"],
-        command_kind=ledger_row["command_kind"],
-        produced_snapshot_domains=tuple(d for d, _v in produced_refs),
-        snapshot_digests=snapshot_digests,
-        recomputed_digests=recomputed,
-        ledger_event_refs=tuple(outcome["ledger_event_refs"]),
-        reduction_preview_digest=outcome["reduction_preview_digest"],
-        cmd_applied_at=receipt["cmd_applied_at"])
-    with store.transaction():
-        store.insert_row("post_commit_readback_record", {
-            "readback_id": _uid("rbk"),
-            "command_id": record["command_id"],
-            "environment_binding_digest": binding.binding_digest,
-            "readback_kind": record["readback_kind"],
-            "snapshot_domain": produced_refs[0][0] if produced_refs
-            else None,
-            "readback_status": record["readback_status"],
-            "verified_ledger_event_refs":
-                list(record["verified_ledger_event_refs"]),
-            "reduction_preview_digest":
-                record["reduction_preview_digest"],
-            "cmd_applied_at": record["cmd_applied_at"],
-            "readback_payload": {
-                "readback_kind": record["readback_kind"],
-                "readback_status": record["readback_status"],
-                "snapshot_domains": list(record["snapshot_domains"]),
-                "mismatched_domains":
-                    list(record["mismatched_domains"]),
-            },
-            "readback_digest": record["readback_digest"],
-        })
+        command_kind=command_kind,
+        produced_snapshot_domains=(),
+        snapshot_digests={}, recomputed_digests={},
+        ledger_event_refs=tuple(pub_event_refs),
+        reduction_preview_digest=preview_digest,
+        result_set_ref=result_set_ref,
+        snapshot_domain=None,
+        cmd_applied_at=watermark)
+    if not refs_verified or not projection_ok:
+        record["readback_status"] = "BLOCKED"
+        if not refs_verified:
+            diagnostics.append(
+                "LEDGER_EVENT_REFS_DIVERGENCE:PublicationSet refs "
+                "do not exactly match the persisted command ledger "
+                "events at the receipt watermark")
+        record["readback_digest"] = sha256_hex(canonical_encode((
+            record["command_id"], record["command_kind"],
+            record["readback_kind"], record["readback_status"],
+            record["snapshot_domains"], record["snapshot_domain"],
+            record["snapshot_refs"], record["result_set_ref"],
+            record["mismatched_domains"],
+            record["verified_ledger_event_refs"],
+            record["reduction_preview_digest"],
+            record["cmd_applied_at"])))
+    record["environment_binding_digest"] = binding.binding_digest
+    record["diagnostics"] = tuple(diagnostics)
     return [record]
+
+
+def produce_readback_records(service, *, outcome) -> list:
+    """AC-06 / SS7.10 post-commit readback with closure (fix round
+    item 7): a verification failure never rolls back committed
+    history and never vanishes -- the failure itself is persisted
+    as a FAILED readback record in its own transaction; only when
+    even that record cannot be persisted does the error propagate."""
+    store = service._store
+    binding = service._binding
+    known_command_id = outcome.get("command_id")
+    known_applied_at = outcome.get("cmd_applied_at")
+    if known_command_id is None and outcome.get("receipt_id"):
+        receipt_row = store.fetch_one(
+            "applied_command_receipt",
+            {"receipt_id": outcome["receipt_id"]})
+        if receipt_row is not None:
+            known_command_id = receipt_row["command_id"]
+            known_applied_at = receipt_row["cmd_applied_at"]
+    try:
+        records = _build_readback_records(service, outcome=outcome)
+    except Exception as exc:  # noqa: BLE001 - closure must catch all
+        failed = {
+            "command_id": known_command_id or "unknown",
+            "command_kind": outcome.get("command_kind") or "UNKNOWN",
+            "readback_kind": "SNAPSHOT_READBACK"
+            if outcome.get("produced_snapshot_refs")
+            else "LEDGER_ONLY_READBACK",
+            "readback_status": "FAILED",
+            "snapshot_domain": None,
+            "snapshot_domains": (),
+            "snapshot_refs": (),
+            "result_set_ref": outcome.get("publication_set_id"),
+            "mismatched_domains": (),
+            "verified_ledger_event_refs": (),
+            "reduction_preview_digest": None,
+            "cmd_applied_at": known_applied_at,
+            "environment_binding_digest": binding.binding_digest,
+            "diagnostics": (
+                f"READBACK_BUILD_FAILED:{type(exc).__name__}:{exc}",),
+        }
+        failed["readback_digest"] = sha256_hex(canonical_encode((
+            failed["command_id"], failed["readback_kind"],
+            failed["readback_status"], str(failed["diagnostics"]))))
+        records = [failed]
+    rows = [_readback_row(r, result_set_ref=r["result_set_ref"])
+            for r in records]
+    with store.transaction():
+        for row in rows:
+            store.insert_row("post_commit_readback_record", row)
+    return records

@@ -30,17 +30,19 @@ from pathlib import Path
 
 
 def _head_short_sha() -> str:
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--short=12", "HEAD"],
-            cwd=Path(__file__).resolve().parents[2],
-            capture_output=True, text=True, timeout=30)
-        sha = out.stdout.strip()
-        if out.returncode == 0 and sha:
-            return sha
-    except Exception:
-        pass
-    return f"nogit{int(time.time())}"
+    # Slice-2 fix round item 15: fail-closed -- a run that cannot
+    # bind its evidence schema to the current HEAD must not run at
+    # all (the old nogit timestamp fallback silently unbound it).
+    out = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True, text=True, timeout=30)
+    sha = out.stdout.strip()
+    if out.returncode != 0 or not sha:
+        raise RuntimeError(
+            "git rev-parse HEAD failed; the slice-1 probe evidence "
+            "schema cannot be bound to the current HEAD (fail-closed)")
+    return sha
 
 
 @unittest.skipUnless(os.environ.get("ALPHAPILOT_CMD_SLICE1_PROBE") == "1",

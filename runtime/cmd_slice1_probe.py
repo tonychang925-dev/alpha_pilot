@@ -152,9 +152,15 @@ intact for PM / Codex inspection (pre-review M7).  No doubles at any
 layer: every step goes through CmdChainService -> CmdLedgerStore ->
 real PostgreSQL.
 
-Coverage honesty: APPLIED write-set rows (CMD-T01a etc.) need slice-2
-domain executors and stay NOT_RUN; this probe asserts the skeleton
-fail-closed boundary instead of faking them.  Matrix rows asserted here:
+Coverage honesty (updated to slice-2 behaviour, issue #15 fix
+round item 10): the slice-2 domain executors now exist, so this
+probe's expectations follow slice-2 behaviour -- a CONFIRM_FADE
+against a non-Live mainline finalises as an audited BLOCKED
+(MAINLINE_NOT_LIVE) instead of the slice-1 no-executor refusal,
+and the ESTABLISH approval gate is the SS10.4 Root grid
+(fail-closed in this probe's environment, which carries no
+initialization baseline).  APPLIED write-set rows themselves are
+exercised by the slice-2 probe.  Matrix rows asserted here:
 CMD-T03/T04 (REVOKE_MAINLINE / DELIST_MAINLINE probe drafts refused at
 review-confirm, approve APPROVED, approve NOT_APPROVED and execute --
 the four frozen entries -- with no approval record ever written),
@@ -163,7 +169,7 @@ paths all closed), CMD-T21 (analyst rejection), plus the SS3.13
 decision order (foreign-digest refusal, terminal short-circuit,
 APPLYING-residue reconciliation block), digest-mismatch deterministic
 rejection, CAS_CONFLICT_REQUEUE with draft-derived guard domains, the
-pool direct-ruling path, the ESTABLISH approval hard gate, and the
+pool direct-ruling path, the ESTABLISH Root-grid approval gate, and the
 public-schema 0/0/0 + pre-existing-table row-count check over all 22
 CMD table names.
 """
@@ -952,17 +958,67 @@ def _run_probe_impl() -> dict:
     assert state == "OWNER_APPROVED"
     results.append(("approval", "OK", approval["approval_id"]))
 
+    # Slice-2 behaviour (fix round item 10): the slice-1 expectation
+    # "execute raises: no domain executor registered" is retired.
+    # CONFIRM_FADE now has a domain executor, and the write set
+    # binds W_lock to the draft's frozen ExpectedEffectSpec set
+    # (SS2.11.1); a slice-1-shaped draft carries no frozen specs,
+    # so execution finalises as an audited BLOCKED
+    # (SPEC_DERIVATION_MISSING) -- a returned terminal outcome with
+    # exactly one audited attempt and no CommandLedger row.  The
+    # check runs on a mirror command (cmd-fade-2, own subject) so
+    # cmd-fade-1 stays unexecuted for the SS3.13 residue sections
+    # below, whose planted APPLIED/APPLYING scenarios require it.
+    prop_f2 = svc.register_proposal(
+        exact_key=ExactProposalKey("M09", "prop-fade-9", "asset-v9"),
+        proposal_kind="E3_FADE_R1", proposal_source_kind="SYSTEM",
+        proposal_version=1, proposal_digest="9" * 64,
+        producer_module="M09", producer=producer,
+        target_identity_key="mainline-probe-9")
+    enq_f2 = svc.enqueue(
+        command_kind="CONFIRM_FADE",
+        proposal_ref=prop_f2["registration_id"], proposal_version=1,
+        proposal_digest="9" * 64, actor=builder,
+        subject_key_parts={"mainline_id": "mainline-probe-9",
+                           "identity_cycle_id": "cycle-1"})
+    assert enq_f2["state"] == "PENDING_REVIEW"
+    review_f2 = svc.submit_review(
+        proposal_ref=prop_f2["registration_id"], proposal_version=1,
+        proposal_digest="9" * 64, decision="CONFIRMED",
+        reviewer=analyst, evidence_refs=("ev-fade-9",))
+    svc.register_draft(
+        draft_fields=_draft_fields(
+            command_id="cmd-fade-9", command_kind="CONFIRM_FADE",
+            queue_version_id=enq_f2["queue_version_id"],
+            proposal_ref=prop_f2["registration_id"], proposal_version=1,
+            proposal_digest="9" * 64, submitter=builder, binding=binding,
+            target_domain=SnapshotDomain.FORMAL_FADE_CMD,
+            affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                              SnapshotDomain.LIVE_SCOPE,
+                              SnapshotDomain.FORMAL_FADE_CMD),
+            review_ref=review_f2["review_id"],
+            parent_ledger_as_of=datetime(2026, 12, 17,
+                                         tzinfo=timezone.utc)),
+        builder=builder)
+    svc.approve(command_id="cmd-fade-9", owner=approver,
+                decision="APPROVED")
     ledger_before = store.count_rows("command_ledger")
     attempts_before = store.count_rows("command_attempt")
-    _expect_error(
-        lambda: svc.execute(command_id="cmd-fade-1", executor=executor,
-                            auditor=auditor, builder=builder),
-        "execute-write-set-not-registered", results,
-        must_contain="no domain executor registered")
+    out = svc.execute(command_id="cmd-fade-9", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == "SPEC_DERIVATION_MISSING", out
+    results.append(("execute-fade-slice2-blocked", "OK",
+                    "CONFIRM_FADE with no frozen ExpectedEffectSpec "
+                    "finalised BLOCKED SPEC_DERIVATION_MISSING by "
+                    "the slice-2 write-set binding (slice-1 "
+                    "no-executor expectation retired, fix round "
+                    "item 10)"))
     assert store.count_rows("command_ledger") == ledger_before
-    assert store.count_rows("command_attempt") == attempts_before
+    assert store.count_rows("command_attempt") == attempts_before + 1
     results.append(("execute-fail-closed-clean", "OK",
-                    "no attempt/ledger residue before write-set stage"))
+                    "no ledger residue; the BLOCKED outcome carries "
+                    "exactly one audited attempt"))
 
     # SS3.13 step 3: an APPLYING residue forbids any new attempt.
     _residue_started = datetime(2026, 12, 18, tzinfo=timezone.utc)
@@ -2021,10 +2077,14 @@ def _run_probe_impl() -> dict:
     _expect_error(
         lambda: svc.approve(command_id="cmd-establish-1", owner=approver,
                             decision="APPROVED"),
-        "establish-approval-hard-gate", results,
-        must_contain="approval is hard-gated")
+        "establish-approval-root-grid-gate", results,
+        must_contain="Root guard")
     results.append(("establish-gate", "OK",
-                    "ESTABLISH approval refused until slice-2 Root grid"))
+                    "ESTABLISH approval refused by the SS10.4 "
+                    "Root-grid approval guard: this probe environment "
+                    "has no initialization baseline, so the verdict "
+                    "is UNKNOWN_BLOCKED and fails closed (slice-2 "
+                    "behaviour, fix round item 10)"))
 
     # -- round-4 group 10: Root-conflict generation is idempotent -------------
     prop_ra = svc.register_proposal(
@@ -2810,9 +2870,10 @@ def _run_probe_impl() -> dict:
                     "its dependent as DEPENDENCY_NOT_APPLIED"))
     # Positive: a fully APPLIED dependency (ledger row + applied
     # receipt, this environment) passes the gate untouched -- the
-    # dependent proceeds to the pre-existing CAS-stage outcomes
-    # (CAS_CONFLICT finalisation or the slice-1 no-executor
-    # fail-closed refusal) and earns NO dependency audit.
+    # dependent proceeds to the CAS-stage / slice-2 executor
+    # outcomes (CAS_CONFLICT finalisation or the executor's own
+    # audited BLOCKED, e.g. SPEC_DERIVATION_MISSING for a
+    # spec-less slice-1 draft) and earns NO dependency audit.
     _key_da = execution_idempotency_key(
         "approval-dep-applied", "cmd-dep-applied")
     store.insert_row("command_ledger", {
@@ -2862,8 +2923,8 @@ def _run_probe_impl() -> dict:
         assert out.get("failure_code") != "DEPENDENCY_NOT_APPLIED", out
         _dep_outcome = out.get("failure_code") or out["state"]
     except CmdContractError as exc:
-        assert "no domain executor" in str(exc), exc
-        _dep_outcome = "no-executor-refusal"
+        raise AssertionError(
+            f"slice-2 execute must finalise, not raise: {exc}")
     assert store.fetch_rows(
         "failed_attempt_audit_record",
         {"command_id": "cmd-fade-d6",

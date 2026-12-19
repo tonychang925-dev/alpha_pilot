@@ -23,9 +23,15 @@ from core.contracts.cmd import (
 )
 from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
-from engines.cmd_engine.write_set import spec_signature
+from engines.cmd_engine.write_set import (
+    SNAPSHOT_AS_OF_BASIS,
+    spec_signature,
+)
 from runtime.cmd_slice1_probe import _default_matrix_entry, _public_snapshot
-from source_adapters.market.cmd_postgres import CmdLedgerStore
+from source_adapters.market.cmd_postgres import (
+    CmdLedgerStore,
+    build_m01_calendar_port,
+)
 
 
 class SchemaExistsError(RuntimeError):
@@ -36,6 +42,7 @@ def _fields(*, command_id, command_kind, queue_version_id, proposal_ref,
             proposal_version, proposal_digest, submitter, binding,
             target_domain, affected_domains, review_ref=None,
             typed_payload=(), expected_effect_specs=(),
+            companion_expectations=(),
             business_date=date(2026, 12, 18), parent_as_of=None,
             target_identity_key="mainline-probe-1",
             catchup_locked=False):
@@ -46,7 +53,7 @@ def _fields(*, command_id, command_kind, queue_version_id, proposal_ref,
         "business_effective_date": business_date,
         "command_group_id": None,
         "command_kind": command_kind,
-        "companion_expectations": (),
+        "companion_expectations": tuple(companion_expectations),
         "environment_binding": binding,
         "expected_effect_keys": (),
         "expected_effect_specs": tuple(expected_effect_specs),
@@ -110,7 +117,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
     assert public_before["cmd_tables_in_public"] == 0
     store.create_schema_and_tables()
     binding = store.derive_environment_binding("ISOLATED", run_scope)
-    svc = CmdChainService(store, binding)
+    # SS2.9.3 fix round item 4: the service receives the real M01
+    # read_calendar port (5432 trade_calendar); role commands and
+    # the initialization trade_date verify against it.
+    calendar_port = build_m01_calendar_port()
+    svc = CmdChainService(store, binding, calendar_port=calendar_port)
     scope = binding.binding_digest
 
     seed_fields = {
@@ -151,22 +162,154 @@ def run_probe(schema: str, run_scope: str) -> dict:
     results.append(("identity-chain", "OK",
                     "registrar seeded; 7 identities registered"))
 
+    from core.contracts.cmd import sha256_hex
+
+    def _asset_digest(ref):
+        return sha256_hex(ref.encode("utf-8"))
+
+    def _empty_spec(kind="VERIFIED_LEGAL_EMPTY", ref="asset-empty-1"):
+        return {"kind": kind, "records": [],
+                "source_asset_refs": (ref,),
+                "source_digests": (_asset_digest(ref),)}
+
+    hist_ref = "asset-hist-1"
+    hist_digest = _asset_digest(hist_ref)
+    domain_specs = {
+        "REGISTRY_LIVE_IDENTITY": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [{
+                "record_kind": "REGISTRY_RECORD",
+                "mainline_id": "ml-hist-1",
+                "identity_cycle_id": "ml-hist-1:cycle-1",
+                "is_live": False,
+                "identity_status": "confirmed",
+                "current_scope_version":
+                    "scope:ml-hist-1:ml-hist-1:cycle-1:v1",
+                "member_root_ids": ["root-h1", "root-h2"],
+                "business_effective_date": "2026-12-17",
+            }, {
+                "record_kind": "REGISTRY_RECORD",
+                "mainline_id": "ml-base-live",
+                "identity_cycle_id": "ml-base-live:cycle-1",
+                "is_live": True,
+                "identity_status": "confirmed",
+                "current_scope_version":
+                    "scope:ml-base-live:ml-base-live:cycle-1:v1",
+                "member_root_ids": ["root-bl1", "root-bl2"],
+                "business_effective_date": "2026-12-17",
+            }],
+            "source_asset_refs": (hist_ref,),
+            "source_digests": (hist_digest,),
+            "historical_entries": [{
+                "mainline_id": "ml-hist-1",
+                "identity_cycle_id": "ml-hist-1:cycle-1",
+                "identity_status": "confirmed",
+                "canonical_member_root_ids": ["root-h1", "root-h2"],
+                "source_ref": hist_ref,
+                "source_digest": hist_digest,
+            }],
+            "source_enum_keys": [("ml-hist-1", "ml-hist-1:cycle-1")],
+            "baseline_coverage": {
+                "coverage_enumeration": {
+                    "enumeration_status": "VERIFIED"}},
+        },
+        "LIVE_SCOPE": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [{
+                "record_kind": "SCOPE_RECORD",
+                "mainline_id": "ml-base-live",
+                "identity_cycle_id": "ml-base-live:cycle-1",
+                "scope_version":
+                    "scope:ml-base-live:ml-base-live:cycle-1:v1",
+                "member_root_ids": ["root-bl1", "root-bl2"],
+                "business_effective_date": "2026-12-17",
+            }],
+            "source_asset_refs": ("asset-scope-1",),
+            "source_digests": (_asset_digest("asset-scope-1"),),
+        },
+        "PRIOR_ROLE_T_MINUS_1": {
+            "kind": "DERIVED_SHARED_BASELINE", "records": [],
+            "source_asset_refs": ("asset-role-1",),
+            "source_digests": (_asset_digest("asset-role-1"),),
+            # bound below to the SAME_DAY baseline_id of this batch
+            "shared_role_baseline_ref": None,
+        },
+        "SAME_DAY_ROLE_AS_OF_T": {
+            "kind": "CONSTRUCTED_RECORDS", "records": [],
+            "source_asset_refs": ("asset-role-1",),
+            "source_digests": (_asset_digest("asset-role-1"),),
+        },
+        "ACTIVE_POOL_T_MINUS_1": _empty_spec(ref="asset-pool-1"),
+        "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-1"),
+        "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-1"),
+    }
+    # The PRIOR shared ref must equal the SAME_DAY baseline_id,
+    # which is minted inside the registration; the registrar
+    # requires the caller to declare the binding intent and itself
+    # binds the created id -- the probe therefore passes the
+    # SAME_DAY spec's own placeholder and the registrar's equality
+    # check runs against the created id (see registrar: the spec
+    # value is replaced by the created baseline_id when None is
+    # declared as "bind-to-batch").
     baselines = svc.register_initialization_baselines(
-        actor=builder,
-        historical_identity_root_sets={
-            "ml-hist-1": ("root-h1", "root-h2")},
-        run_scope=run_scope)
+        actor=builder, run_scope=run_scope,
+        trade_date="2026-12-17",
+        initialization_manifest_id="init-manifest-slice2-probe",
+        domain_specs=domain_specs)
     assert len(baselines) == 7
     results.append(("initialization-baselines", "OK",
                     "seven formal-domain baselines persisted; "
-                    "identity baseline carries the historical Root "
-                    "sets"))
+                    "identity baseline carries the SS2.14 "
+                    "five-point-verified historical Root entries"))
 
     from core.contracts.cmd import derive_section54_row
+
+    _ROLE_FOR_DOMAIN = {
+        "REGISTRY_LIVE_IDENTITY": "T_DAY_IDENTITY",
+        "LIVE_SCOPE": "T_DAY_SCOPE",
+        "FORMAL_FADE_CMD": "T_DAY_FORMAL_FADE",
+        "FORMAL_ANNOTATION": "T_DAY_FORMAL_ANNOTATION",
+        "SAME_DAY_ROLE_AS_OF_T": "T_DAY_SAME_DAY_ROLE",
+        "ACTIVE_POOL_T_MINUS_1": "T_MINUS_1_ACTIVE_POOL",
+    }
+
+    def _latest_version(domain):
+        rows = store.fetch_rows(
+            "snapshot_version_registry", {"snapshot_domain": domain})
+        if not rows:
+            return None, None
+        row = sorted(rows, key=lambda r: r["revision"])[-1]
+        env_row = store.fetch_one(
+            "formal_history_snapshot",
+            {"snapshot_domain": domain,
+             "snapshot_version": row["snapshot_version"]})
+        return row["snapshot_version"], env_row["snapshot"]["trade_date"]
+
+    def _expectations(command_kind, fade_pool_exit, non_fade_pool):
+        row54 = derive_section54_row(
+            command_kind, exit_pool_fade_reason=fade_pool_exit,
+            exit_live_non_fade_with_active_pool=non_fade_pool)
+        expectations = []
+        for domain in row54.produced_snapshot_domains:
+            parent, _td = _latest_version(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "PRODUCED_IN_TRANSACTION", "APPLIED_LOCAL_DATE",
+                None, None, parent, "SAME_LEDGER_AS_OF"))
+        for domain in row54.carried_companion_domains:
+            version, trade_date = _latest_version(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "CARRIED_VERSION", "EXPLICIT_DATE",
+                trade_date, version, None, "CARRIED_PRIOR_WATERMARK"))
+        return tuple(expectations), row54
 
     def chain(*, command_id, command_kind, proposal_kwargs, enqueue_kwargs,
               typed_payload, business_date=date(2026, 12, 18),
               direct_ruling=False, fade_pool_exit=False,
+              non_fade_pool=False,
               target_identity_key="mainline-probe-1"):
         prop = svc.register_proposal(**proposal_kwargs)
         enq = svc.enqueue(command_kind=command_kind,
@@ -181,8 +324,12 @@ def run_probe(schema: str, run_scope: str) -> dict:
                 decision="CONFIRMED", reviewer=analyst,
                 evidence_refs=(f"ev-{command_id}",))
             review_ref = review["review_id"]
-        row54 = derive_section54_row(
-            command_kind, exit_pool_fade_reason=fade_pool_exit)
+        expectations, row54 = _expectations(
+            command_kind, fade_pool_exit, non_fade_pool)
+        calendar_prev = None
+        if command_kind == "REPLACE_ROLE":
+            calendar_prev = calendar_port(
+                business_date.isoformat())[1]
         svc.register_draft(
             draft_fields=_fields(
                 command_id=command_id, command_kind=command_kind,
@@ -196,7 +343,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
                 review_ref=review_ref,
                 typed_payload=typed_payload,
                 expected_effect_specs=spec_signature(
-                    command_kind, typed_payload),
+                    command_kind, typed_payload,
+                    business_effective_date=business_date,
+                    calendar_prev=calendar_prev),
+                companion_expectations=expectations,
                 business_date=business_date,
                 target_identity_key=target_identity_key),
             builder=builder)
@@ -287,6 +437,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("mainline_id", "ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("new_stock_id", "000001.SZ"),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-appoint",))))
     assert out["state"] == "APPLIED", out
     results.append(("slice2-appoint-applied", "OK",
@@ -361,12 +512,15 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "fade confirmation applied; "
                     "FADE_CONFIRMED_NOT_EXITED registered"))
 
-    # -- domain 3: EXIT_POOL (fade reason) ------------------------------------
+    # -- domain 3: EXIT_POOL while FADE_CONFIRMED_NOT_EXITED (fix
+    # round item 8, design line 505): per-stock exits are BLOCKED
+    # until EXIT_LIVE disposes of the cycle. -------------------------
     out = chain(
-        command_id="cmd-s2-exitpool", command_kind="EXIT_POOL_QUALIFICATION",
+        command_id="cmd-s2-exitpool-fadeblocked",
+        command_kind="EXIT_POOL_QUALIFICATION",
         proposal_kwargs=system_proposal(
-            "prop-s2-exitpool", "EXIT_RECOMMENDED_FORMAL_FADE", "M11",
-            "5", qualification_domain="MAINLINE"),
+            "prop-s2-exitpool-fb", "EXIT_RECOMMENDED_FORMAL_FADE",
+            "M11", "5", qualification_domain="MAINLINE"),
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "5" * 64,
             "subject_key_parts": {
@@ -381,12 +535,17 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("exit_reason", "EXIT_RECOMMENDED_FORMAL_FADE"),
             ("related_fade_event_ref", fade_event_id)),
         direct_ruling=True, fade_pool_exit=True)
-    assert out["state"] == "APPLIED", out
-    assert store.fetch_rows("active_pool_segment_projection", {}) == []
-    results.append(("slice2-exitpool-applied", "OK",
-                    "pool exit applied; projection row deleted"))
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "POOL_EXIT_WHILE_FADE_CONFIRMED_NOT_EXITED", out
+    assert len(store.fetch_rows("active_pool_segment_projection",
+                                {})) == 1
+    results.append(("slice2-exitpool-fade-blocked", "OK",
+                    "EXIT_POOL while FADE_CONFIRMED_NOT_EXITED "
+                    "finalised BLOCKED (design line 505); segment "
+                    "and projection untouched"))
 
-    # -- domain 1: EXIT_LIVE (fade form) ---------------------------------------
+    # -- domain 1: EXIT_LIVE (fade form, P_active non-empty) ---------
     kwargs, _mp = manual_proposal("EXIT_LIVE", "prop-s2-exitlive", "6",
                                   "ml-a")
     out = chain(
@@ -400,7 +559,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("mainline_id", "ml-a"),
             ("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
             ("related_fade_event_ref", fade_event_id),
-            ("active_pool_segment_ids", ()),
+            ("active_pool_segment_ids", (segment_id,)),
             ("evidence_refs", ("ev-exitlive",))))
     assert out["state"] == "APPLIED", out
     releases = store.fetch_rows(
@@ -410,9 +569,45 @@ def run_probe(schema: str, run_scope: str) -> dict:
     exit_events = [r for r in store.fetch_rows("domain_event_ledger", {})
                    if r["event_kind"] == "LIVE_EXIT_EVENT"]
     exit_event_id = exit_events[0]["event_body"]["live_exit_event_id"]
+    pending_regs = store.fetch_rows(
+        "intermediate_state_registration",
+        {"state_kind": "LIVE_EXITED_POOL_PENDING"})
+    assert len(pending_regs) == 1, pending_regs
     results.append(("slice2-exitlive-applied", "OK",
                     "live exit applied; fade intermediate released "
-                    "in the same transaction"))
+                    "and LIVE_EXITED_POOL_PENDING registered in the "
+                    "same transaction (SS2.11.1 item 4)"))
+
+    # -- domain 3: EXIT_POOL under LIVE_EXITED_POOL_PENDING ----------
+    out = chain(
+        command_id="cmd-s2-exitpool", command_kind="EXIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal(
+            "prop-s2-exitpool", "EXIT_RECOMMENDED_FORMAL_FADE", "M11",
+            "7", qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "7" * 64,
+            "subject_key_parts": {
+                "qualification_key": qual_key,
+                "target_qualification_segment_id": segment_id}},
+        typed_payload=(
+            ("target_qualification_segment_id", segment_id),
+            ("stock_id", "000001.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "ml-a"),
+            ("path_id", "PATH_GENE"),
+            ("exit_reason", "EXIT_RECOMMENDED_FORMAL_FADE"),
+            ("related_fade_event_ref", fade_event_id)),
+        direct_ruling=True, fade_pool_exit=True)
+    assert out["state"] == "APPLIED", out
+    assert store.fetch_rows("active_pool_segment_projection", {}) == []
+    pending_releases = store.fetch_rows(
+        "intermediate_state_release_event",
+        {"release_condition_met": "POOL_QUALIFICATIONS_RESOLVED"})
+    assert len(pending_releases) == 1, pending_releases
+    results.append(("slice2-exitpool-applied", "OK",
+                    "pool exit applied under LIVE_EXITED_POOL_"
+                    "PENDING; projection row deleted (rowcount == "
+                    "1) and the pending state released"))
 
     # -- domain 1: RESTART (same-set cell) --------------------------------------
     cycle_a2 = "ml-a:cycle-2"
@@ -480,6 +675,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("mainline_id", "ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("new_stock_id", "000002.SZ"),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-appoint2",))))
     assert out["state"] == "APPLIED", out
     tenure_rows = [r for r in store.fetch_rows("domain_event_ledger", {})
@@ -506,6 +702,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("old_role_record_id", tenure_id_2),
             ("new_stock_id", "000001.SZ"),
             ("prev_trading_day", "2026-12-18"),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-replace",))),
         business_date=date(2026, 12, 21))
     assert out["state"] == "APPLIED", out
@@ -515,7 +712,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
     new_tenure_id = change_rows[0]["event_body"]["new_role_record_id"]
     results.append(("slice2-replace-applied", "OK",
                     "leader replaced; old tenure valid_to is the "
-                    "payload-supplied prev_trading_day"))
+                    "M01-calendar-verified prev_trading_day "
+                    "2026-12-18 (payload self-report checked against "
+                    "trade_calendar:SSE, fix round item 4)"))
 
     out = chain(
         command_id="cmd-s2-revoke", command_kind="REVOKE_ROLE",
@@ -532,11 +731,187 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("mainline_id", "ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("old_role_record_id", new_tenure_id),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-revoke",))),
         business_date=date(2026, 12, 22))
     assert out["state"] == "APPLIED", out
     results.append(("slice2-revoke-applied", "OK",
                     "leader tenure revoked"))
+
+    # -- domain 2: NORMAL_END_ROLE positive (fix round item 15).
+    # Same-cycle reappointment after REVOKE is UB-11 BLOCKED by
+    # design, so the positive case runs on a fresh mainline ml-d:
+    # ESTABLISH -> APPOINT -> NORMAL_END. ---------------------------
+    cycle_d1 = "ml-d:cycle-1"
+    out = chain(
+        command_id="cmd-s2-establish3",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal(
+            "prop-s2-establish3", "PROPOSE_NEW_MAINLINE", "M08", "a",
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="ml-d"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "a" * 64,
+            "root_identity_refs": ("root-d1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-d1",)),
+            ("member_root_ids", ("root-d1",)),
+            ("member_stock_ids", stocks_a),
+            ("mainline_id", "ml-d"),
+            ("evidence_refs", ("ev-establish3",))),
+        target_identity_key="ml-d")
+    assert out["state"] == "APPLIED", out
+    results.append(("slice2-establish3-applied", "OK",
+                    "third mainline established for the "
+                    "NORMAL_END_ROLE positive case"))
+    out = chain(
+        command_id="cmd-s2-appoint4", command_kind="APPOINT_ROLE",
+        proposal_kwargs=system_proposal(
+            "prop-s2-appoint4", "FIRST_TIME_LEADER_CANDIDATE", "M10",
+            "4"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "4" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-d", "identity_cycle_id": cycle_d1,
+                "role_type": "FORMAL_LEADER",
+                "previous_tenure_id": None}},
+        typed_payload=(
+            ("mainline_id", "ml-d"),
+            ("role_type", "FORMAL_LEADER"),
+            ("new_stock_id", "000002.SZ"),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
+            ("evidence_refs", ("ev-appoint4",))),
+        business_date=date(2026, 12, 22),
+        target_identity_key="ml-d")
+    assert out["state"] == "APPLIED", out
+    appoint4_changes = [r for r in store.fetch_rows(
+        "domain_event_ledger", {})
+        if r["event_kind"] == "ROLE_CHANGE_EVENT"
+        and r["event_body"]["change_kind"] == "APPOINT"
+        and r["event_body"]["identity_cycle_id"] == cycle_d1]
+    tenure_id_3 = appoint4_changes[0]["event_body"][
+        "new_role_record_id"]
+    results.append(("slice2-appoint4-applied", "OK",
+                    "ml-d leader appointed"))
+    ne_kwargs, _mp_ne = manual_proposal(
+        "NORMAL_END_ROLE", "prop-s2-normalend", "d", "ml-d")
+    out = chain(
+        command_id="cmd-s2-normalend", command_kind="NORMAL_END_ROLE",
+        proposal_kwargs=ne_kwargs,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "d" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-d", "identity_cycle_id": cycle_d1,
+                "role_type": "FORMAL_LEADER",
+                "target_tenure_id": tenure_id_3}},
+        typed_payload=(
+            ("mainline_id", "ml-d"),
+            ("role_type", "FORMAL_LEADER"),
+            ("old_role_record_id", tenure_id_3),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
+            ("evidence_refs", ("ev-normalend",))),
+        business_date=date(2026, 12, 23),
+        target_identity_key="ml-d")
+    assert out["state"] == "APPLIED", out
+    results.append(("slice2-normalend-applied", "OK",
+                    "NORMAL_END_ROLE positive case applied (fix "
+                    "round item 15)"))
+
+    # -- domain 1+3: EXIT_LIVE non-fade UB-14 positive (item 15) -----
+    cycle_c1 = "ml-c:cycle-1"
+    scope_c1 = f"scope:ml-c:{cycle_c1}:v1"
+    out = chain(
+        command_id="cmd-s2-establish2",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal(
+            "prop-s2-establish2", "PROPOSE_NEW_MAINLINE", "M08", "e",
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="ml-c"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "e" * 64,
+            "root_identity_refs": ("root-c1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-c1",)),
+            ("member_root_ids", ("root-c1",)),
+            ("member_stock_ids", stocks_a),
+            ("mainline_id", "ml-c"),
+            ("evidence_refs", ("ev-establish2",))),
+        target_identity_key="ml-c")
+    assert out["state"] == "APPLIED", out
+    results.append(("slice2-establish2-applied", "OK",
+                    "second mainline established for the UB-14 "
+                    "non-fade exit case"))
+    registry_version_c = _latest_version(
+        "REGISTRY_LIVE_IDENTITY")[0]
+    qual_key_c = "000001.SZ|MAINLINE|ml-c|PATH_GENE"
+    out = chain(
+        command_id="cmd-s2-admit2",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal(
+            "prop-s2-admit2", "ADMISSION_PROPOSED", "M11", "f",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "f" * 64,
+            "subject_key_parts": {
+                "qualification_key": qual_key_c,
+                "previous_qualification_segment_id": None}},
+        typed_payload=(
+            ("stock_id", "000001.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "ml-c"),
+            ("path_id", "PATH_GENE"),
+            ("identity_cycle_id", cycle_c1),
+            ("scope_version_ref", scope_c1),
+            ("registry_identity_ref", registry_version_c),
+            ("origin_attribution", "attr-s2-2")),
+        direct_ruling=True)
+    assert out["state"] == "APPLIED", out
+    projections_c = store.fetch_rows(
+        "active_pool_segment_projection", {})
+    assert len(projections_c) == 1
+    segment_id_c = projections_c[0]["qualification_segment_id"]
+    assert projections_c[0]["qualification_key"] == qual_key_c
+    results.append(("slice2-admit2-applied", "OK",
+                    "ml-c pool segment admitted with "
+                    "qualification_key projection"))
+    kwargs, _mp5 = manual_proposal("EXIT_LIVE", "prop-s2-exitlive2",
+                                   "1", "ml-c")
+    out = chain(
+        command_id="cmd-s2-exitlive2", command_kind="EXIT_LIVE",
+        proposal_kwargs=kwargs,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "1" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-c", "identity_cycle_id": cycle_c1}},
+        typed_payload=(
+            ("mainline_id", "ml-c"),
+            ("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
+            ("active_pool_segment_ids", (segment_id_c,)),
+            ("evidence_refs", ("ev-exitlive2",))),
+        non_fade_pool=True,
+        target_identity_key="ml-c")
+    assert out["state"] == "APPLIED", out
+    pool_exits_c = [r for r in store.fetch_rows("domain_event_ledger", {})
+                    if r["event_kind"] == "POOL_EXIT_EVENT"
+                    and r["event_body"][
+                        "qualification_segment_id"] == segment_id_c]
+    assert len(pool_exits_c) == 1, pool_exits_c
+    assert pool_exits_c[0]["event_body"]["exit_reason"] == \
+        "EXIT_MAINLINE_NON_FADE_LIVE_EXIT"
+    assert pool_exits_c[0]["event_body"][
+        "related_live_exit_event_ref"] is not None
+    assert store.fetch_rows("active_pool_segment_projection", {}) == []
+    assert [r for r in store.fetch_rows(
+        "intermediate_state_registration",
+        {"state_kind": "LIVE_EXITED_POOL_PENDING"})
+        if r["mainline_id"] == "ml-c"] == []
+    results.append(("slice2-exitlive-nonfade-applied", "OK",
+                    "UB-14 non-fade EXIT_LIVE removed the pool "
+                    "segment in the same transaction (pool exit "
+                    "event + projection delete), with no "
+                    "LIVE_EXITED_POOL_PENDING registration"))
 
     # -- negatives --------------------------------------------------------------
     _expect_error(
@@ -631,7 +1006,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", 0),)),
             builder=builder),
         "slice2-spec-mismatch-refused", results,
-        must_contain="SpecDerivation")
+        must_contain="SS2.11.1")
 
     # A second OBSERVATION annotation for the current cycle
     # finalises BLOCKED at the planner (SS2.8.1).  Its enqueue
@@ -727,17 +1102,175 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "slice2-catchup-locked-refused", results,
         must_contain="catchup_locked")
 
+    # UB-17 approval-entry guard (fix round item 1): an ESTABLISH
+    # whose Root set intersects a BASELINE Live identity's Scope
+    # (ml-base-live, invisible to the queue theme registry) passes
+    # enqueue and review, and is refused at APPROVE by the SS10.4
+    # Root guard under the environment lock; the draft is not
+    # burned and no dual-Live can form.
+    prop_17 = svc.register_proposal(**system_proposal(
+        "prop-s2-ub17", "PROPOSE_NEW_MAINLINE", "M08", "2",
+        identity_classification="FIRST_TIME",
+        recommendation_action="PROPOSE_NEW_MAINLINE",
+        target_identity_key="ml-b2"))
+    enq_17 = svc.enqueue(
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_ref=prop_17["registration_id"], proposal_version=1,
+        proposal_digest="2" * 64, actor=builder,
+        root_identity_refs=("root-bl1", "root-z"))
+    review_17 = svc.submit_review(
+        proposal_ref=prop_17["registration_id"], proposal_version=1,
+        proposal_digest="2" * 64, decision="CONFIRMED",
+        reviewer=analyst, evidence_refs=("ev-ub17",))
+    svc.register_draft(
+        draft_fields=_fields(
+            command_id="cmd-s2-ub17", command_kind="ESTABLISH_MAINLINE",
+            queue_version_id=enq_17["queue_version_id"],
+            proposal_ref=prop_17["registration_id"], proposal_version=1,
+            proposal_digest="2" * 64, submitter=builder, binding=binding,
+            target_domain=SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+            affected_domains=(SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                              SnapshotDomain.LIVE_SCOPE),
+            review_ref=review_17["review_id"],
+            typed_payload=(
+                ("root_identity_refs", ("root-bl1", "root-z")),
+                ("member_root_ids", ("root-bl1", "root-z")),
+                ("member_stock_ids", stocks_a),
+                ("mainline_id", "ml-b2"),
+                ("evidence_refs", ("ev-ub17",))),
+            expected_effect_specs=spec_signature(
+                "ESTABLISH_MAINLINE",
+                (("root_identity_refs", ("root-bl1", "root-z")),
+                 ("member_root_ids", ("root-bl1", "root-z")),
+                 ("member_stock_ids", stocks_a),
+                 ("mainline_id", "ml-b2"),
+                 ("evidence_refs", ("ev-ub17",))),
+                business_effective_date=date(2026, 12, 18)),
+            companion_expectations=_expectations(
+                "ESTABLISH_MAINLINE", False, False)[0],
+            target_identity_key="ml-b2"),
+        builder=builder)
+    _expect_error(
+        lambda: svc.approve(command_id="cmd-s2-ub17", owner=approver,
+                            decision="APPROVED"),
+        "slice2-ub17-approve-blocked", results,
+        must_contain="HELD_UB17")
+    assert store.fetch_one(
+        "owner_approval_record",
+        {"command_id": "cmd-s2-ub17"}) is None
+    results.append(("slice2-ub17-draft-unburned", "OK",
+                    "UB-17 approval refusal wrote no approval record; "
+                    "the draft stays DRAFT"))
+
+    # Group-shaped execution (fix round item 12): a fully approved
+    # single draft whose stored row is planted with a
+    # command_group_id is refused at execute through the audited
+    # deterministic-rejection trio -- never APPLIED as a single
+    # command with the group identity erased.  The plant is a raw
+    # UPDATE on this probe's own isolated schema, disclosed here.
+    prop_g = svc.register_proposal(**system_proposal(
+        "prop-s2-group", "FIRST_TIME_LEADER_CANDIDATE", "M10", "3"))
+    enq_g = svc.enqueue(
+        command_kind="APPOINT_ROLE",
+        proposal_ref=prop_g["registration_id"], proposal_version=1,
+        proposal_digest="3" * 64, actor=builder,
+        subject_key_parts={
+            "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+            "role_type": "FORMAL_LEADER",
+            "previous_tenure_id": new_tenure_id})
+    review_g = svc.submit_review(
+        proposal_ref=prop_g["registration_id"], proposal_version=1,
+        proposal_digest="3" * 64, decision="CONFIRMED",
+        reviewer=analyst, evidence_refs=("ev-group",))
+    _g_payload = (
+        ("mainline_id", "ml-a"),
+        ("role_type", "FORMAL_LEADER"),
+        ("new_stock_id", "000001.SZ"),
+        ("trading_calendar_ref", "trade_calendar:SSE"),
+        ("evidence_refs", ("ev-group",)))
+    svc.register_draft(
+        draft_fields=_fields(
+            command_id="cmd-s2-group", command_kind="APPOINT_ROLE",
+            queue_version_id=enq_g["queue_version_id"],
+            proposal_ref=prop_g["registration_id"], proposal_version=1,
+            proposal_digest="3" * 64, submitter=builder, binding=binding,
+            target_domain="SAME_DAY_ROLE_AS_OF_T",
+            affected_domains=("SAME_DAY_ROLE_AS_OF_T",
+                              "REGISTRY_LIVE_IDENTITY",
+                              "LIVE_SCOPE"),
+            review_ref=review_g["review_id"],
+            typed_payload=_g_payload,
+            expected_effect_specs=spec_signature(
+                "APPOINT_ROLE", _g_payload,
+                business_effective_date=date(2026, 12, 18)),
+            companion_expectations=_expectations(
+                "APPOINT_ROLE", False, False)[0],
+            business_date=date(2026, 12, 18)),
+        builder=builder)
+    svc.approve(command_id="cmd-s2-group", owner=approver,
+                decision="APPROVED")
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE {store._table("command_draft")} '
+                "SET command_group_id = 'grp-planted-1' "
+                "WHERE command_id = 'cmd-s2-group'")
+    out = svc.execute(command_id="cmd-s2-group", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED", out
+    assert out["audit"]["failure_code"] == \
+        "GROUP_OR_CATCHUP_EXECUTION_FORBIDDEN", out
+    assert store.fetch_one(
+        "command_ledger", {"command_id": "cmd-s2-group"}) is None
+    results.append(("slice2-group-execute-blocked", "OK",
+                    "group-shaped draft refused at execute via the "
+                    "audited trio; no CommandLedger row, group "
+                    "identity not erased"))
+
+    # Initialization guards (fix round item 5): duplicate
+    # registration refused; FORMAL environment refused outright.
+    _expect_error(
+        lambda: svc.register_initialization_baselines(
+            actor=builder, run_scope=run_scope,
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-duplicate",
+            domain_specs=domain_specs),
+        "slice2-baselines-duplicate-refused", results,
+        must_contain="already registered")
+    formal_binding = store.derive_environment_binding("FORMAL", None)
+    formal_svc = CmdChainService(
+        store, formal_binding, calendar_port=calendar_port)
+    _expect_error(
+        lambda: formal_svc.register_initialization_baselines(
+            actor=builder, run_scope="formal-probe",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-formal",
+            domain_specs=domain_specs),
+        "slice2-baselines-formal-refused", results,
+        must_contain="formal-environment initialization is BLOCKED")
+
     # -- final tallies ------------------------------------------------------------
     applied = store.count_rows("command_ledger")
-    assert applied == 11, applied
+    assert applied == 17, applied
     readbacks = store.fetch_rows("post_commit_readback_record", {})
-    assert len(readbacks) == 11
+    pubsets = store.fetch_rows("publication_set", {})
+    expected_readbacks = sum(
+        len(p["row_payload"]["produced_snapshot_refs"]) or 1
+        for p in pubsets)
+    assert len(readbacks) == expected_readbacks, (
+        len(readbacks), expected_readbacks)
     assert all(r["readback_status"] == "VERIFIED" for r in readbacks)
+    assert all(r["result_set_ref"] for r in readbacks)
     kinds = {r["readback_kind"] for r in readbacks}
     assert kinds == {"SNAPSHOT_READBACK", "LEDGER_ONLY_READBACK"}
+    snapshot_domains_covered = {
+        r["snapshot_domain"] for r in readbacks
+        if r["readback_kind"] == "SNAPSHOT_READBACK"}
+    assert len(snapshot_domains_covered) >= 4
     results.append(("slice2-tallies", "OK",
-                    "11 applied commands, 11 AC-06 readback records "
-                    "all VERIFIED, both readback shapes present"))
+                    "17 applied commands; AC-06 readback records "
+                    "are per-domain (SS7.10), all VERIFIED, both "
+                    "readback shapes present"))
     public_after = _public_snapshot(store)
     assert public_after["cmd_tables_in_public"] == 0
     assert public_after["counts"] == public_before["counts"]
