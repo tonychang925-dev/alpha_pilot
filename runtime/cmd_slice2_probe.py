@@ -4726,6 +4726,252 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "(group 2)")
     _restore_baseline7(_bid, _orig_payload)
 
+    # =====================================================================
+    # Fix round 8 (Mira #15 comment 7865995779): the three
+    # residual groups of the seventh pre-review.
+    #   Group 1: ONE shared record-set reader (_record_set /
+    #     _baseline_records) at both entrances -- a non-record
+    #     baseline payload, a malformed list element and a
+    #     non-iterable baseline_records member fail closed with
+    #     CmdContractError at the derivation AND the reduction
+    #     entrance, and a legitimate list-pairs payload / event
+    #     body is accepted by BOTH.
+    #   Group 2: the reduction's ledger seeding carries the
+    #     derivation's type guards (tenure / pool / pool-exit
+    #     ids, pool entry date and qualification_key at
+    #     ingestion).
+    #   Group 3: an EXIT_LIVE typed active_pool_segment_ids
+    #     element that is not a string is skipped under the
+    #     tenure-target discipline -- never a bare TypeError.
+    # =====================================================================
+    from engines.cmd_engine.write_set import _reduce as _reduce8
+    from psycopg2.extras import Json as _Json8
+
+    def _replace_baseline_payload8(new_payload):
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"})
+        assert len(rows) == 1, rows
+        row = rows[0]
+        original = row["baseline_payload"]
+        if isinstance(original, list):
+            original = {k: v for k, v in original}
+        original = _copy.deepcopy(original)
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("initialization_baseline")} '
+                    "SET baseline_payload = %s "
+                    "WHERE baseline_id = %s",
+                    (_Json8(new_payload), row["baseline_id"]))
+        return row["baseline_id"], original
+
+    def _baseline_payload_now8():
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"})
+        assert len(rows) == 1, rows
+        payload = rows[0]["baseline_payload"]
+        if isinstance(payload, list):
+            payload = {k: v for k, v in payload}
+        return payload
+
+    def _replace_event_body8(command_id, event_kind, new_body):
+        rows = [r for r in store7.fetch_rows(
+            "domain_event_ledger", {"command_id": command_id})
+            if r["event_kind"] == event_kind]
+        assert len(rows) == 1, rows
+        victim = rows[0]
+        original = _body_of(victim)
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("domain_event_ledger")} '
+                    "SET event_body = %s "
+                    "WHERE domain_event_id = %s",
+                    (_Json8(new_body), victim["domain_event_id"]))
+        return victim["domain_event_id"], original
+
+    # -- group 1: a non-record baseline payload, both entrances
+    _bid, _orig_payload = _replace_baseline_payload8(
+        "garbage-payload")
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix8-baseline-payload-non-record-derivation",
+        "a string baseline payload is refused with "
+        "CmdContractError at the derivation entrance (group 1)")
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-baseline-payload-non-record-reduce",
+        "the same string baseline payload is refused with "
+        "CmdContractError at the reduction entrance -- the "
+        "round-7 shape read .get on the raw payload and let a "
+        "bare AttributeError escape (group 1)")
+    _restore_baseline7(_bid, _orig_payload)
+
+    # -- group 1: a legitimate list-pairs payload, both entrances
+    _pairs_payload = [
+        [k, v] for k, v in _baseline_payload_now8().items()]
+    _bid, _orig_payload = _replace_baseline_payload8(_pairs_payload)
+    svc7._derivation_context(_admit_fields7)
+    _state8 = _reduce8(store7, binding7.binding_digest)
+    assert "qseg7-base" in _state8["pool_segments"], _state8.keys()
+    results.append((
+        "slice2-fix8-baseline-list-pairs-both-entrances", "OK",
+        "a list-pairs baseline payload is normalised and "
+        "accepted by BOTH entrances (the round-7 reduction "
+        "crashed on the form the derivation accepted) (group 1)"))
+    _restore_baseline7(_bid, _orig_payload)
+
+    # -- group 1: a malformed list element, both entrances
+    _bad_pairs = [
+        [k, v] for k, v in _baseline_payload_now8().items()]
+    _bad_pairs.append("ab")
+    _bid, _orig_payload = _replace_baseline_payload8(_bad_pairs)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix8-baseline-list-malformed-derivation",
+        "a baseline payload list carrying a two-character "
+        "string element is refused with CmdContractError at "
+        "the derivation entrance -- the round-7 shape silently "
+        "unpacked it into a one-letter key (group 1)")
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-baseline-list-malformed-reduce",
+        "the same malformed list payload is refused with "
+        "CmdContractError at the reduction entrance (group 1)")
+    _restore_baseline7(_bid, _orig_payload)
+
+    # -- group 1: baseline_records non-iterable, both entrances
+    def _records_int(payload):
+        payload["baseline_records"] = 5
+
+    _bid, _orig_payload = _tamper_baseline7(_records_int)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix8-baseline-records-non-iterable-derivation",
+        "a baseline_records member of 5 is refused with "
+        "CmdContractError at the derivation entrance -- the "
+        "round-7 shape iterated it and escaped a bare "
+        "TypeError (group 1)")
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-baseline-records-non-iterable-reduce",
+        "the same non-iterable baseline_records member is "
+        "refused with CmdContractError at the reduction "
+        "entrance (group 1)")
+    _restore_baseline7(_bid, _orig_payload)
+
+    # -- group 1: event bodies -- malformed list, both entrances
+    _pool_rows8 = [r for r in store7.fetch_rows(
+        "domain_event_ledger", {"command_id": "cmd-f7-admit-1"})
+        if r["event_kind"] == "POOL_QUALIFICATION_RECORD"]
+    assert len(_pool_rows8) == 1, _pool_rows8
+    _orig_body8 = _body_of(_pool_rows8[0])
+    _bad_body8 = [[k, v] for k, v in _orig_body8.items()] + ["zz"]
+    _eid, _orig = _replace_event_body8(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD", _bad_body8)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix8-event-body-malformed-list-derivation",
+        "an event body list carrying a two-character string "
+        "element is refused with CmdContractError at the "
+        "derivation entrance -- the round-7 shape silently "
+        "unpacked it into a one-letter key (group 1)")
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-event-body-malformed-list-reduce",
+        "the same malformed list event body is refused with "
+        "CmdContractError at the reduction entrance (group 1)")
+    _restore7(_eid, _orig)
+
+    # -- group 1: a legitimate list-pairs event body, both entrances
+    _pairs_body8 = [[k, v] for k, v in _orig_body8.items()]
+    _eid, _orig = _replace_event_body8(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD", _pairs_body8)
+    svc7._derivation_context(_admit_fields7)
+    _reduce8(store7, binding7.binding_digest)
+    results.append((
+        "slice2-fix8-event-body-list-pairs-both-entrances", "OK",
+        "a list-pairs event body is normalised and accepted "
+        "by BOTH entrances (group 1)"))
+    _restore7(_eid, _orig)
+
+    # -- group 2: the reduction seeding guards
+    _eid, _orig = _tamper7(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD",
+        "entry_trade_date", 20261218)
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-reduce-pool-entry-type",
+        "a pool body with an int entry_trade_date is refused "
+        "with CmdContractError at the reduction ingestion -- "
+        "the round-7 reduction filed it unchecked and it only "
+        "died later inside _previous_exited_segment (group 2)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD",
+        "qualification_key", {"stock_id": "000111.SZ"})
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-reduce-pool-qkey-malformed",
+        "a pool body whose qualification_key misses fields "
+        "is refused with CmdContractError at the reduction "
+        "ingestion, through the one key reader (group 2)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-appoint", "ROLE_TENURE",
+        "role_record_id", ["role-x"])
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-reduce-tenure-id-type",
+        "a tenure body with a list role_record_id is refused "
+        "with CmdContractError at the reduction ingestion -- "
+        "the round-7 shape filed it under an unhashable key "
+        "and escaped a bare TypeError (group 2)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-exit-ledger", "POOL_EXIT_EVENT",
+        "qualification_segment_id", {"x": 1})
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-reduce-exit-segment-id-type",
+        "a pool exit body with a dict qualification_segment_id "
+        "is refused with CmdContractError at the reduction "
+        "ingestion, never a bare TypeError (group 2)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _replace_event_body8(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD",
+        "garbage-body")
+    _expect_contract_error7(
+        lambda: _reduce8(store7, binding7.binding_digest),
+        "slice2-fix8-reduce-event-body-non-dict",
+        "a non-record event body is refused with "
+        "CmdContractError at the reduction entrance, never a "
+        "bare AttributeError (group 2)")
+    _restore7(_eid, _orig)
+
+    # -- group 3: EXIT_LIVE unhashable segment id element
+    _exit_fields8 = {
+        "command_id": "cmd-f8-exit-live",
+        "command_kind": "EXIT_LIVE",
+        "proposal_ref": "prop-f8-exit-live",
+        "proposal_version": 1,
+        "business_effective_date": "2026-12-18",
+        "typed_payload": (
+            ("mainline_id", "cmd-test-ml-t"),
+            ("active_pool_segment_ids",
+             (["qseg-x"], "qseg-absent"))),
+    }
+    _ctx8 = svc7._derivation_context(_exit_fields8)
+    assert _ctx8["pool_segment_keys"] == {}, _ctx8
+    results.append((
+        "slice2-fix8-exit-live-unhashable-segment-id", "OK",
+        "an EXIT_LIVE typed active_pool_segment_ids element "
+        "that is not a string is skipped under the "
+        "tenure-target discipline: no bare TypeError escapes "
+        "and no projection key is derived for it (group 3)"))
+
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

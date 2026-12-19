@@ -935,3 +935,82 @@ class FixRound7ResidualTest(unittest.TestCase):
                          ["000111.SZ"])
         self.assertEqual(
             registry_body["canonical_subject_key"], "root-a")
+
+
+class FixRound8ResidualTest(unittest.TestCase):
+    """Mira #15 comment 7865995779 (fix round 8): the pure legs
+    of residual groups 1 and 2 -- the shared record-set reader
+    and the reduction key guards.  The store-bound legs
+    (both-entrance acceptance / refusal on persisted payloads,
+    the reduction seeding guards on persisted bodies, the
+    EXIT_LIVE unhashable segment id) are proven by the slice-2
+    DB probe."""
+
+    # -- group 1: the shared record-set reader ----------------
+
+    def test_record_set_accepts_dict_and_list_pairs(self):
+        from engines.cmd_engine.write_set import _record_set
+        self.assertEqual(_record_set({"a": 1}, "x"), {"a": 1})
+        self.assertEqual(
+            _record_set([["a", 1], ["b", 2]], "x"),
+            {"a": 1, "b": 2})
+        self.assertEqual(_record_set([], "x"), {})
+
+    def test_record_set_rejects_non_record_scalars(self):
+        from engines.cmd_engine.write_set import _record_set
+        for bad in (None, "garbage", 5, True, 1.5):
+            with self.assertRaises(CmdContractError):
+                _record_set(bad, "x")
+
+    def test_record_set_rejects_malformed_pairs(self):
+        from engines.cmd_engine.write_set import _record_set
+        for bad in (["ab"], [["a"]], [["a", 1, 2]], [[1, 2]],
+                    ["a", "b"]):
+            with self.assertRaises(CmdContractError):
+                _record_set(bad, "x")
+
+    def test_baseline_records_reader(self):
+        from engines.cmd_engine.write_set import _baseline_records
+        self.assertEqual(_baseline_records({}, "x"), [])
+        self.assertEqual(
+            _baseline_records({"baseline_records": None}, "x"), [])
+        self.assertEqual(
+            _baseline_records(
+                {"baseline_records": [{"a": 1}]}, "x"), [{"a": 1}])
+        for bad in (5, "abc", {"a": 1}):
+            with self.assertRaises(CmdContractError):
+                _baseline_records({"baseline_records": bad}, "x")
+        with self.assertRaises(CmdContractError):
+            _baseline_records(
+                {"baseline_records": ["garbage-record"]}, "x")
+
+    # -- group 2: the reduction key guards --------------------
+
+    def test_require_reduce_key_str(self):
+        from engines.cmd_engine.write_set import (
+            _require_reduce_key_str)
+        _require_reduce_key_str(
+            {"mainline_id": "ml-x"}, "mainline_id",
+            "REGISTRY_RECORD")
+        for bad in ({}, {"mainline_id": None},
+                    {"mainline_id": ["ml-x"]},
+                    {"mainline_id": {"x": 1}}):
+            with self.assertRaises(CmdContractError):
+                _require_reduce_key_str(
+                    bad, "mainline_id", "REGISTRY_RECORD")
+
+    def test_require_baseline_identity_record(self):
+        from engines.cmd_engine.write_set import (
+            _require_baseline_identity_record)
+        record = {"mainline_id": "ml-x",
+                  "identity_cycle_id": "ml-x:cycle-1",
+                  "scope_version": "sv1"}
+        _require_baseline_identity_record(record, "registry")
+        _require_baseline_identity_record(record, "scopes")
+        with self.assertRaises(CmdContractError):
+            _require_baseline_identity_record(
+                {"identity_cycle_id": "c"}, "registry")
+        with self.assertRaises(CmdContractError):
+            _require_baseline_identity_record(
+                {"mainline_id": "ml-x",
+                 "identity_cycle_id": "c"}, "scopes")

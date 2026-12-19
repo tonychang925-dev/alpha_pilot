@@ -622,33 +622,28 @@ class CmdChainService:
         registry_candidates = []
         baseline_segments = {}
         from engines.cmd_engine.write_set import (
+            _baseline_records, _record_set,
             _require_baseline_pool_segment,
             _previous_exited_segment, _segment_key)
         for row in store.fetch_rows(
                 "initialization_baseline",
                 {"environment_binding_digest": env}):
-            # Fix round 7 group 2: the baseline payload entrance
-            # is guarded with the same discipline as the ledger
-            # event entrance below -- a payload that is not a
-            # record set (list pairs are normalised exactly as
-            # event bodies are) and a record that is not a dict
-            # fail closed with CmdContractError, never a bare
-            # AttributeError / TypeError.
-            _payload = row["baseline_payload"]
-            if isinstance(_payload, list):
-                _payload = {k: v for k, v in _payload}
-            if not isinstance(_payload, dict):
-                raise CmdContractError(
-                    "SS2.11.1:an initialization baseline payload "
-                    "is not a record set; the derivation context "
-                    "fails closed")
-            for record in _payload.get(
-                    "baseline_records") or []:
-                if not isinstance(record, dict):
-                    raise CmdContractError(
-                        "SS2.11.1:a baseline record is not a "
-                        "record dict; the derivation context "
-                        "fails closed")
+            # Fix round 7 group 2 / fix round 8 group 1: the
+            # baseline payload entrance reads through the ONE
+            # shared record-set reader of the write set
+            # (_record_set / _baseline_records), the same
+            # reader the reduction entrance uses -- a payload
+            # that is not a record set, a malformed list
+            # element, a non-iterable baseline_records member
+            # and a non-dict record all fail closed with
+            # CmdContractError at both entrances, and the
+            # legitimate list-pairs form is accepted by both.
+            _payload = _record_set(
+                row["baseline_payload"],
+                "an initialization baseline payload")
+            for record in _baseline_records(
+                    _payload,
+                    "an initialization baseline payload"):
                 if row["snapshot_domain"] == \
                         "REGISTRY_LIVE_IDENTITY" and \
                         record.get("mainline_id") == mid:
@@ -722,19 +717,16 @@ class CmdChainService:
         segments = dict(baseline_segments)
         exit_segment_ids = set()
         for row in events:
-            body = row["event_body"]
-            if isinstance(body, list):
-                body = {k: v for k, v in body}
-            # Fix round 7 group 3: a body that is still not a
-            # dict after the list normalisation fails closed
-            # with CmdContractError -- the round-6 shape called
-            # .get on it and let a bare AttributeError escape.
-            if not isinstance(body, dict):
-                raise CmdContractError(
-                    "SS2.11.1:ledger event "
-                    f"{row['domain_event_id']} carries a "
-                    "non-record event body; the derivation "
-                    "context fails closed")
+            # Fix round 7 group 3 / fix round 8 group 1: the
+            # event body is read through the shared record-set
+            # reader -- a non-record body or a malformed list
+            # element fails closed with CmdContractError at
+            # this entrance exactly as at the reduction
+            # entrance, never a bare AttributeError / TypeError
+            # / ValueError and never a silent mis-read.
+            body = _record_set(
+                row["event_body"],
+                f"ledger event {row['domain_event_id']} event body")
             record_kind = body.get("record_kind")
             # Fix round 6 item 4: the same discipline as the
             # write-set reduction (_reduce) -- the in-body
@@ -826,6 +818,16 @@ class CmdChainService:
             segment_keys = {}
             for segment_id in \
                     typed.get("active_pool_segment_ids") or ():
+                # Fix round 8 group 3: an element that is not a
+                # string is simply not a persisted segment id
+                # (segment ids are strings by contract) -- the
+                # tenure-target discipline of fix round 7
+                # group 3 applied to this adjacent read: skip
+                # it, never let an unhashable element raise a
+                # bare TypeError from the projection fetch or
+                # the dict assignment below.
+                if type(segment_id) is not str:
+                    continue
                 prow = store.fetch_one(
                     "active_pool_segment_projection",
                     {"environment_binding_digest": env,

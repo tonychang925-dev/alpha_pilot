@@ -466,6 +466,93 @@ def _segment_key_string(body):
     return "|".join(_segment_key(body))
 
 
+def _record_set(value, what):
+    """Fix round 8 group 1: the ONE record-set reader every
+    persisted-payload entrance shares (the baseline seeding
+    and the event loop in _reduce, the derivation context in
+    the ledger service, the historical-entries and coverage
+    readers below).  A record set is either a dict or a list
+    of [key, value] pairs; the pairs form is normalised to the
+    same dict at EVERY entrance.  Anything else -- a bare
+    scalar, a pair that is not a two-element list / tuple, a
+    two-character string masquerading as a pair, a non-string
+    key -- is a CmdContractError, never a bare AttributeError /
+    TypeError / ValueError and never a silent mis-read.  The
+    round-7 shapes each normalised inline: the derivation
+    accepted list pairs the reduction crashed on, a string
+    element of a list payload was silently unpacked into a
+    one-letter key, and a non-iterable baseline_records member
+    escaped both entrances as a bare TypeError."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (list, tuple)):
+        out = {}
+        for pair in value:
+            if not isinstance(pair, (list, tuple)) or \
+                    len(pair) != 2 or \
+                    not isinstance(pair[0], str):
+                raise CmdContractError(
+                    f"SS2.14:{what} is not a record set; the "
+                    "entrance fails closed")
+            out[pair[0]] = pair[1]
+        return out
+    raise CmdContractError(
+        f"SS2.14:{what} is not a record set; the entrance "
+        "fails closed")
+
+
+def _baseline_records(payload, what):
+    """Fix round 8 group 1: the baseline_records member of a
+    baseline payload, read through the same discipline at both
+    entrances: absent means empty; anything that is not a
+    list of record dicts is a CmdContractError."""
+    records = payload.get("baseline_records")
+    if records is None:
+        return []
+    if not isinstance(records, (list, tuple)):
+        raise CmdContractError(
+            f"SS2.14:{what} baseline_records is not a record "
+            "list; the entrance fails closed")
+    out = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise CmdContractError(
+                f"SS2.14:{what} baseline_records carries a "
+                "non-record entry; the entrance fails closed")
+        out.append(record)
+    return out
+
+
+def _require_reduce_key_str(body, field, kind):
+    """Fix round 8 group 2: the type guard the reduction
+    applies to every id a ledger body is filed under -- the
+    same discipline the derivation context applies at its
+    event entrance (fix round 7 group 3).  A missing or
+    mistyped (e.g. unhashable) id is a CmdContractError,
+    never a bare KeyError / TypeError from the filing read."""
+    if type(body.get(field)) is not str:
+        raise CmdContractError(
+            f"SS2.14:ledger {kind} body carries a missing or "
+            f"mistyped {field}; the reduction fails closed")
+
+
+def _require_baseline_identity_record(record, bucket):
+    """Fix round 8 group 2 (same-class, baseline leg): a
+    baseline Registry / Scope record the reduction seeds by
+    its key fields carries those fields as strings -- the
+    pairing and grouping reads in _reduce index them
+    directly, so a missing or mistyped field fails closed
+    here, never a bare KeyError downstream."""
+    if type(record.get("mainline_id")) is not str or \
+            type(record.get("identity_cycle_id")) is not str or \
+            (bucket == "scopes" and
+             type(record.get("scope_version")) is not str):
+        raise CmdContractError(
+            "SS2.14:a baseline identity / scope record "
+            "carries a missing or mistyped key field; the "
+            "reduction fails closed")
+
+
 def _reduce(store, binding_digest: str) -> dict:
     rows = store.fetch_rows(
         "domain_event_ledger",
@@ -488,8 +575,24 @@ def _reduce(store, binding_digest: str) -> dict:
         baseline_row = _baseline_payload(store, binding_digest, domain)
         if baseline_row is None:
             continue
-        for record in baseline_row["baseline_payload"].get(
-                "baseline_records") or []:
+        # Fix round 8 group 1: the payload and its records are
+        # read through the shared record-set reader, exactly
+        # as at the derivation entrance -- the round-7 shape
+        # read .get on the raw payload here, so a non-record
+        # payload escaped as a bare AttributeError and the
+        # legitimate list-pairs form the derivation accepts
+        # crashed this entrance.
+        _payload = _record_set(
+            baseline_row["baseline_payload"],
+            "an initialization baseline payload")
+        for record in _baseline_records(
+                _payload, "an initialization baseline payload"):
+            # Fix round 8 group 2 (same-class, baseline leg):
+            # the identity / scope records this seeding files
+            # and pairs by key fields carry those fields as
+            # strings, or the entrance fails closed.
+            if bucket in ("registry", "scopes"):
+                _require_baseline_identity_record(record, bucket)
             if bucket == "registry":
                 registry_baseline_records.append(record)
             elif bucket == "scopes":
@@ -579,9 +682,15 @@ def _reduce(store, binding_digest: str) -> dict:
                 "fails closed")
         state["scopes"][mainline_id] = paired[0]
     for row in rows:
-        body = row["event_body"]
-        if isinstance(body, list):
-            body = {k: v for k, v in body}
+        # Fix round 8 group 1: the event body is read through
+        # the shared record-set reader, exactly as at the
+        # derivation entrance -- a malformed list element or
+        # a non-record body fails closed with CmdContractError,
+        # never a bare TypeError / ValueError / AttributeError
+        # and never a silent mis-read.
+        body = _record_set(
+            row["event_body"],
+            f"ledger event {row['domain_event_id']} event body")
         state["event_ids"].append(row["domain_event_id"])
         kind = body.get("record_kind")
         # Fix round 5 item 1 (record_kind ruling): the in-body
@@ -595,6 +704,34 @@ def _reduce(store, binding_digest: str) -> dict:
                 f"carries event_kind {row['event_kind']!r} but "
                 f"its body record_kind is {kind!r}; the "
                 "reduction fails closed")
+        # Fix round 8 group 2: the ledger seeding carries the
+        # same type guards the derivation context applies at
+        # its event entrance (fix round 7 group 3) -- the id a
+        # body is filed under must be a string, and a pool
+        # body must carry a string entry date and a readable
+        # qualification_key AT INGESTION.  The round-7
+        # reduction filed bodies unchecked, so a missing /
+        # unhashable id escaped as a bare KeyError / TypeError
+        # and a pool segment without an entry date only died
+        # later, inside _previous_exited_segment, as a bare
+        # KeyError.
+        if kind in ("REGISTRY_RECORD", "SCOPE_RECORD"):
+            _require_reduce_key_str(body, "mainline_id", kind)
+        elif kind in ("FADE_CONFIRMATION_EVENT",
+                      "LIVE_EXIT_EVENT", "MAINLINE_ANNOTATION"):
+            _require_reduce_key_str(body, "mainline_id", kind)
+            _require_reduce_key_str(
+                body, "identity_cycle_id", kind)
+        elif kind == "ROLE_TENURE":
+            _require_reduce_key_str(body, "role_record_id", kind)
+        elif kind == "POOL_QUALIFICATION_RECORD":
+            _require_reduce_key_str(
+                body, "qualification_segment_id", kind)
+            _require_reduce_key_str(body, "entry_trade_date", kind)
+            _segment_key(body)
+        elif kind == "POOL_EXIT_EVENT":
+            _require_reduce_key_str(
+                body, "qualification_segment_id", kind)
         if kind == "REGISTRY_RECORD":
             state["registry"][body["mainline_id"]] = body
         elif kind == "SCOPE_RECORD":
@@ -680,7 +817,9 @@ def _historical_entries(baseline_row):
     mapping shape is normalised with cycle/status/source None."""
     if baseline_row is None:
         return None
-    payload = baseline_row["baseline_payload"]
+    payload = _record_set(
+        baseline_row["baseline_payload"],
+        "an initialization baseline payload")
     if payload.get("baseline_kind") == "UNKNOWN_INITIAL":
         return None
     sets = payload.get("historical_identity_root_sets")
@@ -2217,7 +2356,9 @@ def _baseline_coverage_status(store, binding_digest, domain):
     baseline_row = _baseline_payload(store, binding_digest, domain)
     if baseline_row is None:
         return None
-    coverage = baseline_row["baseline_payload"].get(
+    coverage = _record_set(
+        baseline_row["baseline_payload"],
+        "an initialization baseline payload").get(
         "baseline_coverage") or {}
     enumeration = coverage.get("coverage_enumeration") or {}
     return enumeration.get("enumeration_status")
