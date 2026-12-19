@@ -6,8 +6,17 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r26_20261219`` (round-9 repair run;
-r23 is the round-8 third attempt's record -- it reached
+the isolated schema ``cmd_iso_slice1_r30_20261219`` (round-10 repair run;
+r29 is the round-10 first attempt's record -- it reached the
+r10a step, where the class leg's refusal audit collided with
+the planted refusal-shaped row under the (attempt_id,
+failure_class) unique index; the refusal write now resolves
+that occupancy and still raises the contract refusal -- and
+r27 and r28 are set aside as records whose artifacts contain
+only the round-9 step set (r27 stopped before the legacy
+step; r28 completed but likewise holds no round-10
+artifacts) -- and r26 is the round-9 repair run, and r23
+is the round-8 third attempt's record -- it reached
 the replanted r8g step, which re-registered executor-2 and
 received the redacted replay row (identity ref None); the
 step now reuses the executor2 actor registered earlier in
@@ -85,7 +94,7 @@ kinds, terminal-attempt identity / binding / pairing and FAILED
 evidence in-lock; step 3 also scans the approval_ref axis;
 identity checks are scope- and role-pinned; the MANUAL
 consumption scan shape-checks stored keys (evidenced against a
-legacy-shaped scratch schema, cmd_iso_slice1_r26_legacykey,
+legacy-shaped scratch schema, cmd_iso_slice1_r30_legacykey,
 whose exact-key CHECK is dropped by the step itself to stand in
 for an old-schema store; the scratch schema is left in place as
 evidence); roots shape precedes the empty-Root check; parts
@@ -167,8 +176,8 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r26_20261219"
-RUN_SCOPE = "slice1-r26-20261219"
+SCHEMA = "cmd_iso_slice1_r30_20261219"
+RUN_SCOPE = "slice1-r30-20261219"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -3398,13 +3407,15 @@ def run_probe() -> dict:
 
     def _r8_evidence(audit_id, attempt_id, command_id, trio, *,
                      attempt_kind="COMMAND_ATTEMPT",
-                     failure_outcome="FAILED", forged_digest=False):
+                     failure_class="EXECUTION_FAILURE",
+                     failure_outcome="FAILED", forged_digest=False,
+                     rollback_confirmed=True):
         _observed = datetime(2026, 12, 18, tzinfo=timezone.utc)
         _fields = {
             "attempt_id": attempt_id, "attempt_kind": attempt_kind,
             "command_id": command_id, "environment_binding": binding,
             "failed_audit_id": audit_id,
-            "failure_class": "EXECUTION_FAILURE",
+            "failure_class": failure_class,
             "failure_code": "TECHNICAL_FAILURE",
             "failure_detail_ref": "SS7.3:probe-r8",
             "failure_outcome": failure_outcome,
@@ -3414,17 +3425,17 @@ def run_probe() -> dict:
             "principal_verified_identity_ref":
                 trio["identity_registration_id"],
             "production_manifest_ref": None, "request_ref": None,
-            "rollback_confirmed": True,
+            "rollback_confirmed": rollback_confirmed,
         }
         store.insert_row("failed_attempt_audit_record", {
             "failed_audit_id": audit_id, "attempt_id": attempt_id,
             "command_id": command_id, "attempt_kind": attempt_kind,
-            "failure_class": "EXECUTION_FAILURE",
+            "failure_class": failure_class,
             "failure_code": "TECHNICAL_FAILURE",
             "failure_outcome": failure_outcome,
             "failure_detail_ref": "SS7.3:probe-r8",
             "request_ref": None, "production_manifest_ref": None,
-            "rollback_confirmed": True,
+            "rollback_confirmed": rollback_confirmed,
             "principal_id": trio["principal_id"],
             "principal_kind": trio["principal_kind"],
             "principal_verified_identity_ref":
@@ -3848,23 +3859,92 @@ def run_probe() -> dict:
                     "audit row with a forged audit_digest is "
                     "refused on the digest leg (round-9 item 2)"))
 
+    # -- round-10 item 1: BLOCKED binding-leg class/rollback pins --
+    # The audit rows below are fully bound to their BLOCKED
+    # terminals and digest-self-consistent; each is defective in
+    # exactly one of the two fields the round-10 binding leg pins.
+    # r10a: bound audit row is an admission-rejection audit -- the
+    # FOREIGN_OBJECT_REFUSAL shape this service itself writes
+    # (COMMAND_ATTEMPT + ADMISSION_REJECTION + BLOCKED + full
+    # binding + self-consistent digest).
+    _e, _d, _a = _r8_chain("r10a", "d5" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r10a")
+    _r8_attempt("att-r10a", "cmd-fade-r10a", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r10a", "att-r10a", "cmd-fade-r10a", auditor,
+                 failure_class="ADMISSION_REJECTION",
+                 failure_outcome="BLOCKED")
+    _r8_result("att-r10a", "arev-r10a", "cmd-fade-r10a", _k, "BLOCKED",
+               "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref="faudit-r10a")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r10a",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r10-blocked-audit-class", results,
+        must_contain="result-event-failure-audit-class-mismatch")
+    # Occupancy assertion (this step's form of the foreign-
+    # object audit assertion): the refusal's own audit write
+    # cannot land -- the planted refusal-shaped row occupies the
+    # (attempt_id, ADMISSION_REJECTION) unique slot -- so assert
+    # the slot holds exactly the planted row and nothing else;
+    # the refusal itself is proven by the contract error above.
+    _r10a_occupying = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"attempt_id": "att-r10a",
+         "failure_class": "ADMISSION_REJECTION"})
+    assert [r["failed_audit_id"] for r in _r10a_occupying] == \
+        ["faudit-r10a"], _r10a_occupying
+    results.append(("r10-blocked-audit-class", "OK",
+                    "a BLOCKED terminal bound to a fully bound, "
+                    "digest-self-consistent admission-rejection "
+                    "audit row (failure_class ADMISSION_REJECTION) "
+                    "is refused on the class leg; the refusal "
+                    "audit's own write is slot-occupied by the "
+                    "planted row, asserted by occupancy "
+                    "(round-10 item 1)"))
+
+    # r10b: bound audit row leaves its rollback unconfirmed.
+    _e, _d, _a = _r8_chain("r10b", "e6" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r10b")
+    _r8_attempt("att-r10b", "cmd-fade-r10b", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r10b", "att-r10b", "cmd-fade-r10b", auditor,
+                 failure_outcome="BLOCKED", rollback_confirmed=False)
+    _r8_result("att-r10b", "arev-r10b", "cmd-fade-r10b", _k, "BLOCKED",
+               "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref="faudit-r10b")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r10b",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r10-blocked-audit-rollback", results,
+        must_contain="result-event-failure-audit-rollback-mismatch")
+    _r8_foreign_detail("cmd-fade-r10b",
+                       "result-event-failure-audit-rollback-mismatch")
+    results.append(("r10-blocked-audit-rollback", "OK",
+                    "a BLOCKED terminal bound to a fully bound, "
+                    "digest-self-consistent audit row with "
+                    "rollback_confirmed False is refused on the "
+                    "rollback leg (round-10 item 1)"))
+
     # -- round-7 supplement item 2: MANUAL scan malformed stored key ---------
     # The fresh-schema CHECK makes a non-dict exact_proposal_key
     # unplantable in THIS schema, so the negative runs against a
     # legacy-shaped scratch schema whose exact-key CHECK the step
     # drops itself (the old-schema store stand-in).  The scratch
     # schema is left in place as evidence.
-    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r26_legacykey")
+    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r30_legacykey")
     assert not legacy_store.schema_exists()
     legacy_store.create_schema_and_tables()
     with legacy_store._connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                'ALTER TABLE "cmd_iso_slice1_r26_legacykey".'
+                'ALTER TABLE "cmd_iso_slice1_r30_legacykey".'
                 '"proposal_registration" DROP CONSTRAINT '
                 "proposal_registration_exact_key_shape")
     legacy_binding = legacy_store.derive_environment_binding(
-        "ISOLATED", "slice1-r26-legacykey")
+        "ISOLATED", "slice1-r30-legacykey")
     legacy_svc = CmdChainService(legacy_store, legacy_binding)
     legacy_scope = legacy_binding.binding_digest
     _lseed_fields = {

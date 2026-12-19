@@ -3339,6 +3339,38 @@ class CmdChainService:
                         # a BLOCKED terminal.
                         reason = ("result-event-failure-audit-"
                                   "outcome-mismatch")
+                    elif _status == "BLOCKED" and \
+                            _audit_row["failure_class"] != \
+                            "EXECUTION_FAILURE":
+                        # Round-10 item 1 (comment 7858404770):
+                        # the bound row must be an execution
+                        # failure's audit -- both legitimate BLOCKED
+                        # finalisation writes pin failure_class
+                        # EXECUTION_FAILURE, while this function's
+                        # own FOREIGN_OBJECT_REFUSAL audits carry
+                        # ADMISSION_REJECTION with attempt_kind
+                        # COMMAND_ATTEMPT, outcome BLOCKED, full
+                        # binding and a self-consistent digest, so
+                        # rounds 1-9 let a refusal audit named by
+                        # failure_audit_ref pose as the terminal's
+                        # evidence and carry the replay.  The
+                        # refusal reason stays independent (class-
+                        # mismatch), matching this leg's per-field
+                        # style (kind / outcome / digest above):
+                        # the refusal audit's detail ref names the
+                        # exact field that failed.
+                        reason = ("result-event-failure-audit-"
+                                  "class-mismatch")
+                    elif _status == "BLOCKED" and \
+                            not _audit_row["rollback_confirmed"]:
+                        # Round-10 item 1: a BLOCKED terminal is
+                        # believed only once the bound row confirms
+                        # its rollback -- both legitimate writes
+                        # pin rollback_confirmed True, so an
+                        # unconfirmed row is not terminal evidence
+                        # even with every other field bound.
+                        reason = ("result-event-failure-audit-"
+                                  "rollback-mismatch")
                     elif _status == "BLOCKED":
                         # Round-9 item 2: the bound row's
                         # audit_digest is recomputed over the
@@ -3386,16 +3418,37 @@ class CmdChainService:
                             reason = ("result-event-failure-audit-"
                                       "digest-mismatch")
         if reason is not None:
-            self._failed_audit(
-                command_id=attempt["command_id"],
-                attempt_id=attempt["attempt_id"],
-                attempt_kind="COMMAND_ATTEMPT",
-                failure_class="ADMISSION_REJECTION",
-                failure_code="FOREIGN_OBJECT_REFUSAL",
-                failure_outcome="BLOCKED",
-                failure_detail_ref=(
-                    f"SS3.13:step3-attempt-identity:{reason}"),
-                principal=auditor, rollback_confirmed=True)
+            try:
+                self._failed_audit(
+                    command_id=attempt["command_id"],
+                    attempt_id=attempt["attempt_id"],
+                    attempt_kind="COMMAND_ATTEMPT",
+                    failure_class="ADMISSION_REJECTION",
+                    failure_code="FOREIGN_OBJECT_REFUSAL",
+                    failure_outcome="BLOCKED",
+                    failure_detail_ref=(
+                        f"SS3.13:step3-attempt-identity:{reason}"),
+                    principal=auditor, rollback_confirmed=True)
+            except CmdUniqueViolation:
+                # Round-10 item 1 companion: the (attempt_id,
+                # failure_class) unique index admits ONE
+                # ADMISSION_REJECTION audit per attempt, and the
+                # very row this leg refuses can occupy that slot
+                # (a refusal-shaped audit bound as the terminal's
+                # evidence -- the round-10 counterexample).  The
+                # refusal must still surface as the contract error
+                # below, never as a raw store error; the occupying
+                # row is itself an admission-rejection audit for
+                # this attempt, so the refusal stands on that
+                # existing audit record.  If no such row occupies
+                # the slot, the violation came from elsewhere and
+                # is re-raised untouched.
+                _occupying = self._store.fetch_rows(
+                    "failed_attempt_audit_record",
+                    {"attempt_id": attempt["attempt_id"],
+                     "failure_class": "ADMISSION_REJECTION"})
+                if not _occupying:
+                    raise
             raise CmdContractError(
                 "a terminal attempt under this command does not "
                 f"verify ({reason}): its executor registration or "
