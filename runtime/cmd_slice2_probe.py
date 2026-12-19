@@ -2512,22 +2512,24 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _z_live = {
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-z",
+        "canonical_subject_key": "root-z1",
         "identity_cycle_id": "ml-z:cycle-2",
         "is_live": True,
         "identity_status": "confirmed",
+        "valid_from": "2026-12-17",
+        "valid_to": None,
         "current_scope_version": "scope:ml-z:ml-z:cycle-2:v1",
-        "member_root_ids": ["root-z1"],
-        "business_effective_date": "2026-12-17",
     }
     _z_hist = {
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-z",
+        "canonical_subject_key": "root-z1",
         "identity_cycle_id": "ml-z:cycle-1",
         "is_live": False,
         "identity_status": "confirmed",
-        "current_scope_version": "scope:ml-z:ml-z:cycle-1:v1",
-        "member_root_ids": ["root-z1"],
-        "business_effective_date": "2026-12-16",
+        "valid_from": "2026-12-15",
+        "valid_to": "2026-12-16",
+        "current_scope_version": None,
     }
     _reg3 = specs3["REGISTRY_LIVE_IDENTITY"]
     # Item 5e trap: the Live record is listed BEFORE the
@@ -2561,10 +2563,17 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "identity_cycle_id": "ml-z:cycle-2",
         "scope_version": "scope:ml-z:ml-z:cycle-2:v1",
         "member_root_ids": ["root-z1"],
-        "member_stock_ids": ["600999.SH", "000111.SZ"],
+        "member_stock_ids": ["000111.SZ", "600999.SH"],
         "scope_members_verified": True,
         "member_overrides": [],
-        "business_effective_date": "2026-12-17",
+        "source_asset_ref": "asset-scope-3",
+        "source_version_ref": "v1",
+        "source_digest": _asset_digest("asset-scope-3"),
+        "source_as_of": "2026-12-17T00:00:00+00:00",
+        "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+        "root_member_mapping_ref": "asset-scope-3:mapping",
+        "valid_from": "2026-12-17",
+        "valid_to": None,
     }
     specs3["LIVE_SCOPE"]["records"] = (
         specs3["LIVE_SCOPE"]["records"] + [_z_scope])
@@ -2578,10 +2587,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "record_kind": "POOL_QUALIFICATION_RECORD",
         "qualification_segment_id": "qseg3-aaa",
         "previous_qualification_segment_id": None,
-        "stock_id": "600999.SH",
-        "domain_type": "MAINLINE",
-        "domain_id": "ml-z",
-        "path_id": "PATH_GENE",
+        "qualification_key": {
+            "stock_id": "600999.SH", "domain_type": "MAINLINE",
+            "domain_id": "ml-z", "path_id": "PATH_GENE"},
         "entry_trade_date": "2026-12-17",
         "admitted_trade_date": "2026-12-17",
         "origin_attribution": "attr-fix3-aaa",
@@ -2596,10 +2604,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "record_kind": "POOL_QUALIFICATION_RECORD",
         "qualification_segment_id": "qseg3-zzz",
         "previous_qualification_segment_id": None,
-        "stock_id": "000111.SZ",
-        "domain_type": "MAINLINE",
-        "domain_id": "ml-z",
-        "path_id": "PATH_GENE",
+        "qualification_key": {
+            "stock_id": "000111.SZ", "domain_type": "MAINLINE",
+            "domain_id": "ml-z", "path_id": "PATH_GENE"},
         "entry_trade_date": "2026-12-17",
         "admitted_trade_date": "2026-12-17",
         "origin_attribution": "attr-fix3-zzz",
@@ -2618,8 +2625,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "baseline_coverage": _COVERAGE,
         "source_fact_bodies": [
             _mk_fact("ACTIVE_POOL_T_MINUS_1",
-                     (r["stock_id"], r["domain_type"],
-                      r["domain_id"], r["path_id"]),
+                     (r["qualification_key"]["stock_id"],
+                      r["qualification_key"]["domain_type"],
+                      r["qualification_key"]["domain_id"],
+                      r["qualification_key"]["path_id"]),
                      r["qualification_segment_id"], r)
             for r in (_seg_aaa, _seg_zzz)],
     }
