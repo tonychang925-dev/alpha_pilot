@@ -1860,15 +1860,29 @@ def run_probe(schema: str, run_scope: str) -> dict:
         results, must_contain="duplicate record key")
     # (d) duplicate POOL record key (same segment_id twice).
     specs_n = _copy.deepcopy(domain_specs)
+    # Fix round 5: the planted pair carries the full design
+    # pool shape, so the refusal under test is the duplicate
+    # record key itself, not the closed key set.
+    _pool_dup = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg-dup",
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": "000001.SZ", "domain_type": "MAINLINE",
+            "domain_id": "ml-base-live", "path_id": "PATH_GENE"},
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr",
+        "related_observation_ref": None,
+        "scope_version_ref":
+            "scope:ml-base-live:ml-base-live:cycle-1:v1",
+        "identity_cycle_id": "ml-base-live:cycle-1",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0",
+        "is_effective": True,
+    }
     specs_n["ACTIVE_POOL_T_MINUS_1"] = {
         "kind": "CONSTRUCTED_RECORDS",
-        "records": [{
-            "record_kind": "POOL_QUALIFICATION_RECORD",
-            "qualification_segment_id": "qseg-dup",
-        }, {
-            "record_kind": "POOL_QUALIFICATION_RECORD",
-            "qualification_segment_id": "qseg-dup",
-        }],
+        "records": [_pool_dup, dict(_pool_dup)],
         "source_asset_refs": ("asset-pool-1",),
         "source_digests": (_asset_digest("asset-pool-1"),),
         "baseline_coverage": _COVERAGE,
