@@ -621,11 +621,34 @@ class CmdChainService:
         scope_candidates = []
         registry_candidates = []
         baseline_segments = {}
+        from engines.cmd_engine.write_set import (
+            _require_baseline_pool_segment,
+            _previous_exited_segment, _segment_key)
         for row in store.fetch_rows(
                 "initialization_baseline",
                 {"environment_binding_digest": env}):
-            for record in row["baseline_payload"].get(
+            # Fix round 7 group 2: the baseline payload entrance
+            # is guarded with the same discipline as the ledger
+            # event entrance below -- a payload that is not a
+            # record set (list pairs are normalised exactly as
+            # event bodies are) and a record that is not a dict
+            # fail closed with CmdContractError, never a bare
+            # AttributeError / TypeError.
+            _payload = row["baseline_payload"]
+            if isinstance(_payload, list):
+                _payload = {k: v for k, v in _payload}
+            if not isinstance(_payload, dict):
+                raise CmdContractError(
+                    "SS2.11.1:an initialization baseline payload "
+                    "is not a record set; the derivation context "
+                    "fails closed")
+            for record in _payload.get(
                     "baseline_records") or []:
+                if not isinstance(record, dict):
+                    raise CmdContractError(
+                        "SS2.11.1:a baseline record is not a "
+                        "record dict; the derivation context "
+                        "fails closed")
                 if row["snapshot_domain"] == \
                         "REGISTRY_LIVE_IDENTITY" and \
                         record.get("mainline_id") == mid:
@@ -646,6 +669,16 @@ class CmdChainService:
                     # planner's baseline segment id -- a
                     # guaranteed EFFECT_BODY_MISMATCH on a legal
                     # command.
+                    # Fix round 7 group 2: the baseline pool
+                    # segment entrance carries the same guard
+                    # as every other entrance -- a record with
+                    # a missing / mistyped segment id or entry
+                    # date, or a malformed qualification_key,
+                    # fails closed with CmdContractError
+                    # (_require_baseline_pool_segment), never a
+                    # bare KeyError / TypeError from the seeding
+                    # read.
+                    _require_baseline_pool_segment(record)
                     baseline_segments[
                         record["qualification_segment_id"]] = record
         if registry_candidates:
@@ -692,6 +725,16 @@ class CmdChainService:
             body = row["event_body"]
             if isinstance(body, list):
                 body = {k: v for k, v in body}
+            # Fix round 7 group 3: a body that is still not a
+            # dict after the list normalisation fails closed
+            # with CmdContractError -- the round-6 shape called
+            # .get on it and let a bare AttributeError escape.
+            if not isinstance(body, dict):
+                raise CmdContractError(
+                    "SS2.11.1:ledger event "
+                    f"{row['domain_event_id']} carries a "
+                    "non-record event body; the derivation "
+                    "context fails closed")
             record_kind = body.get("record_kind")
             # Fix round 6 item 4: the same discipline as the
             # write-set reduction (_reduce) -- the in-body
@@ -716,30 +759,53 @@ class CmdChainService:
                 # Fix round 6 item 4 (same-class guard, same
                 # loop): a tenure body without its record id is
                 # a contract error, never a bare KeyError.
-                if body.get("role_record_id") is None:
+                # Fix round 7 group 3: the guard is a TYPE
+                # guard, not a None check -- a mistyped (e.g.
+                # unhashable) id fails closed here too, never a
+                # bare TypeError from the dict assignment.
+                if type(body.get("role_record_id")) is not str:
                     raise CmdContractError(
                         "SS2.11.1:ledger event "
                         f"{row['domain_event_id']} ROLE_TENURE "
-                        "body carries no role_record_id; the "
-                        "derivation context fails closed")
+                        "body carries a missing or mistyped "
+                        "role_record_id; the derivation context "
+                        "fails closed")
                 tenure_by_id[body["role_record_id"]] = body
             elif record_kind == "POOL_QUALIFICATION_RECORD":
-                if body.get("qualification_segment_id") is None \
-                        or body.get("entry_trade_date") is None:
+                # Fix round 7 group 3: type guards (not None
+                # checks), and the qualification_key is
+                # validated through the one key reader AT
+                # INGESTION, for every command kind -- the
+                # round-6 shape validated it only inside the
+                # ADMIT branch, so a non-ADMIT command's
+                # derivation accepted a malformed key and the
+                # planner's key reader died on it later with a
+                # bare KeyError.
+                if type(body.get("qualification_segment_id")) \
+                        is not str or \
+                        type(body.get("entry_trade_date")) is not str:
                     raise CmdContractError(
                         "SS2.11.1:ledger event "
                         f"{row['domain_event_id']} pool body "
-                        "carries no qualification_segment_id / "
+                        "carries a missing or mistyped "
+                        "qualification_segment_id / "
                         "entry_trade_date; the derivation "
                         "context fails closed")
+                _segment_key(body)
                 segments[body["qualification_segment_id"]] = body
             elif record_kind == "POOL_EXIT_EVENT":
-                if body.get("qualification_segment_id") is None:
+                # Fix round 7 group 3: type guard, not a None
+                # check -- an unhashable segment id fails
+                # closed, never a bare TypeError from the set
+                # add.
+                if type(body.get("qualification_segment_id")) \
+                        is not str:
                     raise CmdContractError(
                         "SS2.11.1:ledger event "
                         f"{row['domain_event_id']} pool exit "
-                        "body carries no qualification_segment_id; "
-                        "the derivation context fails closed")
+                        "body carries a missing or mistyped "
+                        "qualification_segment_id; the "
+                        "derivation context fails closed")
                 exit_segment_ids.add(
                     body["qualification_segment_id"])
         if registry_body is not None:
@@ -772,36 +838,30 @@ class CmdChainService:
         if kind in ("REPLACE_ROLE", "REVOKE_ROLE",
                     "NORMAL_END_ROLE"):
             target = typed.get("old_role_record_id")
-            if target in tenure_by_id:
+            # Fix round 7 group 3: an unhashable typed target
+            # is simply not an active tenure -- the round-6
+            # shape let the membership test raise a bare
+            # TypeError.
+            if type(target) is str and target in tenure_by_id:
                 ctx["active_tenure_body"] = tenure_by_id[target]
         if kind == "ADMIT_POOL_QUALIFICATION":
             seg_key = (typed.get("stock_id"),
                        typed.get("domain_type"),
                        typed.get("domain_id"), typed.get("path_id"))
-            previous = None
-            for segment_id, body in segments.items():
-                _qk = body.get("qualification_key")
-                # Fix round 6 item 4: a missing / malformed
-                # qualification_key on a persisted pool body is
-                # a contract error, never a bare KeyError.
-                if not isinstance(_qk, dict) or any(
-                        type(_qk.get(_field)) is not str
-                        or "|" in _qk.get(_field)
-                        for _field in ("stock_id", "domain_type",
-                                       "domain_id", "path_id")):
-                    raise CmdContractError(
-                        "SS2.11.1:pool segment "
-                        f"{segment_id} carries a missing or "
-                        "malformed qualification_key; the "
-                        "derivation context fails closed")
-                if (_qk["stock_id"], _qk["domain_type"],
-                        _qk["domain_id"], _qk["path_id"]) == \
-                        seg_key and segment_id in exit_segment_ids:
-                    if previous is None or \
-                            body["entry_trade_date"] > \
-                            segments[previous]["entry_trade_date"]:
-                        previous = segment_id
-            ctx["previous_qualification_segment_id"] = previous
+            # Fix round 7 group 1: the previous segment is
+            # read through the shared _previous_exited_segment
+            # rule (greatest entry_trade_date; ties to the
+            # last inserted -- baseline seeds first, then
+            # ledger segments in application order), the same
+            # rule the ADMIT planner reads, so the derived
+            # spec and the planned body can never disagree on
+            # a same-day tie.  Every segment in the set was
+            # qkey-validated at ingestion above (group 3),
+            # for every command kind, so the round-6 inline
+            # re-validation here is subsumed.
+            ctx["previous_qualification_segment_id"] = \
+                _previous_exited_segment(
+                    segments, seg_key, exit_segment_ids)
         return ctx
 
     # -- identity (SS4.2 / SS4.5 step 1) ------------------------------------

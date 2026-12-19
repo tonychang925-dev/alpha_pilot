@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 
 from core.contracts.cmd import (
+    CmdContractError,
     DIGEST_KEY_SETS,
     ExactProposalKey,
     canonical_encode,
@@ -4043,6 +4044,688 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: svc6._derivation_context(_admit_fields6),
         "slice2-fix6-derivation-event-kind-mismatch-refused",
         results, must_contain="event_kind")
+
+
+    # =====================================================================
+    # Fix round 7 dedicated environment (Mira #15 comment
+    # 7865403430): the four residual groups of the sixth
+    # pre-review.
+    #   cmd-test-ml-t: baseline pool segment qseg7-base whose
+    #     entry_trade_date EQUALS the ledger admission date, so
+    #     exiting it and churning the same QualificationKey
+    #     twice on one day produces an exact entry-date tie
+    #     between the baseline segment and the ledger segment;
+    #     the re-admission's previous segment must be the
+    #     LEDGER segment under the one tie rule both the
+    #     derivation context and the ADMIT planner read
+    #     (group 1).
+    #   Separator negatives: an ADMIT naming a stock_id with
+    #     "|" and an ESTABLISH whose member set carries "|"
+    #     both finalise BLOCKED at planning (group 4).
+    #   Derivation guards: persisted-body tampers (pool /
+    #     exit / tenure ids of unhashable type, a pool entry
+    #     of the wrong type, a non-dict event body, and three
+    #     baseline-payload shapes) must each surface as
+    #     CmdContractError, never a bare KeyError / TypeError /
+    #     AttributeError (groups 2 and 3).  Every tamper is
+    #     restored before the next step.
+    # =====================================================================
+    store7 = CmdLedgerStore(schema=f"{schema}7")
+    if store7.schema_exists():
+        raise SchemaExistsError(
+            f"schema {schema}7 already exists; the slice-2 "
+            "probe refuses to rerun over preserved evidence")
+    store7.create_schema_and_tables()
+    binding7 = store7.derive_environment_binding(
+        "ISOLATED", f"{run_scope}-fix7")
+    _ASSETS7 = {"asset-hist-7": ()}
+
+    def _source_asset_port7(ref, digest):
+        identities = _ASSETS7.get(ref)
+        if identities is None:
+            return None
+        return {"historical_identities": identities}
+
+    svc7 = CmdChainService(
+        store7, binding7, calendar_port=calendar_port,
+        source_asset_port=_source_asset_port7)
+    scope7 = binding7.binding_digest
+    seed7_fields = {
+        "allowed_formal_history_domains": (),
+        "credential_binding_ref": "cred-registrar-7",
+        "db_role_name": "role_registrar-7",
+        "environment_scope": scope7,
+        "identity_provider_ref": "isolated-probe-idp",
+        "identity_registration_id": "idir-seed-registrar-7",
+        "principal_id": "registrar-7",
+        "principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "verified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    seed7_row = dict(seed7_fields)
+    seed7_row["allowed_formal_history_domains"] = []
+    seed7_row["registration_digest"] = digest_of(
+        "TrustedIdentityRegistration", seed7_fields)
+    store7.insert_row("trusted_identity_registration", seed7_row)
+    registrar7 = {"principal_id": "registrar-7",
+                  "principal_kind": "CMD_IDENTITY_REGISTRAR",
+                  "identity_registration_id": "idir-seed-registrar-7"}
+
+    def ident7(pid, kind):
+        return svc7.register_identity(
+            principal_id=pid, principal_kind=kind,
+            environment_scope=scope7, db_role_name=f"role_{pid}",
+            credential_binding_ref=f"cred-{pid}",
+            identity_provider_ref="isolated-probe-idp",
+            registrar=registrar7)
+
+    producer7 = ident7("producer-7", "SYSTEM_PROPOSAL_PRODUCER")
+    manual7 = ident7("manual-7", "MANUAL_PROPOSER")
+    builder7 = ident7("builder-7", "CMD_DRAFT_BUILDER")
+    analyst7 = ident7("analyst-7", "ANALYST_REVIEWER")
+    approver7 = ident7("approver-7", "OWNER_APPROVER")
+    executor7 = ident7("executor-7", "CMD_EXECUTOR")
+    auditor7 = ident7("auditor-7", "CMD_FAILURE_AUDITOR")
+
+    _t_scope_version = "scope:cmd-test-ml-t:cmd-test-ml-t:cycle-1:v1"
+    _t_live = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "cmd-test-ml-t",
+        "canonical_subject_key": "root-t1",
+        "identity_cycle_id": "cmd-test-ml-t:cycle-1",
+        "is_live": True,
+        "identity_status": "confirmed",
+        "current_scope_version": _t_scope_version,
+        "valid_from": "2026-12-17",
+        "valid_to": None,
+    }
+    _t_scope = {
+        "record_kind": "SCOPE_RECORD",
+        "mainline_id": "cmd-test-ml-t",
+        "identity_cycle_id": "cmd-test-ml-t:cycle-1",
+        "scope_version": _t_scope_version,
+        "member_root_ids": ["root-t1"],
+        "member_stock_ids": ["000111.SZ", "600999.SH"],
+        "scope_members_verified": True,
+        "member_overrides": [],
+        "source_asset_ref": "asset-scope-7",
+        "source_version_ref": "v1",
+        "source_digest": _asset_digest("asset-scope-7"),
+        "source_as_of": "2026-12-17T00:00:00+00:00",
+        "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+        "root_member_mapping_ref": "asset-scope-7:mapping",
+        "valid_from": "2026-12-17",
+        "valid_to": None,
+    }
+    _qkey7 = {"stock_id": "000111.SZ", "domain_type": "MAINLINE",
+              "domain_id": "cmd-test-ml-t", "path_id": "PATH_GENE"}
+    _seg7_base = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg7-base",
+        "previous_qualification_segment_id": None,
+        "qualification_key": dict(_qkey7),
+        "entry_trade_date": "2026-12-18",
+        "admitted_trade_date": "2026-12-18",
+        "origin_attribution": "attr-fix7-base",
+        "related_observation_ref": None,
+        "scope_version_ref": _t_scope_version,
+        "identity_cycle_id": "cmd-test-ml-t:cycle-1",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "is_effective": True,
+    }
+    specs7 = {
+        "REGISTRY_LIVE_IDENTITY": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [_t_live],
+            "source_asset_refs": ("asset-hist-7",),
+            "source_digests": (source_asset_content_digest(
+                "asset-hist-7", ()),),
+            "historical_entries": [],
+            "source_enum_keys": [],
+            "source_fact_bodies": [_mk_fact(
+                "REGISTRY_LIVE_IDENTITY", ("cmd-test-ml-t",),
+                "cmd-test-ml-t", _t_live)],
+            "baseline_coverage": _COVERAGE,
+        },
+        "LIVE_SCOPE": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [_t_scope],
+            "source_asset_refs": ("asset-scope-7",),
+            "source_digests": (_asset_digest("asset-scope-7"),),
+            "source_fact_bodies": [_mk_fact(
+                "LIVE_SCOPE", ("cmd-test-ml-t",),
+                _t_scope_version, _t_scope)],
+            "baseline_coverage": _COVERAGE,
+        },
+        "PRIOR_ROLE_T_MINUS_1": _copy.deepcopy(
+            domain_specs["PRIOR_ROLE_T_MINUS_1"]),
+        "SAME_DAY_ROLE_AS_OF_T": _copy.deepcopy(
+            domain_specs["SAME_DAY_ROLE_AS_OF_T"]),
+        "ACTIVE_POOL_T_MINUS_1": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [_seg7_base],
+            "source_asset_refs": ("asset-pool-7",),
+            "source_digests": (_asset_digest("asset-pool-7"),),
+            "source_fact_bodies": [_mk_fact(
+                "ACTIVE_POOL_T_MINUS_1",
+                ("000111.SZ", "MAINLINE", "cmd-test-ml-t",
+                 "PATH_GENE"),
+                "qseg7-base", _seg7_base)],
+            "baseline_coverage": _COVERAGE,
+        },
+        "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-7"),
+        "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-7"),
+    }
+    baselines7 = svc7.register_initialization_baselines(
+        actor=builder7, run_scope=f"{run_scope}-fix7",
+        trade_date="2026-12-17",
+        initialization_manifest_id="init-manifest-fix7",
+        domain_specs=specs7)
+    assert len(baselines7) == 7
+    results.append(("slice2-fix7-baselines", "OK",
+                    "dedicated fix7 environment initialized "
+                    "(baseline Live identity cmd-test-ml-t with "
+                    "one baseline pool segment qseg7-base whose "
+                    "entry date equals the admission date)"))
+
+    def _latest_version7(domain):
+        rows = store7.fetch_rows(
+            "snapshot_version_registry", {"snapshot_domain": domain})
+        if not rows:
+            return None, None
+        row = sorted(rows, key=lambda r: r["revision"])[-1]
+        env_row = store7.fetch_one(
+            "formal_history_snapshot",
+            {"snapshot_domain": domain,
+             "snapshot_version": row["snapshot_version"]})
+        return row["snapshot_version"], env_row["snapshot"][
+            "trade_date"]
+
+    def _expectations7(command_kind, fade_pool_exit, non_fade_pool):
+        row54 = derive_section54_row(
+            command_kind, exit_pool_fade_reason=fade_pool_exit,
+            exit_live_non_fade_with_active_pool=non_fade_pool)
+        expectations = []
+        for domain in row54.produced_snapshot_domains:
+            parent, _td = _latest_version7(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "PRODUCED_IN_TRANSACTION", "APPLIED_LOCAL_DATE",
+                None, None, parent, "SAME_LEDGER_AS_OF"))
+        for domain in row54.carried_companion_domains:
+            version, trade_date = _latest_version7(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "CARRIED_VERSION", "EXPLICIT_DATE",
+                trade_date, version, None,
+                "CARRIED_PRIOR_WATERMARK"))
+        return tuple(expectations), row54
+
+    def _signed_fields7(fields):
+        fields["expected_effect_specs"] = spec_signature(
+            fields["command_kind"], fields["typed_payload"],
+            business_effective_date=fields[
+                "business_effective_date"],
+            derivation_context=svc7._derivation_context(fields))
+        _inc, _exc = DIGEST_KEY_SETS["CMD-COMMAND-DIGEST-v1"]
+        fields["draft_digest"] = digest_of(
+            "CMD-COMMAND-DIGEST-v1", {k: fields[k] for k in _inc})
+        return fields
+
+    def chain7(*, command_id, command_kind, proposal_kwargs,
+               enqueue_kwargs, typed_payload,
+               business_date=date(2026, 12, 18),
+               direct_ruling=False, non_fade_pool=False,
+               target_identity_key="mainline-probe-1"):
+        typed_payload = _with_scope_defaults(
+            command_kind, typed_payload)
+        prop = svc7.register_proposal(**proposal_kwargs)
+        enq = svc7.enqueue(
+            command_kind=command_kind,
+            proposal_ref=prop["registration_id"], actor=builder7,
+            **enqueue_kwargs)
+        review_ref = None
+        if not direct_ruling:
+            review = svc7.submit_review(
+                proposal_ref=prop["registration_id"],
+                proposal_version=proposal_kwargs["proposal_version"],
+                proposal_digest=proposal_kwargs["proposal_digest"],
+                decision="CONFIRMED", reviewer=analyst7,
+                evidence_refs=(f"ev-{command_id}",))
+            review_ref = review["review_id"]
+        expectations, row54 = _expectations7(
+            command_kind, False, non_fade_pool)
+        _draft = _fields(
+            command_id=command_id, command_kind=command_kind,
+            queue_version_id=enq["queue_version_id"],
+            proposal_ref=prop["registration_id"],
+            proposal_version=proposal_kwargs["proposal_version"],
+            proposal_digest=proposal_kwargs["proposal_digest"],
+            submitter=builder7, binding=binding7,
+            target_domain=row54.target_domain,
+            affected_domains=row54.affected_domains,
+            review_ref=review_ref,
+            typed_payload=typed_payload,
+            companion_expectations=expectations,
+            business_date=business_date,
+            target_identity_key=target_identity_key)
+        svc7.register_draft(
+            draft_fields=_signed_fields7(_draft), builder=builder7)
+        if direct_ruling:
+            svc7.approve(
+                command_id=command_id, owner=approver7,
+                decision="APPROVED",
+                review_mode="OWNER_DIRECT_RULING",
+                direct_ruling_basis_refs=(f"basis-{command_id}",),
+                direct_ruling_declaration="pool direct ruling")
+        else:
+            svc7.approve(command_id=command_id, owner=approver7,
+                         decision="APPROVED")
+        return svc7.execute(command_id=command_id,
+                            executor=executor7, auditor=auditor7,
+                            builder=builder7)
+
+    def system_proposal7(pid, kind, module, digest_ch, **extra):
+        kwargs = {
+            "exact_key": ExactProposalKey(module, pid, "asset-v1"),
+            "proposal_kind": kind, "proposal_source_kind": "SYSTEM",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": module, "producer": producer7,
+        }
+        kwargs.update(extra)
+        return kwargs
+
+    def _tamper7(command_id, event_kind, field, value):
+        """Rewrite one field of a persisted ledger body; returns
+        the original body so the caller can restore it."""
+        from psycopg2.extras import Json as _Json7
+        rows = [r for r in store7.fetch_rows(
+            "domain_event_ledger", {"command_id": command_id})
+            if r["event_kind"] == event_kind]
+        assert len(rows) == 1, rows
+        victim = rows[0]
+        original = _body_of(victim)
+        body = dict(original)
+        body[field] = value
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("domain_event_ledger")} '
+                    "SET event_body = %s "
+                    "WHERE domain_event_id = %s",
+                    (_Json7(body), victim["domain_event_id"]))
+        return victim["domain_event_id"], original
+
+    def _restore7(event_id, original_body):
+        from psycopg2.extras import Json as _Json7
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("domain_event_ledger")} '
+                    "SET event_body = %s "
+                    "WHERE domain_event_id = %s",
+                    (_Json7(original_body), event_id))
+
+    def _tamper_baseline7(mutator):
+        """Mutate the persisted ACTIVE_POOL baseline payload;
+        returns the original payload for restore."""
+        from psycopg2.extras import Json as _Json7
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"})
+        assert len(rows) == 1, rows
+        row = rows[0]
+        payload = row["baseline_payload"]
+        if isinstance(payload, list):
+            payload = {k: v for k, v in payload}
+        original = _copy.deepcopy(payload)
+        mutator(payload)
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("initialization_baseline")} '
+                    "SET baseline_payload = %s "
+                    "WHERE baseline_id = %s",
+                    (_Json7(payload), row["baseline_id"]))
+        return row["baseline_id"], original
+
+    def _restore_baseline7(baseline_id, original_payload):
+        from psycopg2.extras import Json as _Json7
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("initialization_baseline")} '
+                    "SET baseline_payload = %s "
+                    "WHERE baseline_id = %s",
+                    (_Json7(original_payload), baseline_id))
+
+    def _expect_contract_error7(fn, label, detail):
+        try:
+            fn()
+        except CmdContractError:
+            results.append((label, "OK", detail))
+            return
+        except Exception as exc:  # noqa: BLE001 - bare-type audit
+            raise AssertionError(
+                f"{label}: bare {type(exc).__name__} escaped "
+                f"instead of CmdContractError: {exc!r}")
+        raise AssertionError(
+            f"{label}: expected CmdContractError, none raised")
+
+    _admit_fields7 = {
+        "command_id": "cmd-f7-admit-2",
+        "command_kind": "ADMIT_POOL_QUALIFICATION",
+        "proposal_ref": "prop-f7-admit-2",
+        "proposal_version": 1,
+        "business_effective_date": "2026-12-18",
+        "typed_payload": (
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE")),
+    }
+
+    # -- group 1: same-day churn tie on the previous segment ---
+    _qkey7_str = "000111.SZ|MAINLINE|cmd-test-ml-t|PATH_GENE"
+    out = chain7(
+        command_id="cmd-f7-exit-base",
+        command_kind="EXIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-exit-base", "EXIT_RECOMMENDED_MA10_BREAK",
+            "M11", "1", qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "1" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey7_str,
+                "target_qualification_segment_id": "qseg7-base"}},
+        typed_payload=(
+            ("target_qualification_segment_id", "qseg7-base"),
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("exit_reason", "EXIT_RECOMMENDED_MA10_BREAK")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    _registry_version7 = _latest_version7(
+        "REGISTRY_LIVE_IDENTITY")[0]
+    out = chain7(
+        command_id="cmd-f7-admit-1",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-admit-1", "ADMISSION_PROPOSED", "M11", "2",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "2" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey7_str,
+                "previous_qualification_segment_id": "qseg7-base"}},
+        typed_payload=(
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("identity_cycle_id", "cmd-test-ml-t:cycle-1"),
+            ("scope_version_ref", _t_scope_version),
+            ("registry_identity_ref", _registry_version7),
+            ("origin_attribution", "attr-fix7-admit-1")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    _admit1_rows7 = [r for r in store7.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f7-admit-1"
+        and r["event_kind"] == "POOL_QUALIFICATION_RECORD"]
+    assert len(_admit1_rows7) == 1, _admit1_rows7
+    _seg7_ledger = _body_of(_admit1_rows7[0])[
+        "qualification_segment_id"]
+    out = chain7(
+        command_id="cmd-f7-appoint",
+        command_kind="APPOINT_ROLE",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-appoint", "FIRST_TIME_LEADER_CANDIDATE",
+            "M10", "3"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "3" * 64,
+            "subject_key_parts": {
+                "mainline_id": "cmd-test-ml-t",
+                "identity_cycle_id": "cmd-test-ml-t:cycle-1",
+                "role_type": "FORMAL_LEADER",
+                "previous_tenure_id": None}},
+        typed_payload=(
+            ("mainline_id", "cmd-test-ml-t"),
+            ("role_type", "FORMAL_LEADER"),
+            ("new_stock_id", "000111.SZ"),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
+            ("evidence_refs", ("ev-f7-appoint",))),
+        target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    out = chain7(
+        command_id="cmd-f7-exit-ledger",
+        command_kind="EXIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-exit-ledger", "EXIT_RECOMMENDED_MA10_BREAK",
+            "M11", "4", qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "4" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey7_str,
+                "target_qualification_segment_id": _seg7_ledger}},
+        typed_payload=(
+            ("target_qualification_segment_id", _seg7_ledger),
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("exit_reason", "EXIT_RECOMMENDED_MA10_BREAK")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    # Both exited segments now carry the key with the SAME
+    # entry_trade_date 2026-12-18: the baseline segment (seeded
+    # first) and the ledger segment (admitted and exited the
+    # same day).  The unified tie rule -- greatest entry date,
+    # last inserted wins -- must name the LEDGER segment in the
+    # derivation context AND in the planned body alike.
+    out = chain7(
+        command_id="cmd-f7-admit-2",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-admit-2", "ADMISSION_PROPOSED", "M11", "5",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "5" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey7_str,
+                "previous_qualification_segment_id": _seg7_ledger}},
+        typed_payload=(
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("identity_cycle_id", "cmd-test-ml-t:cycle-1"),
+            ("scope_version_ref", _t_scope_version),
+            ("registry_identity_ref", _registry_version7),
+            ("origin_attribution", "attr-fix7-admit-2")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    _admit2_rows7 = [r for r in store7.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f7-admit-2"
+        and r["event_kind"] == "POOL_QUALIFICATION_RECORD"]
+    assert len(_admit2_rows7) == 1, _admit2_rows7
+    _admit2_body7 = _body_of(_admit2_rows7[0])
+    assert _admit2_body7[
+        "previous_qualification_segment_id"] == _seg7_ledger, \
+        _admit2_body7
+    results.append(("slice2-fix7-previous-tie-readmit", "OK",
+                    "same-day churn: baseline segment and ledger "
+                    "segment exited under one QualificationKey "
+                    "with equal entry dates; the re-admission "
+                    "applied and its previous segment is the "
+                    "LEDGER segment under the unified tie rule "
+                    "(group 1)"))
+
+    # -- group 4: separator bans at planning --------------------
+    out = chain7(
+        command_id="cmd-f7-admit-sep",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-admit-sep", "ADMISSION_PROPOSED", "M11", "6",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "6" * 64,
+            "subject_key_parts": {
+                "qualification_key":
+                    "000111.SZ|MAINLINE|MAINLINE|cmd-test-ml-t"
+                    "|PATH_GENE",
+                "previous_qualification_segment_id": None}},
+        typed_payload=(
+            ("stock_id", "000111.SZ|MAINLINE"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("identity_cycle_id", "cmd-test-ml-t:cycle-1"),
+            ("scope_version_ref", _t_scope_version),
+            ("registry_identity_ref", _registry_version7),
+            ("origin_attribution", "attr-fix7-admit-sep")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == "PAYLOAD_FIELD_MALFORMED", out
+    results.append(("slice2-fix7-admit-separator-blocked", "OK",
+                    "ADMIT naming stock_id '000111.SZ|MAINLINE' "
+                    "finalised BLOCKED PAYLOAD_FIELD_MALFORMED at "
+                    "planning, never an apply-time contract "
+                    "error (group 4)"))
+    out = chain7(
+        command_id="cmd-f7-establish-u",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-establish-u", "PROPOSE_NEW_MAINLINE", "M08",
+            "7", identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="cmd-test-ml-u"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "7" * 64,
+            "root_identity_refs": ("root-u1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-u1",)),
+            ("member_root_ids", ("root-u1",)),
+            ("member_stock_ids", ("x|MAINLINE",)),
+            ("mainline_id", "cmd-test-ml-u"),
+            ("evidence_refs", ("ev-f7-establish-u",))),
+        target_identity_key="cmd-test-ml-u")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == "PAYLOAD_FIELD_MALFORMED", out
+    results.append(("slice2-fix7-establish-separator-blocked",
+                    "OK",
+                    "ESTABLISH with member_stock_ids "
+                    "('x|MAINLINE',) finalised BLOCKED "
+                    "PAYLOAD_FIELD_MALFORMED at planning "
+                    "(group 4, source entrance)"))
+
+    # -- groups 2/3: derivation guards on persisted bodies ------
+    _eid, _orig = _tamper7(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id", ["qseg-x"])
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-derivation-pool-segment-id-type",
+        "pool body with a list qualification_segment_id is "
+        "refused with CmdContractError (group 3)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-exit-ledger", "POOL_EXIT_EVENT",
+        "qualification_segment_id", {"x": 1})
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-derivation-exit-segment-id-type",
+        "pool exit body with a dict qualification_segment_id "
+        "is refused with CmdContractError (group 3)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-appoint", "ROLE_TENURE",
+        "role_record_id", ["role-x"])
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-derivation-tenure-id-type",
+        "tenure body with a list role_record_id is refused "
+        "with CmdContractError (group 3)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD",
+        "entry_trade_date", 20261218)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-derivation-pool-entry-type",
+        "pool body with an int entry_trade_date is refused "
+        "with CmdContractError, never a bare comparison "
+        "TypeError (group 3)")
+    _restore7(_eid, _orig)
+    _eid, _orig = _tamper7(
+        "cmd-f7-admit-1", "POOL_QUALIFICATION_RECORD",
+        "record_kind", "POOL_QUALIFICATION_RECORD")
+    # Replace the whole event body with a non-dict JSON string.
+    from psycopg2.extras import Json as _Json7b
+    with store7._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE {store7._table("domain_event_ledger")} '
+                "SET event_body = %s "
+                "WHERE domain_event_id = %s",
+                (_Json7b("garbage-body"), _eid))
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-derivation-event-body-non-dict",
+        "a non-dict event body is refused with "
+        "CmdContractError, never a bare AttributeError "
+        "(group 3)")
+    _restore7(_eid, _orig)
+
+    def _drop_entry(payload):
+        payload["baseline_records"][0].pop("entry_trade_date")
+
+    _bid, _orig_payload = _tamper_baseline7(_drop_entry)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-baseline-entry-missing",
+        "baseline pool segment without entry_trade_date is "
+        "refused with CmdContractError at the derivation "
+        "entrance (group 2)")
+    from engines.cmd_engine.write_set import _reduce as _reduce7
+    _expect_contract_error7(
+        lambda: _reduce7(store7, binding7.binding_digest),
+        "slice2-fix7-baseline-entry-missing-reduce",
+        "the same tampered baseline payload is refused with "
+        "CmdContractError at the reduction entrance "
+        "(group 2, all entrances)")
+    _restore_baseline7(_bid, _orig_payload)
+
+    def _list_segment_id(payload):
+        payload["baseline_records"][0][
+            "qualification_segment_id"] = ["qseg7-base"]
+
+    _bid, _orig_payload = _tamper_baseline7(_list_segment_id)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-baseline-segment-id-type",
+        "baseline pool segment with a list "
+        "qualification_segment_id is refused with "
+        "CmdContractError, never a bare TypeError (group 2)")
+    _restore_baseline7(_bid, _orig_payload)
+
+    def _string_record(payload):
+        payload["baseline_records"][0] = "garbage-record"
+
+    _bid, _orig_payload = _tamper_baseline7(_string_record)
+    _expect_contract_error7(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix7-baseline-record-non-dict",
+        "a non-dict baseline record is refused with "
+        "CmdContractError, never a bare AttributeError "
+        "(group 2)")
+    _restore_baseline7(_bid, _orig_payload)
+
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

@@ -809,3 +809,129 @@ class FixRound6ResidualTest(unittest.TestCase):
         _validate_registry_baseline(
             None, binding, spec=spec, scope_spec=scope_spec,
             source_port=port)
+
+
+from engines.cmd_engine.write_set import (
+    _plan_registry_scope,
+    _segment_key,
+)
+
+
+class FixRound7ResidualTest(unittest.TestCase):
+    """Mira #15 comment 7865403430 (fix round 7): the pure legs
+    of residual groups 1, 3 and 4.  The store-bound legs
+    (derivation-context guards, the same-day previous tie
+    end-to-end, the ADMIT planning-stage separator ban) are
+    proven by the slice-2 DB probe."""
+
+    # -- group 3: _segment_key never raises a bare exception ---
+
+    def test_segment_key_missing_key_is_contract_error(self):
+        with self.assertRaises(CmdContractError):
+            _segment_key({})
+
+    def test_segment_key_non_dict_key_is_contract_error(self):
+        with self.assertRaises(CmdContractError):
+            _segment_key({"qualification_key": "000001.SZ"})
+        with self.assertRaises(CmdContractError):
+            _segment_key({"qualification_key": ["000001.SZ"]})
+
+    def test_segment_key_missing_field_is_contract_error(self):
+        with self.assertRaises(CmdContractError):
+            _segment_key({"qualification_key": {
+                "stock_id": "000001.SZ"}})
+
+    def test_segment_key_non_dict_body_is_contract_error(self):
+        with self.assertRaises(CmdContractError):
+            _segment_key(["qualification_key"])
+
+    def test_segment_key_string_missing_key_is_contract_error(self):
+        with self.assertRaises(CmdContractError):
+            _segment_key_string({})
+
+    # -- group 1: the shared previous-segment tie rule ---------
+
+    def _seg(self, entry, stock_id="000001.SZ"):
+        return {"qualification_key": {
+                    "stock_id": stock_id,
+                    "domain_type": "MAINLINE",
+                    "domain_id": "ml-x", "path_id": "PATH_GENE"},
+                "entry_trade_date": entry}
+
+    def test_previous_tie_goes_to_last_inserted(self):
+        from engines.cmd_engine.write_set import (
+            _previous_exited_segment)
+        segments = {"qseg-base": self._seg("2026-12-18"),
+                    "qseg-ledger": self._seg("2026-12-18")}
+        key = ("000001.SZ", "MAINLINE", "ml-x", "PATH_GENE")
+        self.assertEqual(
+            _previous_exited_segment(
+                segments, key, {"qseg-base", "qseg-ledger"}),
+            "qseg-ledger")
+
+    def test_previous_greatest_entry_wins_regardless_of_order(self):
+        from engines.cmd_engine.write_set import (
+            _previous_exited_segment)
+        segments = {"qseg-new": self._seg("2026-12-18"),
+                    "qseg-old": self._seg("2026-12-17")}
+        key = ("000001.SZ", "MAINLINE", "ml-x", "PATH_GENE")
+        self.assertEqual(
+            _previous_exited_segment(
+                segments, key, {"qseg-new", "qseg-old"}),
+            "qseg-new")
+
+    def test_previous_skips_active_and_other_keys(self):
+        from engines.cmd_engine.write_set import (
+            _previous_exited_segment)
+        segments = {
+            "qseg-active": self._seg("2026-12-18"),
+            "qseg-other": self._seg("2026-12-18",
+                                     stock_id="000002.SZ"),
+            "qseg-hit": self._seg("2026-12-17")}
+        key = ("000001.SZ", "MAINLINE", "ml-x", "PATH_GENE")
+        self.assertEqual(
+            _previous_exited_segment(
+                segments, key, {"qseg-other", "qseg-hit"}),
+            "qseg-hit")
+        self.assertIsNone(_previous_exited_segment(
+            segments, key, set()))
+
+    # -- group 4: ESTABLISH / RESTART member separator ban -----
+
+    def _registry_typed(self, **overrides):
+        typed = {
+            "member_root_ids": ("root-a",),
+            "member_stock_ids": ("000111.SZ",),
+            "canonical_subject_key": "root-a",
+            "source_asset_ref": "asset-x",
+            "source_version_ref": "v1",
+            "source_digest": "a" * 64,
+            "source_as_of": "2026-12-17T00:00:00+00:00",
+            "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+            "root_member_mapping_ref": "asset-x:mapping"}
+        typed.update(overrides)
+        return typed
+
+    def test_registry_scope_rejects_separator_in_members(self):
+        with self.assertRaises(Slice2Blocked):
+            _plan_registry_scope(
+                state=None, typed=self._registry_typed(
+                    member_stock_ids=("x|MAINLINE",)),
+                business_date="2026-12-18", mainline_id="ml-x",
+                cycle_id="ml-x:cycle-1", scope_version="sv1")
+        with self.assertRaises(Slice2Blocked):
+            _plan_registry_scope(
+                state=None, typed=self._registry_typed(
+                    member_root_ids=("root|a",)),
+                business_date="2026-12-18", mainline_id="ml-x",
+                cycle_id="ml-x:cycle-1", scope_version="sv1")
+
+    def test_registry_scope_clean_members_pass(self):
+        registry_body, scope_body = _plan_registry_scope(
+            state=None, typed=self._registry_typed(),
+            business_date="2026-12-18", mainline_id="ml-x",
+            cycle_id="ml-x:cycle-1", scope_version="sv1")
+        self.assertEqual(scope_body["member_stock_ids"],
+                         ["000111.SZ"])
+        self.assertEqual(
+            registry_body["canonical_subject_key"], "root-a")

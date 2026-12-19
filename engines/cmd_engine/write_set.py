@@ -363,10 +363,29 @@ def _segment_key(body):
     record body, read from the structured qualification_key
     field (fix round 5 item 1.4: every downstream read point
     goes through this one reader, never the former flat
-    stock_id / domain_type / domain_id / path_id body fields)."""
+    stock_id / domain_type / domain_id / path_id body fields).
+
+    Fix round 7 group 3: a body without a structured
+    qualification_key, a non-dict key, or a key missing one
+    of the four fields is a CmdContractError -- the reader
+    never lets a bare KeyError / TypeError escape, whatever
+    shape a persisted body was tampered into."""
+    if not isinstance(body, dict) or \
+            not isinstance(body.get("qualification_key"), dict):
+        raise CmdContractError(
+            "SS2.10.1:pool record body carries no structured "
+            "qualification_key record; the key reader fails "
+            "closed")
     key = body["qualification_key"]
-    fields = (key["stock_id"], key["domain_type"],
-              key["domain_id"], key["path_id"])
+    fields = []
+    for field in ("stock_id", "domain_type", "domain_id",
+                  "path_id"):
+        if field not in key:
+            raise CmdContractError(
+                "SS2.10.1:qualification_key carries no "
+                f"{field}; the key reader fails closed")
+        fields.append(key[field])
+    fields = tuple(fields)
     # Fix round 6 item 7 (the review's either/or, resolved to
     # the separator-ban leg): the projection string joins the
     # four fields with "|", which is injective only over
@@ -383,6 +402,58 @@ def _segment_key(body):
             "projection key encoding is injective only over "
             "separator-free fields")
     return fields
+
+
+def _previous_exited_segment(segments, key, exited_ids):
+    """The SS2.10.2 previous segment of an admission, under
+    the ONE tie rule (fix round 7 group 1) that the
+    derivation context and the ADMIT planner both read:
+    among the exited segments carrying the admission
+    QualificationKey, the previous segment is the one with
+    the greatest entry_trade_date; ties are broken by state
+    insertion order -- baseline segments seed first, then
+    ledger segments in application order -- with the LAST
+    inserted winning.  The round-6 shapes disagreed on a
+    same-day tie (the derivation kept the first maximum
+    under a strictly-greater comparison, the planner took
+    the sorted last), so a legal same-day churn admission
+    derived one previous segment and planned another and
+    finalised EFFECT_BODY_MISMATCH."""
+    previous = None
+    previous_entry = None
+    for segment_id, body in segments.items():
+        if segment_id not in exited_ids:
+            continue
+        if _segment_key(body) != key:
+            continue
+        entry = body["entry_trade_date"]
+        if previous is None or entry >= previous_entry:
+            previous = segment_id
+            previous_entry = entry
+    return previous
+
+
+def _require_baseline_pool_segment(record):
+    """Fix round 7 group 2: the shape a persisted baseline
+    ACTIVE_POOL record must carry before ANY entrance (the
+    reduction seeding in _reduce, the derivation seeding in
+    the ledger service) may read it: a dict whose
+    qualification_segment_id and entry_trade_date are
+    strings and whose qualification_key passes the one key
+    reader.  Anything else is a CmdContractError -- a
+    tampered persisted baseline payload fails closed at
+    every entrance, never a bare KeyError / TypeError."""
+    if not isinstance(record, dict):
+        raise CmdContractError(
+            "SS2.14:a baseline ACTIVE_POOL record is not a "
+            "record dict; the entrance fails closed")
+    if type(record.get("qualification_segment_id")) is not str or \
+            type(record.get("entry_trade_date")) is not str:
+        raise CmdContractError(
+            "SS2.14:a baseline ACTIVE_POOL record carries a "
+            "missing or mistyped qualification_segment_id / "
+            "entry_trade_date; the entrance fails closed")
+    _segment_key(record)
 
 
 def _segment_key_string(body):
@@ -445,6 +516,13 @@ def _reduce(store, binding_digest: str) -> dict:
                         "fails closed")
                 scope_baseline_records.append(record)
             else:
+                # Fix round 7 group 2 (all entrances): the
+                # baseline pool segment entrance carries the
+                # same guard as the derivation entrance -- a
+                # malformed persisted record fails closed with
+                # CmdContractError, never a bare KeyError /
+                # TypeError from the seeding read.
+                _require_baseline_pool_segment(record)
                 state["pool_segments"][
                     record["qualification_segment_id"]] = record
     # Fix round 4 item 1: the current Registry body of each
@@ -880,6 +958,20 @@ def _plan_registry_scope(*, state, typed, business_date, mainline_id,
                          identity_status=None):
     roots = _refs(typed, "member_root_ids")
     stocks = _refs(typed, "member_stock_ids")
+    # Fix round 7 group 4 (payload entrance): a member id
+    # carrying the "|" QualificationKey separator is refused
+    # here, where the Scope member set is born -- the round-6
+    # shape admitted such a member, every later ADMIT of it
+    # then built a separator-carrying key, and the command
+    # died at the apply-time projection insert with a bare
+    # contract error and a rolled-back transaction instead
+    # of finalising BLOCKED at planning.
+    if any("|" in member for member in roots + stocks):
+        raise Slice2Blocked(
+            "PAYLOAD_FIELD_MALFORMED",
+            "SS2.6.1:member_root_ids / member_stock_ids "
+            "must be free of the '|' QualificationKey "
+            "separator")
     # SS2.5.1 / SS2.6.1 (fix round 5 item 1): the Registry body
     # is the design eight-field set -- canonical_subject_key in,
     # member_root_ids and business_effective_date out (the Root
@@ -1860,6 +1952,23 @@ def _plan_pool(ctx):
                 "SS2.10.2:scope_version_ref must equal the companion "
                 "ScopeRecord.scope_version")
         stock_id = _req_str(typed, "stock_id")
+        # Fix round 7 group 4 (payload entrance): the two
+        # free-form QualificationKey fields are refused at
+        # planning when they carry the "|" projection
+        # separator -- domain_type and path_id are closed sets
+        # below, separator-free by construction.  The round-6
+        # shape let a separator-carrying member through the
+        # Scope membership check (the member itself carried
+        # the separator, admitted by the unguarded ESTABLISH
+        # entrance) and the command died at the apply-time
+        # projection insert with a bare contract error and a
+        # rolled-back transaction instead of finalising
+        # BLOCKED here.
+        if "|" in stock_id or "|" in mainline_id:
+            raise Slice2Blocked(
+                "PAYLOAD_FIELD_MALFORMED",
+                "SS2.10.1:stock_id / domain_id must be free "
+                "of the '|' QualificationKey separator")
         if stock_id not in scope["member_stock_ids"]:
             raise Slice2Blocked(
                 "STOCK_NOT_IN_SCOPE",
@@ -1876,14 +1985,12 @@ def _plan_pool(ctx):
                 raise Slice2Blocked(
                     "POOL_SEGMENT_ALREADY_ACTIVE",
                     "SS2.10.2:one active segment per QualificationKey")
-        previous_id = None
-        exited = [b for b in state["pool_segments"].values()
-                  if _segment_key(b) == key
-                  and b["qualification_segment_id"] in state["pool_exits"]]
-        if exited:
-            previous_id = sorted(
-                exited, key=lambda b: b["entry_trade_date"])[-1][
-                    "qualification_segment_id"]
+        # Fix round 7 group 1: the previous segment is read
+        # through the shared _previous_exited_segment rule, so
+        # the planned body can never disagree with the
+        # derivation context on a same-day entry-date tie.
+        previous_id = _previous_exited_segment(
+            state["pool_segments"], key, state["pool_exits"])
         segment_id = _uid("qseg")
         registry_version = ctx["latest_snapshot_version"](
             "REGISTRY_LIVE_IDENTITY")
@@ -3339,14 +3446,21 @@ def _validate_baseline_body_values(domain, kind, record):
                 "effective Scope and must carry valid_to None")
         for field in ("member_root_ids", "member_stock_ids"):
             members = record.get(field)
+            # Fix round 7 group 4 (same entrance, baseline
+            # side): a member id carrying the "|" key
+            # separator is refused here too, so a tampered
+            # persisted baseline Scope cannot smuggle a
+            # separator-carrying member past the payload
+            # entrance the planning refusal guards.
             if not isinstance(members, (list, tuple)) or \
                     not members or any(
-                        type(m) is not str or not m
+                        type(m) is not str or not m or "|" in m
                         for m in members) or \
                     tuple(sorted(set(members))) != tuple(members):
                 raise CmdContractError(
                     f"SS2.6.1:baseline SCOPE {field} must be a "
-                    "non-empty sorted-unique string set")
+                    "non-empty sorted-unique string set free "
+                    "of the '|' separator")
         if record.get("scope_members_verified") is not True:
             raise CmdContractError(
                 "SS2.6.1:baseline SCOPE scope_members_verified "
