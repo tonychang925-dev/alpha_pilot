@@ -2082,6 +2082,115 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "materialised once; the persisted baseline "
                     "carries the validated 3 records"))
 
+    # Fix round 6 registration negatives (items 1 / 7 / 8):
+    # the canonical-membership legs of five-point checks 1
+    # and 3, the duplicate-QualificationKey refusal and the
+    # is_effective registration requirement, each on its own
+    # fresh environment via _neg_svc.
+    # (a) backing record canonical root-z against the attested
+    # roots (root-h1, root-h2): refused at five-point check 1.
+    specs_w = _copy.deepcopy(domain_specs)
+    _reg_w = specs_w["REGISTRY_LIVE_IDENTITY"]
+    assert _reg_w["records"][0]["mainline_id"] == "ml-hist-1"
+    _reg_w["records"][0]["canonical_subject_key"] = "root-z"
+    _reg_w["source_fact_bodies"][0] = _mk_fact(
+        "REGISTRY_LIVE_IDENTITY", ("ml-hist-1",), "ml-hist-1",
+        _reg_w["records"][0])
+    _neg_w, _neg_builder_w = _neg_svc("neg-backingcanon")
+    _expect_error(
+        lambda: _neg_w.register_initialization_baselines(
+            actor=_neg_builder_w,
+            run_scope=f"{run_scope}-neg-backingcanon",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-backingcanon",
+            domain_specs=specs_w),
+        "slice2-fix6-baselines-backing-canonical-refused",
+        results, must_contain="not a member of the attested")
+    # (b) Live record canonical root-z against its paired
+    # Scope roots (root-bl1, root-bl2): refused at check 3.
+    specs_y = _copy.deepcopy(domain_specs)
+    _reg_y = specs_y["REGISTRY_LIVE_IDENTITY"]
+    assert _reg_y["records"][1]["mainline_id"] == "ml-base-live"
+    assert _reg_y["records"][1]["is_live"] is True
+    _reg_y["records"][1]["canonical_subject_key"] = "root-z"
+    _reg_y["source_fact_bodies"][1] = _mk_fact(
+        "REGISTRY_LIVE_IDENTITY", ("ml-base-live",),
+        "ml-base-live", _reg_y["records"][1])
+    _neg_y, _neg_builder_y = _neg_svc("neg-livecanon")
+    _expect_error(
+        lambda: _neg_y.register_initialization_baselines(
+            actor=_neg_builder_y,
+            run_scope=f"{run_scope}-neg-livecanon",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-livecanon",
+            domain_specs=specs_y),
+        "slice2-fix6-baselines-live-canonical-refused",
+        results, must_contain="not a member of its paired Scope")
+    # (c) two baseline pool records carrying the same
+    # QualificationKey under different segment ids: refused
+    # at the shape check (item 7).
+    _pool_q6a = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg6-dup-a",
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": "000001.SZ", "domain_type": "MAINLINE",
+            "domain_id": "ml-base-live", "path_id": "PATH_GENE"},
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr",
+        "related_observation_ref": None,
+        "scope_version_ref":
+            "scope:ml-base-live:ml-base-live:cycle-1:v1",
+        "identity_cycle_id": "ml-base-live:cycle-1",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0",
+        "is_effective": True,
+    }
+    _pool_q6b = dict(
+        _pool_q6a, qualification_segment_id="qseg6-dup-b")
+    specs_z = _copy.deepcopy(domain_specs)
+    specs_z["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS",
+        "records": [_pool_q6a, _pool_q6b],
+        "source_asset_refs": ("asset-pool-1",),
+        "source_digests": (_asset_digest("asset-pool-1"),),
+        "baseline_coverage": _COVERAGE,
+    }
+    _neg_z, _neg_builder_z = _neg_svc("neg-dupqkey")
+    _expect_error(
+        lambda: _neg_z.register_initialization_baselines(
+            actor=_neg_builder_z,
+            run_scope=f"{run_scope}-neg-dupqkey",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-dupqkey",
+            domain_specs=specs_z),
+        "slice2-fix6-baselines-duplicate-qkey-refused",
+        results, must_contain="same qualification_key")
+    # (d) a baseline pool record with is_effective False:
+    # refused at registration (item 8; the registrar-side
+    # choice of the review's either/or).
+    _pool_q6c = dict(
+        _pool_q6a, qualification_segment_id="qseg6-off",
+        is_effective=False)
+    specs_z2 = _copy.deepcopy(domain_specs)
+    specs_z2["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS",
+        "records": [_pool_q6c],
+        "source_asset_refs": ("asset-pool-1",),
+        "source_digests": (_asset_digest("asset-pool-1"),),
+        "baseline_coverage": _COVERAGE,
+    }
+    _neg_z2, _neg_builder_z2 = _neg_svc("neg-noteffective")
+    _expect_error(
+        lambda: _neg_z2.register_initialization_baselines(
+            actor=_neg_builder_z2,
+            run_scope=f"{run_scope}-neg-noteffective",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-noteffective",
+            domain_specs=specs_z2),
+        "slice2-fix6-baselines-pool-not-effective-refused",
+        results, must_contain="is_effective")
+
     # Fix round 4 item 3: the three source-port fail-closed
     # legs have production code (round 3 item 4) but no probe
     # regression steps; each leg now has one, so a later
@@ -3421,6 +3530,519 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "same application with the record list reversed "
         "(oldest listed first): the positive path is "
         "order-independent too"))
+
+    # =====================================================================
+    # Fix round 6 dedicated environment (own schema): items 2,
+    # 3, 4 and 5 end-to-end.
+    #   cmd-test-ml-p: baseline Live identity whose BASELINE
+    #     pool segment qseg6-base is exited and re-admitted
+    #     under the same QualificationKey (item 3: the derived
+    #     previous segment must be the baseline segment).
+    #   cmd-test-ml-q: established, live-exited, then its exit
+    #     Registry body is tampered to canonical None; the
+    #     RESTART must fail closed (item 2).
+    #   cmd-test-ml-r: ESTABLISH with a whitespace-only
+    #     source_asset_ref finalises BLOCKED (item 5).
+    #   Item 4 closes the section: two persisted-body tampers
+    #     driven straight at svc6._derivation_context.
+    # =====================================================================
+    store6 = CmdLedgerStore(schema=f"{schema}6")
+    if store6.schema_exists():
+        raise SchemaExistsError(
+            f"schema {schema}6 already exists; the slice-2 "
+            "probe refuses to rerun over preserved evidence")
+    store6.create_schema_and_tables()
+    binding6 = store6.derive_environment_binding(
+        "ISOLATED", f"{run_scope}-fix6")
+    _ASSETS6 = {"asset-hist-6": ()}
+
+    def _source_asset_port6(ref, digest):
+        identities = _ASSETS6.get(ref)
+        if identities is None:
+            return None
+        return {"historical_identities": identities}
+
+    svc6 = CmdChainService(
+        store6, binding6, calendar_port=calendar_port,
+        source_asset_port=_source_asset_port6)
+    scope6 = binding6.binding_digest
+    seed6_fields = {
+        "allowed_formal_history_domains": (),
+        "credential_binding_ref": "cred-registrar-6",
+        "db_role_name": "role_registrar-6",
+        "environment_scope": scope6,
+        "identity_provider_ref": "isolated-probe-idp",
+        "identity_registration_id": "idir-seed-registrar-6",
+        "principal_id": "registrar-6",
+        "principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "verified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    seed6_row = dict(seed6_fields)
+    seed6_row["allowed_formal_history_domains"] = []
+    seed6_row["registration_digest"] = digest_of(
+        "TrustedIdentityRegistration", seed6_fields)
+    store6.insert_row("trusted_identity_registration", seed6_row)
+    registrar6 = {"principal_id": "registrar-6",
+                  "principal_kind": "CMD_IDENTITY_REGISTRAR",
+                  "identity_registration_id": "idir-seed-registrar-6"}
+
+    def ident6(pid, kind):
+        return svc6.register_identity(
+            principal_id=pid, principal_kind=kind,
+            environment_scope=scope6, db_role_name=f"role_{pid}",
+            credential_binding_ref=f"cred-{pid}",
+            identity_provider_ref="isolated-probe-idp",
+            registrar=registrar6)
+
+    producer6 = ident6("producer-6", "SYSTEM_PROPOSAL_PRODUCER")
+    manual6 = ident6("manual-6", "MANUAL_PROPOSER")
+    builder6 = ident6("builder-6", "CMD_DRAFT_BUILDER")
+    analyst6 = ident6("analyst-6", "ANALYST_REVIEWER")
+    approver6 = ident6("approver-6", "OWNER_APPROVER")
+    executor6 = ident6("executor-6", "CMD_EXECUTOR")
+    auditor6 = ident6("auditor-6", "CMD_FAILURE_AUDITOR")
+
+    _p_scope_version = "scope:cmd-test-ml-p:cmd-test-ml-p:cycle-1:v1"
+    _p_live = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "cmd-test-ml-p",
+        "canonical_subject_key": "root-p1",
+        "identity_cycle_id": "cmd-test-ml-p:cycle-1",
+        "is_live": True,
+        "identity_status": "confirmed",
+        "current_scope_version": _p_scope_version,
+        "valid_from": "2026-12-17",
+        "valid_to": None,
+    }
+    _p_scope = {
+        "record_kind": "SCOPE_RECORD",
+        "mainline_id": "cmd-test-ml-p",
+        "identity_cycle_id": "cmd-test-ml-p:cycle-1",
+        "scope_version": _p_scope_version,
+        "member_root_ids": ["root-p1"],
+        "member_stock_ids": ["000111.SZ", "600999.SH"],
+        "scope_members_verified": True,
+        "member_overrides": [],
+        "source_asset_ref": "asset-scope-6",
+        "source_version_ref": "v1",
+        "source_digest": _asset_digest("asset-scope-6"),
+        "source_as_of": "2026-12-17T00:00:00+00:00",
+        "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+        "root_member_mapping_ref": "asset-scope-6:mapping",
+        "valid_from": "2026-12-17",
+        "valid_to": None,
+    }
+    _qkey6 = {"stock_id": "000111.SZ", "domain_type": "MAINLINE",
+              "domain_id": "cmd-test-ml-p", "path_id": "PATH_GENE"}
+    _seg6_base = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg6-base",
+        "previous_qualification_segment_id": None,
+        "qualification_key": dict(_qkey6),
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr-fix6-base",
+        "related_observation_ref": None,
+        "scope_version_ref": _p_scope_version,
+        "identity_cycle_id": "cmd-test-ml-p:cycle-1",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "is_effective": True,
+    }
+    specs6 = {
+        "REGISTRY_LIVE_IDENTITY": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [_p_live],
+            "source_asset_refs": ("asset-hist-6",),
+            "source_digests": (source_asset_content_digest(
+                "asset-hist-6", ()),),
+            "historical_entries": [],
+            "source_enum_keys": [],
+            "source_fact_bodies": [_mk_fact(
+                "REGISTRY_LIVE_IDENTITY", ("cmd-test-ml-p",),
+                "cmd-test-ml-p", _p_live)],
+            "baseline_coverage": _COVERAGE,
+        },
+        "LIVE_SCOPE": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [_p_scope],
+            "source_asset_refs": ("asset-scope-6",),
+            "source_digests": (_asset_digest("asset-scope-6"),),
+            "source_fact_bodies": [_mk_fact(
+                "LIVE_SCOPE", ("cmd-test-ml-p",),
+                _p_scope_version, _p_scope)],
+            "baseline_coverage": _COVERAGE,
+        },
+        "PRIOR_ROLE_T_MINUS_1": _copy.deepcopy(
+            domain_specs["PRIOR_ROLE_T_MINUS_1"]),
+        "SAME_DAY_ROLE_AS_OF_T": _copy.deepcopy(
+            domain_specs["SAME_DAY_ROLE_AS_OF_T"]),
+        "ACTIVE_POOL_T_MINUS_1": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": [_seg6_base],
+            "source_asset_refs": ("asset-pool-6",),
+            "source_digests": (_asset_digest("asset-pool-6"),),
+            "source_fact_bodies": [_mk_fact(
+                "ACTIVE_POOL_T_MINUS_1",
+                ("000111.SZ", "MAINLINE", "cmd-test-ml-p",
+                 "PATH_GENE"),
+                "qseg6-base", _seg6_base)],
+            "baseline_coverage": _COVERAGE,
+        },
+        "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-6"),
+        "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-6"),
+    }
+    baselines6 = svc6.register_initialization_baselines(
+        actor=builder6, run_scope=f"{run_scope}-fix6",
+        trade_date="2026-12-17",
+        initialization_manifest_id="init-manifest-fix6",
+        domain_specs=specs6)
+    assert len(baselines6) == 7
+    results.append(("slice2-fix6-baselines", "OK",
+                    "dedicated fix6 environment initialized "
+                    "(baseline Live identity cmd-test-ml-p with "
+                    "one baseline pool segment qseg6-base)"))
+
+    def _latest_version6(domain):
+        rows = store6.fetch_rows(
+            "snapshot_version_registry", {"snapshot_domain": domain})
+        if not rows:
+            return None, None
+        row = sorted(rows, key=lambda r: r["revision"])[-1]
+        env_row = store6.fetch_one(
+            "formal_history_snapshot",
+            {"snapshot_domain": domain,
+             "snapshot_version": row["snapshot_version"]})
+        return row["snapshot_version"], env_row["snapshot"][
+            "trade_date"]
+
+    def _expectations6(command_kind, fade_pool_exit, non_fade_pool):
+        row54 = derive_section54_row(
+            command_kind, exit_pool_fade_reason=fade_pool_exit,
+            exit_live_non_fade_with_active_pool=non_fade_pool)
+        expectations = []
+        for domain in row54.produced_snapshot_domains:
+            parent, _td = _latest_version6(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "PRODUCED_IN_TRANSACTION", "APPLIED_LOCAL_DATE",
+                None, None, parent, "SAME_LEDGER_AS_OF"))
+        for domain in row54.carried_companion_domains:
+            version, trade_date = _latest_version6(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "CARRIED_VERSION", "EXPLICIT_DATE",
+                trade_date, version, None,
+                "CARRIED_PRIOR_WATERMARK"))
+        return tuple(expectations), row54
+
+    def _signed_fields6(fields):
+        fields["expected_effect_specs"] = spec_signature(
+            fields["command_kind"], fields["typed_payload"],
+            business_effective_date=fields[
+                "business_effective_date"],
+            derivation_context=svc6._derivation_context(fields))
+        _inc, _exc = DIGEST_KEY_SETS["CMD-COMMAND-DIGEST-v1"]
+        fields["draft_digest"] = digest_of(
+            "CMD-COMMAND-DIGEST-v1", {k: fields[k] for k in _inc})
+        return fields
+
+    def chain6(*, command_id, command_kind, proposal_kwargs,
+               enqueue_kwargs, typed_payload,
+               business_date=date(2026, 12, 18),
+               direct_ruling=False, non_fade_pool=False,
+               target_identity_key="mainline-probe-1"):
+        typed_payload = _with_scope_defaults(
+            command_kind, typed_payload)
+        prop = svc6.register_proposal(**proposal_kwargs)
+        enq = svc6.enqueue(
+            command_kind=command_kind,
+            proposal_ref=prop["registration_id"], actor=builder6,
+            **enqueue_kwargs)
+        review_ref = None
+        if not direct_ruling:
+            review = svc6.submit_review(
+                proposal_ref=prop["registration_id"],
+                proposal_version=proposal_kwargs["proposal_version"],
+                proposal_digest=proposal_kwargs["proposal_digest"],
+                decision="CONFIRMED", reviewer=analyst6,
+                evidence_refs=(f"ev-{command_id}",))
+            review_ref = review["review_id"]
+        expectations, row54 = _expectations6(
+            command_kind, False, non_fade_pool)
+        _draft = _fields(
+            command_id=command_id, command_kind=command_kind,
+            queue_version_id=enq["queue_version_id"],
+            proposal_ref=prop["registration_id"],
+            proposal_version=proposal_kwargs["proposal_version"],
+            proposal_digest=proposal_kwargs["proposal_digest"],
+            submitter=builder6, binding=binding6,
+            target_domain=row54.target_domain,
+            affected_domains=row54.affected_domains,
+            review_ref=review_ref,
+            typed_payload=typed_payload,
+            companion_expectations=expectations,
+            business_date=business_date,
+            target_identity_key=target_identity_key)
+        svc6.register_draft(
+            draft_fields=_signed_fields6(_draft), builder=builder6)
+        if direct_ruling:
+            svc6.approve(
+                command_id=command_id, owner=approver6,
+                decision="APPROVED",
+                review_mode="OWNER_DIRECT_RULING",
+                direct_ruling_basis_refs=(f"basis-{command_id}",),
+                direct_ruling_declaration="pool direct ruling")
+        else:
+            svc6.approve(command_id=command_id, owner=approver6,
+                         decision="APPROVED")
+        return svc6.execute(command_id=command_id,
+                            executor=executor6, auditor=auditor6,
+                            builder=builder6)
+
+    def system_proposal6(pid, kind, module, digest_ch, **extra):
+        kwargs = {
+            "exact_key": ExactProposalKey(module, pid, "asset-v1"),
+            "proposal_kind": kind, "proposal_source_kind": "SYSTEM",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": module, "producer": producer6,
+        }
+        kwargs.update(extra)
+        return kwargs
+
+    def manual_proposal6(command_kind, pid, digest_ch, subject_ref):
+        mp = svc6.register_manual_proposal(
+            command_kind=command_kind, proposer=manual6,
+            physical_subject_ref=subject_ref,
+            payload={"note": f"slice2-{pid}"},
+            payload_digest=digest_ch * 64,
+            evidence_refs=(f"ev-{pid}",))
+        kwargs = {
+            "exact_key": ExactProposalKey(
+                "MANUAL_PROPOSER", pid, mp["manual_proposal_id"]),
+            "proposal_kind": command_kind,
+            "proposal_source_kind": "MANUAL",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": "MANUAL_PROPOSER",
+            "producer": manual6,
+            "target_identity_key": subject_ref,
+        }
+        return kwargs, mp
+
+    def _tamper6(command_id, event_kind, field, value):
+        from psycopg2.extras import Json as _Json6
+        rows = [r for r in store6.fetch_rows(
+            "domain_event_ledger", {"command_id": command_id})
+            if r["event_kind"] == event_kind]
+        assert len(rows) == 1, rows
+        victim = rows[0]
+        body = dict(_body_of(victim))
+        body[field] = value
+        with store6._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store6._table("domain_event_ledger")} '
+                    "SET event_body = %s "
+                    "WHERE domain_event_id = %s",
+                    (_Json6(body), victim["domain_event_id"]))
+
+    # -- item 3: exit the baseline segment, re-admit the key --
+    _qkey6_str = "000111.SZ|MAINLINE|cmd-test-ml-p|PATH_GENE"
+    out = chain6(
+        command_id="cmd-f6-exit-base",
+        command_kind="EXIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal6(
+            "prop-f6-exit-base", "EXIT_RECOMMENDED_MA10_BREAK",
+            "M11", "6", qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "6" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey6_str,
+                "target_qualification_segment_id": "qseg6-base"}},
+        typed_payload=(
+            ("target_qualification_segment_id", "qseg6-base"),
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-p"),
+            ("path_id", "PATH_GENE"),
+            ("exit_reason", "EXIT_RECOMMENDED_MA10_BREAK")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-p")
+    assert out["state"] == "APPLIED", out
+    _registry_version6 = _latest_version6(
+        "REGISTRY_LIVE_IDENTITY")[0]
+    out = chain6(
+        command_id="cmd-f6-readmit",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal6(
+            "prop-f6-readmit", "ADMISSION_PROPOSED", "M11", "7",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "7" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey6_str,
+                "previous_qualification_segment_id": "qseg6-base"}},
+        typed_payload=(
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-p"),
+            ("path_id", "PATH_GENE"),
+            ("identity_cycle_id", "cmd-test-ml-p:cycle-1"),
+            ("scope_version_ref", _p_scope_version),
+            ("registry_identity_ref", _registry_version6),
+            ("origin_attribution", "attr-fix6-readmit")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-p")
+    assert out["state"] == "APPLIED", out
+    _admit_rows6 = [r for r in store6.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f6-readmit"
+        and r["event_kind"] == "POOL_QUALIFICATION_RECORD"]
+    assert len(_admit_rows6) == 1, _admit_rows6
+    _admit_body6 = _body_of(_admit_rows6[0])
+    assert _admit_body6[
+        "previous_qualification_segment_id"] == "qseg6-base", \
+        _admit_body6
+    results.append(("slice2-fix6-baseline-segment-readmit", "OK",
+                    "EXIT_POOL of the baseline segment then "
+                    "ADMIT under the same QualificationKey "
+                    "applied; the new segment's derived "
+                    "previous_qualification_segment_id is the "
+                    "BASELINE segment qseg6-base (item 3)"))
+
+    # -- item 5: ESTABLISH with a whitespace-only source ref --
+    out = chain6(
+        command_id="cmd-f6-establish-r",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal6(
+            "prop-f6-establish-r", "PROPOSE_NEW_MAINLINE", "M08",
+            "b", identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="cmd-test-ml-r"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "b" * 64,
+            "root_identity_refs": ("root-r1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-r1",)),
+            ("member_root_ids", ("root-r1",)),
+            ("member_stock_ids", ("000111.SZ",)),
+            ("mainline_id", "cmd-test-ml-r"),
+            ("source_asset_ref", " "),
+            ("evidence_refs", ("ev-f6-establish-r",))),
+        target_identity_key="cmd-test-ml-r")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == "PAYLOAD_FIELD_MALFORMED", out
+    results.append(("slice2-fix6-blank-source-ref-blocked", "OK",
+                    "ESTABLISH with source_asset_ref ' ' "
+                    "finalised BLOCKED PAYLOAD_FIELD_MALFORMED "
+                    "(item 5: payload refs are non-blank, "
+                    "matching the baseline side)"))
+
+    # -- item 2: RESTART off a canonical-less original ---------
+    out = chain6(
+        command_id="cmd-f6-establish-q",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal6(
+            "prop-f6-establish-q", "PROPOSE_NEW_MAINLINE", "M08",
+            "8", identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="cmd-test-ml-q"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "8" * 64,
+            "root_identity_refs": ("root-q1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-q1",)),
+            ("member_root_ids", ("root-q1",)),
+            ("member_stock_ids", ("000111.SZ",)),
+            ("mainline_id", "cmd-test-ml-q"),
+            ("evidence_refs", ("ev-f6-establish-q",))),
+        target_identity_key="cmd-test-ml-q")
+    assert out["state"] == "APPLIED", out
+    kwargs_q, _mp_q = manual_proposal6(
+        "EXIT_LIVE", "prop-f6-exitlive-q", "9", "cmd-test-ml-q")
+    out = chain6(
+        command_id="cmd-f6-exitlive-q", command_kind="EXIT_LIVE",
+        proposal_kwargs=kwargs_q,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "9" * 64,
+            "subject_key_parts": {
+                "mainline_id": "cmd-test-ml-q",
+                "identity_cycle_id": "cmd-test-ml-q:cycle-1"}},
+        typed_payload=(
+            ("mainline_id", "cmd-test-ml-q"),
+            ("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
+            ("active_pool_segment_ids", ()),
+            ("evidence_refs", ("ev-f6-exitlive-q",))),
+        target_identity_key="cmd-test-ml-q")
+    assert out["state"] == "APPLIED", out
+    _exit_rows_q = [r for r in store6.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f6-exitlive-q"
+        and r["event_kind"] == "REGISTRY_RECORD"]
+    assert len(_exit_rows_q) == 1, _exit_rows_q
+    _exit_event_q = _exit_rows_q[0]["domain_event_id"]
+    _tamper6("cmd-f6-exitlive-q", "REGISTRY_RECORD",
+             "canonical_subject_key", None)
+    out = chain6(
+        command_id="cmd-f6-restart-q",
+        command_kind="RESTART_MAINLINE",
+        proposal_kwargs=system_proposal6(
+            "prop-f6-restart-q", "PROPOSE_HISTORICAL_RESTART",
+            "M08", "a",
+            identity_classification="HISTORICAL_RESTART",
+            recommendation_action="PROPOSE_HISTORICAL_RESTART",
+            target_identity_key="cmd-test-ml-q"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "a" * 64,
+            "subject_key_parts": {
+                "mainline_id": "cmd-test-ml-q",
+                "previous_identity_cycle_id":
+                    "cmd-test-ml-q:cycle-1",
+                "previous_exit_event_id": _exit_event_q}},
+        typed_payload=(
+            ("mainline_id", "cmd-test-ml-q"),
+            ("identity_cycle_id", "cmd-test-ml-q:cycle-2"),
+            ("root_identity_refs", ("root-q1",)),
+            ("member_root_ids", ("root-q1",)),
+            ("member_stock_ids", ("000111.SZ",)),
+            ("evidence_refs", ("ev-f6-restart-q",))),
+        target_identity_key="cmd-test-ml-q")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "CANONICAL_SUBJECT_KEY_ORIGINAL_MISSING", out
+    results.append((
+        "slice2-fix6-restart-original-canonical-missing", "OK",
+        "RESTART whose original Registry body carries "
+        "canonical_subject_key None finalised BLOCKED "
+        "CANONICAL_SUBJECT_KEY_ORIGINAL_MISSING (item 2: no "
+        "field-absence exemption)"))
+
+    # -- item 4: derivation-context body discipline ------------
+    _admit_fields6 = {
+        "command_id": "cmd-f6-readmit",
+        "command_kind": "ADMIT_POOL_QUALIFICATION",
+        "proposal_ref": "prop-f6-readmit",
+        "proposal_version": 1,
+        "business_effective_date": "2026-12-18",
+        "typed_payload": (
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-p"),
+            ("path_id", "PATH_GENE")),
+    }
+    _tamper6("cmd-f6-readmit", "POOL_QUALIFICATION_RECORD",
+             "qualification_key", {"stock_id": "000111.SZ"})
+    _expect_error(
+        lambda: svc6._derivation_context(_admit_fields6),
+        "slice2-fix6-derivation-malformed-qkey-refused",
+        results, must_contain="qualification_key")
+    _tamper6("cmd-f6-exit-base", "POOL_EXIT_EVENT",
+             "record_kind", "POOL_QUALIFICATION_RECORD")
+    _expect_error(
+        lambda: svc6._derivation_context(_admit_fields6),
+        "slice2-fix6-derivation-event-kind-mismatch-refused",
+        results, must_contain="event_kind")
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

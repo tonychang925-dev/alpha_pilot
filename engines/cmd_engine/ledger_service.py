@@ -598,7 +598,8 @@ class CmdChainService:
         reduction; the active tenure body from the role ledger;
         pool segment qualification keys from the persisted
         projection; the previous exited segment for an admission
-        from the pool ledger.  Used identically at draft
+        from the pool ledger, seeded with the baseline
+        ACTIVE_POOL records (fix round 6 item 3).  Used identically at draft
         registration and in-lock at apply, so the W_draft and
         W_lock derivations read the same truth."""
         kind = draft_fields["command_kind"]
@@ -619,6 +620,7 @@ class CmdChainService:
         scope_body = None
         scope_candidates = []
         registry_candidates = []
+        baseline_segments = {}
         for row in store.fetch_rows(
                 "initialization_baseline",
                 {"environment_binding_digest": env}):
@@ -631,6 +633,21 @@ class CmdChainService:
                 elif row["snapshot_domain"] == "LIVE_SCOPE" and \
                         record.get("mainline_id") == mid:
                     scope_candidates.append(record)
+                elif row["snapshot_domain"] == \
+                        "ACTIVE_POOL_T_MINUS_1":
+                    # Fix round 6 item 3: baseline pool segments
+                    # seed the derivation segment set exactly as
+                    # _reduce seeds the write-set state.  The
+                    # round-5 derivation read ledger events only,
+                    # so the previous-segment lookup missed every
+                    # baseline segment: a baseline segment exited
+                    # by EXIT_POOL and re-admitted under the same
+                    # key derived previous None here against the
+                    # planner's baseline segment id -- a
+                    # guaranteed EFFECT_BODY_MISMATCH on a legal
+                    # command.
+                    baseline_segments[
+                        record["qualification_segment_id"]] = record
         if registry_candidates:
             # Fix round 4 item 1: the current Registry body is
             # selected by the SAME deterministic rule as the
@@ -669,13 +686,26 @@ class CmdChainService:
         events.sort(key=lambda r: (r["cmd_applied_at"],
                                    r["domain_event_id"]))
         tenure_by_id = {}
-        segments = {}
+        segments = dict(baseline_segments)
         exit_segment_ids = set()
         for row in events:
             body = row["event_body"]
             if isinstance(body, list):
                 body = {k: v for k, v in body}
             record_kind = body.get("record_kind")
+            # Fix round 6 item 4: the same discipline as the
+            # write-set reduction (_reduce) -- the in-body
+            # record_kind must equal the ledger row's
+            # event_kind; a body claiming a kind its row does
+            # not carry fails closed here too, never silently
+            # re-interpreted under the claimed kind.
+            if record_kind != row["event_kind"]:
+                raise CmdContractError(
+                    "SS2.11.1:ledger event "
+                    f"{row['domain_event_id']} carries "
+                    f"event_kind {row['event_kind']!r} but its "
+                    f"body record_kind is {record_kind!r}; the "
+                    "derivation context fails closed")
             if record_kind == "REGISTRY_RECORD" and \
                     body.get("mainline_id") == mid:
                 registry_body = body
@@ -683,10 +713,33 @@ class CmdChainService:
                     body.get("mainline_id") == mid:
                 scope_body = body
             elif record_kind == "ROLE_TENURE":
+                # Fix round 6 item 4 (same-class guard, same
+                # loop): a tenure body without its record id is
+                # a contract error, never a bare KeyError.
+                if body.get("role_record_id") is None:
+                    raise CmdContractError(
+                        "SS2.11.1:ledger event "
+                        f"{row['domain_event_id']} ROLE_TENURE "
+                        "body carries no role_record_id; the "
+                        "derivation context fails closed")
                 tenure_by_id[body["role_record_id"]] = body
             elif record_kind == "POOL_QUALIFICATION_RECORD":
+                if body.get("qualification_segment_id") is None \
+                        or body.get("entry_trade_date") is None:
+                    raise CmdContractError(
+                        "SS2.11.1:ledger event "
+                        f"{row['domain_event_id']} pool body "
+                        "carries no qualification_segment_id / "
+                        "entry_trade_date; the derivation "
+                        "context fails closed")
                 segments[body["qualification_segment_id"]] = body
             elif record_kind == "POOL_EXIT_EVENT":
+                if body.get("qualification_segment_id") is None:
+                    raise CmdContractError(
+                        "SS2.11.1:ledger event "
+                        f"{row['domain_event_id']} pool exit "
+                        "body carries no qualification_segment_id; "
+                        "the derivation context fails closed")
                 exit_segment_ids.add(
                     body["qualification_segment_id"])
         if registry_body is not None:
@@ -727,7 +780,20 @@ class CmdChainService:
                        typed.get("domain_id"), typed.get("path_id"))
             previous = None
             for segment_id, body in segments.items():
-                _qk = body["qualification_key"]
+                _qk = body.get("qualification_key")
+                # Fix round 6 item 4: a missing / malformed
+                # qualification_key on a persisted pool body is
+                # a contract error, never a bare KeyError.
+                if not isinstance(_qk, dict) or any(
+                        type(_qk.get(_field)) is not str
+                        or "|" in _qk.get(_field)
+                        for _field in ("stock_id", "domain_type",
+                                       "domain_id", "path_id")):
+                    raise CmdContractError(
+                        "SS2.11.1:pool segment "
+                        f"{segment_id} carries a missing or "
+                        "malformed qualification_key; the "
+                        "derivation context fails closed")
                 if (_qk["stock_id"], _qk["domain_type"],
                         _qk["domain_id"], _qk["path_id"]) == \
                         seg_key and segment_id in exit_segment_ids:

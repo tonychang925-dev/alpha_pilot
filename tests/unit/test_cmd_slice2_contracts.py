@@ -537,3 +537,275 @@ class ReadbackShapeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+from datetime import tzinfo
+from types import SimpleNamespace
+
+from engines.cmd_engine.write_set import (
+    Slice2Blocked,
+    _aware_moment,
+    _baseline_moment,
+    _scope_source_fields,
+    _segment_key_string,
+    _validate_baseline_record_shapes,
+    _validate_registry_baseline,
+    source_asset_content_digest,
+)
+
+
+class _NoneOffsetTz(tzinfo):
+    """A tzinfo whose utcoffset() returns None: attached, yet
+    not aware under the PEP 495 rule (fix round 6 item 6)."""
+
+    def utcoffset(self, dt):
+        return None
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return "NONE-OFFSET"
+
+
+def _pool_record(segment_id, stock_id="000001.SZ",
+                 is_effective=True):
+    return {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": segment_id,
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": stock_id, "domain_type": "MAINLINE",
+            "domain_id": "ml-x", "path_id": "PATH_GENE"},
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr-fix6",
+        "related_observation_ref": None,
+        "scope_version_ref": "scope:ml-x:ml-x:cycle-1:v1",
+        "identity_cycle_id": "ml-x:cycle-1",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0-b",
+        "is_effective": is_effective}
+
+
+class FixRound6ResidualTest(unittest.TestCase):
+    """Mira #15 comment 7864663496 (fix round 6): the pure legs
+    of items 1, 5, 6, 7 and 8.  The store-bound legs (items 2,
+    3, 4 end-to-end) are proven by the slice-2 DB probe."""
+
+    # -- item 6: aware means utcoffset() is not None -------------
+
+    def test_aware_moment_rejects_none_offset_tzinfo(self):
+        moment = datetime(2026, 12, 17, 9, 0,
+                          tzinfo=_NoneOffsetTz())
+        with self.assertRaises(Slice2Blocked):
+            _aware_moment(moment, "source_as_of")
+        aware = datetime(2026, 12, 17, 9, 0,
+                         tzinfo=timezone.utc)
+        self.assertIs(_aware_moment(aware, "source_as_of"),
+                      aware)
+        with self.assertRaises(Slice2Blocked):
+            _aware_moment(datetime(2026, 12, 17, 9, 0),
+                          "source_as_of")
+
+    def test_baseline_moment_rejects_none_offset_tzinfo(self):
+        moment = datetime(2026, 12, 17, 9, 0,
+                          tzinfo=_NoneOffsetTz())
+        with self.assertRaises(CmdContractError):
+            _baseline_moment(moment, "LIVE_SCOPE",
+                             "source_as_of")
+        aware = datetime(2026, 12, 17, 9, 0,
+                         tzinfo=timezone.utc)
+        self.assertIs(
+            _baseline_moment(aware, "LIVE_SCOPE",
+                             "source_as_of"), aware)
+
+    # -- item 5: payload source refs must be non-blank -----------
+
+    def _scope_typed(self, **overrides):
+        typed = {
+            "source_asset_ref": "asset-x",
+            "source_version_ref": "v1",
+            "source_digest": "a" * 64,
+            "source_as_of": "2026-12-17T00:00:00+00:00",
+            "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+            "root_member_mapping_ref": "asset-x:mapping"}
+        typed.update(overrides)
+        return typed
+
+    def test_scope_source_fields_accept_fixed_refs(self):
+        fields = _scope_source_fields(self._scope_typed())
+        self.assertEqual(fields["source_asset_ref"], "asset-x")
+
+    def test_scope_source_fields_reject_blank_refs(self):
+        for field in ("source_asset_ref", "source_version_ref",
+                      "root_member_mapping_ref"):
+            with self.assertRaises(Slice2Blocked) as caught:
+                _scope_source_fields(
+                    self._scope_typed(**{field: " "}))
+            self.assertIn("non-blank", str(caught.exception))
+
+    # -- item 7a: the projection key string is injective ---------
+
+    def test_segment_key_fields_reject_separator(self):
+        # Item 7 (separator-ban leg of the review's either/or):
+        # a QualificationKey field carrying "|" is refused at
+        # the one key reader, so "|".join stays injective over
+        # the admitted domain.
+        body_bad = {"qualification_key": {
+            "stock_id": "x|MAINLINE", "domain_type": "MAINLINE",
+            "domain_id": "ml", "path_id": "PATH_GENE"}}
+        with self.assertRaises(CmdContractError):
+            _segment_key_string(body_bad)
+        body_a = {"qualification_key": {
+            "stock_id": "000001.SZ", "domain_type": "MAINLINE",
+            "domain_id": "ml", "path_id": "PATH_GENE"}}
+        body_b = {"qualification_key": {
+            "stock_id": "000002.SZ", "domain_type": "MAINLINE",
+            "domain_id": "ml", "path_id": "PATH_GENE"}}
+        self.assertNotEqual(_segment_key_string(body_a),
+                            _segment_key_string(body_b))
+        self.assertEqual(
+            _segment_key_string(body_a),
+            "000001.SZ|MAINLINE|ml|PATH_GENE")
+
+    # -- items 7b / 8: baseline pool shape guards -----------------
+
+    def test_baseline_pool_duplicate_qkey_refused(self):
+        spec = {"records": [_pool_record("qseg-1"),
+                            _pool_record("qseg-2")]}
+        with self.assertRaises(CmdContractError) as caught:
+            _validate_baseline_record_shapes(
+                "ACTIVE_POOL_T_MINUS_1", spec)
+        self.assertIn("same qualification_key",
+                      str(caught.exception))
+
+    def test_baseline_pool_distinct_qkeys_pass(self):
+        spec = {"records": [
+            _pool_record("qseg-1"),
+            _pool_record("qseg-2", stock_id="000002.SZ")]}
+        # Pure validator: returning without raising is the pass.
+        _validate_baseline_record_shapes(
+            "ACTIVE_POOL_T_MINUS_1", spec)
+
+    def test_baseline_pool_not_effective_refused(self):
+        spec = {"records": [
+            _pool_record("qseg-1", is_effective=False)]}
+        with self.assertRaises(CmdContractError) as caught:
+            _validate_baseline_record_shapes(
+                "ACTIVE_POOL_T_MINUS_1", spec)
+        self.assertIn("is_effective", str(caught.exception))
+
+    # -- item 1: canonical membership, five-point checks 1 / 3 ---
+
+    def _registry_spec(self, records, entries, identities,
+                       enum_keys):
+        digest = source_asset_content_digest(
+            "asset-h", identities)
+        return {
+            "kind": "HAND_BUILT",
+            "records": records,
+            "historical_entries": entries,
+            "source_asset_refs": ("asset-h",),
+            "source_digests": (digest,),
+            "source_enum_keys": enum_keys}, digest
+
+    def test_backing_canonical_must_be_attested_member(self):
+        identities = ({
+            "mainline_id": "ml-h",
+            "identity_cycle_id": "ml-h:cycle-1",
+            "identity_status": "confirmed",
+            "canonical_member_root_ids": ("root-a", "root-b")},)
+        entry = {
+            "mainline_id": "ml-h",
+            "identity_cycle_id": "ml-h:cycle-1",
+            "canonical_member_root_ids": ("root-a", "root-b"),
+            "identity_status": "confirmed",
+            "source_ref": "asset-h"}
+
+        def backing(canonical):
+            return {
+                "record_kind": "REGISTRY_RECORD",
+                "mainline_id": "ml-h",
+                "canonical_subject_key": canonical,
+                "identity_cycle_id": "ml-h:cycle-1",
+                "is_live": False,
+                "identity_status": "confirmed",
+                "current_scope_version": None,
+                "valid_from": "2026-12-01",
+                "valid_to": "2026-12-10"}
+
+        port = lambda ref, dg: {
+            "historical_identities": identities}
+        binding = SimpleNamespace(environment_kind="ISOLATED")
+        spec, digest = self._registry_spec(
+            [backing("root-z")], [dict(entry, source_digest=None)],
+            identities, [("ml-h", "ml-h:cycle-1")])
+        spec["historical_entries"][0]["source_digest"] = digest
+        with self.assertRaises(CmdContractError) as caught:
+            _validate_registry_baseline(
+                None, binding, spec=spec,
+                scope_spec={"kind": "HAND_BUILT", "records": []},
+                source_port=port)
+        self.assertIn("not a member of the attested",
+                      str(caught.exception))
+        spec["records"] = [backing("root-a")]
+        _validate_registry_baseline(
+            None, binding, spec=spec,
+            scope_spec={"kind": "HAND_BUILT", "records": []},
+            source_port=port)
+
+    def test_live_canonical_must_be_scope_member(self):
+        scope_version = "scope:ml-l:ml-l:cycle-1:v1"
+        scope_record = {
+            "record_kind": "SCOPE_RECORD",
+            "mainline_id": "ml-l",
+            "identity_cycle_id": "ml-l:cycle-1",
+            "scope_version": scope_version,
+            "member_root_ids": ["root-a"],
+            "member_stock_ids": ["000111.SZ"],
+            "scope_members_verified": True,
+            "member_overrides": [],
+            "source_asset_ref": "asset-s",
+            "source_version_ref": "v1",
+            "source_digest": "b" * 64,
+            "source_as_of": "2026-12-17T00:00:00+00:00",
+            "source_cutoff_at": "2026-12-17T23:59:59+00:00",
+            "root_member_mapping_ref": "asset-s:mapping",
+            "valid_from": "2026-12-17",
+            "valid_to": None}
+
+        def live(canonical):
+            return {
+                "record_kind": "REGISTRY_RECORD",
+                "mainline_id": "ml-l",
+                "canonical_subject_key": canonical,
+                "identity_cycle_id": "ml-l:cycle-1",
+                "is_live": True,
+                "identity_status": "confirmed",
+                "current_scope_version": scope_version,
+                "valid_from": "2026-12-17",
+                "valid_to": None}
+
+        digest = source_asset_content_digest("asset-h0", ())
+        port = lambda ref, dg: {"historical_identities": ()}
+        binding = SimpleNamespace(environment_kind="ISOLATED")
+        scope_spec = {"kind": "HAND_BUILT",
+                      "records": [scope_record]}
+        spec = {
+            "kind": "HAND_BUILT",
+            "records": [live("root-z")],
+            "historical_entries": [],
+            "source_asset_refs": ("asset-h0",),
+            "source_digests": (digest,),
+            "source_enum_keys": [],
+            "baseline_coverage": {
+                "coverage_enumeration": {
+                    "enumeration_status": "VERIFIED"}}}
+        with self.assertRaises(CmdContractError) as caught:
+            _validate_registry_baseline(
+                None, binding, spec=spec, scope_spec=scope_spec,
+                source_port=port)
+        self.assertIn("not a member of its paired Scope",
+                      str(caught.exception))
+        spec["records"] = [live("root-a")]
+        _validate_registry_baseline(
+            None, binding, spec=spec, scope_spec=scope_spec,
+            source_port=port)

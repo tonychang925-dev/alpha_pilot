@@ -365,11 +365,33 @@ def _segment_key(body):
     goes through this one reader, never the former flat
     stock_id / domain_type / domain_id / path_id body fields)."""
     key = body["qualification_key"]
-    return (key["stock_id"], key["domain_type"],
-            key["domain_id"], key["path_id"])
+    fields = (key["stock_id"], key["domain_type"],
+              key["domain_id"], key["path_id"])
+    # Fix round 6 item 7 (the review's either/or, resolved to
+    # the separator-ban leg): the projection string joins the
+    # four fields with "|", which is injective only over
+    # separator-free fields -- so a field carrying "|" is
+    # refused here, at the one reader every producer /
+    # consumer of the key goes through.  The length-prefix
+    # alternative would rewrite the persisted projection
+    # format and the caller-side subject-string form for no
+    # gain in injectivity over the admitted domain.
+    if any(not isinstance(f, str) or "|" in f for f in fields):
+        raise CmdContractError(
+            "SS2.10.1:qualification_key fields must be "
+            "strings free of the '|' separator; the "
+            "projection key encoding is injective only over "
+            "separator-free fields")
+    return fields
 
 
 def _segment_key_string(body):
+    # Fix round 6 item 7: "|".join over the separator-free
+    # field domain _segment_key admits is injective; the
+    # round-5 shape admitted "|" inside fields, so two
+    # distinct keys could fold onto one projection string
+    # and only the DB unique index caught the collision
+    # downstream.  _segment_key now refuses such fields.
     return "|".join(_segment_key(body))
 
 
@@ -756,7 +778,12 @@ def evaluate_root_grid(store, binding_digest, *, root_refs,
 def _aware_moment(value, name):
     """Parse an ISO-8601 datetime (or pass through a datetime)
     and require it to be timezone-aware (SS2.6.1 source field
-    guards); anything else is a malformed payload field."""
+    guards); anything else is a malformed payload field.  Fix
+    round 6 item 6: aware means tzinfo present AND utcoffset()
+    not None -- a tzinfo whose utcoffset() returns None was
+    formerly accepted as aware (on the baseline side too, see
+    _baseline_moment) and mixing it with a truly aware moment
+    raised a bare TypeError at the comparison."""
     moment = value
     if isinstance(value, str):
         try:
@@ -764,7 +791,8 @@ def _aware_moment(value, name):
                 value.replace("Z", "+00:00"))
         except ValueError:
             moment = None
-    if not isinstance(moment, datetime) or moment.tzinfo is None:
+    if not isinstance(moment, datetime) or moment.tzinfo is None \
+            or moment.utcoffset() is None:
         raise Slice2Blocked(
             "PAYLOAD_FIELD_MALFORMED",
             f"SS2.6.1:typed_payload.{name} must be an aware "
@@ -778,7 +806,8 @@ def _scope_source_fields(typed):
     carries the six fields flat plus canonical_subject_key;
     the nested ScopeChangeDraft form is a registered follow-up
     outside this batch) with their per-field design guards:
-    non-empty fixed refs, no implicit ``latest`` version token,
+    non-blank fixed refs (fix round 6 item 5), no implicit
+    ``latest`` version token,
     a 64-hex digest, and aware as_of <= cutoff moments."""
     asset_ref = _req_str(typed, "source_asset_ref")
     version_ref = _req_str(typed, "source_version_ref")
@@ -808,6 +837,20 @@ def _scope_source_fields(typed):
             "PAYLOAD_FIELD_MALFORMED",
             "SS2.6.1:source_as_of must be <= source_cutoff_at")
     mapping_ref = _req_str(typed, "root_member_mapping_ref")
+    # Fix round 6 item 5: the three fixed refs must be
+    # non-BLANK, not merely non-empty -- the baseline side
+    # refuses a whitespace-only ref (_require_nonblank_str)
+    # and the payload side now matches it exactly, so a
+    # pure-whitespace ref can no longer land in a Scope body.
+    for _ref_name, _ref_value in (
+            ("source_asset_ref", asset_ref),
+            ("source_version_ref", version_ref),
+            ("root_member_mapping_ref", mapping_ref)):
+        if not _ref_value.strip():
+            raise Slice2Blocked(
+                "PAYLOAD_FIELD_MALFORMED",
+                f"SS2.6.1:typed_payload.{_ref_name} must be "
+                "non-blank")
     return {
         "source_asset_ref": asset_ref,
         "source_version_ref": version_ref,
@@ -1029,11 +1072,16 @@ def _plan_restart(ctx):
             "SS10.4/C5.3:RESTART requires restart_root_ids == the "
             "target historical canonical Root set; a changed Root "
             "set is UB-18 UNKNOWN/BLOCKED")
-    # SS3.1.3(2) (fix round 5 item 1): the RESTART canonical
-    # subject key must sit inside restart_root_ids and must be
-    # consistent with the original identity -- when the prior
-    # cycle's Registry body carries a canonical_subject_key the
-    # restart must name the same subject.
+    # SS3.1.3(2) (fix round 5 item 1; fix round 6 item 2): the
+    # RESTART canonical subject key must sit inside
+    # restart_root_ids and must equal the original identity's
+    # canonical_subject_key.  The design requires consistency
+    # with the original identity, full stop: a prior body whose
+    # canonical_subject_key is missing / None / blank fails
+    # closed -- the round-5 shape skipped the divergence guard
+    # entirely for such a body (a self-added field-absence
+    # exemption), so any in-roots key could silently change the
+    # subject of a legacy-shaped identity.
     subject_key = _canonical_subject_key(typed)
     if subject_key not in queue_roots:
         raise Slice2Blocked(
@@ -1041,8 +1089,15 @@ def _plan_restart(ctx):
             "SS3.1.3:RESTART canonical_subject_key must be a "
             "member of restart_root_ids")
     _old_subject_key = old.get("canonical_subject_key")
-    if _old_subject_key is not None and \
-            subject_key != _old_subject_key:
+    if type(_old_subject_key) is not str or \
+            not _old_subject_key.strip():
+        raise Slice2Blocked(
+            "CANONICAL_SUBJECT_KEY_ORIGINAL_MISSING",
+            "SS3.1.3:RESTART requires the original identity to "
+            "carry a canonical_subject_key; a prior Registry "
+            "body without one (missing / None / blank) fails "
+            "closed -- there is no field-absence exemption")
+    if subject_key != _old_subject_key:
         raise Slice2Blocked(
             "CANONICAL_SUBJECT_KEY_DIVERGENCE",
             "SS3.1.3:RESTART canonical_subject_key must equal "
@@ -3338,9 +3393,29 @@ def _validate_baseline_body_values(domain, kind, record):
             raise CmdContractError(
                 "SS2.10.1:qualification domain_type outside "
                 f"the closed set: {domain_type!r}")
+        # Fix round 6 item 8 (choice: registration-time True
+        # requirement, stated here per the review's either/or):
+        # a baseline ACTIVE_POOL record must be effective.  The
+        # round-5 shape accepted is_effective False and still
+        # projected the record and treated it as an active
+        # segment in duplicate-key / exit / EXIT_LIVE handling.
+        # Rather than filtering at every downstream read, the
+        # registrar refuses a non-effective baseline segment
+        # outright -- every segment in the reduced state is
+        # effective by construction (the command planners only
+        # ever write is_effective True).
+        if record.get("is_effective") is not True:
+            raise CmdContractError(
+                "SS2.10.1:baseline POOL record is_effective "
+                "must be exactly True; a non-effective segment "
+                "is refused at registration, never projected "
+                "as active")
 
 
 def _baseline_moment(value, domain, field):
+    # Fix round 6 item 6: the same aware rule as _aware_moment
+    # (tzinfo present AND utcoffset() not None), two-place
+    # change kept in lockstep.
     moment = value
     if isinstance(value, str):
         try:
@@ -3348,7 +3423,8 @@ def _baseline_moment(value, domain, field):
                 value.replace("Z", "+00:00"))
         except ValueError:
             moment = None
-    if not isinstance(moment, datetime) or moment.tzinfo is None:
+    if not isinstance(moment, datetime) or moment.tzinfo is None \
+            or moment.utcoffset() is None:
         raise CmdContractError(
             f"SS2.6.1:{domain} baseline SCOPE {field} must be "
             "an aware ISO-8601 datetime")
@@ -3373,6 +3449,7 @@ def _validate_baseline_record_shapes(domain, spec):
     records = list(spec.get("records") or [])
     allowed = _DOMAIN_RECORD_KINDS[domain]
     seen_keys = {}
+    seen_qkeys = {}
     live_mainlines = set()
     for record in records:
         if not isinstance(record, dict):
@@ -3408,6 +3485,27 @@ def _validate_baseline_record_shapes(domain, spec):
                 f"duplicate record key {key}; duplicate keys "
                 "fold silently and are refused")
         seen_keys[key] = record
+        if kind == "POOL_QUALIFICATION_RECORD":
+            # Fix round 6 item 7: two baseline pool records
+            # carrying the same QualificationKey under
+            # different segment ids are a duplicate active-key
+            # claim.  The round-5 shape keyed pool records by
+            # segment id only, so both registered and the fold
+            # surfaced downstream (projection / DB unique
+            # index); the registrar refuses the duplicate key
+            # here.  _segment_key is safe at this point: the
+            # body-value guards above have already enforced
+            # the structured four-field key.
+            qkey = _segment_key(record)
+            if qkey in seen_qkeys:
+                raise CmdContractError(
+                    f"SS2.14:{domain} baseline POOL records "
+                    f"{seen_qkeys[qkey]!r} and "
+                    f"{record.get('qualification_segment_id')!r} "
+                    f"carry the same qualification_key {qkey}; "
+                    "duplicate QualificationKeys are refused")
+            seen_qkeys[qkey] = \
+                record.get("qualification_segment_id")
         if domain == "REGISTRY_LIVE_IDENTITY":
             if type(record.get("is_live")) is not bool:
                 raise CmdContractError(
@@ -3691,6 +3789,25 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec,
                 "canonical_member_root_ids do not equal the "
                 "source-asset attested roots element-for-element "
                 "(five-point check 1, source enumeration)")
+        # Fix round 6 item 1 (five-point check 1): the backing
+        # record's canonical_subject_key must be a MEMBER of
+        # the attested Root set.  Round 5 attested the entry's
+        # roots and paired the record's status but never
+        # checked the record's canonical key: a backing record
+        # naming root-z against attested roots (root-a,
+        # root-b) registered cleanly, and the persisted
+        # baseline then fed the RESTART divergence guard an
+        # unverified subject key.
+        if backing.get("canonical_subject_key") not in \
+                entry["canonical_member_root_ids"]:
+            raise CmdContractError(
+                f"SS2.14:historical entry {entry_key} backing "
+                "record canonical_subject_key "
+                f"{backing.get('canonical_subject_key')!r} is "
+                "not a member of the attested "
+                "canonical_member_root_ids "
+                f"{entry['canonical_member_root_ids']} "
+                "(five-point check 1, canonical membership)")
         if _att[1].get("identity_status") != \
                 entry.get("identity_status"):
             raise CmdContractError(
@@ -3729,6 +3846,21 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec,
                 "exactly one LIVE_SCOPE baseline ScopeRecord by "
                 "(mainline_id, identity_cycle_id, "
                 "current_scope_version) (five-point check 3)")
+        # Fix round 6 item 1 (five-point check 3): the Live
+        # record's canonical_subject_key must be a member of
+        # its paired Scope record's member_root_ids -- the
+        # same unverified-canonical hole as check 1, on the
+        # Live side.
+        if record.get("canonical_subject_key") not in \
+                matches[0]["member_root_ids"]:
+            raise CmdContractError(
+                "SS2.14:baseline Live identity "
+                f"{record['mainline_id']} canonical_subject_key "
+                f"{record.get('canonical_subject_key')!r} is "
+                "not a member of its paired Scope "
+                "member_root_ids "
+                f"{matches[0]['member_root_ids']} (five-point "
+                "check 3, canonical membership)")
         # SS2.14 (fix round 5 item 1.3): the Live Root set is
         # TAKEN FROM the paired ScopeRecord -- the design's
         # cross-baseline pairing path -- because RegistryRecord
