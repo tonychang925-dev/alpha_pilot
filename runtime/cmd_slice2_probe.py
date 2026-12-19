@@ -5905,6 +5905,48 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "not disturb a later enqueue conflict scan; the "
         "fresh theme registers normally (round 12)"))
 
+    # -- round-13 correction: a persisted Root set tampered
+    # to JSON null (None) is NOT a legal empty set -- the
+    # round-12 guard special-cased None to (), which let a
+    # null persisted set dissolve ROOT_CONFLICT exactly
+    # like the bare-string tamper (Mira #15 7869624138).
+    # fresh-theme intersection leg (2285): a fresh enqueue
+    # whose roots intersect theme t1's real roots must hit
+    # the shape guard, never register conflict-free on an
+    # empty null intersection.
+    _tamper_theme_roots12(_theme_t1, None)
+    assert _theme_row12(_theme_t1)["root_identity_refs"] is None
+    _expect_plain_contract_error12(
+        lambda: _enqueue12(
+            "prop-f13-t8", "4", "ml-f13-t8",
+            ("root-f12a", "root-f12z")),
+        "slice2-fix13-enqueue-intersect-none-tamper",
+        "a fresh enqueue intersecting a theme whose "
+        "persisted Root set was tampered to JSON null is "
+        "refused with a plain CmdContractError from the "
+        "conflict-scan shape guard, never classified "
+        "conflict-free by an empty null intersection "
+        "(round 13 correction)",
+        must_contain="queue_theme_registration")
+    _tamper_theme_roots12(_theme_t1, ["root-f12a", "root-f12x"])
+    # theme-exists intersection leg (2357): the scan over
+    # OTHER themes must hit the guard on a null set too,
+    # never advance as if the other theme held no Roots.
+    _tamper_theme_roots12(_theme_t2, None)
+    assert _theme_row12(_theme_t2)["root_identity_refs"] is None
+    _expect_plain_contract_error12(
+        lambda: _enqueue12(
+            "prop-f13-t9", "5", "ml-f12-t1",
+            ("root-f12a", "root-f12x")),
+        "slice2-fix13-enqueue-exists-intersect-none-tamper",
+        "the theme-exists conflict scan refuses a plain "
+        "CmdContractError when ANOTHER theme's persisted "
+        "Root set is JSON null, never an empty intersection "
+        "that lets the enqueue advance (round 13 "
+        "correction)",
+        must_contain="queue_theme_registration")
+    _tamper_theme_roots12(_theme_t2, ["root-f12b"])
+
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

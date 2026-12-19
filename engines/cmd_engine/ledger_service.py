@@ -535,11 +535,21 @@ def _persisted_theme_root_set(value) -> tuple:
     erased) and a non-string element is not a Root id.  The
     element discipline is _check_refs_shape, the same
     non-empty-string rule the enqueue entry applies to this
-    call's own Root set.  A missing / None field keeps the
-    historical empty-set reading of the bare ``or []`` this
-    replaces."""
-    if value is None:
-        return ()
+    call's own Root set.
+
+    Fix round 13 correction (Mira #15 7869624138): None is
+    refused too.  The round-12 version kept the historical
+    empty-set reading of the bare ``or []`` for a missing /
+    None field, but None has no legal persisted form: the
+    column is jsonb NOT NULL yet a JSON 'null' does not
+    violate it and fetches back as None, while the sole
+    production writer always writes list(...) -- a legal
+    empty set persists as [], never None.  A persisted None
+    therefore only ever arrives as tampering or corruption,
+    and reading it as () dissolved ROOT_CONFLICT exactly
+    like the bare-string tamper; _check_refs_shape refuses
+    it with a plain CmdContractError like every other
+    malformed shape."""
     _check_refs_shape(
         value, "queue_theme_registration.root_identity_refs")
     return tuple(value)

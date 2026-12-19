@@ -1402,18 +1402,33 @@ class FixRound12ResidualTest(unittest.TestCase):
     that is not a list / tuple of id strings at all -- a bare
     string (would unpack into one-letter roots) or a non-string
     element -- with a plain CmdContractError.  The non-empty
-    _root_id_tuple must NOT be reused here."""
+    _root_id_tuple must NOT be reused here.
+
+    Fix round 13 correction (Mira #15 7869624138): None is NOT
+    a legal persisted shape either -- the round-12 version of
+    this guard special-cased None to the empty set, which let
+    a JSON-null persisted Root set dissolve ROOT_CONFLICT
+    exactly like the string tamper.  None has no legal
+    persisted form (the sole production writer always writes
+    list(...); a legal empty set persists as []), so None is
+    refused by the same shape check, in its own split test
+    below -- never folded into the empty-set allowance."""
 
     def _guard(self):
         from engines.cmd_engine.ledger_service import (
             _persisted_theme_root_set)
         return _persisted_theme_root_set
 
-    def test_persisted_theme_roots_allow_empty_and_missing(self):
+    def test_persisted_theme_roots_allow_empty(self):
         guard = self._guard()
         self.assertEqual(guard([]), ())
         self.assertEqual(guard(()), ())
-        self.assertEqual(guard(None), ())
+
+    def test_persisted_theme_roots_reject_none(self):
+        guard = self._guard()
+        with self.assertRaises(CmdContractError) as caught:
+            guard(None)
+        self.assertIs(type(caught.exception), CmdContractError)
 
     def test_persisted_theme_roots_pass_legal_sets(self):
         guard = self._guard()
