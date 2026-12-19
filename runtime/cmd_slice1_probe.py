@@ -6,7 +6,7 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r24_20261219`` (round-8 repair run;
+the isolated schema ``cmd_iso_slice1_r26_20261219`` (round-9 repair run;
 r23 is the round-8 third attempt's record -- it reached
 the replanted r8g step, which re-registered executor-2 and
 received the redacted replay row (identity ref None); the
@@ -85,7 +85,7 @@ kinds, terminal-attempt identity / binding / pairing and FAILED
 evidence in-lock; step 3 also scans the approval_ref axis;
 identity checks are scope- and role-pinned; the MANUAL
 consumption scan shape-checks stored keys (evidenced against a
-legacy-shaped scratch schema, cmd_iso_slice1_r24_legacykey,
+legacy-shaped scratch schema, cmd_iso_slice1_r26_legacykey,
 whose exact-key CHECK is dropped by the step itself to stand in
 for an old-schema store; the scratch schema is left in place as
 evidence); roots shape precedes the empty-Root check; parts
@@ -167,8 +167,8 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r24_20261219"
-RUN_SCOPE = "slice1-r24-20261219"
+SCHEMA = "cmd_iso_slice1_r26_20261219"
+RUN_SCOPE = "slice1-r26-20261219"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -3666,6 +3666,8 @@ def run_probe() -> dict:
                             builder=builder),
         "r8-key-axis-foreign-attempt", results,
         must_contain="different command")
+    _r8_foreign_detail("cmd-fade-r8h",
+                       "step2-foreign-object:command_attempt")
     results.append(("r8-key-axis-foreign-attempt", "OK",
                     "an attempt planted under this execution key "
                     "naming a foreign command is refused at "
@@ -3682,6 +3684,8 @@ def run_probe() -> dict:
                             builder=builder),
         "r8-command-axis-foreign-key-attempt", results,
         must_contain="different execution key")
+    _r8_foreign_detail("cmd-fade-r8i",
+                       "step2-attempt-key-mismatch")
     results.append(("r8-command-axis-foreign-key-attempt", "OK",
                     "an attempt planted under this command_id "
                     "carrying a foreign execution key is refused "
@@ -3768,23 +3772,99 @@ def run_probe() -> dict:
                     "by the consistency scan (round-8 item 5 "
                     "companion case)"))
 
+    # -- round-9 item 2: BLOCKED binding-leg kind/outcome/digest --
+    # The audit rows below are fully bound to their BLOCKED
+    # terminals (attempt / command / environment / principal trio
+    # all match); each is defective in exactly one of the three
+    # fields the round-9 binding leg pins.
+    # r9a: bound audit row written for a non-attempt subject.
+    _e, _d, _a = _r8_chain("r9a", "a2" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r9a")
+    _r8_attempt("att-r9a", "cmd-fade-r9a", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r9a", "att-r9a", "cmd-fade-r9a", auditor,
+                 attempt_kind="NONE", failure_outcome="BLOCKED")
+    _r8_result("att-r9a", "arev-r9a", "cmd-fade-r9a", _k, "BLOCKED",
+               "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref="faudit-r9a")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r9a",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r9-blocked-audit-kind", results,
+        must_contain="result-event-failure-audit-kind-mismatch")
+    _r8_foreign_detail("cmd-fade-r9a",
+                       "result-event-failure-audit-kind-mismatch")
+    results.append(("r9-blocked-audit-kind", "OK",
+                    "a BLOCKED terminal bound to a fully bound "
+                    "audit row written for a non-attempt subject "
+                    "(attempt_kind NONE) is refused on the kind "
+                    "leg (round-9 item 2)"))
+
+    # r9b: bound audit row finalised under the FAILED outcome.
+    _e, _d, _a = _r8_chain("r9b", "b3" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r9b")
+    _r8_attempt("att-r9b", "cmd-fade-r9b", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r9b", "att-r9b", "cmd-fade-r9b", auditor,
+                 failure_outcome="FAILED")
+    _r8_result("att-r9b", "arev-r9b", "cmd-fade-r9b", _k, "BLOCKED",
+               "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref="faudit-r9b")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r9b",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r9-blocked-audit-outcome", results,
+        must_contain="result-event-failure-audit-outcome-mismatch")
+    _r8_foreign_detail("cmd-fade-r9b",
+                       "result-event-failure-audit-outcome-mismatch")
+    results.append(("r9-blocked-audit-outcome", "OK",
+                    "a BLOCKED terminal bound to a fully bound "
+                    "audit row finalised under the FAILED outcome "
+                    "is refused on the outcome "
+                    "leg (round-9 item 2)"))
+
+    # r9c: bound audit row with a forged audit_digest.
+    _e, _d, _a = _r8_chain("r9c", "c4" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r9c")
+    _r8_attempt("att-r9c", "cmd-fade-r9c", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r9c", "att-r9c", "cmd-fade-r9c", auditor,
+                 failure_outcome="BLOCKED", forged_digest=True)
+    _r8_result("att-r9c", "arev-r9c", "cmd-fade-r9c", _k, "BLOCKED",
+               "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref="faudit-r9c")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r9c",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r9-blocked-audit-digest", results,
+        must_contain="result-event-failure-audit-digest-mismatch")
+    _r8_foreign_detail("cmd-fade-r9c",
+                       "result-event-failure-audit-digest-mismatch")
+    results.append(("r9-blocked-audit-digest", "OK",
+                    "a BLOCKED terminal bound to a fully bound "
+                    "audit row with a forged audit_digest is "
+                    "refused on the digest leg (round-9 item 2)"))
+
     # -- round-7 supplement item 2: MANUAL scan malformed stored key ---------
     # The fresh-schema CHECK makes a non-dict exact_proposal_key
     # unplantable in THIS schema, so the negative runs against a
     # legacy-shaped scratch schema whose exact-key CHECK the step
     # drops itself (the old-schema store stand-in).  The scratch
     # schema is left in place as evidence.
-    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r24_legacykey")
+    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r26_legacykey")
     assert not legacy_store.schema_exists()
     legacy_store.create_schema_and_tables()
     with legacy_store._connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                'ALTER TABLE "cmd_iso_slice1_r24_legacykey".'
+                'ALTER TABLE "cmd_iso_slice1_r26_legacykey".'
                 '"proposal_registration" DROP CONSTRAINT '
                 "proposal_registration_exact_key_shape")
     legacy_binding = legacy_store.derive_environment_binding(
-        "ISOLATED", "slice1-r24-legacykey")
+        "ISOLATED", "slice1-r26-legacykey")
     legacy_svc = CmdChainService(legacy_store, legacy_binding)
     legacy_scope = legacy_binding.binding_digest
     _lseed_fields = {

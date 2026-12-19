@@ -338,6 +338,27 @@ PM eighth-review repair pass, 2026-12-19 (issue #15 comment
   ref, not principal_id alone), and its receipt_ref must resolve
   to a real AppliedCommandReceipt row bound to this command and
   execution key (not merely be non-empty).
+
+PM ninth-review repair pass, 2026-12-19 (issue #15 comments
+7857898065 and correction 7857974564, which govern):
+- Item 1 (of 7857898065, an APPLIED conflict-exit command_id-axis
+  scan) was WITHDRAWN by the correction: command_ledger.command_id
+  is the primary key and applied_command_receipt.command_id is
+  UNIQUE, so the planted second row the item posited cannot
+  exist; not implemented.
+- Item 2: on the BLOCKED side, the binding leg in
+  _verify_terminal_attempt additionally pins the bound audit
+  row's attempt_kind to COMMAND_ATTEMPT, requires its
+  failure_outcome to equal the terminal's status, and recomputes
+  its audit_digest -- the item-4 binding above is no longer
+  existence / attempt / command / environment / principal trio
+  alone, and BLOCKED gains parity with the FAILED evidence leg
+  (which has carried the same three checks since round 8).
+- Item 3: probe steps r8h / r8i carry their FOREIGN_OBJECT_REFUSAL
+  audit assertions (the round-8 receipt's "assertions complete"
+  wording is corrected in the round-9 receipt); new probe steps
+  r9a / r9b / r9c plant fully bound BLOCKED audit rows defective
+  in exactly the kind / outcome / digest field.
 """
 
 from __future__ import annotations
@@ -3089,7 +3110,19 @@ class CmdChainService:
         pinned by _check_identity_registration, and the terminal
         row is additionally bound to the attempt, its recorded_by
         registration is resolved and role-pinned, and the SS3.4
-        pairing is re-checked on the stored row."""
+        pairing is re-checked on the stored row.
+
+        Round-9 item 2 (comment 7857898065): on the BLOCKED side
+        the binding leg additionally pins the bound audit row's
+        attempt_kind to COMMAND_ATTEMPT, requires its
+        failure_outcome to equal the terminal's status, and
+        recomputes its audit_digest over the frozen field set --
+        rounds 1-8 bound the row on identity fields alone, and
+        BLOCKED had no second evidence leg, so a fully bound row
+        written for a non-attempt subject, finalised under the
+        other outcome, or carrying a forged digest verified as a
+        BLOCKED terminal's evidence.  (The FAILED side receives
+        the same three checks in _verify_failed_evidence.)"""
         reason = self._check_identity_registration(
             identity_ref=attempt["executor_verified_identity_ref"],
             principal_id=attempt["executor_principal_id"],
@@ -3279,6 +3312,79 @@ class CmdChainService:
                                 "recorded_by_verified_identity_ref"]:
                         reason = ("result-event-failure-audit-"
                                   "binding-mismatch")
+                    elif _status == "BLOCKED" and \
+                            _audit_row["attempt_kind"] != \
+                            "COMMAND_ATTEMPT":
+                        # Round-9 item 2 (comment 7857898065):
+                        # on the BLOCKED side the bound audit row
+                        # must be a command attempt's audit -- a
+                        # row written for a non-attempt subject
+                        # (attempt_kind NONE) whose binding fields
+                        # all match must not carry the replay.
+                        # (A FAILED terminal's bound row receives
+                        # the same three checks in
+                        # _verify_failed_evidence, which every
+                        # FAILED consumption path runs over the
+                        # full evidence set; BLOCKED has no
+                        # evidence-set leg, so its binding leg
+                        # carries them -- the asymmetry the item
+                        # named.)
+                        reason = ("result-event-failure-audit-"
+                                  "kind-mismatch")
+                    elif _status == "BLOCKED" and \
+                            _audit_row["failure_outcome"] != _status:
+                        # Round-9 item 2: the bound row's outcome
+                        # must equal the terminal's status -- a
+                        # FAILED-outcome audit row must not carry
+                        # a BLOCKED terminal.
+                        reason = ("result-event-failure-audit-"
+                                  "outcome-mismatch")
+                    elif _status == "BLOCKED":
+                        # Round-9 item 2: the bound row's
+                        # audit_digest is recomputed over the
+                        # frozen FailedAttemptAuditRecord field
+                        # set -- rounds 1-8 believed the row on
+                        # its binding fields alone, so an
+                        # otherwise bound row with a forged
+                        # digest replayed (BLOCKED had no second
+                        # evidence leg at all).
+                        _audit_fields = {
+                            "attempt_id": _audit_row["attempt_id"],
+                            "attempt_kind":
+                                _audit_row["attempt_kind"],
+                            "command_id": _audit_row["command_id"],
+                            "environment_binding": self._binding,
+                            "failed_audit_id":
+                                _audit_row["failed_audit_id"],
+                            "failure_class":
+                                _audit_row["failure_class"],
+                            "failure_code":
+                                _audit_row["failure_code"],
+                            "failure_detail_ref":
+                                _audit_row["failure_detail_ref"],
+                            "failure_outcome":
+                                _audit_row["failure_outcome"],
+                            "observed_at":
+                                _audit_row["observed_at"],
+                            "principal_id":
+                                _audit_row["principal_id"],
+                            "principal_kind":
+                                _audit_row["principal_kind"],
+                            "principal_verified_identity_ref":
+                                _audit_row[
+                                    "principal_verified_identity_ref"],
+                            "production_manifest_ref":
+                                _audit_row[
+                                    "production_manifest_ref"],
+                            "request_ref": _audit_row["request_ref"],
+                            "rollback_confirmed":
+                                _audit_row["rollback_confirmed"],
+                        }
+                        if digest_of("FailedAttemptAuditRecord",
+                                     _audit_fields) != \
+                                _audit_row["audit_digest"]:
+                            reason = ("result-event-failure-audit-"
+                                      "digest-mismatch")
         if reason is not None:
             self._failed_audit(
                 command_id=attempt["command_id"],
