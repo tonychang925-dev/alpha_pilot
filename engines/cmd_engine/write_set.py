@@ -206,6 +206,88 @@ def _body_tuple(body: dict) -> tuple:
 # Ledger reduction (SS2.14): BaselineSource + DomainEventLedger bodies.
 # ---------------------------------------------------------------------------
 
+def _cycle_ordinal(identity_cycle_id):
+    """The numeric ordinal of an identity cycle id of the form
+    ``...:cycle-<n>``, or None when the id carries no derivable
+    ordinal.  Used ONLY to order the cycles of one mainline when
+    a current baseline body must be selected without a Live
+    record; an id without a derivable ordinal makes that
+    selection ambiguous and the caller fails closed."""
+    text = str(identity_cycle_id)
+    marker = ":cycle-"
+    idx = text.rfind(marker)
+    if idx < 0:
+        return None
+    tail = text[idx + len(marker):]
+    if not tail.isdigit():
+        return None
+    return int(tail)
+
+
+def _select_current_registry_record(records, *, mainline_id):
+    """Deterministic current-body selection over the baseline
+    REGISTRY records of ONE mainline (fix round 4 item 1; the
+    same rule backs the write-set reduction and the derivation
+    context, so both read the same current body): a Live record
+    wins outright; with no Live record the NEWEST identity
+    cycle wins; ghost records (is_live neither True nor False --
+    refused at registration by the round-4 shape checks) never
+    seed.  Two Live records, duplicate records of one cycle,
+    underivable cycle newness or a newness tie all fail closed:
+    the selection must never depend on the baseline list order.
+    Round 3's Live-last stable sort still let the last-listed
+    non-Live record win among several non-Live cycles, so a
+    baseline listing [cycle-2 void_duplicate, cycle-1
+    confirmed] reduced to the OLD confirmed body and the void
+    identity slipped the UB-06 restart gate."""
+    live = [r for r in records if r.get("is_live") is True]
+    if len(live) > 1:
+        raise Slice2Blocked(
+            "BASELINE_CURRENT_BODY_AMBIGUOUS",
+            f"SS2.14:mainline {mainline_id} carries "
+            f"{len(live)} Live baseline REGISTRY records; the "
+            "current body is ambiguous and fails closed")
+    if live:
+        return live[0]
+    non_live = [r for r in records if r.get("is_live") is False]
+    if not non_live:
+        return None
+    by_cycle = {}
+    for record in non_live:
+        by_cycle.setdefault(
+            record["identity_cycle_id"], []).append(record)
+    for cycle_id, group in by_cycle.items():
+        if len(group) > 1:
+            raise Slice2Blocked(
+                "BASELINE_CURRENT_BODY_AMBIGUOUS",
+                f"SS2.14:mainline {mainline_id} carries "
+                f"{len(group)} baseline REGISTRY records for "
+                f"cycle {cycle_id}; the current body is "
+                "ambiguous and fails closed")
+    if len(by_cycle) == 1:
+        return non_live[0]
+    ordinals = {}
+    for cycle_id in by_cycle:
+        ordinal = _cycle_ordinal(cycle_id)
+        if ordinal is None:
+            raise Slice2Blocked(
+                "BASELINE_CURRENT_BODY_AMBIGUOUS",
+                f"SS2.14:mainline {mainline_id} carries "
+                "several non-Live cycles and the newness of "
+                f"cycle {cycle_id} is not derivable from its "
+                "id; the current body is ambiguous and fails "
+                "closed")
+        ordinals[cycle_id] = ordinal
+    if len(set(ordinals.values())) != len(ordinals):
+        raise Slice2Blocked(
+            "BASELINE_CURRENT_BODY_AMBIGUOUS",
+            f"SS2.14:mainline {mainline_id} carries non-Live "
+            "cycles with tied newness; the current body is "
+            "ambiguous and fails closed")
+    newest = max(by_cycle, key=lambda c: ordinals[c])
+    return by_cycle[newest][0]
+
+
 def _reduce(store, binding_digest: str) -> dict:
     rows = store.fetch_rows(
         "domain_event_ledger",
@@ -258,26 +340,47 @@ def _reduce(store, binding_digest: str) -> dict:
             else:
                 state["pool_segments"][
                     record["qualification_segment_id"]] = record
-    # Fix round 3 item 5: the baseline record list order is
-    # caller-controlled; seeding in list order let a non-Live
-    # record listed AFTER the Live record of the same mainline
-    # overwrite it in the reduction.  Seed non-Live records first
-    # and Live records last, in both the registry and the scope
-    # buckets, so the Live record always wins.
-    for record in sorted(
-            registry_baseline_records,
-            key=lambda r: bool(r.get("is_live"))):
-        state["registry"][record["mainline_id"]] = record
-    _live_by_scope_key = {
-        (r["mainline_id"], r["identity_cycle_id"],
-         r.get("current_scope_version")): bool(r.get("is_live"))
-        for r in registry_baseline_records}
-    for record in sorted(
-            scope_baseline_records,
-            key=lambda r: _live_by_scope_key.get(
-                (r["mainline_id"], r["identity_cycle_id"],
-                 r["scope_version"]), False)):
-        state["scopes"][record["mainline_id"]] = record
+    # Fix round 4 item 1: the current Registry body of each
+    # mainline is selected by the deterministic rule in
+    # _select_current_registry_record (Live wins, else newest
+    # cycle, ambiguity fails closed) -- never by the
+    # caller-controlled baseline list order.  The Scope seed of
+    # a mainline is the Scope record paired with the SELECTED
+    # Registry body; Scope records paired only with a superseded
+    # cycle must never seed as the current Scope.
+    _registry_by_mainline = {}
+    for record in registry_baseline_records:
+        _registry_by_mainline.setdefault(
+            record["mainline_id"], []).append(record)
+    _selected_registry = {}
+    for mainline_id, records in _registry_by_mainline.items():
+        selected = _select_current_registry_record(
+            records, mainline_id=mainline_id)
+        if selected is not None:
+            _selected_registry[mainline_id] = selected
+            state["registry"][mainline_id] = selected
+    _scope_by_mainline = {}
+    for record in scope_baseline_records:
+        _scope_by_mainline.setdefault(
+            record["mainline_id"], []).append(record)
+    for mainline_id, records in _scope_by_mainline.items():
+        selected = _selected_registry.get(mainline_id)
+        paired = [] if selected is None else [
+            r for r in records
+            if r["identity_cycle_id"] ==
+            selected["identity_cycle_id"]
+            and r["scope_version"] ==
+            selected.get("current_scope_version")]
+        if len(paired) != 1:
+            raise Slice2Blocked(
+                "BASELINE_SCOPE_UNPAIRED",
+                "SS2.14:baseline LIVE_SCOPE records for "
+                f"{mainline_id} must pair exactly one-to-one "
+                "with the mainline's CURRENT Registry body; a "
+                "superseded cycle's Scope record must never "
+                "seed as the current Scope and the reduction "
+                "fails closed")
+        state["scopes"][mainline_id] = paired[0]
     for row in rows:
         body = row["event_body"]
         if isinstance(body, list):
@@ -2775,11 +2878,113 @@ def _validate_source_facts(domain, spec):
             f"{sorted(k for k, _b in expected)}")
 
 
+# SS2.14 record/domain correspondence (fix round 4 item 2): the
+# record kinds a baseline of each formal domain may carry.
+# FORMAL_FADE_CMD / FORMAL_ANNOTATION carry no CONSTRUCTED
+# baseline records yet -- their constructed record shape is a
+# registered follow-up, accepted separately before formal
+# initialization -- so any record there is a mismatch today.
+_DOMAIN_RECORD_KINDS = {
+    "REGISTRY_LIVE_IDENTITY": frozenset({"REGISTRY_RECORD"}),
+    "LIVE_SCOPE": frozenset({"SCOPE_RECORD"}),
+    "SAME_DAY_ROLE_AS_OF_T": frozenset({"ROLE_TENURE"}),
+    "PRIOR_ROLE_T_MINUS_1": frozenset({"ROLE_TENURE"}),
+    "ACTIVE_POOL_T_MINUS_1": frozenset(
+        {"POOL_QUALIFICATION_RECORD"}),
+    "FORMAL_FADE_CMD": frozenset(),
+    "FORMAL_ANNOTATION": frozenset(),
+}
+
+
+def _record_shape_key(domain, record):
+    """The registration identity key of one baseline record
+    within its domain (fix round 4 item 2)."""
+    kind = record.get("record_kind")
+    if kind == "REGISTRY_RECORD":
+        return (record.get("mainline_id"),
+                record.get("identity_cycle_id"))
+    if kind == "SCOPE_RECORD":
+        return (record.get("mainline_id"),
+                record.get("identity_cycle_id"),
+                record.get("scope_version"))
+    if kind == "ROLE_TENURE":
+        return (record.get("role_record_id"),)
+    if kind == "POOL_QUALIFICATION_RECORD":
+        return (record.get("qualification_segment_id"),)
+    raise CmdContractError(
+        f"SS2.14:no registration key derivation for record_kind "
+        f"{kind!r} in {domain}; fail-closed")
+
+
+def _validate_baseline_record_shapes(domain, spec):
+    """SS2.14 registration-time record shape checks (fix round
+    4 item 2).  The round-3 validators keyed several structures
+    through folding maps (records_by_key, the reduction's
+    per-mainline buckets), so malformed record SETS passed
+    silently: two Live records of one mainline folded to one
+    (the UB-17 Root-set check never saw the second), an
+    is_live=None ghost record paired with nothing yet still
+    seeded the reduction, duplicate record keys overwrote each
+    other (registry by mainline+cycle, pool by segment_id), and
+    a record_kind could sit in the wrong domain.  The registrar
+    now refuses, per domain: a record_kind outside the domain's
+    correspondence set; a duplicate record key; (REGISTRY) an
+    is_live that is not a bool, and more than one Live record
+    per mainline; and duplicate source_asset_refs."""
+    records = list(spec.get("records") or [])
+    allowed = _DOMAIN_RECORD_KINDS[domain]
+    seen_keys = {}
+    live_mainlines = set()
+    for record in records:
+        kind = record.get("record_kind")
+        if kind not in allowed:
+            raise CmdContractError(
+                f"SS2.14:{domain} baseline record_kind "
+                f"{kind!r} does not belong to this domain "
+                "(record/domain correspondence table); "
+                "fail-closed")
+        key = _record_shape_key(domain, record)
+        if key in seen_keys:
+            raise CmdContractError(
+                f"SS2.14:{domain} baseline records carry the "
+                f"duplicate record key {key}; duplicate keys "
+                "fold silently and are refused")
+        seen_keys[key] = record
+        if domain == "REGISTRY_LIVE_IDENTITY":
+            if type(record.get("is_live")) is not bool:
+                raise CmdContractError(
+                    "SS2.14:REGISTRY baseline record is_live "
+                    "must be a bool (True or False); a missing "
+                    "or None is_live is a ghost record that "
+                    "pairs with nothing and is refused")
+            if record["is_live"]:
+                mainline_id = record.get("mainline_id")
+                if mainline_id in live_mainlines:
+                    raise CmdContractError(
+                        "SS2.14:REGISTRY baseline carries more "
+                        f"than one Live record for mainline "
+                        f"{mainline_id}; at most one Live "
+                        "identity per mainline may register")
+                live_mainlines.add(mainline_id)
+    refs = list(spec.get("source_asset_refs") or [])
+    if len(set(refs)) != len(refs):
+        raise CmdContractError(
+            f"SS2.14:{domain} source_asset_refs carry "
+            "duplicates; the ref/digest pairing must be a "
+            "bijection and duplicates are refused")
+
+
 def _validate_registry_baseline(store, binding, *, spec, scope_spec,
                                 source_port=None):
     """SS2.14 five-point completeness verification for the identity
     baseline (fix round item 5).  Raises CmdContractError on any
     failure; returns the normalised payload pieces."""
+    # Fix round 4 item 2: shape checks run BEFORE the five-point
+    # machinery, so it never operates on folded record sets.
+    _validate_baseline_record_shapes(
+        "REGISTRY_LIVE_IDENTITY", spec)
+    _validate_baseline_record_shapes(
+        "LIVE_SCOPE", scope_spec or {})
     records = spec.get("records") or []
     entries = spec.get("historical_entries")
     if entries is None:
@@ -3154,6 +3359,11 @@ def register_initialization_baselines(service, *, actor, run_scope,
                     f"for PRIOR_ROLE_T_MINUS_1; domain {domain} "
                     "may not claim it")
             records = list(spec.get("records") or [])
+            # Fix round 4 item 2: per-domain record shape
+            # checks (kind/domain correspondence, unique record
+            # keys, REGISTRY is_live / single-Live rules,
+            # source_asset_refs dedup) for every domain.
+            _validate_baseline_record_shapes(domain, spec)
             # SS2.14 (fix round 2 group 3): kind / records
             # consistency -- VERIFIED_LEGAL_EMPTY, UNKNOWN_INITIAL
             # and DERIVED_SHARED_BASELINE never carry records.

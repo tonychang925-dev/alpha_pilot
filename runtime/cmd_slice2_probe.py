@@ -1714,6 +1714,232 @@ def run_probe(schema: str, run_scope: str) -> dict:
         must_contain="REGISTRY_LIVE_IDENTITY source_fact_bodies "
                      "must pair 1:1")
 
+    # Fix round 4 item 2 registration shape negatives, each on
+    # its own fresh environment binding via _neg_svc: the
+    # round-3 folding maps let every one of these record sets
+    # register silently.
+    # (a) two Live records of ONE mainline: records_by_key /
+    # the reduction bucket folded them to one and the UB-17
+    # Root-set check never saw the second Live identity.
+    specs_k = _copy.deepcopy(domain_specs)
+    _reg_k = specs_k["REGISTRY_LIVE_IDENTITY"]["records"]
+    _live_k = next(r for r in _reg_k
+                   if r.get("is_live") is True)
+    _extra_k = _copy.deepcopy(_live_k)
+    _extra_k["identity_cycle_id"] = (
+        f"{_live_k['mainline_id']}:cycle-9")
+    _extra_k["current_scope_version"] = (
+        f"scope:{_live_k['mainline_id']}:"
+        f"{_live_k['mainline_id']}:cycle-9:v1")
+    _reg_k.append(_extra_k)
+    _neg_k, _neg_builder_k = _neg_svc("neg-doublelive")
+    _expect_error(
+        lambda: _neg_k.register_initialization_baselines(
+            actor=_neg_builder_k,
+            run_scope=f"{run_scope}-neg-doublelive",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-doublelive",
+            domain_specs=specs_k),
+        "slice2-fix4-baselines-double-live-refused", results,
+        must_contain="more than one Live record")
+    # (b) is_live=None ghost record: pairs with no entry, yet
+    # the old reduction still seeded it as the current body.
+    specs_l = _copy.deepcopy(domain_specs)
+    specs_l["REGISTRY_LIVE_IDENTITY"]["records"][0][
+        "is_live"] = None
+    _neg_l, _neg_builder_l = _neg_svc("neg-ghost")
+    _expect_error(
+        lambda: _neg_l.register_initialization_baselines(
+            actor=_neg_builder_l,
+            run_scope=f"{run_scope}-neg-ghost",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-ghost",
+            domain_specs=specs_l),
+        "slice2-fix4-baselines-ghost-record-refused", results,
+        must_contain="is_live must be a bool")
+    # (c) duplicate REGISTRY record key (same mainline+cycle
+    # twice): the later copy overwrote the earlier in every
+    # keyed structure.
+    specs_m = _copy.deepcopy(domain_specs)
+    specs_m["REGISTRY_LIVE_IDENTITY"]["records"].append(
+        _copy.deepcopy(
+            specs_m["REGISTRY_LIVE_IDENTITY"]["records"][0]))
+    _neg_m, _neg_builder_m = _neg_svc("neg-dupreg")
+    _expect_error(
+        lambda: _neg_m.register_initialization_baselines(
+            actor=_neg_builder_m,
+            run_scope=f"{run_scope}-neg-dupreg",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-dupreg",
+            domain_specs=specs_m),
+        "slice2-fix4-baselines-duplicate-registry-key-refused",
+        results, must_contain="duplicate record key")
+    # (d) duplicate POOL record key (same segment_id twice).
+    specs_n = _copy.deepcopy(domain_specs)
+    specs_n["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS",
+        "records": [{
+            "record_kind": "POOL_QUALIFICATION_RECORD",
+            "qualification_segment_id": "qseg-dup",
+        }, {
+            "record_kind": "POOL_QUALIFICATION_RECORD",
+            "qualification_segment_id": "qseg-dup",
+        }],
+        "source_asset_refs": ("asset-pool-1",),
+        "source_digests": (_asset_digest("asset-pool-1"),),
+        "baseline_coverage": _COVERAGE,
+    }
+    _neg_n, _neg_builder_n = _neg_svc("neg-duppool")
+    _expect_error(
+        lambda: _neg_n.register_initialization_baselines(
+            actor=_neg_builder_n,
+            run_scope=f"{run_scope}-neg-duppool",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-duppool",
+            domain_specs=specs_n),
+        "slice2-fix4-baselines-duplicate-pool-key-refused",
+        results, must_contain="duplicate record key")
+    # (e) record_kind in the wrong domain: a REGISTRY_RECORD
+    # inside the LIVE_SCOPE baseline.
+    specs_o = _copy.deepcopy(domain_specs)
+    specs_o["LIVE_SCOPE"]["records"].append({
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "ml-hist-1",
+        "identity_cycle_id": "ml-hist-1:cycle-1",
+        "is_live": False,
+    })
+    _neg_o, _neg_builder_o = _neg_svc("neg-kindomain")
+    _expect_error(
+        lambda: _neg_o.register_initialization_baselines(
+            actor=_neg_builder_o,
+            run_scope=f"{run_scope}-neg-kindomain",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-kindomain",
+            domain_specs=specs_o),
+        "slice2-fix4-baselines-kind-domain-mismatch-refused",
+        results, must_contain="does not belong to this domain")
+    # (f) duplicate source_asset_refs: the ref/digest pairing
+    # must be a bijection.
+    specs_p = _copy.deepcopy(domain_specs)
+    specs_p["FORMAL_FADE_CMD"]["source_asset_refs"] = (
+        "asset-fade-1", "asset-fade-1")
+    specs_p["FORMAL_FADE_CMD"]["source_digests"] = (
+        _asset_digest("asset-fade-1"),
+        _asset_digest("asset-fade-1"))
+    _neg_p, _neg_builder_p = _neg_svc("neg-duprefs")
+    _expect_error(
+        lambda: _neg_p.register_initialization_baselines(
+            actor=_neg_builder_p,
+            run_scope=f"{run_scope}-neg-duprefs",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-duprefs",
+            domain_specs=specs_p),
+        "slice2-fix4-baselines-duplicate-source-refs-refused",
+        results, must_contain="source_asset_refs carry duplicates")
+
+    # Fix round 4 item 3: the three source-port fail-closed
+    # legs have production code (round 3 item 4) but no probe
+    # regression steps; each leg now has one, so a later
+    # refactor cannot silently remove the gate.
+    def _neg_svc_port(tag, port):
+        neg_binding = store.derive_environment_binding(
+            "ISOLATED", f"{run_scope}-{tag}")
+        if port == "absent":
+            neg_svc = CmdChainService(
+                store, neg_binding, calendar_port=calendar_port)
+        else:
+            neg_svc = CmdChainService(
+                store, neg_binding, calendar_port=calendar_port,
+                source_asset_port=port)
+        neg_scope = neg_binding.binding_digest
+        neg_seed = {
+            "allowed_formal_history_domains": (),
+            "credential_binding_ref": f"cred-registrar-{tag}",
+            "db_role_name": f"role_registrar-{tag}",
+            "environment_scope": neg_scope,
+            "identity_provider_ref": "isolated-probe-idp",
+            "identity_registration_id": f"idir-seed-registrar-{tag}",
+            "principal_id": f"registrar-{tag}",
+            "principal_kind": "CMD_IDENTITY_REGISTRAR",
+            "verified_at": datetime(2026, 12, 18,
+                                     tzinfo=timezone.utc),
+        }
+        neg_row = dict(neg_seed)
+        neg_row["allowed_formal_history_domains"] = []
+        neg_row["registration_digest"] = digest_of(
+            "TrustedIdentityRegistration", neg_seed)
+        store.insert_row("trusted_identity_registration", neg_row)
+        neg_builder = neg_svc.register_identity(
+            principal_id="builder-1",
+            principal_kind="CMD_DRAFT_BUILDER",
+            environment_scope=neg_scope,
+            db_role_name="role_builder-1",
+            credential_binding_ref="cred-builder-1",
+            identity_provider_ref="isolated-probe-idp",
+            registrar={
+                "principal_id": f"registrar-{tag}",
+                "principal_kind": "CMD_IDENTITY_REGISTRAR",
+                "identity_registration_id":
+                    f"idir-seed-registrar-{tag}"})
+        return neg_svc, neg_builder, neg_binding
+
+    # (a) no port bound to the service at all.
+    _neg_q, _neg_builder_q, _binding_q = _neg_svc_port(
+        "neg-noport", "absent")
+    _expect_error(
+        lambda: _neg_q.register_initialization_baselines(
+            actor=_neg_builder_q,
+            run_scope=f"{run_scope}-neg-noport",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-noport",
+            domain_specs=_copy.deepcopy(domain_specs)),
+        "slice2-fix4-baselines-no-port-refused", results,
+        must_contain="no source-asset enumeration port is bound")
+    assert store.fetch_rows(
+        "initialization_baseline",
+        {"environment_binding_digest":
+         _binding_q.binding_digest}) == []
+    # (b) the port cannot resolve the bound asset.
+    _neg_r, _neg_builder_r, _binding_r = _neg_svc_port(
+        "neg-unresolvable", lambda ref, digest: None)
+    _expect_error(
+        lambda: _neg_r.register_initialization_baselines(
+            actor=_neg_builder_r,
+            run_scope=f"{run_scope}-neg-unresolvable",
+            trade_date="2026-12-17",
+            initialization_manifest_id=
+            "init-manifest-neg-unresolvable",
+            domain_specs=_copy.deepcopy(domain_specs)),
+        "slice2-fix4-baselines-port-unresolvable-refused",
+        results,
+        must_contain="cannot be resolved through the "
+                     "enumeration port")
+    assert store.fetch_rows(
+        "initialization_baseline",
+        {"environment_binding_digest":
+         _binding_r.binding_digest}) == []
+    # (c) the resolved asset's content does not recompute to
+    # the bound digest (empty enumeration vs the real one).
+    _neg_s, _neg_builder_s, _binding_s = _neg_svc_port(
+        "neg-portdigest",
+        lambda ref, digest: {"historical_identities": ()})
+    _expect_error(
+        lambda: _neg_s.register_initialization_baselines(
+            actor=_neg_builder_s,
+            run_scope=f"{run_scope}-neg-portdigest",
+            trade_date="2026-12-17",
+            initialization_manifest_id=
+            "init-manifest-neg-portdigest",
+            domain_specs=_copy.deepcopy(domain_specs)),
+        "slice2-fix4-baselines-port-digest-mismatch-refused",
+        results,
+        must_contain="does not recompute to the bound "
+                     "source_digest")
+    assert store.fetch_rows(
+        "initialization_baseline",
+        {"environment_binding_digest":
+         _binding_s.binding_digest}) == []
+
     # -- final tallies ------------------------------------------------------------
     applied = store.count_rows("command_ledger")
     assert applied == 17, applied
@@ -1883,7 +2109,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _fade_regs = store.fetch_rows(
         "intermediate_state_registration",
         {"state_kind": "FADE_CONFIRMED_NOT_EXITED"})
-    assert _fade_regs, "fade registration missing"
+    assert len(_fade_regs) == 1, _fade_regs
+    _reg_row = _fade_regs[0]
     _design_fields = {
         "intermediate_state_id", "environment_binding_digest",
         "state_kind", "mainline_id", "identity_cycle_id",
@@ -1891,12 +2118,81 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "origin_command_ref", "origin_correction_command_ref",
         "related_event_refs", "release_condition", "created_at",
         "registration_digest"}
-    assert _design_fields <= set(_fade_regs[0]), set(_fade_regs[0])
+    assert _design_fields <= set(_reg_row), set(_reg_row)
+    # Fix round 4 item 4: the round-3 version of this step
+    # asserted only the field-NAME set above.  The assertion is
+    # now value-by-value: the persisted registration ROW is
+    # compared against the persisted INTERMEDIATE_STATE_
+    # REGISTRATION ledger EVENT BODY of the same fade, field for
+    # field, anchored to the independently known fade facts, and
+    # the registration_digest must recompute from the row.
+    def _body_of(row):
+        body = row["event_body"]
+        return dict(body) if isinstance(body, list) else body
+
+    _reg_events = [
+        r for r in store.fetch_rows("domain_event_ledger", {})
+        if r["event_kind"] == "INTERMEDIATE_STATE_REGISTRATION"
+        and _body_of(r).get("state_kind") ==
+        "FADE_CONFIRMED_NOT_EXITED"]
+    assert len(_reg_events) == 1, _reg_events
+    _reg_body = _body_of(_reg_events[0])
+    assert _reg_row["intermediate_state_id"] == \
+        _reg_body["intermediate_state_id"]
+    assert _reg_row["environment_binding_digest"] == \
+        _reg_body["environment_binding"] == scope
+    assert _reg_row["state_kind"] == _reg_body["state_kind"]
+    assert _reg_row["mainline_id"] == \
+        _reg_body["mainline_id"] == "cmd-test-ml-a"
+    assert _reg_row["identity_cycle_id"] == \
+        _reg_body["identity_cycle_id"] == cycle_a1
+    assert _reg_row["affected_consumer_scopes"] == \
+        _reg_body["affected_consumer_scopes"]
+    assert [s["domain"] for s in
+            _reg_row["affected_consumer_scopes"]] == [
+                "REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE",
+                "PRIOR_ROLE_T_MINUS_1", "SAME_DAY_ROLE_AS_OF_T",
+                "ACTIVE_POOL_T_MINUS_1"]
+    assert _reg_row["lineage_root_command_ref"] == \
+        _reg_body["lineage_root_command_ref"] == "cmd-s2-fade"
+    assert _reg_row["origin_command_ref"] == \
+        _reg_body["origin_command_ref"] == "cmd-s2-fade"
+    assert _reg_row["origin_correction_command_ref"] is None
+    assert _reg_body["origin_correction_command_ref"] is None
+    _fade_body = _body_of([
+        r for r in store.fetch_rows("domain_event_ledger", {})
+        if r["event_kind"] == "FADE_CONFIRMATION_EVENT"][0])
+    assert _reg_row["related_event_refs"] == \
+        _reg_body["related_event_refs"] == \
+        [_fade_body["fade_event_id"]]
+    assert _reg_row["release_condition"] == \
+        _reg_body["release_condition"] == "EXIT_LIVE_APPLIED"
+    assert _reg_row["created_at"] == datetime.fromisoformat(
+        _reg_body["created_at"])
+    assert _reg_row["registration_digest"] == \
+        _reg_body["registration_digest"]
+    from engines.cmd_engine.write_set import _tuplify as _tup4
+    _reg_recomputed = sha256_hex(canonical_encode(_tup4({
+        k: _reg_row[k] for k in (
+            "intermediate_state_id",
+            "environment_binding_digest", "state_kind",
+            "mainline_id", "identity_cycle_id",
+            "affected_consumer_scopes",
+            "lineage_root_command_ref", "origin_command_ref",
+            "origin_correction_command_ref",
+            "related_event_refs", "release_condition",
+            "created_at")})))
+    assert _reg_recomputed == _reg_row["registration_digest"], \
+        (_reg_recomputed, _reg_row["registration_digest"])
     results.append(("slice2-intermediate-full-fields", "OK",
-                    "persisted intermediate registration carries "
-                    "the full 13-field planner body set; the "
-                    "fade and fade-exit commands applied under "
-                    "the full-body spec binding"))
+                    "persisted intermediate registration row "
+                    "matches its ledger event body value-by-value "
+                    "on all 13 planner fields (ids, binding, "
+                    "consumer scopes, lineage / origin refs, "
+                    "related fade event, release condition, "
+                    "created_at, digest), anchored to the known "
+                    "fade facts; registration_digest recomputes "
+                    "from the row itself"))
 
     # =====================================================================
     # Fix round 3 dedicated environment (own schema): items 1,
@@ -2539,6 +2835,331 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "snapshot envelope tamper (content_digest "
                     "column untouched) turns readback BLOCKED "
                     "via the rebound reduction preview"))
+
+    # =====================================================================
+    # Fix round 4 dedicated environment (own schema): item 1
+    # end-to-end.  Four mainlines carry TWO non-Live baseline
+    # cycles each, listed in crossed orders; the current body
+    # must be the NEWEST cycle by rule, never by list order:
+    #   ml-mc-a  [cycle-2 void,      cycle-1 confirmed]
+    #   ml-mc-b  [cycle-1 confirmed, cycle-2 void]
+    #   ml-mc-c  [cycle-2 confirmed, cycle-1 confirmed]
+    #   ml-mc-d  [cycle-1 confirmed, cycle-2 confirmed]
+    # A RESTART of a/b must finalise BLOCKED (UB-06: the newest
+    # cycle is void_duplicate); a RESTART of c/d must APPLY off
+    # the newest (confirmed) cycle in both list orders.
+    # =====================================================================
+    store4 = CmdLedgerStore(schema=f"{schema}4")
+    if store4.schema_exists():
+        raise SchemaExistsError(
+            f"schema {schema}4 already exists; the slice-2 "
+            "probe refuses to rerun over preserved evidence")
+    store4.create_schema_and_tables()
+    binding4 = store4.derive_environment_binding(
+        "ISOLATED", f"{run_scope}-fix4")
+    _MC = {
+        "ml-mc-a": ("void_duplicate", ("root-a1",)),
+        "ml-mc-b": ("void_duplicate", ("root-b1",)),
+        "ml-mc-c": ("confirmed", ("root-c1",)),
+        "ml-mc-d": ("confirmed", ("root-d1",)),
+    }
+    _MC_ORDER = {
+        "ml-mc-a": (2, 1), "ml-mc-b": (1, 2),
+        "ml-mc-c": (2, 1), "ml-mc-d": (1, 2),
+    }
+    _MC_MAINLINES = ("ml-mc-a", "ml-mc-b", "ml-mc-c", "ml-mc-d")
+    _HIST4_IDENTITIES = tuple(
+        {"mainline_id": ml,
+         "identity_cycle_id": f"{ml}:cycle-{n}",
+         "identity_status": (
+             _MC[ml][0] if n == 2 else "confirmed"),
+         "canonical_member_root_ids": _MC[ml][1]}
+        for ml in _MC_MAINLINES for n in (1, 2))
+    _ASSETS4 = {"asset-hist-4": _HIST4_IDENTITIES}
+
+    def _source_asset_port4(ref, digest):
+        identities = _ASSETS4.get(ref)
+        if identities is None:
+            return None
+        return {"historical_identities": identities}
+
+    svc4 = CmdChainService(
+        store4, binding4, calendar_port=calendar_port,
+        source_asset_port=_source_asset_port4)
+    scope4 = binding4.binding_digest
+    _hist4_digest = source_asset_content_digest(
+        "asset-hist-4", _HIST4_IDENTITIES)
+    seed4_fields = {
+        "allowed_formal_history_domains": (),
+        "credential_binding_ref": "cred-registrar-4",
+        "db_role_name": "role_registrar-4",
+        "environment_scope": scope4,
+        "identity_provider_ref": "isolated-probe-idp",
+        "identity_registration_id": "idir-seed-registrar-4",
+        "principal_id": "registrar-4",
+        "principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "verified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    seed4_row = dict(seed4_fields)
+    seed4_row["allowed_formal_history_domains"] = []
+    seed4_row["registration_digest"] = digest_of(
+        "TrustedIdentityRegistration", seed4_fields)
+    store4.insert_row("trusted_identity_registration", seed4_row)
+    registrar4 = {"principal_id": "registrar-4",
+                  "principal_kind": "CMD_IDENTITY_REGISTRAR",
+                  "identity_registration_id": "idir-seed-registrar-4"}
+
+    def ident4(pid, kind):
+        return svc4.register_identity(
+            principal_id=pid, principal_kind=kind,
+            environment_scope=scope4, db_role_name=f"role_{pid}",
+            credential_binding_ref=f"cred-{pid}",
+            identity_provider_ref="isolated-probe-idp",
+            registrar=registrar4)
+
+    producer4 = ident4("producer-4", "SYSTEM_PROPOSAL_PRODUCER")
+    builder4 = ident4("builder-4", "CMD_DRAFT_BUILDER")
+    analyst4 = ident4("analyst-4", "ANALYST_REVIEWER")
+    approver4 = ident4("approver-4", "OWNER_APPROVER")
+    executor4 = ident4("executor-4", "CMD_EXECUTOR")
+    auditor4 = ident4("auditor-4", "CMD_FAILURE_AUDITOR")
+
+    def _mc_record(ml, n):
+        return {
+            "record_kind": "REGISTRY_RECORD",
+            "mainline_id": ml,
+            "identity_cycle_id": f"{ml}:cycle-{n}",
+            "is_live": False,
+            "identity_status": (
+                _MC[ml][0] if n == 2 else "confirmed"),
+            "current_scope_version":
+                f"scope:{ml}:{ml}:cycle-{n}:v1",
+            "member_root_ids": list(_MC[ml][1]),
+            "business_effective_date": (
+                "2026-12-17" if n == 2 else "2026-12-16"),
+        }
+
+    _records4 = [
+        _mc_record(ml, n)
+        for ml in _MC_MAINLINES for n in _MC_ORDER[ml]]
+    _entries4 = [{
+        "mainline_id": ident["mainline_id"],
+        "identity_cycle_id": ident["identity_cycle_id"],
+        "identity_status": ident["identity_status"],
+        "canonical_member_root_ids":
+            list(ident["canonical_member_root_ids"]),
+        "source_ref": "asset-hist-4",
+        "source_digest": _hist4_digest,
+    } for ident in _HIST4_IDENTITIES]
+    specs4 = {
+        "REGISTRY_LIVE_IDENTITY": {
+            "kind": "CONSTRUCTED_RECORDS",
+            "records": _records4,
+            "source_asset_refs": ("asset-hist-4",),
+            "source_digests": (_hist4_digest,),
+            "historical_entries": _entries4,
+            "source_enum_keys": [
+                (ident["mainline_id"],
+                 ident["identity_cycle_id"])
+                for ident in _HIST4_IDENTITIES],
+            "source_fact_bodies": [
+                _mk_fact("REGISTRY_LIVE_IDENTITY",
+                         (r["mainline_id"],), r["mainline_id"], r)
+                for r in _records4],
+            "baseline_coverage": _COVERAGE,
+        },
+        "LIVE_SCOPE": _empty_spec(ref="asset-scope-4"),
+        "PRIOR_ROLE_T_MINUS_1": _copy.deepcopy(
+            domain_specs["PRIOR_ROLE_T_MINUS_1"]),
+        "SAME_DAY_ROLE_AS_OF_T": _copy.deepcopy(
+            domain_specs["SAME_DAY_ROLE_AS_OF_T"]),
+        "ACTIVE_POOL_T_MINUS_1": _empty_spec(ref="asset-pool-4"),
+        "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-4"),
+        "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-4"),
+    }
+    baselines4 = svc4.register_initialization_baselines(
+        actor=builder4, run_scope=f"{run_scope}-fix4",
+        trade_date="2026-12-17",
+        initialization_manifest_id="init-manifest-fix4",
+        domain_specs=specs4)
+    assert len(baselines4) == 7
+    results.append(("slice2-fix4-baselines", "OK",
+                    "dedicated fix4 environment initialized "
+                    "(four two-cycle mainlines, crossed record "
+                    "list orders)"))
+
+    def _latest_version4(domain):
+        rows = store4.fetch_rows(
+            "snapshot_version_registry", {"snapshot_domain": domain})
+        if not rows:
+            return None, None
+        row = sorted(rows, key=lambda r: r["revision"])[-1]
+        env_row = store4.fetch_one(
+            "formal_history_snapshot",
+            {"snapshot_domain": domain,
+             "snapshot_version": row["snapshot_version"]})
+        return row["snapshot_version"], env_row["snapshot"][
+            "trade_date"]
+
+    def _expectations4(command_kind, fade_pool_exit, non_fade_pool):
+        row54 = derive_section54_row(
+            command_kind, exit_pool_fade_reason=fade_pool_exit,
+            exit_live_non_fade_with_active_pool=non_fade_pool)
+        expectations = []
+        for domain in row54.produced_snapshot_domains:
+            parent, _td = _latest_version4(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "PRODUCED_IN_TRANSACTION", "APPLIED_LOCAL_DATE",
+                None, None, parent, "SAME_LEDGER_AS_OF"))
+        for domain in row54.carried_companion_domains:
+            version, trade_date = _latest_version4(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "CARRIED_VERSION", "EXPLICIT_DATE",
+                trade_date, version, None,
+                "CARRIED_PRIOR_WATERMARK"))
+        return tuple(expectations), row54
+
+    def _signed_fields4(fields):
+        fields["expected_effect_specs"] = spec_signature(
+            fields["command_kind"], fields["typed_payload"],
+            business_effective_date=fields[
+                "business_effective_date"],
+            derivation_context=svc4._derivation_context(fields))
+        _inc, _exc = DIGEST_KEY_SETS["CMD-COMMAND-DIGEST-v1"]
+        fields["draft_digest"] = digest_of(
+            "CMD-COMMAND-DIGEST-v1", {k: fields[k] for k in _inc})
+        return fields
+
+    def chain4(*, command_id, command_kind, proposal_kwargs,
+               enqueue_kwargs, typed_payload,
+               business_date=date(2026, 12, 18),
+               target_identity_key="mainline-probe-1"):
+        prop = svc4.register_proposal(**proposal_kwargs)
+        enq = svc4.enqueue(
+            command_kind=command_kind,
+            proposal_ref=prop["registration_id"], actor=builder4,
+            **enqueue_kwargs)
+        review = svc4.submit_review(
+            proposal_ref=prop["registration_id"],
+            proposal_version=proposal_kwargs["proposal_version"],
+            proposal_digest=proposal_kwargs["proposal_digest"],
+            decision="CONFIRMED", reviewer=analyst4,
+            evidence_refs=(f"ev-{command_id}",))
+        expectations, row54 = _expectations4(command_kind, False,
+                                             False)
+        _draft = _fields(
+            command_id=command_id, command_kind=command_kind,
+            queue_version_id=enq["queue_version_id"],
+            proposal_ref=prop["registration_id"],
+            proposal_version=proposal_kwargs["proposal_version"],
+            proposal_digest=proposal_kwargs["proposal_digest"],
+            submitter=builder4, binding=binding4,
+            target_domain=row54.target_domain,
+            affected_domains=row54.affected_domains,
+            review_ref=review["review_id"],
+            typed_payload=typed_payload,
+            companion_expectations=expectations,
+            business_date=business_date,
+            target_identity_key=target_identity_key)
+        svc4.register_draft(
+            draft_fields=_signed_fields4(_draft), builder=builder4)
+        svc4.approve(command_id=command_id, owner=approver4,
+                     decision="APPROVED")
+        return svc4.execute(command_id=command_id,
+                            executor=executor4, auditor=auditor4,
+                            builder=builder4)
+
+    def system_proposal4(pid, kind, module, digest_ch, **extra):
+        kwargs = {
+            "exact_key": ExactProposalKey(module, pid, "asset-v1"),
+            "proposal_kind": kind, "proposal_source_kind": "SYSTEM",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": module, "producer": producer4,
+        }
+        kwargs.update(extra)
+        return kwargs
+
+    def _restart4(ml, tag, digest_ch):
+        roots = _MC[ml][1]
+        return chain4(
+            command_id=f"cmd-f4-restart-{tag}",
+            command_kind="RESTART_MAINLINE",
+            proposal_kwargs=system_proposal4(
+                f"prop-f4-restart-{tag}",
+                "PROPOSE_HISTORICAL_RESTART", "M08", digest_ch,
+                identity_classification="HISTORICAL_RESTART",
+                recommendation_action="PROPOSE_HISTORICAL_RESTART",
+                target_identity_key=ml),
+            enqueue_kwargs={
+                "proposal_version": 1,
+                "proposal_digest": digest_ch * 64,
+                "subject_key_parts": {
+                    "mainline_id": ml,
+                    "previous_identity_cycle_id": f"{ml}:cycle-2",
+                    "previous_exit_event_id": f"baseline:{ml}"}},
+            typed_payload=(
+                ("mainline_id", ml),
+                ("identity_cycle_id", f"{ml}:cycle-3"),
+                ("root_identity_refs", roots),
+                ("member_root_ids", roots),
+                ("member_stock_ids", ("000001.SZ",)),
+                ("evidence_refs", (f"ev-f4-restart-{tag}",))),
+            target_identity_key=ml)
+
+    # Mira's round-3 counterexample, verbatim shape: records
+    # [cycle-2 void_duplicate (new), cycle-1 confirmed (old)],
+    # entries / records / source attestation consistent per
+    # cycle.  The old selection reduced to cycle-1 confirmed
+    # and every gate passed; the void identity was resurrected.
+    out = _restart4("ml-mc-a", "a", "a")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == "RESTART_VOID_DUPLICATE", out
+    results.append(("slice2-fix4-restart-void-newest-blocked",
+                    "OK",
+                    "RESTART finalised BLOCKED (UB-06) where "
+                    "the newest cycle is void_duplicate and the "
+                    "void record is listed FIRST (Mira's "
+                    "counterexample order)"))
+    out = _restart4("ml-mc-b", "b", "b")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == "RESTART_VOID_DUPLICATE", out
+    results.append((
+        "slice2-fix4-restart-void-newest-reversed-blocked", "OK",
+        "same verdict with the record list reversed (confirmed "
+        "listed first): the block is order-independent"))
+    out = _restart4("ml-mc-c", "c", "c")
+    assert out["state"] == "APPLIED", out
+    _c_body = _body_of([
+        r for r in store4.fetch_rows("domain_event_ledger", {})
+        if r["command_id"] == "cmd-f4-restart-c"
+        and r["event_kind"] == "REGISTRY_RECORD"][0])
+    assert _c_body["identity_cycle_id"] == "ml-mc-c:cycle-3"
+    assert _c_body["identity_status"] == "confirmed"
+    results.append(("slice2-fix4-restart-confirmed-newest-applied",
+                    "OK",
+                    "RESTART applied off the newest confirmed "
+                    "cycle with the newest record listed FIRST; "
+                    "the new cycle keeps identity_status "
+                    "confirmed"))
+    out = _restart4("ml-mc-d", "d", "d")
+    assert out["state"] == "APPLIED", out
+    _d_body = _body_of([
+        r for r in store4.fetch_rows("domain_event_ledger", {})
+        if r["command_id"] == "cmd-f4-restart-d"
+        and r["event_kind"] == "REGISTRY_RECORD"][0])
+    assert _d_body["identity_cycle_id"] == "ml-mc-d:cycle-3"
+    assert _d_body["identity_status"] == "confirmed"
+    results.append((
+        "slice2-fix4-restart-confirmed-newest-reversed-applied",
+        "OK",
+        "same application with the record list reversed "
+        "(oldest listed first): the positive path is "
+        "order-independent too"))
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

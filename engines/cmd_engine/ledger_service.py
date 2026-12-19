@@ -618,6 +618,7 @@ class CmdChainService:
         registry_body = None
         scope_body = None
         scope_candidates = []
+        registry_candidates = []
         for row in store.fetch_rows(
                 "initialization_baseline",
                 {"environment_binding_digest": env}):
@@ -626,27 +627,46 @@ class CmdChainService:
                 if row["snapshot_domain"] == \
                         "REGISTRY_LIVE_IDENTITY" and \
                         record.get("mainline_id") == mid:
-                    # Fix round 3 item 5: a mainline may carry
-                    # both a Live and a non-Live baseline
-                    # record; the current body is the Live one
-                    # -- a non-Live record listed later must
-                    # not overwrite it (same Live-last rule as
-                    # the write-set reduction).
-                    if registry_body is None or \
-                            record.get("is_live") is True or \
-                            registry_body.get("is_live") \
-                            is not True:
-                        registry_body = record
+                    registry_candidates.append(record)
                 elif row["snapshot_domain"] == "LIVE_SCOPE" and \
                         record.get("mainline_id") == mid:
                     scope_candidates.append(record)
+        if registry_candidates:
+            # Fix round 4 item 1: the current Registry body is
+            # selected by the SAME deterministic rule as the
+            # write-set reduction (Live wins, else the newest
+            # cycle, ambiguity fails closed).  The round-3
+            # overwrite chain let the last-listed non-Live
+            # record win among several non-Live cycles, so a
+            # baseline listing [cycle-2 void_duplicate, cycle-1
+            # confirmed] derived the OLD confirmed body and the
+            # void identity slipped the UB-06 restart gate.
+            from engines.cmd_engine.write_set import (
+                _select_current_registry_record)
+            registry_body = _select_current_registry_record(
+                registry_candidates, mainline_id=mid)
         if scope_candidates:
-            scope_body = scope_candidates[-1]
-            if registry_body is not None:
-                for record in scope_candidates:
-                    if record.get("identity_cycle_id") == \
-                            registry_body.get("identity_cycle_id"):
-                        scope_body = record
+            if registry_body is None:
+                raise CmdContractError(
+                    "SS2.11.1:baseline Scope records exist for "
+                    f"{mid} but no current Registry body can be "
+                    "selected; the derivation context fails "
+                    "closed")
+            paired = [
+                record for record in scope_candidates
+                if record.get("identity_cycle_id") ==
+                registry_body.get("identity_cycle_id")
+                and record.get("scope_version") ==
+                registry_body.get("current_scope_version")]
+            if len(paired) != 1:
+                raise CmdContractError(
+                    "SS2.11.1:baseline Scope records for "
+                    f"{mid} must pair exactly one-to-one with "
+                    "the current Registry body; a superseded "
+                    "cycle's Scope record is never the current "
+                    "Scope body and the derivation context "
+                    "fails closed")
+            scope_body = paired[0]
         events = store.fetch_rows(
             "domain_event_ledger",
             {"environment_binding_digest": env})
