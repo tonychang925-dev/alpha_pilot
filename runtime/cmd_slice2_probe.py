@@ -5322,6 +5322,281 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _replace_domain_payload10("LIVE_SCOPE", _orig_scope10)
 
 
+
+    # =====================================================================
+    # Slice-2 fix round 11 (Mira #15 comment 7867698384):
+    #   The Root grid's remaining three legs now read through
+    #   the one Root-set reader (_root_id_tuple), exactly as
+    #   the historical-entry leg has since round 10:
+    #     - the Live Scope leg and the historical (exited)
+    #       Scope leg of evaluate_root_grid read a persisted
+    #       Scope member_root_ids through _root_id_tuple --
+    #       an empty set or a bare string fails closed with a
+    #       plain CmdContractError, never a bare tuple() that
+    #       normalises [] to () or unpacks a string into
+    #       one-letter roots and classifies NEW over the
+    #       UB-17 / UB-18 blocks;
+    #     - the approved-pending leg no longer SKIPS a
+    #       declared-but-empty Root set: a draft whose typed
+    #       roots are present but empty (or a bare string)
+    #       fails closed the same way; only a draft declaring
+    #       no Root field at all stays out of the pending leg.
+    #   The persisted LIVE_SCOPE seeding validates identity
+    #   keys only, so a tampered member_root_ids reaches the
+    #   grid legs -- the same threat model as the round-10
+    #   LIVE_SCOPE cycle tamper.
+    # =====================================================================
+    from engines.cmd_engine.write_set import (
+        evaluate_root_grid as _root_grid11)
+
+    def _expect_plain_contract_error11(fn, label, detail):
+        try:
+            fn()
+        except CmdContractError as exc:
+            if type(exc) is not CmdContractError:
+                raise AssertionError(
+                    f"{label}: expected a plain CmdContractError, "
+                    f"got {type(exc).__name__}: {exc!r}")
+            results.append((label, "OK", detail))
+            return
+        except Exception as exc:  # noqa: BLE001 - bare-type audit
+            raise AssertionError(
+                f"{label}: bare {type(exc).__name__} escaped "
+                f"instead of CmdContractError: {exc!r}")
+        raise AssertionError(
+            f"{label}: expected CmdContractError, none raised")
+
+    # -- Live Scope leg: tamper the persisted baseline Scope
+    _orig_scope11 = _domain_payload_now10("LIVE_SCOPE")
+
+    def _tamper_live_scope11(roots):
+        mutated = _copy.deepcopy(_orig_scope11)
+        mutated["baseline_records"][0]["member_root_ids"] = roots
+        _replace_domain_payload10("LIVE_SCOPE", mutated)
+
+    _tamper_live_scope11([])
+    _expect_plain_contract_error11(
+        lambda: _root_grid11(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-11",)),
+        "slice2-fix11-live-scope-roots-empty-rootgrid",
+        "a persisted baseline Live Scope with an empty "
+        "member_root_ids is refused with a plain "
+        "CmdContractError at the Root grid Live leg, never "
+        "normalised to () and classified NEW over the UB-17 "
+        "block (round 11)")
+    _replace_domain_payload10("LIVE_SCOPE", _orig_scope11)
+    _tamper_live_scope11("root-t1")
+    _expect_plain_contract_error11(
+        lambda: _root_grid11(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-11",)),
+        "slice2-fix11-live-scope-roots-string-rootgrid",
+        "a persisted baseline Live Scope with a bare string "
+        "member_root_ids is refused with a plain "
+        "CmdContractError at the Root grid Live leg, never "
+        "unpacked into one-letter roots and classified NEW "
+        "over the UB-17 block (round 11)")
+    _replace_domain_payload10("LIVE_SCOPE", _orig_scope11)
+    _verdict11 = _root_grid11(
+        store7, binding7.binding_digest, root_refs=("root-t1",))
+    assert _verdict11["status"] == "HELD_UB17", _verdict11
+    results.append((
+        "slice2-fix11-live-scope-roots-legal-rootgrid", "OK",
+        "the untampered baseline Live Scope still classifies "
+        "a queue set equal to its Root set HELD_UB17 at the "
+        "Root grid (round 11 legal control)"))
+
+    # -- historical Scope leg: establish and exit a second
+    #    identity, then tamper its persisted Scope body
+    def _manual_proposal11(command_kind, pid, digest_ch,
+                           subject_ref):
+        mp = svc7.register_manual_proposal(
+            command_kind=command_kind, proposer=manual7,
+            physical_subject_ref=subject_ref,
+            payload={"note": f"slice2-{pid}"},
+            payload_digest=digest_ch * 64,
+            evidence_refs=(f"ev-{pid}",))
+        kwargs = {
+            "exact_key": ExactProposalKey(
+                "MANUAL_PROPOSER", pid,
+                mp["manual_proposal_id"]),
+            "proposal_kind": command_kind,
+            "proposal_source_kind": "MANUAL",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": "MANUAL_PROPOSER",
+            "producer": manual7,
+            "target_identity_key": subject_ref,
+        }
+        return kwargs, mp
+
+    out = chain7(
+        command_id="cmd-f11-establish-h",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal7(
+            "prop-f11-establish-h", "PROPOSE_NEW_MAINLINE",
+            "M08", "a", identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="cmd-test-ml-h11"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "a" * 64,
+            "root_identity_refs": ("root-h11",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-h11",)),
+            ("member_root_ids", ("root-h11",)),
+            ("member_stock_ids", ("000111.SZ",)),
+            ("mainline_id", "cmd-test-ml-h11"),
+            ("evidence_refs", ("ev-f11-establish-h",))),
+        target_identity_key="cmd-test-ml-h11")
+    assert out["state"] == "APPLIED", out
+    results.append((
+        "slice2-fix11-establish-h11", "OK",
+        "second identity cmd-test-ml-h11 established with "
+        "Root set (root-h11,) for the historical Scope leg "
+        "(round 11)"))
+    _kwargs11, _mp11 = _manual_proposal11(
+        "EXIT_LIVE", "prop-f11-exitlive-h", "b",
+        "cmd-test-ml-h11")
+    out = chain7(
+        command_id="cmd-f11-exitlive-h",
+        command_kind="EXIT_LIVE",
+        proposal_kwargs=_kwargs11,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "b" * 64,
+            "subject_key_parts": {
+                "mainline_id": "cmd-test-ml-h11",
+                "identity_cycle_id": "cmd-test-ml-h11:cycle-1"}},
+        typed_payload=(
+            ("mainline_id", "cmd-test-ml-h11"),
+            ("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
+            ("active_pool_segment_ids", ()),
+            ("evidence_refs", ("ev-f11-exitlive-h",))),
+        target_identity_key="cmd-test-ml-h11")
+    assert out["state"] == "APPLIED", out
+    results.append((
+        "slice2-fix11-exitlive-h11", "OK",
+        "cmd-test-ml-h11 exited non-fade; its Scope body "
+        "stays in the reduction as the historical Scope leg "
+        "source (round 11)"))
+    _verdict11 = _root_grid11(
+        store7, binding7.binding_digest,
+        root_refs=("root-h11",))
+    assert _verdict11["status"] == "RESTART_SAME_SET", _verdict11
+    results.append((
+        "slice2-fix11-hist-scope-roots-legal-rootgrid", "OK",
+        "a queue set equal to the exited identity's Scope "
+        "Root set classifies RESTART_SAME_SET at the Root "
+        "grid (round 11 legal control)"))
+    _eid11, _orig11 = _tamper7(
+        "cmd-f11-exitlive-h", "SCOPE_RECORD",
+        "member_root_ids", [])
+    _expect_plain_contract_error11(
+        lambda: _root_grid11(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-11",)),
+        "slice2-fix11-hist-scope-roots-empty-rootgrid",
+        "a persisted exited Scope with an empty "
+        "member_root_ids is refused with a plain "
+        "CmdContractError at the Root grid historical leg, "
+        "never normalised to () and classified NEW over "
+        "the UB-18 block (round 11)")
+    _restore7(_eid11, _orig11)
+    _eid11, _orig11 = _tamper7(
+        "cmd-f11-exitlive-h", "SCOPE_RECORD",
+        "member_root_ids", "root-h11")
+    _expect_plain_contract_error11(
+        lambda: _root_grid11(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-11",)),
+        "slice2-fix11-hist-scope-roots-string-rootgrid",
+        "a persisted exited Scope with a bare string "
+        "member_root_ids is refused with a plain "
+        "CmdContractError at the Root grid historical leg, "
+        "never unpacked into one-letter roots and "
+        "classified NEW over the UB-18 block (round 11)")
+    _restore7(_eid11, _orig11)
+
+    # -- approved-pending leg: a persisted draft + approval
+    #    whose declared roots are tampered after approval
+    _draft_rows11 = store7.fetch_rows("command_draft", {})
+    assert _draft_rows11
+    _draft11 = _copy.deepcopy(_draft_rows11[0])
+    _draft11["command_id"] = "cmd-f11-pending"
+    _draft11["command_kind"] = "ESTABLISH_MAINLINE"
+    _draft11["command_group_id"] = None
+    _draft11["submission_idempotency_key"] = "idem-f11-pending"
+    _payload11 = _draft11.get("payload")
+    if isinstance(_payload11, list):
+        _payload11 = {k: v for k, v in _payload11}
+    _payload11 = dict(_payload11 or {})
+    _payload11["typed_payload"] = {
+        "root_identity_refs": ["root-p11"]}
+    _draft11["payload"] = _payload11
+    store7.insert_row("command_draft", _draft11)
+    _appr_rows11 = store7.fetch_rows(
+        "owner_approval_record", {})
+    assert _appr_rows11
+    _appr11 = _copy.deepcopy(_appr_rows11[0])
+    _appr11["approval_id"] = "approval-f11-pending"
+    _appr11["command_id"] = "cmd-f11-pending"
+    _appr11["command_group_id"] = None
+    _appr11["approval_decision"] = "APPROVED"
+    store7.insert_row("owner_approval_record", _appr11)
+
+    def _set_pending_roots11(roots):
+        from psycopg2.extras import Json as _Json11
+        rows = store7.fetch_rows(
+            "command_draft", {"command_id": "cmd-f11-pending"})
+        assert len(rows) == 1, rows
+        payload = rows[0]["payload"]
+        if isinstance(payload, list):
+            payload = {k: v for k, v in payload}
+        payload = dict(payload)
+        payload["typed_payload"] = {
+            "root_identity_refs": roots}
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("command_draft")} '
+                    "SET payload = %s WHERE command_id = %s",
+                    (_Json11(payload), "cmd-f11-pending"))
+
+    _verdict11 = _root_grid11(
+        store7, binding7.binding_digest,
+        root_refs=("root-p11",))
+    assert _verdict11["status"] == "HELD_UB17", _verdict11
+    assert _verdict11["diagnostic"] == \
+        "UB-17:APPROVED_PENDING_ROOT_OVERLAP", _verdict11
+    results.append((
+        "slice2-fix11-pending-roots-legal-rootgrid", "OK",
+        "an approved-but-unexecuted draft declaring Root "
+        "set (root-p11,) holds an equal queue set "
+        "HELD_UB17 at the approved-pending leg (round 11 "
+        "legal control)"))
+    _set_pending_roots11([])
+    _expect_plain_contract_error11(
+        lambda: _root_grid11(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-11",)),
+        "slice2-fix11-pending-roots-empty-rootgrid",
+        "an approved draft declaring an EMPTY Root set is "
+        "refused with a plain CmdContractError at the "
+        "approved-pending leg, never skipped and classified "
+        "NEW over the UB-17 block (round 11)")
+    _set_pending_roots11("root-p11")
+    _expect_plain_contract_error11(
+        lambda: _root_grid11(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-11",)),
+        "slice2-fix11-pending-roots-string-rootgrid",
+        "an approved draft declaring a bare string Root "
+        "set is refused with a plain CmdContractError at "
+        "the approved-pending leg, never unpacked into "
+        "one-letter roots and classified NEW over the "
+        "UB-17 block (round 11)")
+    _set_pending_roots11(["root-p11"])
+
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,
             "readback_records": len(readbacks)}

@@ -1031,10 +1031,21 @@ def _approved_pending_root_sets(store, binding_digest, *,
             continue
         payload = draft["payload"] or {}
         typed = _payload_mapping(payload.get("typed_payload") or ())
-        roots = typed.get("root_identity_refs") or \
-            typed.get("restart_root_ids")
-        if roots:
-            out.append(tuple(roots))
+        # Fix round 11: a DECLARED Root set is validated by
+        # the one Root-set reader even when it is empty -- the
+        # old truthiness chain silently SKIPPED an empty list
+        # (and fell through to restart_root_ids), so an
+        # approved draft whose persisted roots were tampered
+        # to [] dropped out of the pending leg entirely and
+        # the grid classified NEW over the UB-17 block.  Only
+        # a draft declaring NO Root field at all stays out of
+        # the pending leg.
+        roots = typed.get("root_identity_refs")
+        if roots is None:
+            roots = typed.get("restart_root_ids")
+        if roots is not None:
+            out.append(_root_id_tuple(
+                roots, "an approved pending Root set"))
     return out
 
 
@@ -1072,7 +1083,16 @@ def evaluate_root_grid(store, binding_digest, *, root_refs,
                     "queue_root_refs": tuple(sorted(root_refs)),
                     "baseline_root_refs": None,
                     "overlap_root_refs": ()}
-        live_sets.append(tuple(scope["member_root_ids"]))
+        # Fix round 11: the persisted Scope body reaches
+        # this leg unvalidated (the LIVE_SCOPE seeding checks
+        # identity keys only), so the member Root set goes
+        # through the one Root-set reader -- a bare tuple()
+        # normalised [] to () and unpacked a string into
+        # one-letter roots, both classified NEW over the
+        # UB-17 block.
+        live_sets.append(_root_id_tuple(
+            scope.get("member_root_ids"),
+            "a Live Scope member_root_ids"))
     historical_sets = [
         tuple(e["canonical_member_root_ids"]) for e in entries
         if e["mainline_id"] != exclude_mainline_id]
@@ -1083,7 +1103,14 @@ def evaluate_root_grid(store, binding_digest, *, root_refs,
             continue
         scope = state["scopes"].get(mainline_id)
         if scope is not None:
-            historical_sets.append(tuple(scope["member_root_ids"]))
+            # Fix round 11: same reader, same reason as the
+            # Live leg above -- an exited identity's persisted
+            # Scope member_root_ids is validated here, never
+            # bare-tuple() normalised/unpacked into a NEW
+            # classification over the UB-18 block.
+            historical_sets.append(_root_id_tuple(
+                scope.get("member_root_ids"),
+                "a historical Scope member_root_ids"))
     pending_sets = _approved_pending_root_sets(
         store, binding_digest, exclude_command_id=exclude_command_id,
         exclude_group_id=exclude_group_id)
@@ -1412,7 +1439,15 @@ def _plan_restart(ctx):
                 "ROOT_GRID_BASELINE_MISSING",
                 "SS10.4:no historical Root set for the restart "
                 "target in baseline or ledger Scope; fail-closed")
-        historical_roots = tuple(old_scope["member_root_ids"])
+        # Fix round 11 (self-audit sweep): the fourth read
+        # of a persisted Scope member_root_ids -- the grid
+        # legs above reject a tampered set first on the
+        # production path, and this planner read goes through
+        # the same reader so no bare tuple() normalisation
+        # survives anywhere a persisted Root set is consumed.
+        historical_roots = _root_id_tuple(
+            old_scope.get("member_root_ids"),
+            "the restart target Scope member_root_ids")
     if queue_roots != tuple(historical_roots):
         raise Slice2Blocked(
             "ROOT_GRID_NOT_SAME_SET",
