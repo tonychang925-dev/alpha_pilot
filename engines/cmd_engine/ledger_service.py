@@ -306,6 +306,38 @@ which together govern):
 - Supplement 5: subject components are normalised before they
   enter the key (role_type to its string value, group elements to
   tuples, None-tolerant member sort) -- see cmd contracts.
+
+PM eighth-review repair pass, 2026-12-19 (issue #15 comment
+7857299069, the 6 items, which govern):
+- Item 1: the approval_ref-axis ledger / receipt scan is synced
+  into the five fallback legs that previously rescanned only the
+  key and command_id axes -- the APPLIED lock interior and its
+  uniqueness-conflict exit, the withdrawn lock interior and its
+  conflict exit, and the decisive recheck (_check_approval_axis).
+- Item 2: the attempt set at those same lock / conflict legs and
+  at the decisive recheck is fetched on the command_id AND
+  execution-key axes (deduplicated) and every row is bound to
+  this command (command_id / key / environment / command_digest)
+  before it is consumed (_attempts_bound); a key-axis attempt
+  naming a foreign command, or a command-axis attempt carrying a
+  foreign key / environment / digest, refuses the leg instead of
+  being closed over or serving as a retryable predecessor.
+- Item 3: the withdrawn conflict exit verifies FAILED evidence
+  in full via _verify_failed_evidence (it previously checked
+  only the evidence principal).
+- Item 4: _verify_failed_evidence also checks attempt_kind and
+  failure_outcome, and -- when the caller supplies the terminal
+  row -- binds failed_audit_id to the terminal's
+  failure_audit_ref and the evidence principal trio to the
+  terminal's recorded_by trio; _verify_terminal_attempt binds a
+  BLOCKED / FAILED terminal's failure_audit_ref to a real
+  evidence row (existence / attempt / command / environment /
+  principal trio) instead of accepting any non-empty string.
+- Item 5: a SUCCEEDED terminal's recorded_by must equal the
+  attempt executor's full trio (principal_id / kind / identity
+  ref, not principal_id alone), and its receipt_ref must resolve
+  to a real AppliedCommandReceipt row bound to this command and
+  execution key (not merely be non-empty).
 """
 
 from __future__ import annotations
@@ -3164,9 +3196,19 @@ class CmdChainService:
                 expected_kind=_expected_recorder)
             if _rec_reason is not None:
                 reason = f"result-event-recorded-by:{_rec_reason}"
-            elif _status == "SUCCEEDED" and \
-                    terminal_row["recorded_by_principal_id"] != \
-                    attempt["executor_principal_id"]:
+            elif _status == "SUCCEEDED" and (
+                    terminal_row["recorded_by_principal_id"] !=
+                    attempt["executor_principal_id"] or
+                    terminal_row["recorded_by_principal_kind"] !=
+                    attempt["executor_principal_kind"] or
+                    terminal_row[
+                        "recorded_by_verified_identity_ref"] !=
+                    attempt["executor_verified_identity_ref"]):
+                # Round-8 item 5 (comment 7857299069): the
+                # recorded_by binding is the executor's full trio
+                # -- rounds 1-7 compared principal_id alone, so a
+                # SUCCEEDED terminal recorded under the executor's
+                # id but a different kind / identity ref verified.
                 reason = "result-event-recorded-by-not-own-executor"
             else:
                 _term = terminal_row["attempt_termination_kind"]
@@ -3190,6 +3232,53 @@ class CmdChainService:
                         and terminal_row["receipt_ref"] is None)
                 if not _pairing_ok:
                     reason = "result-event-pairing-mismatch"
+                elif _status == "SUCCEEDED":
+                    # Round-8 item 5: receipt_ref must resolve to a
+                    # real receipt row bound to this command and
+                    # execution key -- rounds 1-7 required only a
+                    # non-empty string, so a SUCCEEDED terminal
+                    # naming a ghost receipt verified.
+                    _receipt = self._store.fetch_one(
+                        "applied_command_receipt",
+                        {"receipt_id": terminal_row["receipt_ref"]})
+                    if _receipt is None or \
+                            _receipt["command_id"] != \
+                            attempt["command_id"] or \
+                            _receipt[
+                                "execution_idempotency_key"] != \
+                            attempt["execution_idempotency_key"]:
+                        reason = ("result-event-receipt-binding-"
+                                  "mismatch")
+                elif _status in ("FAILED", "BLOCKED"):
+                    # Round-8 item 4: failure_audit_ref must resolve
+                    # to a real evidence row for THIS attempt, and
+                    # that row's principal trio must equal the
+                    # terminal's recorded_by trio -- rounds 1-7
+                    # required only a non-empty string.
+                    _audit_row = self._store.fetch_one(
+                        "failed_attempt_audit_record",
+                        {"failed_audit_id":
+                         terminal_row["failure_audit_ref"]})
+                    if _audit_row is None or \
+                            _audit_row["attempt_id"] != \
+                            attempt["attempt_id"] or \
+                            _audit_row["command_id"] != \
+                            attempt["command_id"] or \
+                            _audit_row[
+                                "environment_binding_digest"] != \
+                            self._binding.binding_digest or \
+                            _audit_row["principal_id"] != \
+                            terminal_row[
+                                "recorded_by_principal_id"] or \
+                            _audit_row["principal_kind"] != \
+                            terminal_row[
+                                "recorded_by_principal_kind"] or \
+                            _audit_row[
+                                "principal_verified_identity_ref"] \
+                            != terminal_row[
+                                "recorded_by_verified_identity_ref"]:
+                        reason = ("result-event-failure-audit-"
+                                  "binding-mismatch")
         if reason is not None:
             self._failed_audit(
                 command_id=attempt["command_id"],
@@ -3209,7 +3298,8 @@ class CmdChainService:
                 "supplement item 2)")
 
     def _verify_failed_evidence(self, evidence, *, command_id: str,
-                                attempt_id: str, auditor) -> None:
+                                attempt_id: str, auditor,
+                                terminal_row=None) -> None:
         """Round-7 item 3 (comment 7840228757): every FAILED
         rollback-evidence row is verified before it is believed --
         binding (command / attempt), environment, the principal's
@@ -3221,6 +3311,49 @@ class CmdChainService:
         naming this attempt under a foreign command -- passed.
         A mismatch leaves a FOREIGN_OBJECT_REFUSAL audit and
         refuses the consumption."""
+        if terminal_row is not None:
+            # Round-8 item 4 (comment 7857299069): the evidence set
+            # must actually contain the row the terminal event
+            # names (failed_audit_id == the terminal's
+            # failure_audit_ref), and that row's principal trio
+            # must equal the terminal's recorded_by trio.  Rounds
+            # 1-7 verified the evidence rows in isolation, so a
+            # terminal naming an arbitrary audit id -- or an
+            # evidence row written by a different principal than
+            # the one recorded on the terminal -- verified.
+            _ref = terminal_row["failure_audit_ref"]
+            _referenced = [e for e in evidence
+                           if e["failed_audit_id"] == _ref]
+            _bind_reason = None
+            if not _ref or not _referenced:
+                _bind_reason = \
+                    "failed-evidence-audit-ref-binding-mismatch"
+            elif any(
+                    e["principal_id"] !=
+                    terminal_row["recorded_by_principal_id"] or
+                    e["principal_kind"] !=
+                    terminal_row["recorded_by_principal_kind"] or
+                    e["principal_verified_identity_ref"] !=
+                    terminal_row[
+                        "recorded_by_verified_identity_ref"]
+                    for e in _referenced):
+                _bind_reason = \
+                    "failed-evidence-recorded-by-mismatch"
+            if _bind_reason is not None:
+                self._failed_audit(
+                    command_id=command_id, attempt_id=attempt_id,
+                    attempt_kind="COMMAND_ATTEMPT",
+                    failure_class="ADMISSION_REJECTION",
+                    failure_code="FOREIGN_OBJECT_REFUSAL",
+                    failure_outcome="BLOCKED",
+                    failure_detail_ref=(
+                        "SS3.13:step3-failed-evidence-"
+                        + _bind_reason),
+                    principal=auditor, rollback_confirmed=True)
+                raise CmdContractError(
+                    "a FAILED attempt's rollback evidence does not "
+                    f"verify ({_bind_reason}); foreign-object "
+                    "refusal (SS3.13 step 3, round-8 item 4)")
         for ev in evidence:
             reason = None
             principal_leg = False
@@ -3230,6 +3363,19 @@ class CmdChainService:
             elif ev["environment_binding_digest"] != \
                     self._binding.binding_digest:
                 reason = "failed-evidence-environment-mismatch"
+            elif ev["attempt_kind"] != "COMMAND_ATTEMPT":
+                # Round-8 item 4: the evidence row's attempt_kind
+                # is part of the verified field set, not a free
+                # label -- a row written for a non-attempt subject
+                # must not serve as an attempt's rollback evidence.
+                reason = "failed-evidence-attempt-kind-mismatch"
+            elif ev["failure_outcome"] != "FAILED":
+                # Round-8 item 4: a FAILED attempt's evidence
+                # carries failure_outcome FAILED; a row finalised
+                # under a different outcome (e.g. the BLOCKED
+                # outcome of a blocked finalisation) is a different
+                # terminal's evidence and must not be consumed here.
+                reason = "failed-evidence-failure-outcome-mismatch"
             else:
                 reason = self._check_identity_registration(
                     identity_ref=ev[
@@ -3586,7 +3732,8 @@ class CmdChainService:
                 # role-pinned principal / audit_digest recompute).
                 self._verify_failed_evidence(
                     evidence, command_id=command_id,
-                    attempt_id=attempt["attempt_id"], auditor=auditor)
+                    attempt_id=attempt["attempt_id"], auditor=auditor,
+                    terminal_row=terminal_row)
         withdrawn = self._store.fetch_rows(
             "owner_decision_event",
             {"approval_ref": approval["approval_id"],
@@ -3824,6 +3971,15 @@ class CmdChainService:
                                         "inside the lock; residue "
                                         "closure refused (SS3.13 "
                                         "step 3, round-6 group 6)")
+                        # Round-8 item 1: the approval_ref axis
+                        # is rescanned inside this lock too (the
+                        # leg previously rescanned key and
+                        # command_id only).
+                        self._check_approval_axis(
+                            approval=approval, command_id=command_id,
+                            key=key,
+                            context="inside the APPLIED residue "
+                                    "closure lock")
                         # Round-7 items 2/5 (comment 7840228757):
                         # the withdrawal set is re-checked inside
                         # the lock on BOTH axes -- a withdrawal
@@ -3856,9 +4012,12 @@ class CmdChainService:
                                     "closure refused (SS3.10 / "
                                     "SS3.13 step 3, round-7 "
                                     "item 5)")
-                        locked_attempts = self._store.fetch_rows(
-                            "command_attempt",
-                            {"command_id": command_id})
+                        # Round-8 item 2: the attempt set is
+                        # fetched on both axes and bound to this
+                        # command before any row is consumed.
+                        locked_attempts = self._attempts_bound(
+                            command_id=command_id, key=key,
+                            command_digest=draft["command_digest"])
                         for locked_attempt in locked_attempts:
                             lstatus, _t, _r = self._derive_attempt(
                                 locked_attempt["attempt_id"])
@@ -3921,7 +4080,7 @@ class CmdChainService:
                                     _fev, command_id=command_id,
                                     attempt_id=locked_attempt[
                                         "attempt_id"],
-                                    auditor=auditor)
+                                    auditor=auditor, terminal_row=_t)
                                 continue
                             if lstatus != "APPLYING":
                                 continue
@@ -4001,9 +4160,16 @@ class CmdChainService:
                                 "carries a different approval_ref; "
                                 "consistency violation, fail-closed "
                                 "(SS3.13 step 3, round-7 item 5)")
-                    for _att in self._store.fetch_rows(
-                            "command_attempt",
-                            {"command_id": command_id}):
+                    # Round-8 item 1: the approval_ref axis is
+                    # rescanned on this conflict exit too.
+                    self._check_approval_axis(
+                        approval=approval, command_id=command_id,
+                        key=key,
+                        context="on the APPLIED residue closure "
+                                "conflict exit")
+                    for _att in self._attempts_bound(
+                            command_id=command_id, key=key,
+                            command_digest=draft["command_digest"]):
                         _st, _t, _r = self._derive_attempt(
                             _att["attempt_id"])
                         if _st in ("APPLYING", "COMMIT_UNKNOWN"):
@@ -4041,7 +4207,7 @@ class CmdChainService:
                             self._verify_failed_evidence(
                                 _fev, command_id=command_id,
                                 attempt_id=_att["attempt_id"],
-                                auditor=auditor)
+                                auditor=auditor, terminal_row=_t)
                     ledger_row, receipt = closed_ledger, closed_receipt
             return {"state": "APPLIED", "idempotent_replay": True,
                     "ledger": _redacted_replay_row(ledger_row),
@@ -4138,6 +4304,13 @@ class CmdChainService:
                                 "the lock; withdrawn closure refused "
                                 "(SS3.10 / SS3.13 step 3, round-6 "
                                 "group 6)")
+                        # Round-8 item 1: the approval_ref axis
+                        # is rescanned inside this lock too.
+                        self._check_approval_axis(
+                            approval=approval, command_id=command_id,
+                            key=key,
+                            context="inside the withdrawn closure "
+                                    "lock")
                         self._check_withdrawal_events(
                             locked_withdrawn, command_id=command_id)
                         # Round-7 item 5 (comment 7840228757): the
@@ -4161,9 +4334,12 @@ class CmdChainService:
                                     "closure refused (SS3.10 / "
                                     "SS3.13 step 3, round-7 "
                                     "item 5)")
-                        locked_attempts = self._store.fetch_rows(
-                            "command_attempt",
-                            {"command_id": command_id})
+                        # Round-8 item 2: the attempt set is
+                        # fetched on both axes and bound to this
+                        # command before any row is consumed.
+                        locked_attempts = self._attempts_bound(
+                            command_id=command_id, key=key,
+                            command_digest=draft["command_digest"])
                         for locked_attempt in locked_attempts:
                             lstatus, _t, _r = self._derive_attempt(
                                 locked_attempt["attempt_id"])
@@ -4236,7 +4412,7 @@ class CmdChainService:
                                     _fev, command_id=command_id,
                                     attempt_id=locked_attempt[
                                         "attempt_id"],
-                                    auditor=auditor)
+                                    auditor=auditor, terminal_row=_t)
                             if lstatus != "APPLYING":
                                 continue
                             audit = self._failed_audit(
@@ -4295,11 +4471,19 @@ class CmdChainService:
                             {"command_id": command_id}) is None and \
                         self._store.fetch_one(
                             "applied_command_receipt",
-                            {"command_id": command_id}) is None
+                            {"command_id": command_id}) is None and \
+                        self._store.fetch_one(
+                            "command_ledger",
+                            {"approval_ref":
+                             approval["approval_id"]}) is None and \
+                        self._store.fetch_one(
+                            "applied_command_receipt",
+                            {"approval_ref":
+                             approval["approval_id"]}) is None
                     _all_closed = True
-                    for _att in self._store.fetch_rows(
-                            "command_attempt",
-                            {"command_id": command_id}):
+                    for _att in self._attempts_bound(
+                            command_id=command_id, key=key,
+                            command_digest=draft["command_digest"]):
                         _st, _t, _r = self._derive_attempt(
                             _att["attempt_id"])
                         if _st in ("APPLYING", "COMMIT_UNKNOWN"):
@@ -4320,31 +4504,36 @@ class CmdChainService:
                                      "rollback_confirmed": True}):
                             _all_closed = False
                         # Round-7 item 4: terminal attempts on
-                        # this exit are verified, and FAILED
-                        # evidence principals are role-checked,
-                        # before the replay is allowed to stand.
+                        # this exit are verified before the replay
+                        # is allowed to stand.
                         if _st in ("SUCCEEDED", "BLOCKED", "FAILED"):
                             self._verify_terminal_attempt(
                                 _att, _t, auditor=auditor)
                         if _st == "FAILED":
-                            for _ev in self._store.fetch_rows(
-                                    "failed_attempt_audit_record",
-                                    {"attempt_id": _att["attempt_id"],
-                                     "failure_class":
-                                         "EXECUTION_FAILURE",
-                                     "rollback_confirmed": True}):
-                                if self._check_identity_registration(
-                                        identity_ref=_ev[
-                                            "principal_verified_"
-                                            "identity_ref"],
-                                        principal_id=_ev[
-                                            "principal_id"],
-                                        principal_kind=_ev[
-                                            "principal_kind"],
-                                        expected_kind=(
-                                            "CMD_FAILURE_AUDITOR")) \
-                                        is not None:
-                                    _all_closed = False
+                            # Round-8 item 3 (comment 7857299069):
+                            # the FAILED evidence is verified IN
+                            # FULL on this exit (binding /
+                            # environment / attempt_kind /
+                            # failure_outcome / role-pinned
+                            # principal / audit_digest recompute /
+                            # terminal binding) -- rounds 1-7
+                            # checked only the evidence principal
+                            # here, so a forged evidence row whose
+                            # principal happened to verify (but
+                            # whose command / environment /
+                            # audit_digest did not) could be
+                            # consumed by the WITHDRAWN replay.
+                            _fev = self._store.fetch_rows(
+                                "failed_attempt_audit_record",
+                                {"attempt_id": _att["attempt_id"],
+                                 "failure_class": "EXECUTION_FAILURE",
+                                 "rollback_confirmed": True})
+                            if _fev:
+                                self._verify_failed_evidence(
+                                    _fev, command_id=command_id,
+                                    attempt_id=_att["attempt_id"],
+                                    auditor=auditor,
+                                    terminal_row=_t)
                     if _still_withdrawn and _no_applied and \
                             _all_closed and _cmd_axis_clean:
                         self._check_withdrawal_events(
@@ -4438,6 +4627,76 @@ class CmdChainService:
             draft=draft, approval=approval, executor=executor,
             auditor=auditor, builder=builder)
 
+    def _check_approval_axis(self, *, approval: dict, command_id: str,
+                             key: str, context: str) -> None:
+        """Round-8 item 1 (comment 7857299069): the approval_ref-axis
+        ledger / receipt scan, shared by the five fallback legs.
+        The step-3 pre-scan (round-7 supplement item 1) scans this
+        axis lock-free; the APPLIED lock interior and its conflict
+        exit, the withdrawn lock interior and its conflict exit,
+        and the decisive recheck previously rescanned only the key
+        and command_id axes, so an APPLIED object planted with
+        approval_ref = THIS approval and a foreign command_id / key
+        was invisible inside those legs and could be masked by a
+        close-out / replay or coexist with a CAS finalisation."""
+        for _obj_name, _obj_table in (
+                ("command_ledger", "command_ledger"),
+                ("applied_command_receipt",
+                 "applied_command_receipt")):
+            for _obj in self._store.fetch_rows(
+                    _obj_table,
+                    {"approval_ref": approval["approval_id"]}):
+                if _obj["command_id"] != command_id or \
+                        _obj["execution_idempotency_key"] != key:
+                    raise CmdContractError(
+                        f"a {_obj_name} row registered under this "
+                        "approval_ref names a different command_id "
+                        "or carries a different execution key "
+                        f"({context}); a dual-terminal state must "
+                        "not be masked, consistency violation, "
+                        "fail-closed (SS3.13 step 3, round-8 "
+                        "item 1)")
+
+    def _attempts_bound(self, *, command_id: str, key: str,
+                        command_digest: str) -> list:
+        """Round-8 item 2 (comment 7857299069): the attempt set for
+        a lock / conflict leg, fetched on the command_id AND
+        execution-key axes (deduplicated by attempt_id, in the
+        deterministic derivation order) with every row bound to
+        this command before it is consumed -- command_id, key,
+        environment and command_digest must all name THIS command.
+        The legs previously fetched by command_id alone, so a
+        key-axis attempt naming a foreign command was invisible,
+        and a newly seen terminal was consumed without binding: a
+        planted APPLYING attempt carrying this command_id with a
+        foreign key / environment could be closed to a terminal by
+        a close-out, and a foreign-command FAILED attempt could
+        serve as the retryable predecessor in the decisive
+        recheck."""
+        seen = {}
+        for crit in ({"command_id": command_id},
+                     {"execution_idempotency_key": key}):
+            for att in self._store.fetch_rows("command_attempt", crit):
+                seen[att["attempt_id"]] = att
+        attempts = sorted(
+            seen.values(),
+            key=lambda a: (a["attempt_started_at"], a["attempt_id"]))
+        for att in attempts:
+            if att["command_id"] != command_id or \
+                    att["execution_idempotency_key"] != key or \
+                    att["environment_binding_digest"] != \
+                    self._binding.binding_digest or \
+                    att["command_digest"] != command_digest:
+                raise CmdContractError(
+                    "an attempt in the command_id / execution-key "
+                    "axis set does not bind to this command "
+                    "(command_id / execution key / environment / "
+                    "command_digest mismatch: "
+                    f"{att['attempt_id']}); foreign-object "
+                    "refusal, the leg must not consume it "
+                    "(SS3.13 step 3, round-8 item 2)")
+        return attempts
+
     def _recheck_decisive_state_in_lock(self, *, draft: dict,
                                         approval: dict,
                                         auditor) -> None:
@@ -4530,6 +4789,12 @@ class CmdChainService:
                 "command_id inside the environment lock; SS3.13 "
                 "step 3 owns the command and no finalisation may "
                 "proceed (SS3.13, round-5 group 6)")
+        # Round-8 item 1: the approval_ref axis is rescanned in
+        # the decisive recheck too (the leg previously rescanned
+        # the key and command_id axes only).
+        self._check_approval_axis(
+            approval=approval, command_id=draft["command_id"],
+            key=_key, context="inside the decisive recheck")
         withdrawn = self._store.fetch_rows(
             "owner_decision_event",
             {"approval_ref": approval["approval_id"],
@@ -4558,14 +4823,14 @@ class CmdChainService:
             approval["approval_id"], approval["approved_command_item_id"])
         # Round-5 group 6: attempts are rescanned by command_id as
         # well as by execution key (deduplicated by attempt_id).
-        _seen_attempts = {}
-        for prior_attempt in self._store.fetch_rows(
-                "command_attempt", {"execution_idempotency_key": key}):
-            _seen_attempts[prior_attempt["attempt_id"]] = prior_attempt
-        for prior_attempt in self._store.fetch_rows(
-                "command_attempt", {"command_id": draft["command_id"]}):
-            _seen_attempts[prior_attempt["attempt_id"]] = prior_attempt
-        for prior_attempt in _seen_attempts.values():
+        # Round-8 item 2: the rescan goes through _attempts_bound,
+        # so every rescanned row is also bound to this command
+        # (command_id / key / environment / command_digest) before
+        # it is consumed -- a foreign-command FAILED attempt can no
+        # longer serve as the retryable predecessor below.
+        for prior_attempt in self._attempts_bound(
+                command_id=draft["command_id"], key=key,
+                command_digest=draft["command_digest"]):
             prior_status, _t, _r = self._derive_attempt(
                 prior_attempt["attempt_id"])
             # Round-7 item 4: a terminal attempt first seen inside
@@ -4586,7 +4851,7 @@ class CmdChainService:
                     self._verify_failed_evidence(
                         evidence, command_id=draft["command_id"],
                         attempt_id=prior_attempt["attempt_id"],
-                        auditor=auditor)
+                        auditor=auditor, terminal_row=_t)
                     # The one legitimate predecessor: a FAILED
                     # attempt with rollback evidence, after which
                     # SS3.13 step 3 allows a fresh attempt.

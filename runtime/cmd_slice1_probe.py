@@ -6,8 +6,23 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r20_20261218`` (round-7 repair run;
-r19 is the round-7 first attempt's record -- it reached the
+the isolated schema ``cmd_iso_slice1_r24_20261219`` (round-8 repair run;
+r23 is the round-8 third attempt's record -- it reached
+the replanted r8g step, which re-registered executor-2 and
+received the redacted replay row (identity ref None); the
+step now reuses the executor2 actor registered earlier in
+the probe -- and r22 is the round-8 second attempt's record -- it reached
+the r8g step, whose first plant (a second registration row
+for the same executor principal) broke the entry _verify
+fetch_one uniqueness; the step was replanted with a
+different legitimate executor -- and r21 is the round-8
+first attempt's record -- it reached the
+round-6 supplement FAILED-evidence step, whose expected audit
+detail named the evidence-principal leg; the round-8 item-4
+binding leg (evidence principal trio == recorded_by trio)
+refuses that plant first, and the step now asserts the binding
+leg -- and r20 is the round-7 repair run, and r19 is the round-7 first attempt's
+record -- it reached the
 legacy-schema supplement-2 step, where the planted non-dict
 exact_proposal_key was passed to the store unencoded and
 PostgreSQL rejected it as invalid JSON; every main-schema step
@@ -70,7 +85,7 @@ kinds, terminal-attempt identity / binding / pairing and FAILED
 evidence in-lock; step 3 also scans the approval_ref axis;
 identity checks are scope- and role-pinned; the MANUAL
 consumption scan shape-checks stored keys (evidenced against a
-legacy-shaped scratch schema, cmd_iso_slice1_r20_legacykey,
+legacy-shaped scratch schema, cmd_iso_slice1_r24_legacykey,
 whose exact-key CHECK is dropped by the step itself to stand in
 for an old-schema store; the scratch schema is left in place as
 evidence); roots shape precedes the empty-Root check; parts
@@ -79,7 +94,31 @@ elements are str / tuple only; subject components are
 normalised (role_type / group elements); and the probe adds
 the withdrawn-residue closure replay, the planted CHANGE_SCOPE
 submit_review refusal, the themeless empty-Root REPLAY branch
-and BLOCKED replay redaction steps.  Round 5
+and BLOCKED replay redaction steps.  Round 8
+(issue #15 comment 7857299069): the approval_ref axis is rescanned
+in the five fallback legs (APPLIED lock / conflict exit, withdrawn
+lock / conflict exit, decisive recheck); the attempt set at those
+legs is fetched on the command_id and execution-key axes and
+bound to the command (command_id / key / environment / digest);
+the withdrawn conflict exit verifies FAILED evidence in full;
+FAILED evidence verification also checks attempt_kind /
+failure_outcome and binds failed_audit_id to the terminal's
+failure_audit_ref and the evidence principal trio to the
+terminal's recorded_by trio; BLOCKED / FAILED terminals bind
+failure_audit_ref to a real evidence row; SUCCEEDED terminals
+bind recorded_by to the executor's full trio and receipt_ref to
+a real receipt row; and the probe adds the round-8 negative steps
+below (evidence digest forged with a legitimate principal,
+foreign-scope registration, different-kind executor, foreign
+result pointer with a recomputed digest, different-kind
+recorded_by, pairing violation, executor identity-ref mismatch,
+ghost receipt, key-axis and command-axis attempt plants, and
+evidence attempt_kind / failure_outcome plants).  The in-lock /
+conflict-exit plant forms of items 1-3 are race-only and cannot
+be reached deterministically by a static plant (the step-2 /
+step-3 pre-scans refuse the same plants first); they are
+code-verified and disclosed as such in the delivery receipt,
+not probe-stepped.  Round 5
 (issue #15
 comment 7838017353): the registrar row is SEEDED by this probe's
 setup -- the deployment-DDL analogue -- because register_identity
@@ -128,8 +167,8 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r20_20261218"
-RUN_SCOPE = "slice1-r20-20261218"
+SCHEMA = "cmd_iso_slice1_r24_20261219"
+RUN_SCOPE = "slice1-r24-20261219"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -1537,15 +1576,22 @@ def run_probe() -> dict:
         svc.execute(command_id="cmd-fade-5", executor=executor,
                     auditor=auditor, builder=builder)
     except CmdContractError as exc:
-        assert "SUCCEEDED but no CommandLedger" in str(exc), exc
+        # Round-8 item 5: the ghost receipt_ref ("rcpt-ghost") is
+        # now refused at terminal verification itself (receipt_ref
+        # must resolve to a real receipt row) BEFORE the
+        # SUCCEEDED-without-ledger consistency scan runs; the
+        # scan's own case is probed separately in the round-8
+        # section (real receipt, no ledger).
+        assert "result-event-receipt-binding-mismatch" in str(exc), exc
     else:
         raise AssertionError(
             "item 16: BLOCKED replay masked a SUCCEEDED attempt with "
-            "no ledger row")
+            "a ghost receipt")
     results.append(("blocked-replay-no-longer-masks-inconsistency", "OK",
                     "full consistency scan precedes terminal replay: "
-                    "SUCCEEDED-without-ledger surfaces despite an "
-                    "earlier BLOCKED attempt"))
+                    "a SUCCEEDED attempt with a ghost receipt_ref "
+                    "surfaces (round-8 item 5 receipt binding) "
+                    "despite an earlier BLOCKED attempt"))
 
     # -- round-3 S2: approved_command_item_id readback verified -------------
     enq_f6, draft_f6, approval_f6 = _fade_chain(
@@ -2822,14 +2868,18 @@ def run_probe() -> dict:
         "failed_attempt_audit_record",
         {"command_id": "cmd-fade-fe",
          "failure_code": "FOREIGN_OBJECT_REFUSAL"})
-        if "step3-failed-evidence-principal"
+        if "result-event-failure-audit-binding-mismatch"
         in r["failure_detail_ref"]]
     assert fe_foreign, "FAILED-evidence FOREIGN audit row missing"
     results.append(("failed-evidence-principal-verified", "OK",
                     "a FAILED attempt whose rollback evidence "
                     "names the auditor but carries the executor's "
                     "identity ref is refused with a "
-                    "FOREIGN_OBJECT_REFUSAL audit"))
+                    "FOREIGN_OBJECT_REFUSAL audit (round-8 item "
+                    "4: the evidence principal trio must equal "
+                    "the terminal's recorded_by trio, so the "
+                    "binding leg fires before the evidence "
+                    "principal leg that rounds 1-7 asserted)"))
 
     # -- round-6 supplement item 3: invisible withdrawal refused -------------
     enq_iw, draft_iw, approval_iw = _fade_chain(
@@ -3283,23 +3333,458 @@ def run_probe() -> dict:
                     "with every *_verified_identity_ref=None; the "
                     "stored row keeps the real refs"))
 
+
+    # -- round-8 negatives (issue #15 comment 7857299069) ---------------------
+    # Items 4/5 terminal and evidence bindings, item 3's evidence
+    # field checks, and the deterministically reachable plant forms
+    # of items 1/2 (the step-2 / step-3 pre-scans refuse them; the
+    # in-lock / conflict-exit forms are race-only -- code-verified
+    # and disclosed in the delivery receipt, not stepped here).
+    def _r8_attempt(attempt_id, command_id, key, cmd_digest, trio):
+        _started = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        store.insert_row("command_attempt", {
+            "attempt_id": attempt_id, "group_attempt_id": None,
+            "command_group_id": None, "command_id": command_id,
+            "execution_idempotency_key": key,
+            "command_digest": cmd_digest,
+            "executor_principal_id": trio["principal_id"],
+            "executor_principal_kind": trio["principal_kind"],
+            "executor_verified_identity_ref":
+                trio["identity_registration_id"],
+            "environment_binding_digest": binding.binding_digest,
+            "attempt_started_at": _started,
+            "attempt_digest": digest_of("CommandAttempt", {
+                "attempt_id": attempt_id,
+                "attempt_started_at": _started,
+                "command_digest": cmd_digest,
+                "command_group_id": None, "command_id": command_id,
+                "environment_binding": binding,
+                "execution_idempotency_key": key,
+                "executor_principal_id": trio["principal_id"],
+                "executor_principal_kind": trio["principal_kind"],
+                "executor_verified_identity_ref":
+                    trio["identity_registration_id"],
+                "group_attempt_id": None}),
+        })
+
+    def _r8_result(attempt_id, event_id, command_id, key, status,
+                   termination, recorded, receipt_ref=None,
+                   failure_audit_ref=None, executor_trio=None):
+        _xt = executor_trio or executor
+        _fields = {
+            "attempt_id": attempt_id,
+            "attempt_result_event_id": event_id,
+            "attempt_termination_kind": termination,
+            "command_group_id": None, "command_id": command_id,
+            "execution_idempotency_key": key,
+            "executor_principal_id": _xt["principal_id"],
+            "executor_principal_kind": _xt["principal_kind"],
+            "executor_verified_identity_ref":
+                _xt["identity_registration_id"],
+            "failure_audit_ref": failure_audit_ref,
+            "finished_at": datetime(2026, 12, 18,
+                                    tzinfo=timezone.utc),
+            "group_attempt_id": None, "receipt_ref": receipt_ref,
+            "recorded_by_principal_id": recorded["principal_id"],
+            "recorded_by_principal_kind": recorded["principal_kind"],
+            "recorded_by_verified_identity_ref":
+                recorded["identity_registration_id"],
+            "result_status": status,
+        }
+        _row = dict(_fields)
+        _row["result_digest"] = digest_of(
+            "CommandAttemptResultEvent", _fields)
+        store.insert_row("command_attempt_result_event", _row)
+
+    def _r8_evidence(audit_id, attempt_id, command_id, trio, *,
+                     attempt_kind="COMMAND_ATTEMPT",
+                     failure_outcome="FAILED", forged_digest=False):
+        _observed = datetime(2026, 12, 18, tzinfo=timezone.utc)
+        _fields = {
+            "attempt_id": attempt_id, "attempt_kind": attempt_kind,
+            "command_id": command_id, "environment_binding": binding,
+            "failed_audit_id": audit_id,
+            "failure_class": "EXECUTION_FAILURE",
+            "failure_code": "TECHNICAL_FAILURE",
+            "failure_detail_ref": "SS7.3:probe-r8",
+            "failure_outcome": failure_outcome,
+            "observed_at": _observed,
+            "principal_id": trio["principal_id"],
+            "principal_kind": trio["principal_kind"],
+            "principal_verified_identity_ref":
+                trio["identity_registration_id"],
+            "production_manifest_ref": None, "request_ref": None,
+            "rollback_confirmed": True,
+        }
+        store.insert_row("failed_attempt_audit_record", {
+            "failed_audit_id": audit_id, "attempt_id": attempt_id,
+            "command_id": command_id, "attempt_kind": attempt_kind,
+            "failure_class": "EXECUTION_FAILURE",
+            "failure_code": "TECHNICAL_FAILURE",
+            "failure_outcome": failure_outcome,
+            "failure_detail_ref": "SS7.3:probe-r8",
+            "request_ref": None, "production_manifest_ref": None,
+            "rollback_confirmed": True,
+            "principal_id": trio["principal_id"],
+            "principal_kind": trio["principal_kind"],
+            "principal_verified_identity_ref":
+                trio["identity_registration_id"],
+            "environment_binding_digest": binding.binding_digest,
+            "observed_at": _observed,
+            "audit_digest": "0" * 64 if forged_digest else
+                digest_of("FailedAttemptAuditRecord", _fields),
+        })
+
+    def _r8_foreign_detail(command_id, needle):
+        _rows = [r for r in store.fetch_rows(
+            "failed_attempt_audit_record",
+            {"command_id": command_id,
+             "failure_code": "FOREIGN_OBJECT_REFUSAL"})
+            if needle in r["failure_detail_ref"]]
+        assert _rows, (command_id, needle)
+
+    def _r8_chain(tag, digest):
+        return _fade_chain(
+            svc, binding=binding, builder=builder, analyst=analyst,
+            approver=approver, producer=producer,
+            prop_id=f"prop-fade-{tag}",
+            command_id=f"cmd-fade-{tag}",
+            mainline_id=f"mainline-probe-{tag}", digest=digest,
+            parent_as_of=datetime(2026, 12, 17,
+                                  tzinfo=timezone.utc))
+
+    # r8a: evidence principal legitimate, audit_digest forged.
+    _e, _d, _a = _r8_chain("r8a", "a1" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8a")
+    _r8_attempt("att-r8a", "cmd-fade-r8a", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r8a", "att-r8a", "cmd-fade-r8a", auditor,
+                 forged_digest=True)
+    _r8_result("att-r8a", "arev-r8a", "cmd-fade-r8a", _k, "FAILED",
+               "TECHNICAL_FAILURE", auditor,
+               failure_audit_ref="faudit-r8a")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8a",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-evidence-digest-forged", results,
+        must_contain="failed-evidence-digest-mismatch")
+    _r8_foreign_detail("cmd-fade-r8a",
+                       "failed-evidence-digest-mismatch")
+    results.append(("r8-evidence-digest-forged", "OK",
+                    "a FAILED evidence row with a legitimate "
+                    "auditor principal but a forged audit_digest "
+                    "is refused on the digest leg (round-8 "
+                    "item 4)"))
+
+    # r8b: evidence / recorded_by registration in a foreign scope.
+    _e, _d, _a = _r8_chain("r8b", "b2" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8b")
+    _fb_fields = {
+        "allowed_formal_history_domains": (),
+        "credential_binding_ref": "cred-r8b",
+        "db_role_name": "role_auditor-r8b",
+        "environment_scope": "foreign-scope-r8b",
+        "identity_provider_ref": "isolated-probe-idp",
+        "identity_registration_id": "idir-r8b-foreign",
+        "principal_id": auditor["principal_id"],
+        "principal_kind": auditor["principal_kind"],
+        "verified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    _fb_row = dict(_fb_fields)
+    _fb_row["allowed_formal_history_domains"] = []
+    _fb_row["registration_digest"] = digest_of(
+        "TrustedIdentityRegistration", _fb_fields)
+    store.insert_row("trusted_identity_registration", _fb_row)
+    _fb_trio = {"principal_id": auditor["principal_id"],
+                "principal_kind": auditor["principal_kind"],
+                "identity_registration_id": "idir-r8b-foreign"}
+    _r8_attempt("att-r8b", "cmd-fade-r8b", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r8b", "att-r8b", "cmd-fade-r8b", _fb_trio)
+    _r8_result("att-r8b", "arev-r8b", "cmd-fade-r8b", _k, "FAILED",
+               "TECHNICAL_FAILURE", _fb_trio,
+               failure_audit_ref="faudit-r8b")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8b",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-foreign-scope-registration", results,
+        must_contain="does not verify")
+    _r8_foreign_detail("cmd-fade-r8b",
+                       "identity-registration-scope-mismatch")
+    results.append(("r8-foreign-scope-registration", "OK",
+                    "a terminal recorded_by whose registration "
+                    "row carries a foreign environment scope is "
+                    "refused on the scope leg (round-8 item 6)"))
+
+    # r8c: attempt executor of a different kind.
+    _e, _d, _a = _r8_chain("r8c", "c3" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8c")
+    _r8_attempt("att-r8c", "cmd-fade-r8c", _k, _d["command_digest"],
+                auditor)
+    _audit_r8c = svc._failed_audit(
+        command_id="cmd-fade-r8c", attempt_id="att-r8c",
+        attempt_kind="COMMAND_ATTEMPT",
+        failure_class="EXECUTION_FAILURE",
+        failure_code="CAS_CONFLICT", failure_outcome="BLOCKED",
+        failure_detail_ref="SS5.3:probe-r8c", principal=auditor,
+        rollback_confirmed=True)
+    _r8_result("att-r8c", "arev-r8c", "cmd-fade-r8c", _k, "BLOCKED",
+               "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref=_audit_r8c["failed_audit_id"],
+               executor_trio=auditor)
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8c",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-executor-different-kind", results,
+        must_contain="does not verify")
+    _r8_foreign_detail("cmd-fade-r8c",
+                       "identity-registration-role-mismatch")
+    results.append(("r8-executor-different-kind", "OK",
+                    "an attempt whose executor slot is filled by "
+                    "the failure auditor is refused on the "
+                    "role-pinned executor leg (round-8 item 6)"))
+
+    # r8d: result event points at a foreign command, digest
+    # recomputed over its own fields.
+    _e, _d, _a = _r8_chain("r8d", "d4" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8d")
+    _r8_attempt("att-r8d", "cmd-fade-r8d", _k, _d["command_digest"],
+                executor)
+    _audit_r8d = svc._failed_audit(
+        command_id="cmd-fade-r8d", attempt_id="att-r8d",
+        attempt_kind="COMMAND_ATTEMPT",
+        failure_class="EXECUTION_FAILURE",
+        failure_code="CAS_CONFLICT", failure_outcome="BLOCKED",
+        failure_detail_ref="SS5.3:probe-r8d", principal=auditor,
+        rollback_confirmed=True)
+    _r8_result("att-r8d", "arev-r8d", "cmd-foreign-r8d", _k,
+               "BLOCKED", "DETERMINISTIC_REJECTION", auditor,
+               failure_audit_ref=_audit_r8d["failed_audit_id"])
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8d",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-result-foreign-pointer", results,
+        must_contain="does not verify")
+    _r8_foreign_detail("cmd-fade-r8d",
+                       "result-event-attempt-binding-mismatch")
+    results.append(("r8-result-foreign-pointer", "OK",
+                    "a result event naming a foreign command_id "
+                    "with a self-consistently recomputed digest "
+                    "is refused on the attempt-binding leg "
+                    "(round-8 item 6)"))
+
+    # r8e: SUCCEEDED recorded_by of a different kind.
+    _e, _d, _a = _r8_chain("r8e", "e5" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8e")
+    _r8_attempt("att-r8e", "cmd-fade-r8e", _k, _d["command_digest"],
+                executor)
+    _r8_result("att-r8e", "arev-r8e", "cmd-fade-r8e", _k,
+               "SUCCEEDED", "NORMAL_COMPLETION", auditor,
+               receipt_ref="rcpt-r8e-unreached")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8e",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-recorded-by-different-kind", results,
+        must_contain="does not verify")
+    _r8_foreign_detail("cmd-fade-r8e", "result-event-recorded-by")
+    results.append(("r8-recorded-by-different-kind", "OK",
+                    "a SUCCEEDED terminal recorded by the "
+                    "failure auditor is refused on the recorded_by "
+                    "role leg (round-8 item 6)"))
+
+    # r8f: pairing violation (BLOCKED with a FAILED termination).
+    _e, _d, _a = _r8_chain("r8f", "f6" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8f")
+    _r8_attempt("att-r8f", "cmd-fade-r8f", _k, _d["command_digest"],
+                executor)
+    _audit_r8f = svc._failed_audit(
+        command_id="cmd-fade-r8f", attempt_id="att-r8f",
+        attempt_kind="COMMAND_ATTEMPT",
+        failure_class="EXECUTION_FAILURE",
+        failure_code="CAS_CONFLICT", failure_outcome="BLOCKED",
+        failure_detail_ref="SS5.3:probe-r8f", principal=auditor,
+        rollback_confirmed=True)
+    _r8_result("att-r8f", "arev-r8f", "cmd-fade-r8f", _k, "BLOCKED",
+               "TECHNICAL_FAILURE", auditor,
+               failure_audit_ref=_audit_r8f["failed_audit_id"])
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8f",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-pairing-violation", results,
+        must_contain="does not verify")
+    _r8_foreign_detail("cmd-fade-r8f",
+                       "result-event-pairing-mismatch")
+    results.append(("r8-pairing-violation", "OK",
+                    "a BLOCKED terminal carrying "
+                    "TECHNICAL_FAILURE is refused on the SS3.4 "
+                    "pairing leg (round-8 item 6)"))
+
+    # r8g: recorded_by is a DIFFERENT legitimate executor (item
+    # 5 full-trio binding).  The identity-ref-only variant (same
+    # principal and kind, different registration ref) is not
+    # deterministically plantable: a registration row is unique
+    # per (principal, kind, scope), so a second row for the same
+    # principal breaks the entry _verify fetch_one before the
+    # terminal leg can run -- that sub-case is code-verified and
+    # disclosed in the delivery receipt.
+    _e, _d, _a = _r8_chain("r8g", "a7" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8g")
+    _executor2 = executor2  # registered earlier in run_probe;
+    # a fresh ident() call would return the redacted replay row
+    _r8_attempt("att-r8g", "cmd-fade-r8g", _k, _d["command_digest"],
+                executor)
+    _r8_result("att-r8g", "arev-r8g", "cmd-fade-r8g", _k,
+               "SUCCEEDED", "NORMAL_COMPLETION", _executor2,
+               receipt_ref="rcpt-r8g-unreached")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8g",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-recorded-by-other-executor", results,
+        must_contain="does not verify")
+    _r8_foreign_detail(
+        "cmd-fade-r8g", "result-event-recorded-by-not-own-executor")
+    results.append(("r8-recorded-by-other-executor", "OK",
+                    "a SUCCEEDED terminal recorded by a different "
+                    "(fully legitimate) executor is refused on "
+                    "the recorded_by binding (round-8 item 5)"))
+
+    # r8h: key-axis attempt plant naming a foreign command.
+    _e, _d, _a = _r8_chain("r8h", "b8" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8h")
+    _r8_attempt("att-r8h", "cmd-foreign-r8h", _k,
+                _d["command_digest"], executor)
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8h",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-key-axis-foreign-attempt", results,
+        must_contain="different command")
+    results.append(("r8-key-axis-foreign-attempt", "OK",
+                    "an attempt planted under this execution key "
+                    "naming a foreign command is refused at "
+                    "step 2 (round-8 item 2 plant form)"))
+
+    # r8i: command-axis attempt plant with a foreign key.
+    _e, _d, _a = _r8_chain("r8i", "c9" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8i")
+    _r8_attempt("att-r8i", "cmd-fade-r8i", "key-foreign-r8i",
+                _d["command_digest"], executor)
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8i",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-command-axis-foreign-key-attempt", results,
+        must_contain="different execution key")
+    results.append(("r8-command-axis-foreign-key-attempt", "OK",
+                    "an attempt planted under this command_id "
+                    "carrying a foreign execution key is refused "
+                    "at step 2 (round-8 item 2 plant form)"))
+
+    # r8j: evidence attempt_kind plant.
+    _e, _d, _a = _r8_chain("r8j", "d0" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8j")
+    _r8_attempt("att-r8j", "cmd-fade-r8j", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r8j", "att-r8j", "cmd-fade-r8j", auditor,
+                 attempt_kind="PRODUCTION_ATTEMPT")
+    _r8_result("att-r8j", "arev-r8j", "cmd-fade-r8j", _k, "FAILED",
+               "TECHNICAL_FAILURE", auditor,
+               failure_audit_ref="faudit-r8j")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8j",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-evidence-attempt-kind", results,
+        must_contain="failed-evidence-attempt-kind-mismatch")
+    _r8_foreign_detail("cmd-fade-r8j",
+                       "failed-evidence-attempt-kind-mismatch")
+    results.append(("r8-evidence-attempt-kind", "OK",
+                    "a FAILED evidence row written for a "
+                    "production attempt subject is refused on the "
+                    "attempt_kind leg (round-8 item 4)"))
+
+    # r8k: evidence failure_outcome plant.
+    _e, _d, _a = _r8_chain("r8k", "e1" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8k")
+    _r8_attempt("att-r8k", "cmd-fade-r8k", _k, _d["command_digest"],
+                executor)
+    _r8_evidence("faudit-r8k", "att-r8k", "cmd-fade-r8k", auditor,
+                 failure_outcome="BLOCKED")
+    _r8_result("att-r8k", "arev-r8k", "cmd-fade-r8k", _k, "FAILED",
+               "TECHNICAL_FAILURE", auditor,
+               failure_audit_ref="faudit-r8k")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8k",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-evidence-failure-outcome", results,
+        must_contain="failed-evidence-failure-outcome-mismatch")
+    _r8_foreign_detail("cmd-fade-r8k",
+                       "failed-evidence-failure-outcome-mismatch")
+    results.append(("r8-evidence-failure-outcome", "OK",
+                    "a FAILED attempt whose evidence was "
+                    "finalised under the BLOCKED outcome is "
+                    "refused on the failure_outcome leg "
+                    "(round-8 item 4)"))
+
+    # r8l: SUCCEEDED with a REAL receipt but no ledger row still
+    # hits the consistency scan (the ghost-receipt case is refused
+    # earlier, at terminal verification -- see cmd-fade-5).
+    _e, _d, _a = _r8_chain("r8l", "f2" * 32)
+    _k = execution_idempotency_key(_a["approval_id"], "cmd-fade-r8l")
+    store.insert_row("applied_command_receipt", {
+        "receipt_id": "rcpt-r8l", "command_id": "cmd-fade-r8l",
+        "command_group_id": None,
+        "approval_ref": _a["approval_id"],
+        "command_digest": _d["command_digest"],
+        "execution_idempotency_key": _k,
+        "publication_set_ref": "pubset-r8l",
+        "environment_binding_digest": binding.binding_digest,
+        "cmd_applied_at": datetime(2026, 12, 16,
+                                   tzinfo=timezone.utc),
+        "row_payload": {}, "receipt_digest": "5" * 64,
+    })
+    _r8_attempt("att-r8l", "cmd-fade-r8l", _k, _d["command_digest"],
+                executor)
+    _r8_result("att-r8l", "arev-r8l", "cmd-fade-r8l", _k,
+               "SUCCEEDED", "NORMAL_COMPLETION", executor,
+               receipt_ref="rcpt-r8l")
+    _expect_error(
+        lambda: svc.execute(command_id="cmd-fade-r8l",
+                            executor=executor, auditor=auditor,
+                            builder=builder),
+        "r8-succeeded-real-receipt-no-ledger", results,
+        must_contain="SUCCEEDED but no CommandLedger")
+    results.append(("r8-succeeded-real-receipt-no-ledger", "OK",
+                    "a SUCCEEDED terminal bound to a real receipt "
+                    "row but with no CommandLedger row is refused "
+                    "by the consistency scan (round-8 item 5 "
+                    "companion case)"))
+
     # -- round-7 supplement item 2: MANUAL scan malformed stored key ---------
     # The fresh-schema CHECK makes a non-dict exact_proposal_key
     # unplantable in THIS schema, so the negative runs against a
     # legacy-shaped scratch schema whose exact-key CHECK the step
     # drops itself (the old-schema store stand-in).  The scratch
     # schema is left in place as evidence.
-    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r20_legacykey")
+    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r24_legacykey")
     assert not legacy_store.schema_exists()
     legacy_store.create_schema_and_tables()
     with legacy_store._connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                'ALTER TABLE "cmd_iso_slice1_r20_legacykey".'
+                'ALTER TABLE "cmd_iso_slice1_r24_legacykey".'
                 '"proposal_registration" DROP CONSTRAINT '
                 "proposal_registration_exact_key_shape")
     legacy_binding = legacy_store.derive_environment_binding(
-        "ISOLATED", "slice1-r20-legacykey")
+        "ISOLATED", "slice1-r24-legacykey")
     legacy_svc = CmdChainService(legacy_store, legacy_binding)
     legacy_scope = legacy_binding.binding_digest
     _lseed_fields = {
