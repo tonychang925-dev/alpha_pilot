@@ -359,6 +359,26 @@ PM ninth-review repair pass, 2026-12-19 (issue #15 comments
   wording is corrected in the round-9 receipt); new probe steps
   r9a / r9b / r9c plant fully bound BLOCKED audit rows defective
   in exactly the kind / outcome / digest field.
+
+Codex audit round 1 repair pass, 2026-12-19 (PR #21 comment
+7858920024, forwarded and confirmed by PM dispatch, issue #15
+comment 7858922838; both Majors):
+- Major 1: prior_applied_dependency_refs are now RESOLVED at the
+  CAS stage, not merely shape-checked.  SS3.1 line 1690 fixes the
+  field's sole validation guard as "before execution, any ref not
+  APPLIED is BLOCKED", so every referenced command is resolved
+  inside the environment lock before the CAS predicate: a missing
+  ledger row, a foreign-environment row, or a ledger row without
+  an applied receipt in this environment receives the audited
+  deterministic-rejection trio under the distinguishing failure
+  code DEPENDENCY_NOT_APPLIED (detail_ref names the sub-case and
+  the ref).  Rounds 5-10 let an unmet dependency fall through to
+  the bare no-executor refusal or a misclassified CAS_CONFLICT.
+  Registration keeps its shape-only check: the design pins the
+  APPLIED guard to the pre-execution point, and a draft may
+  legitimately be registered before its dependencies are applied.
+- Major 2 is probe / integration-test side only (fresh HEAD-bound
+  schema per integration run); no service behaviour changes.
 """
 
 from __future__ import annotations
@@ -5201,6 +5221,54 @@ class CmdChainService:
                                "malformed-refs-shape")
                 outcome["failure_code"] = "KNOWN_PRIOR_VIOLATION"
                 return outcome
+            # Round-11 Major 1 (Codex audit round 1, PR #21 comment
+            # 7858920024): SS3.1 line 1690 fixes the validation
+            # guard of prior_applied_dependency_refs as "before
+            # execution, any ref not APPLIED is BLOCKED" -- the
+            # refs are RESOLVED here, inside the lock, before the
+            # CAS predicate, not merely shape-checked.  A dependency
+            # is APPLIED only when this environment's ledger holds
+            # its row AND an applied receipt binds the same command
+            # in this environment (the same pair the SS3.13 replay
+            # side requires).  A missing row (never applied, still
+            # in flight, or closed by another terminal), a
+            # foreign-environment row, or a row without its receipt
+            # receives the audited deterministic-rejection trio
+            # under DEPENDENCY_NOT_APPLIED; rounds 5-10 let such a
+            # command fall through to the bare no-executor refusal
+            # or a misclassified CAS_CONFLICT.
+            for _dep_ref in _pa_refs:
+                _dep_row = self._store.fetch_one(
+                    "command_ledger", {"command_id": _dep_ref})
+                _dep_violation = None
+                if _dep_row is None:
+                    _dep_violation = "missing-ledger-row"
+                elif _dep_row["environment_binding_digest"] != \
+                        self._binding.binding_digest:
+                    _dep_violation = "foreign-environment"
+                else:
+                    _dep_receipt = self._store.fetch_one(
+                        "applied_command_receipt",
+                        {"command_id": _dep_ref})
+                    if _dep_receipt is None:
+                        _dep_violation = "missing-applied-receipt"
+                    elif _dep_receipt[
+                            "environment_binding_digest"] != \
+                            self._binding.binding_digest:
+                        _dep_violation = "foreign-environment"
+                if _dep_violation is not None:
+                    attempt = self._register_attempt(
+                        draft=draft, approval=approval,
+                        executor=executor)
+                    outcome = self._finalise_blocked_in_tx(
+                        draft=draft, attempt=attempt, auditor=auditor,
+                        failure_code="DEPENDENCY_NOT_APPLIED",
+                        detail_ref=(
+                            f"SS3.1:prior-applied-dependency:"
+                            f"{_dep_violation}:{_dep_ref}"))
+                    outcome["failure_code"] = \
+                        "DEPENDENCY_NOT_APPLIED"
+                    return outcome
             affected = tuple(payload["affected_domains"])
             conflict_domains = derive_conflict_domains(
                 command_kind, affected)

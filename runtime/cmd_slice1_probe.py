@@ -6,7 +6,17 @@ tests/integration/test_cmd_slice1_db.py, or directly:
 /opt/miniconda3/bin/python3 -m runtime.cmd_slice1_probe
 
 Exercises the four-stage chain skeleton against the real 5434 instance in
-the isolated schema ``cmd_iso_slice1_r30_20261219`` (round-10 repair run;
+the isolated schema ``cmd_iso_slice1_r34_20261219`` (round-11 repair run;
+r33 is the round-11 second attempt's record -- every step
+passed, but its legacy scratch still carried the fixed
+r33_legacykey name that run created and preserved, and the
+round-11 Major-2 fresh-schema integration run then collided
+with that preserved scratch; the scratch name now derives
+from the run's own schema -- and
+r32 is the round-11 first attempt's record -- every main-schema
+step through the round-11 dependency steps passed and it
+stopped at the legacy-scratch step, whose scratch name still
+pointed at the preserved r30 scratch -- and r30 is the round-10 repair run;
 r29 is the round-10 first attempt's record -- it reached the
 r10a step, where the class leg's refusal audit collided with
 the planted refusal-shaped row under the (attempt_id,
@@ -94,7 +104,8 @@ kinds, terminal-attempt identity / binding / pairing and FAILED
 evidence in-lock; step 3 also scans the approval_ref axis;
 identity checks are scope- and role-pinned; the MANUAL
 consumption scan shape-checks stored keys (evidenced against a
-legacy-shaped scratch schema, cmd_iso_slice1_r30_legacykey,
+legacy-shaped scratch schema (named after the run's own
+schema, cmd_iso_slice1_r34_20261219_legacykey for this run),
 whose exact-key CHECK is dropped by the step itself to stand in
 for an old-schema store; the scratch schema is left in place as
 evidence); roots shape precedes the empty-Root check; parts
@@ -176,8 +187,8 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from source_adapters.market.cmd_postgres import CmdLedgerStore
 
-SCHEMA = "cmd_iso_slice1_r30_20261219"
-RUN_SCOPE = "slice1-r30-20261219"
+SCHEMA = "cmd_iso_slice1_r34_20261219"
+RUN_SCOPE = "slice1-r34-20261219"
 
 CMD_TABLES = (
     "trusted_identity_registration", "identity_revocation_event",
@@ -241,6 +252,7 @@ def _draft_fields(*, command_id, command_kind, queue_version_id,
                   parent_ledger_as_of=datetime(2026, 12, 17,
                                                 tzinfo=timezone.utc),
                   known_prior_command_refs=(),
+                  prior_applied_dependency_refs=(),
                   typed_payload=(("fade_source_kind", "FORMAL"),)):
     # Round-4 group 3: an omitted matrix means "the default valid
     # entry for the target domain"; an explicitly passed matrix
@@ -266,7 +278,8 @@ def _draft_fields(*, command_id, command_kind, queue_version_id,
         "member_order": None,
         "member_proposal_ref": None,
         "parent_ledger_as_of": parent_ledger_as_of,
-        "prior_applied_dependency_refs": (),
+        "prior_applied_dependency_refs":
+            tuple(prior_applied_dependency_refs),
         "proposal_digest": proposal_digest,
         "proposal_ref": proposal_ref,
         "proposal_version": proposal_version,
@@ -313,7 +326,8 @@ def _fade_chain(svc, *, binding, builder, analyst, approver, producer,
                 prop_id, command_id, mainline_id, digest,
                 parent_as_of=datetime(2026, 12, 17,
                                        tzinfo=timezone.utc),
-                known_prior_command_refs=()):
+                known_prior_command_refs=(),
+                prior_applied_dependency_refs=()):
     """One full CONFIRM_FADE chain (proposal -> enqueue -> review ->
     draft -> approval) on a fresh subject; round-3 evidence helper."""
     prop = svc.register_proposal(
@@ -344,7 +358,8 @@ def _fade_chain(svc, *, binding, builder, analyst, approver, producer,
                               SnapshotDomain.FORMAL_FADE_CMD),
             review_ref=review["review_id"],
             parent_ledger_as_of=parent_as_of,
-            known_prior_command_refs=known_prior_command_refs),
+            known_prior_command_refs=known_prior_command_refs,
+            prior_applied_dependency_refs=prior_applied_dependency_refs),
         builder=builder)
     approval = svc.approve(command_id=command_id, owner=approver,
                            decision="APPROVED")
@@ -371,7 +386,14 @@ class SchemaExistsError(RuntimeError):
 
 
 def verify_preserved_evidence() -> dict:
-    """Read-only verification of a completed run's preserved schema."""
+    """Read-only verification of a completed run's preserved schema.
+
+    Round-11 Major 2 (Codex audit round 1): this is an AUXILIARY
+    preserved-evidence check only.  It reads the preserved delivery
+    schema (module SCHEMA) and never runs the current four-stage
+    implementation, so it must never serve as the integration
+    test's success criterion -- the integration test runs the
+    probe for real on a fresh HEAD-bound schema instead."""
     store = CmdLedgerStore(schema=SCHEMA)
     counts = {name: store.count_rows(name) for name in CMD_TABLES}
     requeue = store.fetch_rows(
@@ -384,7 +406,33 @@ def verify_preserved_evidence() -> dict:
             "table_counts": counts, "public": public}
 
 
-def run_probe() -> dict:
+def run_probe(schema: str | None = None,
+              run_scope: str | None = None) -> dict:
+    # Round-11 Major 2 (Codex audit round 1): a caller may bind the
+    # run to a FRESH schema / run scope (the integration test passes
+    # a HEAD-bound name per run, so its evidence always comes from
+    # the current code).  The module defaults remain the preserved
+    # delivery schema, which the default call still refuses to
+    # rerun over.  The overrides swap the module globals for the
+    # duration of the run because the step bodies and the planted
+    # raw-SQL updates read them throughout; the run is
+    # single-threaded test tooling and the globals are restored on
+    # exit, success or failure alike.
+    if schema is None and run_scope is None:
+        return _run_probe_impl()
+    global SCHEMA, RUN_SCOPE
+    _saved = (SCHEMA, RUN_SCOPE)
+    if schema is not None:
+        SCHEMA = schema
+    if run_scope is not None:
+        RUN_SCOPE = run_scope
+    try:
+        return _run_probe_impl()
+    finally:
+        SCHEMA, RUN_SCOPE = _saved
+
+
+def _run_probe_impl() -> dict:
     results: list = []
     store = CmdLedgerStore(schema=SCHEMA)
     if store.schema_exists():
@@ -2575,6 +2623,257 @@ def run_probe() -> dict:
                     "receives the audited KNOWN_PRIOR_VIOLATION "
                     "finalisation at the CAS stage"))
 
+    # -- round-11 Major 1: prior-applied dependencies RESOLVED ----------------
+    # SS3.1 line 1690: before execution, any prior_applied_dependency
+    # ref not APPLIED is BLOCKED.  Rounds 5-10 only shape-checked
+    # the refs; the CAS stage now resolves each referenced command
+    # (ledger row + applied receipt, this environment) and finalises
+    # an unmet dependency as DEPENDENCY_NOT_APPLIED.
+    enq_d1, draft_d1, approval_d1 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-d1",
+        command_id="cmd-fade-d1", mainline_id="mainline-probe-d1",
+        digest="1" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        prior_applied_dependency_refs=("cmd-ghost-dependency",))
+    out = svc.execute(command_id="cmd-fade-d1", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["failure_code"] == "DEPENDENCY_NOT_APPLIED"
+    dep_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-d1",
+         "failure_code": "DEPENDENCY_NOT_APPLIED"})
+    assert dep_audits and \
+        "missing-ledger-row" in dep_audits[0]["failure_detail_ref"] and \
+        "cmd-ghost-dependency" in dep_audits[0]["failure_detail_ref"], \
+        dep_audits
+    assert store.fetch_rows(
+        "applied_command_receipt",
+        {"command_id": "cmd-fade-d1"}) == []
+    state, _ = svc.derive_queue_state(enq_d1["queue_version_id"])
+    assert state == "COMMAND_BLOCKED"
+    results.append(("r11a-dependency-missing-finalised", "OK",
+                    "a dependency naming no ledger row receives the "
+                    "audited DEPENDENCY_NOT_APPLIED finalisation "
+                    "(SS3.1 line 1690), not the bare no-executor "
+                    "refusal or a misclassified CAS_CONFLICT"))
+    # The dependency exists as a command but closed BLOCKED
+    # (cmd-fade-8, finalised above): not APPLIED, same gate.
+    enq_d2, draft_d2, approval_d2 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-d2",
+        command_id="cmd-fade-d2", mainline_id="mainline-probe-d2",
+        digest="2" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        prior_applied_dependency_refs=("cmd-fade-8",))
+    out = svc.execute(command_id="cmd-fade-d2", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["failure_code"] == "DEPENDENCY_NOT_APPLIED"
+    dep_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-d2",
+         "failure_code": "DEPENDENCY_NOT_APPLIED"})
+    assert dep_audits and \
+        "missing-ledger-row" in dep_audits[0]["failure_detail_ref"] and \
+        "cmd-fade-8" in dep_audits[0]["failure_detail_ref"], dep_audits
+    state, _ = svc.derive_queue_state(enq_d2["queue_version_id"])
+    assert state == "COMMAND_BLOCKED"
+    results.append(("r11b-dependency-other-terminal-finalised", "OK",
+                    "a dependency that closed BLOCKED is not APPLIED "
+                    "and finalises its dependent as "
+                    "DEPENDENCY_NOT_APPLIED"))
+    # The dependency is registered and approved but never executed
+    # (non-terminal): not APPLIED, same gate.
+    enq_dp, draft_dp, approval_dp = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer,
+        prop_id="prop-dep-pending", command_id="cmd-dep-pending",
+        mainline_id="mainline-probe-dp", digest="3" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    enq_d3, draft_d3, approval_d3 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-d3",
+        command_id="cmd-fade-d3", mainline_id="mainline-probe-d3",
+        digest="4" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        prior_applied_dependency_refs=("cmd-dep-pending",))
+    out = svc.execute(command_id="cmd-fade-d3", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["failure_code"] == "DEPENDENCY_NOT_APPLIED"
+    dep_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-d3",
+         "failure_code": "DEPENDENCY_NOT_APPLIED"})
+    assert dep_audits and \
+        "missing-ledger-row" in dep_audits[0]["failure_detail_ref"] and \
+        "cmd-dep-pending" in dep_audits[0]["failure_detail_ref"], \
+        dep_audits
+    results.append(("r11c-dependency-not-yet-applied-finalised", "OK",
+                    "an approved-but-never-executed dependency is "
+                    "not APPLIED and finalises its dependent as "
+                    "DEPENDENCY_NOT_APPLIED"))
+    # Planted ledger row WITHOUT its applied receipt: the pair is
+    # incomplete, so the dependency is not APPLIED.
+    store.insert_row("command_ledger", {
+        "command_id": "cmd-dep-noreceipt",
+        "command_group_id": None,
+        "command_kind": "CONFIRM_FADE",
+        "target_domain": "FORMAL_FADE_CMD",
+        "target_identity_key": "mainline-probe-d4",
+        "environment_binding_digest": binding.binding_digest,
+        "execution_idempotency_key": execution_idempotency_key(
+            "approval-dep-noreceipt", "cmd-dep-noreceipt"),
+        "command_digest": "6" * 64,
+        "approval_ref": "approval-dep-noreceipt",
+        "conflict_domains": ["FORMAL_FADE_CMD"],
+        "payload_digest": "3" * 64,
+        "payload_ref": "draft-dep-noreceipt",
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "row_payload": {"conflict_domains": ["FORMAL_FADE_CMD"]},
+        "command_ledger_digest": "4" * 64,
+    })
+    enq_d4, draft_d4, approval_d4 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-d4",
+        command_id="cmd-fade-d4", mainline_id="mainline-probe-d4",
+        digest="7" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        prior_applied_dependency_refs=("cmd-dep-noreceipt",))
+    out = svc.execute(command_id="cmd-fade-d4", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["failure_code"] == "DEPENDENCY_NOT_APPLIED"
+    dep_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-d4",
+         "failure_code": "DEPENDENCY_NOT_APPLIED"})
+    assert dep_audits and \
+        "missing-applied-receipt" in \
+        dep_audits[0]["failure_detail_ref"], dep_audits
+    results.append(("r11d-dependency-missing-receipt-finalised", "OK",
+                    "a ledger row without its applied receipt is "
+                    "not APPLIED and finalises its dependent as "
+                    "DEPENDENCY_NOT_APPLIED"))
+    # Planted ledger row under a FOREIGN environment binding: not
+    # this environment's APPLIED command.
+    store.insert_row("command_ledger", {
+        "command_id": "cmd-dep-foreign",
+        "command_group_id": None,
+        "command_kind": "CONFIRM_FADE",
+        "target_domain": "FORMAL_FADE_CMD",
+        "target_identity_key": "mainline-probe-d5",
+        "environment_binding_digest": "f" * 64,
+        "execution_idempotency_key": execution_idempotency_key(
+            "approval-dep-foreign", "cmd-dep-foreign"),
+        "command_digest": "6" * 64,
+        "approval_ref": "approval-dep-foreign",
+        "conflict_domains": ["FORMAL_FADE_CMD"],
+        "payload_digest": "3" * 64,
+        "payload_ref": "draft-dep-foreign",
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "row_payload": {"conflict_domains": ["FORMAL_FADE_CMD"]},
+        "command_ledger_digest": "4" * 64,
+    })
+    enq_d5, draft_d5, approval_d5 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-d5",
+        command_id="cmd-fade-d5", mainline_id="mainline-probe-d5",
+        digest="8" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        prior_applied_dependency_refs=("cmd-dep-foreign",))
+    out = svc.execute(command_id="cmd-fade-d5", executor=executor,
+                      auditor=auditor, builder=builder)
+    assert out["state"] == "BLOCKED"
+    assert out["failure_code"] == "DEPENDENCY_NOT_APPLIED"
+    dep_audits = store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-d5",
+         "failure_code": "DEPENDENCY_NOT_APPLIED"})
+    assert dep_audits and \
+        "foreign-environment" in dep_audits[0]["failure_detail_ref"], \
+        dep_audits
+    results.append(("r11e-dependency-foreign-environment-finalised",
+                    "OK",
+                    "a foreign-environment ledger row is not this "
+                    "environment's APPLIED command and finalises "
+                    "its dependent as DEPENDENCY_NOT_APPLIED"))
+    # Positive: a fully APPLIED dependency (ledger row + applied
+    # receipt, this environment) passes the gate untouched -- the
+    # dependent proceeds to the pre-existing CAS-stage outcomes
+    # (CAS_CONFLICT finalisation or the slice-1 no-executor
+    # fail-closed refusal) and earns NO dependency audit.
+    _key_da = execution_idempotency_key(
+        "approval-dep-applied", "cmd-dep-applied")
+    store.insert_row("command_ledger", {
+        "command_id": "cmd-dep-applied",
+        "command_group_id": None,
+        "command_kind": "CONFIRM_FADE",
+        "target_domain": "FORMAL_FADE_CMD",
+        "target_identity_key": "mainline-probe-d6",
+        "environment_binding_digest": binding.binding_digest,
+        "execution_idempotency_key": _key_da,
+        "command_digest": "6" * 64,
+        "approval_ref": "approval-dep-applied",
+        "conflict_domains": ["FORMAL_FADE_CMD"],
+        "payload_digest": "3" * 64,
+        "payload_ref": "draft-dep-applied",
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "executor_principal_id": executor["principal_id"],
+        "executor_principal_kind": "CMD_EXECUTOR",
+        "executor_verified_identity_ref":
+            executor["identity_registration_id"],
+        "row_payload": {"conflict_domains": ["FORMAL_FADE_CMD"]},
+        "command_ledger_digest": "4" * 64,
+    })
+    store.insert_row("applied_command_receipt", {
+        "receipt_id": "rcpt-dep-applied",
+        "command_id": "cmd-dep-applied",
+        "command_group_id": None,
+        "approval_ref": "approval-dep-applied",
+        "command_digest": "6" * 64,
+        "execution_idempotency_key": _key_da,
+        "publication_set_ref": "pubset-dep-applied",
+        "environment_binding_digest": binding.binding_digest,
+        "cmd_applied_at": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        "row_payload": {},
+        "receipt_digest": "5" * 64,
+    })
+    enq_d6, draft_d6, approval_d6 = _fade_chain(
+        svc, binding=binding, builder=builder, analyst=analyst,
+        approver=approver, producer=producer, prop_id="prop-fade-d6",
+        command_id="cmd-fade-d6", mainline_id="mainline-probe-d6",
+        digest="9" * 64,
+        parent_as_of=datetime(2026, 12, 17, tzinfo=timezone.utc),
+        prior_applied_dependency_refs=("cmd-dep-applied",))
+    try:
+        out = svc.execute(command_id="cmd-fade-d6", executor=executor,
+                          auditor=auditor, builder=builder)
+        assert out.get("failure_code") != "DEPENDENCY_NOT_APPLIED", out
+        _dep_outcome = out.get("failure_code") or out["state"]
+    except CmdContractError as exc:
+        assert "no domain executor" in str(exc), exc
+        _dep_outcome = "no-executor-refusal"
+    assert store.fetch_rows(
+        "failed_attempt_audit_record",
+        {"command_id": "cmd-fade-d6",
+         "failure_code": "DEPENDENCY_NOT_APPLIED"}) == []
+    results.append(("r11f-dependency-applied-passes-gate", "OK",
+                    "a fully APPLIED dependency passes the SS3.1 "
+                    "gate untouched (dependent reached the "
+                    f"pre-existing outcome: {_dep_outcome}) and "
+                    "earns no DEPENDENCY_NOT_APPLIED audit"))
+
     # -- round-6 supplement item 1: replay returns are redacted --------------
     prop_nr = svc.register_proposal(
         exact_key=ExactProposalKey("M09", "prop-fade-nr", "asset-v1"),
@@ -3934,17 +4233,25 @@ def run_probe() -> dict:
     # legacy-shaped scratch schema whose exact-key CHECK the step
     # drops itself (the old-schema store stand-in).  The scratch
     # schema is left in place as evidence.
-    legacy_store = CmdLedgerStore(schema="cmd_iso_slice1_r30_legacykey")
+    # Round-11 Major 2 companion: the scratch name DERIVES from
+    # this run's own schema (it was a fixed r-series literal
+    # through round 10), so a fresh-schema run -- the integration
+    # test's HEAD-bound run above all -- never collides with an
+    # earlier run's preserved scratch, and the non-existence
+    # assertion below keeps its no-evidence-destruction meaning
+    # per run.
+    legacy_schema = f"{SCHEMA}_legacykey"
+    legacy_store = CmdLedgerStore(schema=legacy_schema)
     assert not legacy_store.schema_exists()
     legacy_store.create_schema_and_tables()
     with legacy_store._connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                'ALTER TABLE "cmd_iso_slice1_r30_legacykey".'
+                f'ALTER TABLE "{legacy_schema}".'
                 '"proposal_registration" DROP CONSTRAINT '
                 "proposal_registration_exact_key_shape")
     legacy_binding = legacy_store.derive_environment_binding(
-        "ISOLATED", "slice1-r30-legacykey")
+        "ISOLATED", f"{RUN_SCOPE}-legacykey")
     legacy_svc = CmdChainService(legacy_store, legacy_binding)
     legacy_scope = legacy_binding.binding_digest
     _lseed_fields = {
@@ -4039,6 +4346,7 @@ def run_probe() -> dict:
                     f"{public_after['counts']}"))
 
     return {"ok": True, "schema": SCHEMA,
+            "legacy_schema": legacy_schema,
             "binding_digest": binding.binding_digest,
             "steps": results}
 
