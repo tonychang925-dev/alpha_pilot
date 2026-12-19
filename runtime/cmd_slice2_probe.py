@@ -5143,6 +5143,185 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "one-character segment ids (C leg)")
 
 
+    # =====================================================================
+    # Slice-2 fix round 10 (Mira #15 comment 7867196537):
+    #   Item 1: a persisted historical list-form entry whose
+    #     identity_cycle_id is not a string (None / list) is
+    #     refused with a plain CmdContractError at the Root
+    #     grid entrance -- the round-9 shape checked presence
+    #     only, so a mistyped cycle passed silently and could
+    #     never match the RESTART divergence guard's cycle
+    #     equality downstream.
+    #   Item 2: a persisted historical entry with an EMPTY
+    #     Root set is refused with a plain CmdContractError
+    #     at the same entrance -- the round-9 shape normalised
+    #     it to () and classified NEW, silently flipping the
+    #     UB-18 UNKNOWN_BLOCKED of a missing historical
+    #     source into a creatable identity.
+    #   Item 3: a persisted garbage Scope record beside the
+    #     good one (cycle a list, scope_version a list) is
+    #     refused with a plain CmdContractError at the
+    #     derivation entrance -- the pairing body itself now
+    #     carries the Scope identity guard, so the derivation
+    #     entrance reads the same discipline as the reduction
+    #     seeding; a well-formed superseded Scope record
+    #     beside the current one still derives (legal
+    #     control).
+    # =====================================================================
+    from engines.cmd_engine.write_set import (
+        evaluate_root_grid as _root_grid10)
+
+    def _expect_plain_contract_error10(fn, label, detail):
+        try:
+            fn()
+        except CmdContractError as exc:
+            if type(exc) is not CmdContractError:
+                raise AssertionError(
+                    f"{label}: expected a plain CmdContractError, "
+                    f"got {type(exc).__name__}: {exc!r}")
+            results.append((label, "OK", detail))
+            return
+        except Exception as exc:  # noqa: BLE001 - bare-type audit
+            raise AssertionError(
+                f"{label}: bare {type(exc).__name__} escaped "
+                f"instead of CmdContractError: {exc!r}")
+        raise AssertionError(
+            f"{label}: expected CmdContractError, none raised")
+
+    def _domain_payload_now10(domain):
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": domain})
+        assert len(rows) == 1, rows
+        payload = rows[0]["baseline_payload"]
+        if isinstance(payload, list):
+            payload = {k: v for k, v in payload}
+        return payload
+
+    def _replace_domain_payload10(domain, new_payload):
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": domain})
+        assert len(rows) == 1, rows
+        row = rows[0]
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("initialization_baseline")} '
+                    "SET baseline_payload = %s "
+                    "WHERE baseline_id = %s",
+                    (_Json8(new_payload), row["baseline_id"]))
+
+    # -- items 1 + 2: historical entries on the persisted
+    #    REGISTRY payload, read through the Root grid
+    _orig_hist10 = _domain_payload_now10("REGISTRY_LIVE_IDENTITY")
+
+    def _hist_entry10(**over):
+        entry = {
+            "mainline_id": "cmd-test-ml-t",
+            "identity_cycle_id": "cmd-test-ml-t:cycle-0",
+            "identity_status": "confirmed",
+            "canonical_member_root_ids": ["root-t0"],
+            "source_ref": None, "source_digest": None}
+        entry.update(over)
+        return entry
+
+    def _tamper_hist10(entry):
+        mutated = _copy.deepcopy(_orig_hist10)
+        mutated["historical_identity_root_sets"] = [entry]
+        _replace_domain_payload10(
+            "REGISTRY_LIVE_IDENTITY", mutated)
+
+    _tamper_hist10(_hist_entry10(identity_cycle_id=None))
+    _expect_plain_contract_error10(
+        lambda: _root_grid10(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-10",)),
+        "slice2-fix10-historical-cycle-none-rootgrid",
+        "a persisted historical entry with identity_cycle_id "
+        "None is refused with a plain CmdContractError at "
+        "the Root grid entrance, never silently passed "
+        "(item 1)")
+    _tamper_hist10(_hist_entry10(
+        identity_cycle_id=["cmd-test-ml-t:cycle-0"]))
+    _expect_plain_contract_error10(
+        lambda: _root_grid10(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-10",)),
+        "slice2-fix10-historical-cycle-list-rootgrid",
+        "a persisted historical entry with a list "
+        "identity_cycle_id is refused with a plain "
+        "CmdContractError at the Root grid entrance, never "
+        "silently passed (item 1)")
+    _tamper_hist10(_hist_entry10(canonical_member_root_ids=[]))
+    _expect_plain_contract_error10(
+        lambda: _root_grid10(
+            store7, binding7.binding_digest,
+            root_refs=("root-fresh-10",)),
+        "slice2-fix10-historical-roots-empty-rootgrid",
+        "a persisted historical entry with an empty Root "
+        "set is refused with a plain CmdContractError at "
+        "the Root grid entrance, never normalised to () and "
+        "classified NEW over the UB-18 block (item 2)")
+    _replace_domain_payload10(
+        "REGISTRY_LIVE_IDENTITY", _orig_hist10)
+
+    # -- item 3: garbage Scope records at the derivation
+    #    entrance, plus the superseded legal control
+    _orig_scope10 = _domain_payload_now10("LIVE_SCOPE")
+    _scope_records10 = _orig_scope10.get("baseline_records")
+    assert isinstance(_scope_records10, list) and \
+        len(_scope_records10) == 1, _orig_scope10
+    _good_scope10 = _scope_records10[0]
+
+    def _append_scope10(extra):
+        mutated = _copy.deepcopy(_orig_scope10)
+        mutated["baseline_records"] = \
+            _scope_records10 + [extra]
+        _replace_domain_payload10("LIVE_SCOPE", mutated)
+
+    _garbage10 = dict(_good_scope10)
+    _garbage10["identity_cycle_id"] = ["cmd-test-ml-t:cycle-1"]
+    _append_scope10(_garbage10)
+    _expect_plain_contract_error10(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix10-scope-garbage-cycle-derivation",
+        "a persisted garbage Scope record (identity_cycle_id "
+        "a list) beside the good one is refused with a plain "
+        "CmdContractError at the derivation entrance, never "
+        "silently ignored by the pairing read (item 3)")
+    _replace_domain_payload10("LIVE_SCOPE", _orig_scope10)
+    _garbage10 = dict(_good_scope10)
+    _garbage10["scope_version"] = ["v-list"]
+    _append_scope10(_garbage10)
+    _expect_plain_contract_error10(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix10-scope-garbage-version-derivation",
+        "a persisted garbage Scope record (scope_version a "
+        "list) beside the good one is refused with a plain "
+        "CmdContractError at the derivation entrance, never "
+        "silently ignored by the pairing read (item 3)")
+    _replace_domain_payload10("LIVE_SCOPE", _orig_scope10)
+    _superseded10 = dict(_good_scope10)
+    _superseded10["identity_cycle_id"] = str(
+        _good_scope10["identity_cycle_id"]).replace(
+            "cycle-1", "cycle-0")
+    _superseded10["scope_version"] = str(
+        _good_scope10["scope_version"]).replace(
+            "cycle-1", "cycle-0")
+    assert _superseded10["identity_cycle_id"] != \
+        _good_scope10["identity_cycle_id"]
+    _append_scope10(_superseded10)
+    svc7._derivation_context(_admit_fields7)
+    results.append((
+        "slice2-fix10-scope-superseded-legal-derivation", "OK",
+        "a well-formed superseded Scope record beside the "
+        "current one passes the pairing guard untouched and "
+        "the derivation still reads the current Scope "
+        "(item 3 legal control)"))
+    _replace_domain_payload10("LIVE_SCOPE", _orig_scope10)
+
+
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,
             "readback_records": len(readbacks)}

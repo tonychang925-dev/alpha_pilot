@@ -1226,3 +1226,168 @@ class FixRound9ResidualTest(unittest.TestCase):
         self.assertEqual(
             caught.exception.failure_code,
             "ACTIVE_POOL_SET_MISMATCH")
+
+
+class FixRound10ResidualTest(unittest.TestCase):
+    """Mira #15 comment 7867196537 (fix round 10): the three
+    residual items of the ninth pre-review -- the historical
+    entry cycle TYPE guard (list form), the Root-set
+    non-empty guard, and the Scope identity-key guard inside
+    the pairing body itself.  The store-bound derivation
+    legs are proven by the slice-2 DB probe."""
+
+    # -- item 1: historical entry cycle type guard -----------
+
+    def _historical(self, sets):
+        from engines.cmd_engine.write_set import _historical_entries
+        return _historical_entries(
+            {"baseline_payload":
+             {"historical_identity_root_sets": sets}})
+
+    def _good_entry(self, **over):
+        entry = {"mainline_id": "ml-t",
+                 "identity_cycle_id": "ml-t:cycle-1",
+                 "identity_status": "confirmed",
+                 "canonical_member_root_ids": ["root-a"],
+                 "source_ref": None, "source_digest": None}
+        entry.update(over)
+        return entry
+
+    def test_historical_list_entry_cycle_must_be_str(self):
+        # Round 9 checked only the PRESENCE of identity_cycle_id
+        # on a list-form entry, so None / 5 / True / list / dict
+        # passed silently and could never match the RESTART
+        # divergence guard's cycle equality -- a void entry's
+        # divergence / void check against the confirmed record
+        # was skipped whole.  The cycle must be a str, exactly
+        # the Registry dual-str discipline.
+        entries = self._historical([self._good_entry()])
+        self.assertEqual(
+            entries[0]["identity_cycle_id"], "ml-t:cycle-1")
+        for bad_cycle in (None, 5, True, ["ml-t:cycle-1"],
+                          {"cycle": 1}):
+            with self.assertRaises(CmdContractError):
+                self._historical(
+                    [self._good_entry(
+                        identity_cycle_id=bad_cycle)])
+
+    # -- item 2: Root set non-empty guard --------------------
+
+    def test_root_id_tuple_rejects_empty(self):
+        from engines.cmd_engine.write_set import _root_id_tuple
+        for empty in ([], ()):
+            with self.assertRaises(CmdContractError):
+                _root_id_tuple(empty, "a historical Root set")
+        self.assertEqual(
+            _root_id_tuple(["root-a"], "a historical Root set"),
+            ("root-a",))
+
+    def test_historical_entries_reject_empty_root_sets(self):
+        # Both entry forms normalise through the one reader,
+        # so an empty Root set fails closed in both: an empty
+        # historical entry must never flip the UB-18 blocked
+        # verdict (no historical source -> UNKNOWN_BLOCKED)
+        # into a creatable NEW.
+        with self.assertRaises(CmdContractError):
+            self._historical({"ml-t": []})
+        with self.assertRaises(CmdContractError):
+            self._historical(
+                [self._good_entry(canonical_member_root_ids=[])])
+        entries = self._historical({"ml-t": ["root-a"]})
+        self.assertEqual(
+            entries[0]["canonical_member_root_ids"], ("root-a",))
+
+    # -- item 3: pairing-body Scope identity guard -----------
+
+    def _registry_body(self, **over):
+        body = {
+            "record_kind": "REGISTRY_RECORD", "mainline_id": "ml-t",
+            "identity_cycle_id": "ml-t:cycle-1",
+            "identity_status": "confirmed",
+            "is_live": True,
+            "current_scope_version": "scope:ml-t:ml-t:cycle-1:v1"}
+        body.update(over)
+        return body
+
+    def _scope_record(self, cycle="ml-t:cycle-1",
+                      version="scope:ml-t:ml-t:cycle-1:v1", **over):
+        record = {
+            "record_kind": "SCOPE_RECORD", "mainline_id": "ml-t",
+            "identity_cycle_id": cycle, "scope_version": version}
+        record.update(over)
+        return record
+
+    def _assert_plain_contract_error(self, fn):
+        try:
+            fn()
+        except CmdContractError as exc:
+            self.assertIs(type(exc), CmdContractError)
+            return
+        self.fail("expected a plain CmdContractError")
+
+    def test_paired_scope_rejects_garbage_scope_records(self):
+        # The pairing read only compared the Scope identity
+        # keys for equality, so a garbage Scope record beside
+        # a good one (cycle a list / missing, scope_version a
+        # list) was silently ignored at the derivation
+        # entrance while the reduction entrance refused the
+        # same input outright.  The guard now lives in the
+        # pairing body itself: every Scope record is
+        # dict-checked and read through the same baseline
+        # identity record guard as the reduction seeding.
+        from engines.cmd_engine.write_set import _paired_scope_record
+        live = self._registry_body()
+        good = self._scope_record()
+        missing = self._scope_record()
+        del missing["identity_cycle_id"]
+        garbage = [
+            self._scope_record(cycle=["ml-t:cycle-1"]),
+            self._scope_record(cycle={"cycle": 1}),
+            self._scope_record(cycle=None),
+            self._scope_record(version=["v1"]),
+            self._scope_record(version=5),
+            missing,
+            "garbage-record",
+            5,
+        ]
+        for bad in garbage:
+            self._assert_plain_contract_error(
+                lambda bad=bad: _paired_scope_record(
+                    live, [good, bad], mainline_id="ml-t"))
+            self._assert_plain_contract_error(
+                lambda bad=bad: _paired_scope_record(
+                    live, [bad], mainline_id="ml-t"))
+
+    def test_paired_scope_legal_superseded_control(self):
+        from engines.cmd_engine.write_set import (
+            Slice2Blocked, _paired_scope_record)
+        live = self._registry_body()
+        current = self._scope_record()
+        superseded = self._scope_record(
+            cycle="ml-t:cycle-0",
+            version="scope:ml-t:ml-t:cycle-0:v1")
+        # A well-formed superseded Scope record passes the
+        # guard untouched and never seeds as the current
+        # Scope: the current record pairs exactly.
+        self.assertIs(
+            _paired_scope_record(
+                live, [superseded, current], mainline_id="ml-t"),
+            current)
+        # A non-Live body with no Scope records pairs with
+        # None; with only a superseded record present the
+        # pre-existing pairing rule still fails closed with
+        # Slice2Blocked -- the guard changes nothing for
+        # well-formed records.
+        dead = self._registry_body(is_live=False)
+        self.assertIsNone(
+            _paired_scope_record(dead, [], mainline_id="ml-t"))
+        with self.assertRaises(Slice2Blocked):
+            _paired_scope_record(
+                dead, [superseded], mainline_id="ml-t")
+
+    def test_paired_scope_rejects_non_dict_registry_body(self):
+        from engines.cmd_engine.write_set import _paired_scope_record
+        self._assert_plain_contract_error(
+            lambda: _paired_scope_record(
+                "garbage-body", [self._scope_record()],
+                mainline_id="ml-t"))

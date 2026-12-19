@@ -352,7 +352,32 @@ def _paired_scope_record(registry_body, scope_records, *,
     with no Scope records was never checked -- or two or more
     both fail closed.  A non-Live body pairs with none (returns
     None) unless Scope records exist for the mainline, in which
-    case exactly one must pair."""
+    case exactly one must pair.
+
+    Fix round 10 item 3: the identity-key guard lives in
+    the pairing body itself.  The round-9 shape read the
+    Scope keys by equality only, so a garbage Scope record
+    beside a good one (cycle a list / missing, scope_version
+    a list) was silently ignored at the derivation entrance
+    while the reduction entrance -- which seeds through
+    _require_baseline_identity_record -- refused the same
+    input outright: one input, two calibres.  Every Scope
+    record is dict-checked here and read through that same
+    guard, and the Registry body is dict-checked, so both
+    entrances fail closed identically with a plain
+    CmdContractError; a well-formed superseded Scope record
+    passes the guard untouched and simply does not pair."""
+    if not isinstance(registry_body, dict):
+        raise CmdContractError(
+            "SS2.14:the Registry body to pair a Scope "
+            "record with is not a record; the pairing "
+            "fails closed")
+    for record in scope_records:
+        if not isinstance(record, dict):
+            raise CmdContractError(
+                "SS2.14:a baseline Scope record is not a "
+                "record dict; the pairing fails closed")
+        _require_baseline_identity_record(record, "scopes")
     paired = [
         r for r in scope_records
         if r.get("identity_cycle_id") ==
@@ -845,12 +870,18 @@ def _root_id_tuple(value, what):
     string would silently unpack into one-letter roots and a
     non-string element is not a Root id -- all fail closed
     with CmdContractError, never a bare TypeError / ValueError
-    and never a silent character split."""
+    and never a silent character split.  Fix round 10 item 2:
+    an EMPTY set fails closed too, in both entry forms --
+    an empty historical entry normalised to () and was
+    classified NEW, silently flipping the UB-18
+    UNKNOWN_BLOCKED of a missing historical source into a
+    creatable identity (a silent erasure)."""
     if not isinstance(value, (list, tuple)) or \
+            not value or \
             any(type(root) is not str for root in value):
         raise CmdContractError(
-            f"SS2.14:{what} is not a Root id list; the "
-            "entrance fails closed")
+            f"SS2.14:{what} is not a non-empty Root id "
+            "list; the entrance fails closed")
     return tuple(value)
 
 
@@ -907,8 +938,15 @@ def _historical_entries(baseline_row):
                 "SS2.14:a historical Root set entry is not "
                 "a record; the entrance fails closed")
         entry = dict(entry)
+        # Fix round 10 item 1: the list-form cycle is a
+        # TYPE check, not a presence check -- a None / int /
+        # bool / list / dict cycle passed silently on the
+        # round-9 shape and could never equal a confirmed
+        # record's cycle, so a void entry's divergence /
+        # void check against that record was skipped whole
+        # at the RESTART divergence guard downstream.
         if type(entry.get("mainline_id")) is not str or \
-                "identity_cycle_id" not in entry or \
+                type(entry.get("identity_cycle_id")) is not str or \
                 "canonical_member_root_ids" not in entry:
             raise CmdContractError(
                 "SS2.14:a historical Root set entry carries "
