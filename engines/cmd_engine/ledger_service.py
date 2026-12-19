@@ -581,6 +581,114 @@ class CmdChainService:
         day = self._calendar_port(bed)
         return day[1] if day is not None else None
 
+    def _derivation_context(self, draft_fields: dict) -> dict:
+        """SS2.11.1 derivation context (fix round 2 group 2),
+        sourced ONLY from registered records -- never from the
+        draft's own claims: the proposal binding from the draft
+        row itself; the current identity cycle and the current
+        registry / scope bodies from the baseline + ledger
+        reduction; the active tenure body from the role ledger;
+        pool segment qualification keys from the persisted
+        projection; the previous exited segment for an admission
+        from the pool ledger.  Used identically at draft
+        registration and in-lock at apply, so the W_draft and
+        W_lock derivations read the same truth."""
+        kind = draft_fields["command_kind"]
+        typed = {}
+        for key, value in (draft_fields.get("typed_payload") or ()):
+            typed[key] = tuple(value) \
+                if isinstance(value, (list, tuple)) else value
+        ctx = {
+            "command_id": draft_fields["command_id"],
+            "proposal_ref": draft_fields["proposal_ref"],
+            "proposal_version": draft_fields["proposal_version"],
+        }
+        store = self._store
+        env = self._binding.binding_digest
+        mid = typed.get("mainline_id") or typed.get("domain_id")
+        registry_body = None
+        scope_body = None
+        for row in store.fetch_rows(
+                "initialization_baseline",
+                {"environment_binding_digest": env}):
+            for record in row["baseline_payload"].get(
+                    "baseline_records") or []:
+                if row["snapshot_domain"] == \
+                        "REGISTRY_LIVE_IDENTITY" and \
+                        record.get("mainline_id") == mid:
+                    registry_body = record
+                elif row["snapshot_domain"] == "LIVE_SCOPE" and \
+                        record.get("mainline_id") == mid:
+                    scope_body = record
+        events = store.fetch_rows(
+            "domain_event_ledger",
+            {"environment_binding_digest": env})
+        events.sort(key=lambda r: (r["cmd_applied_at"],
+                                   r["domain_event_id"]))
+        tenure_by_id = {}
+        segments = {}
+        exit_segment_ids = set()
+        for row in events:
+            body = row["event_body"]
+            if isinstance(body, list):
+                body = {k: v for k, v in body}
+            record_kind = body.get("record_kind")
+            if record_kind == "REGISTRY_RECORD" and \
+                    body.get("mainline_id") == mid:
+                registry_body = body
+            elif record_kind == "SCOPE_RECORD" and \
+                    body.get("mainline_id") == mid:
+                scope_body = body
+            elif record_kind == "ROLE_TENURE":
+                tenure_by_id[body["role_record_id"]] = body
+            elif record_kind == "POOL_QUALIFICATION_RECORD":
+                segments[body["qualification_segment_id"]] = body
+            elif record_kind == "POOL_EXIT_EVENT":
+                exit_segment_ids.add(
+                    body["qualification_segment_id"])
+        if registry_body is not None:
+            ctx["identity_cycle_id"] = \
+                registry_body.get("identity_cycle_id")
+        if kind == "RESTART_MAINLINE":
+            ctx["identity_cycle_id"] = typed.get("identity_cycle_id")
+        if kind == "EXIT_LIVE":
+            if registry_body is not None:
+                ctx["current_registry_body"] = registry_body
+            if scope_body is not None:
+                ctx["current_scope_body"] = scope_body
+            segment_keys = {}
+            for segment_id in \
+                    typed.get("active_pool_segment_ids") or ():
+                prow = store.fetch_one(
+                    "active_pool_segment_projection",
+                    {"environment_binding_digest": env,
+                     "qualification_segment_id": segment_id})
+                if prow is not None:
+                    segment_keys[segment_id] = (
+                        prow["stock_id"], prow["domain_type"],
+                        prow["domain_id"], prow["path_id"])
+            ctx["pool_segment_keys"] = segment_keys
+        if kind in ("REPLACE_ROLE", "REVOKE_ROLE",
+                    "NORMAL_END_ROLE"):
+            target = typed.get("old_role_record_id")
+            if target in tenure_by_id:
+                ctx["active_tenure_body"] = tenure_by_id[target]
+        if kind == "ADMIT_POOL_QUALIFICATION":
+            seg_key = (typed.get("stock_id"),
+                       typed.get("domain_type"),
+                       typed.get("domain_id"), typed.get("path_id"))
+            previous = None
+            for segment_id, body in segments.items():
+                if (body["stock_id"], body["domain_type"],
+                        body["domain_id"], body["path_id"]) == \
+                        seg_key and segment_id in exit_segment_ids:
+                    if previous is None or \
+                            body["entry_trade_date"] > \
+                            segments[previous]["entry_trade_date"]:
+                        previous = segment_id
+            ctx["previous_qualification_segment_id"] = previous
+        return ctx
+
     # -- identity (SS4.2 / SS4.5 step 1) ------------------------------------
 
     def _verify(self, actor: dict, expected_kind: str) -> dict:
@@ -2343,7 +2451,9 @@ class CmdChainService:
                 business_effective_date=draft_fields[
                     "business_effective_date"],
                 calendar_prev=self._calendar_prev_for(
-                    command_kind, draft_fields))
+                    command_kind, draft_fields),
+                derivation_context=self._derivation_context(
+                    draft_fields))
             if _carried_full != _derived_full:
                 raise CmdContractError(
                     "expected_effect_specs do not equal the SS2.11.1 "

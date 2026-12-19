@@ -1470,69 +1470,47 @@ def has_newer_conflicting_command(ledger_rows, *, conflict_domains,
 # items separately (design SS2.11.1: the UB-14 non-fade form adds one
 # POOL_EXIT_EVENT per active MAINLINE segment in P_active).
 _SPEC_DERIVATION_ROWS: dict[str, tuple] = {
+    # SS2.11.1 mapping table: the ordered ExpectedEffectSpec item
+    # skeletons per command kind.  EXIT_LIVE is payload-dependent
+    # and handled by the derivation itself.
     "ESTABLISH_MAINLINE": (
-        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
-         ("allocated_mainline_id", "identity_cycle_id",
-          "current_scope_version")),
-        ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
-    ),
+        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY"),
+        ("SCOPE_RECORD", "LIVE_SCOPE")),
     "RESTART_MAINLINE": (
-        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
-         ("identity_cycle_id", "current_scope_version")),
-        ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
-    ),
+        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY"),
+        ("SCOPE_RECORD", "LIVE_SCOPE")),
     "CONFIRM_FADE": (
-        ("FADE_CONFIRMATION_EVENT", "FORMAL_FADE_CMD", ("fade_event_id",)),
-        ("INTERMEDIATE_STATE_REGISTRATION", "FORMAL_FADE_CMD",
-         ("intermediate_state_id", "origin_command_ref",
-          "related_event_refs", "created_at", "registration_digest")),
-    ),
+        ("FADE_CONFIRMATION_EVENT", "FORMAL_FADE_CMD"),
+        ("INTERMEDIATE_STATE_REGISTRATION", "FORMAL_FADE_CMD")),
     "EXIT_LIVE": (
-        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
-         ("current_scope_version",)),
-        ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
-        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD", ("live_exit_event_id",)),
-    ),
+        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY"),
+        ("SCOPE_RECORD", "LIVE_SCOPE"),
+        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD")),
     "ANNOTATE_MAINLINE": (
-        ("MAINLINE_ANNOTATION", "FORMAL_ANNOTATION", ("annotation_id",)),
-    ),
+        ("MAINLINE_ANNOTATION", "FORMAL_ANNOTATION"),),
     "APPOINT_ROLE": (
-        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ("role_record_id",)),
-        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
-         ("role_change_event_id", "new_role_record_id")),
-    ),
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T"),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T")),
     "REPLACE_ROLE": (
-        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ("role_record_id",)),
-        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ("role_record_id",)),
-        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
-         ("role_change_event_id", "old_role_record_id",
-          "new_role_record_id")),
-    ),
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T"),
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T"),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T")),
     "REVOKE_ROLE": (
-        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ()),
-        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
-         ("role_change_event_id", "old_role_record_id")),
-    ),
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T"),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T")),
     "NORMAL_END_ROLE": (
-        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ()),
-        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
-         ("role_change_event_id", "old_role_record_id")),
-    ),
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T"),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T")),
     "ADMIT_POOL_QUALIFICATION": (
-        ("POOL_QUALIFICATION_RECORD", "ACTIVE_POOL_T_MINUS_1",
-         ("qualification_segment_id",)),
-    ),
+        ("POOL_QUALIFICATION_RECORD", "ACTIVE_POOL_T_MINUS_1"),),
     "EXIT_POOL_QUALIFICATION": (
-        ("POOL_EXIT_EVENT", "ACTIVE_POOL_T_MINUS_1",
-         ("pool_exit_event_id",)),
-    ),
+        ("POOL_EXIT_EVENT", "ACTIVE_POOL_T_MINUS_1"),),
     "REVOKE_MAINLINE": (),
     "DELIST_MAINLINE": (),
     "CHANGE_SCOPE": (),
     "CORRECT_FORMAL_HISTORY": (),
 }
 
-# Commands whose write set the slice-2 executors may apply.  The three
 # permanently blocked kinds and CORRECT_FORMAL_HISTORY (whose executor
 # ownership is registered as pending a ruling in the slice-2 receipt)
 # are absent on purpose.
@@ -1543,6 +1521,26 @@ ROLE_COMMAND_KINDS = frozenset({
     "APPOINT_ROLE", "REPLACE_ROLE", "REVOKE_ROLE", "NORMAL_END_ROLE"})
 POOL_COMMAND_KINDS = frozenset({
     "ADMIT_POOL_QUALIFICATION", "EXIT_POOL_QUALIFICATION"})
+EFFECT_OBJECT_KINDS = frozenset({
+    "REGISTRY_RECORD", "SCOPE_RECORD", "ROLE_TENURE",
+    "ROLE_CHANGE_EVENT", "FADE_CONFIRMATION_EVENT",
+    "INTERMEDIATE_STATE_REGISTRATION", "LIVE_EXIT_EVENT",
+    "POOL_QUALIFICATION_RECORD", "POOL_EXIT_EVENT",
+    "MAINLINE_ANNOTATION"})
+
+_INTERMEDIATE_LOCK_KEYS = (
+    "intermediate_state_id", "related_event_refs", "created_at",
+    "origin_command_ref", "origin_correction_command_ref",
+    "registration_digest")
+
+# SS2.11.1 LockDerivedKeys name -> the typed_body field it fills.
+# The design names the ESTABLISH allocation ``allocated_mainline_id``
+# and the REPLACE new segment ``new_role_record_id``; the persisted
+# bodies carry those values in ``mainline_id`` / ``role_record_id``.
+LOCK_DERIVED_FIELD_ALIASES = {
+    "allocated_mainline_id": "mainline_id",
+    "new_role_record_id": "role_record_id",
+}
 
 
 def _payload_mapping(typed_payload) -> dict:
@@ -1571,328 +1569,558 @@ def _payload_mapping(typed_payload) -> dict:
         "pairs (SS3.1)")
 
 
-def derive_spec_derivation(command_kind: str, typed_payload=()) -> tuple:
-    """SS2.11.1 SpecDerivation, mechanical per command kind.
-
-    Returns a tuple of spec dicts with keys object_kind / domain /
-    spec_ordinal / lock_derived_keys.  The EXIT_LIVE UB-14 conditional
-    items are appended when the payload names active pool segments
-    under a non-fade exit (design SS2.11.1 item for EXIT_LIVE: one
-    POOL_EXIT_EVENT spec per segment in P_active, zero intermediate
-    states).  Permanently blocked kinds and CORRECT_FORMAL_HISTORY
-    derive the empty tuple (their specs are () by design).
-    """
-    _closed(command_kind, COMMAND_KINDS, "command_kind")
-    payload = _payload_mapping(typed_payload)
-    rows = _SPEC_DERIVATION_ROWS[command_kind]
-    specs = [
-        {"object_kind": object_kind, "domain": domain,
-         "spec_ordinal": ordinal, "lock_derived_keys": tuple(lock_keys)}
-        for ordinal, (object_kind, domain, lock_keys) in enumerate(rows)
-    ]
-    if command_kind == "EXIT_LIVE":
-        segment_ids = payload.get("active_pool_segment_ids") or ()
-        if isinstance(segment_ids, str) or \
-                not isinstance(segment_ids, (tuple, list)):
-            raise CmdContractError(
-                "EXIT_LIVE active_pool_segment_ids must be a tuple of "
-                "segment ids (SS2.11.1)")
-        for segment_id in segment_ids:
-            if type(segment_id) is not str or not segment_id:
-                raise CmdContractError(
-                    "EXIT_LIVE active_pool_segment_ids entries "
-                    "must be non-empty strings (SS2.11.1)")
-        if payload.get("exit_basis_kind") == "CONFIRMED_FORMAL_FADE":
-            # SS2.11.1 item 4 / SS2.13.2 (slice-2 fix round, issue
-            # #15 comment 7860223810 item 2): the fade form carries a
-            # fourth spec -- the LIVE_EXITED_POOL_PENDING
-            # intermediate-state registration, whose event domain is
-            # REGISTRY_LIVE_IDENTITY (SS2.13.1 state-kind binding) --
-            # exactly when P_active is non-empty; with an empty
-            # P_active no registration is derived or written.
-            if segment_ids:
-                specs.append({
-                    "object_kind": "INTERMEDIATE_STATE_REGISTRATION",
-                    "domain": "REGISTRY_LIVE_IDENTITY",
-                    "spec_ordinal": len(specs),
-                    "lock_derived_keys": (
-                        "intermediate_state_id", "origin_command_ref",
-                        "related_event_refs", "created_at",
-                        "registration_digest")})
-        else:
-            for segment_id in sorted(segment_ids):
-                specs.append({
-                    "object_kind": "POOL_EXIT_EVENT",
-                    "domain": "ACTIVE_POOL_T_MINUS_1",
-                    "spec_ordinal": len(specs),
-                    "lock_derived_keys": ("pool_exit_event_id",),
-                    "segment_id": segment_id})
-    return tuple(specs)
-
-
-def spec_object_kinds(command_kind: str, typed_payload=()) -> tuple:
-    """The ordered object_kind tuple of the SS2.11.1 derivation."""
-    return tuple(spec["object_kind"]
-                 for spec in derive_spec_derivation(
-                     command_kind, typed_payload))
-
-
-# ---------------------------------------------------------------------------
-# SS2.11.1 ExpectedEffectSpec full binding (slice-2 fix round, issue
-# #15 comment 7860223810 item 3): a spec is the 8-tuple
-# (object_kind, domain, spec_ordinal, expected_key, expected_object_id,
-# typed_body, body_digest, lock_derived_keys).  typed_body carries
-# every draft-stage-determinable field of the effect body; fields the
-# design derives inside the lock stay out of typed_body equality and
-# are named in lock_derived_keys.  body_digest is
-# SHA-256(CMD-CANONICAL-ENCODING-v1(typed_body)).  The signature-only
-# (kind, domain, ordinal) triple is NOT a spec any more: drafts
-# carrying it are refused, never upgraded silently.
-# ---------------------------------------------------------------------------
-
-
 def _spec_norm(value):
-    """Normalise a spec value to its canonical comparable form
-    (JSON round-trip stable: lists become tuples, dates become ISO
-    strings, mappings become sorted key tuples)."""
-    if isinstance(value, Mapping):
+    """Canonical form inside a spec typed_body: mappings become
+    sorted key/value tuples, sequences become tuples, datetimes and
+    dates their ISO strings -- the same normalisation the persisted
+    event bodies pass through before digesting, so a draft-stage
+    body and its EFFECTIVE_FORM compare field-for-field."""
+    if isinstance(value, dict):
         return tuple(sorted(
-            (str(k), _spec_norm(v)) for k, v in value.items()))
-    if isinstance(value, (tuple, list)):
+            (k, _spec_norm(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
         return tuple(_spec_norm(v) for v in value)
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, date):
         return value.isoformat()
-    if hasattr(value, "value"):
-        return value.value
     return value
 
 
-def normalize_effect_specs(specs) -> tuple:
-    """Normalise carried ExpectedEffectSpec entries (tuple, list or
-    JSON-round-tripped shapes) to the derived 8-tuple form.  A
-    legacy 3-field signature entry is a contract rejection."""
+def _body_digest(body: dict) -> str:
+    return sha256_hex(canonical_encode(tuple(sorted(
+        (k, _spec_norm(v)) for k, v in body.items()))))
+
+
+def _ctx_value(ctx: dict, name: str, command_kind: str):
+    value = ctx.get(name)
+    if value is None:
+        raise CmdContractError(
+            f"SS2.11.1 derivation for {command_kind} requires "
+            f"derivation_context[{name!r}] sourced from registered "
+            "records; a missing context value fails closed, never "
+            "defaults")
+    return value
+
+
+def _derive_items(command_kind: str, payload: dict, *, bed,
+                  calendar_prev, ctx: dict) -> list:
+    """Build the SS2.11.1 ExpectedEffectSpec items in design shape.
+
+    Returns a list of dicts {object_kind, domain, expected_key,
+    expected_object_id, typed_body (dict), lock_derived_keys}.
+    ``expected_key`` is the design ObjectKey -- EstablishTargetKey
+    for the ESTABLISH pair, the SS2.2.0 component tuple elsewhere --
+    and every typed_body is the FULL draft-stage field set of the
+    persisted event body, with lock-derived fields at their design
+    placeholders (None / ()).  Values that only registered records
+    can supply (current cycle, current registry / scope bodies, the
+    active tenure, pool segment keys, the draft's own proposal
+    binding) come from ``ctx``; a missing one fails closed.
+    """
+    mid = payload.get("mainline_id")
+    items: list[dict] = []
+
+    def add(object_kind, domain, expected_key, expected_object_id,
+            body, lock_keys):
+        items.append({
+            "object_kind": object_kind, "domain": domain,
+            "expected_key": expected_key,
+            "expected_object_id": expected_object_id,
+            "typed_body": body,
+            "lock_derived_keys": tuple(lock_keys)})
+
+    def refs(name):
+        value = payload.get(name) or ()
+        return tuple(value)
+
+    if command_kind == "ESTABLISH_MAINLINE":
+        roots = refs("member_root_ids")
+        ref = _ctx_value(ctx, "proposal_ref", command_kind)
+        version = _ctx_value(ctx, "proposal_version", command_kind)
+        add("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
+            ("ESTABLISH_TARGET", "REGISTRY_LIVE_IDENTITY", roots,
+             ref, version), None,
+            {"record_kind": "REGISTRY_RECORD", "mainline_id": None,
+             "identity_cycle_id": None, "is_live": True,
+             "identity_status": None, "current_scope_version": None,
+             "member_root_ids": roots,
+             "business_effective_date": bed},
+            ("allocated_mainline_id", "identity_cycle_id",
+             "current_scope_version"))
+        add("SCOPE_RECORD", "LIVE_SCOPE",
+            ("ESTABLISH_TARGET", "LIVE_SCOPE", roots, ref, version),
+            None,
+            {"record_kind": "SCOPE_RECORD", "mainline_id": None,
+             "identity_cycle_id": None, "scope_version": None,
+             "member_root_ids": roots,
+             "member_stock_ids": refs("member_stock_ids"),
+             "scope_members_verified": True, "member_overrides": (),
+             "business_effective_date": bed},
+            ("allocated_mainline_id", "identity_cycle_id",
+             "scope_version"))
+    elif command_kind == "RESTART_MAINLINE":
+        roots = refs("member_root_ids")
+        add("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
+            ("REGISTRY_LIVE_IDENTITY", (mid,)), None,
+            {"record_kind": "REGISTRY_RECORD", "mainline_id": mid,
+             "identity_cycle_id": None, "is_live": True,
+             "identity_status": None, "current_scope_version": None,
+             "member_root_ids": roots,
+             "business_effective_date": bed},
+            ("identity_cycle_id", "current_scope_version"))
+        add("SCOPE_RECORD", "LIVE_SCOPE",
+            ("LIVE_SCOPE", (mid,)), None,
+            {"record_kind": "SCOPE_RECORD", "mainline_id": mid,
+             "identity_cycle_id": None, "scope_version": None,
+             "member_root_ids": roots,
+             "member_stock_ids": refs("member_stock_ids"),
+             "scope_members_verified": True, "member_overrides": (),
+             "business_effective_date": bed},
+            ("identity_cycle_id", "scope_version"))
+    elif command_kind == "CONFIRM_FADE":
+        cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
+        key = ("FORMAL_FADE_CMD", (mid, cycle))
+        add("FADE_CONFIRMATION_EVENT", "FORMAL_FADE_CMD", key, None,
+            {"record_kind": "FADE_CONFIRMATION_EVENT",
+             "fade_event_id": None, "mainline_id": mid,
+             "identity_cycle_id": cycle,
+             "business_effective_date": bed,
+             "candidate_asset_ref": payload.get("candidate_asset_ref"),
+             "candidate_version_ref":
+                 payload.get("candidate_version_ref"),
+             "candidate_digest": payload.get("candidate_digest"),
+             "candidate_live_snapshot_version":
+                 payload.get("candidate_live_snapshot_version"),
+             "candidate_scope_version":
+                 payload.get("candidate_scope_version"),
+             "evidence_refs": refs("evidence_refs")},
+            ("fade_event_id",))
+        add("INTERMEDIATE_STATE_REGISTRATION", "FORMAL_FADE_CMD",
+            key, None,
+            {"record_kind": "INTERMEDIATE_STATE_REGISTRATION",
+             "intermediate_state_id": None,
+             "state_kind": "FADE_CONFIRMED_NOT_EXITED",
+             "mainline_id": mid, "identity_cycle_id": cycle,
+             "origin_command_ref": None, "related_event_refs": (),
+             "release_condition": "EXIT_LIVE_APPLIED"},
+            _INTERMEDIATE_LOCK_KEYS)
+    elif command_kind == "EXIT_LIVE":
+        cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
+        registry_body = dict(_ctx_value(
+            ctx, "current_registry_body", command_kind))
+        registry_body["is_live"] = False
+        scope_body = dict(_ctx_value(
+            ctx, "current_scope_body", command_kind))
+        add("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
+            ("REGISTRY_LIVE_IDENTITY", (mid,)), mid, registry_body, ())
+        add("SCOPE_RECORD", "LIVE_SCOPE",
+            ("LIVE_SCOPE", (mid,)), scope_body.get("scope_version"),
+            scope_body, ())
+        basis = payload.get("exit_basis_kind")
+        add("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD",
+            ("FORMAL_FADE_CMD", (mid, cycle)), None,
+            {"record_kind": "LIVE_EXIT_EVENT",
+             "live_exit_event_id": None, "mainline_id": mid,
+             "identity_cycle_id": cycle,
+             "business_effective_date": bed,
+             "exit_basis_kind": basis,
+             "related_fade_event_ref":
+                 payload.get("related_fade_event_ref"),
+             "evidence_refs": refs("evidence_refs")},
+            ("live_exit_event_id",))
+        segment_ids = tuple(payload.get("active_pool_segment_ids")
+                            or ())
+        if basis == "CONFIRMED_FORMAL_FADE" and segment_ids:
+            add("INTERMEDIATE_STATE_REGISTRATION",
+                "REGISTRY_LIVE_IDENTITY",
+                ("REGISTRY_LIVE_IDENTITY", (mid, cycle)), None,
+                {"record_kind": "INTERMEDIATE_STATE_REGISTRATION",
+                 "intermediate_state_id": None,
+                 "state_kind": "LIVE_EXITED_POOL_PENDING",
+                 "mainline_id": mid, "identity_cycle_id": cycle,
+                 "origin_command_ref": None, "related_event_refs": (),
+                 "release_condition": "POOL_QUALIFICATIONS_RESOLVED"},
+                _INTERMEDIATE_LOCK_KEYS)
+        elif basis == "OWNER_APPROVED_NON_FADE":
+            segment_keys = _ctx_value(
+                ctx, "pool_segment_keys", command_kind)
+            for segment_id in segment_ids:
+                seg_key = segment_keys.get(segment_id)
+                if seg_key is None:
+                    raise CmdContractError(
+                        f"SS2.11.1 derivation for EXIT_LIVE: pool "
+                        f"segment {segment_id} has no registered "
+                        "qualification key in derivation_context; "
+                        "fail-closed")
+                seg_key = tuple(seg_key)
+                add("POOL_EXIT_EVENT", "ACTIVE_POOL_T_MINUS_1",
+                    ("ACTIVE_POOL_T_MINUS_1", seg_key), None,
+                    {"record_kind": "POOL_EXIT_EVENT",
+                     "pool_exit_event_id": None,
+                     "qualification_segment_id": segment_id,
+                     "stock_id": seg_key[0],
+                     "domain_type": seg_key[1],
+                     "domain_id": seg_key[2], "path_id": seg_key[3],
+                     "exit_trade_date": bed,
+                     "exit_reason":
+                         "EXIT_MAINLINE_NON_FADE_LIVE_EXIT",
+                     "related_fade_event_ref": None,
+                     "related_live_exit_event_ref": None,
+                     "correction_ref": None},
+                    ("pool_exit_event_id",
+                     "related_live_exit_event_ref"))
+    elif command_kind == "ANNOTATE_MAINLINE":
+        cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
+        add("MAINLINE_ANNOTATION", "FORMAL_ANNOTATION",
+            ("FORMAL_ANNOTATION", (mid, cycle)), None,
+            {"record_kind": "MAINLINE_ANNOTATION",
+             "annotation_id": None, "mainline_id": mid,
+             "identity_cycle_id": cycle,
+             "annotation_kind": payload.get("annotation_kind"),
+             "business_effective_date": bed,
+             "evidence_refs": refs("evidence_refs"),
+             "proposal_ref": payload.get("proposal_ref"),
+             "proposal_digest": payload.get("proposal_digest")},
+            ("annotation_id",))
+    elif command_kind in ("APPOINT_ROLE", "REPLACE_ROLE",
+                          "REVOKE_ROLE", "NORMAL_END_ROLE"):
+        cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
+        role_type = payload.get("role_type")
+        key = ("SAME_DAY_ROLE_AS_OF_T", (mid, cycle, role_type))
+
+        def tenure_body(record_id, stock_id, valid_from, valid_to,
+                        *, revoked_date=None, revoked_at=None,
+                        ended_date=None, ended_at=None):
+            return {
+                "record_kind": "ROLE_TENURE",
+                "role_record_id": record_id, "mainline_id": mid,
+                "identity_cycle_id": cycle, "role_type": role_type,
+                "stock_id": stock_id, "valid_from": valid_from,
+                "valid_to": valid_to, "effective_from": valid_from,
+                "revoked_or_replaced_trade_date": revoked_date,
+                "revoked_cmd_applied_at": revoked_at,
+                "ended_trade_date": ended_date,
+                "ended_cmd_applied_at": ended_at}
+
+        def change_body(change_kind, old_stock, new_stock, old_id,
+                        new_id, valid_from, valid_to, *,
+                        lock_keys, revoked_date=None, revoked_at=None,
+                        ended_date=None, ended_at=None):
+            return ({
+                "record_kind": "ROLE_CHANGE_EVENT",
+                "role_change_event_id": None,
+                "change_kind": change_kind, "mainline_id": mid,
+                "identity_cycle_id": cycle, "role_type": role_type,
+                "old_stock_id": old_stock,
+                "new_stock_id": new_stock,
+                "old_role_record_id": old_id,
+                "new_role_record_id": new_id,
+                "business_effective_date": bed,
+                "valid_from": valid_from, "valid_to": valid_to,
+                "revoked_or_replaced_trade_date": revoked_date,
+                "revoked_cmd_applied_at": revoked_at,
+                "ended_trade_date": ended_date,
+                "ended_cmd_applied_at": ended_at,
+                "evidence_refs": refs("evidence_refs")}, lock_keys)
+
+        if command_kind == "APPOINT_ROLE":
+            add("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", key, None,
+                tenure_body(None, payload.get("new_stock_id"), bed,
+                            None),
+                ("role_record_id",))
+            body, lock = change_body(
+                "APPOINT", None, payload.get("new_stock_id"), None,
+                None, bed, None,
+                lock_keys=("role_change_event_id",
+                           "new_role_record_id"))
+            add("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T", key,
+                None, body, lock)
+        elif command_kind == "REPLACE_ROLE":
+            active = _ctx_value(ctx, "active_tenure_body",
+                                command_kind)
+            if calendar_prev is None:
+                raise CmdContractError(
+                    "SS2.11.1 derivation for REPLACE_ROLE requires "
+                    "the pinned calendar prev_trading_day; missing "
+                    "it fails closed")
+            old_body = dict(active)
+            old_body["valid_to"] = calendar_prev
+            old_body["revoked_or_replaced_trade_date"] = bed
+            old_body["revoked_cmd_applied_at"] = None
+            add("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", key,
+                active.get("role_record_id"), old_body,
+                ("revoked_cmd_applied_at",))
+            add("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", key, None,
+                tenure_body(None, payload.get("new_stock_id"), bed,
+                            None),
+                ("new_role_record_id",))
+            body, lock = change_body(
+                "REPLACE", active.get("stock_id"),
+                payload.get("new_stock_id"),
+                active.get("role_record_id"), None, bed,
+                calendar_prev,
+                lock_keys=("role_change_event_id",
+                           "new_role_record_id",
+                           "revoked_cmd_applied_at"),
+                revoked_date=bed)
+            add("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T", key,
+                None, body, lock)
+        else:
+            active = _ctx_value(ctx, "active_tenure_body",
+                                command_kind)
+            ended_body = dict(active)
+            ended_body["valid_to"] = bed
+            if command_kind == "REVOKE_ROLE":
+                ended_body["revoked_or_replaced_trade_date"] = bed
+                ended_body["revoked_cmd_applied_at"] = None
+                tenure_lock = ("revoked_cmd_applied_at",)
+                body, lock = change_body(
+                    "REVOKE", active.get("stock_id"), None,
+                    active.get("role_record_id"), None, None, bed,
+                    lock_keys=("role_change_event_id",
+                               "revoked_cmd_applied_at"),
+                    revoked_date=bed)
+            else:
+                ended_body["ended_trade_date"] = bed
+                ended_body["ended_cmd_applied_at"] = None
+                tenure_lock = ("ended_cmd_applied_at",)
+                body, lock = change_body(
+                    "NORMAL_END", active.get("stock_id"), None,
+                    active.get("role_record_id"), None, None, bed,
+                    lock_keys=("role_change_event_id",
+                               "ended_cmd_applied_at"),
+                    ended_date=bed)
+            add("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", key,
+                active.get("role_record_id"), ended_body, tenure_lock)
+            add("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T", key,
+                None, body, lock)
+    elif command_kind == "ADMIT_POOL_QUALIFICATION":
+        seg_key = (payload.get("stock_id"),
+                   payload.get("domain_type"),
+                   payload.get("domain_id"), payload.get("path_id"))
+        add("POOL_QUALIFICATION_RECORD", "ACTIVE_POOL_T_MINUS_1",
+            ("ACTIVE_POOL_T_MINUS_1", seg_key), None,
+            {"record_kind": "POOL_QUALIFICATION_RECORD",
+             "qualification_segment_id": None,
+             "previous_qualification_segment_id":
+                 ctx.get("previous_qualification_segment_id"),
+             "stock_id": seg_key[0], "domain_type": seg_key[1],
+             "domain_id": seg_key[2], "path_id": seg_key[3],
+             "entry_trade_date": bed, "admitted_trade_date": bed,
+             "origin_attribution": payload.get("origin_attribution"),
+             "related_observation_ref": None,
+             "scope_version_ref": payload.get("scope_version_ref"),
+             "identity_cycle_id": payload.get("identity_cycle_id"),
+             "registry_identity_ref":
+                 payload.get("registry_identity_ref"),
+             "is_effective": True},
+            ("qualification_segment_id",))
+    elif command_kind == "EXIT_POOL_QUALIFICATION":
+        seg_key = (payload.get("stock_id"),
+                   payload.get("domain_type"),
+                   payload.get("domain_id"), payload.get("path_id"))
+        add("POOL_EXIT_EVENT", "ACTIVE_POOL_T_MINUS_1",
+            ("ACTIVE_POOL_T_MINUS_1", seg_key),
+            None,
+            {"record_kind": "POOL_EXIT_EVENT",
+             "pool_exit_event_id": None,
+             "qualification_segment_id":
+                 payload.get("target_qualification_segment_id"),
+             "stock_id": seg_key[0], "domain_type": seg_key[1],
+             "domain_id": seg_key[2], "path_id": seg_key[3],
+             "exit_trade_date": bed,
+             "exit_reason": payload.get("exit_reason"),
+             "related_fade_event_ref":
+                 payload.get("related_fade_event_ref"),
+             "related_live_exit_event_ref": None,
+             "correction_ref": None},
+            ("pool_exit_event_id",))
+    elif command_kind in _SPEC_DERIVATION_ROWS:
+        pass  # permanently blocked kinds derive the empty set
+    else:
+        raise CmdContractError(
+            f"no SS2.11.1 SpecDerivation for {command_kind}")
+    return items
+
+
+def _assign_spec_ordinals(items: list) -> list:
+    """SS2.11.1 spec_ordinal: 0-based WITHIN each (object_kind,
+    domain, expected_key) group -- never a global derivation index.
+    The REPLACE_ROLE tenure pair is fixed by the design (the old
+    segment, expected_object_id set, is 0; the new segment is 1);
+    any other same-key group is ordered by body_digest ascending."""
+    groups: dict = {}
+    for item in items:
+        group_key = (item["object_kind"], item["domain"],
+                     canonical_encode(_spec_norm(
+                         item["expected_key"])))
+        groups.setdefault(group_key, []).append(item)
+    for group in groups.values():
+        if len(group) == 1:
+            group[0]["spec_ordinal"] = 0
+            continue
+        if all(i["object_kind"] == "ROLE_TENURE" for i in group) \
+                and sum(1 for i in group
+                        if i["expected_object_id"] is not None) == 1:
+            for item in group:
+                item["spec_ordinal"] = \
+                    0 if item["expected_object_id"] is not None else 1
+            continue
+        ordered = sorted(
+            group, key=lambda i: _body_digest(i["typed_body"]))
+        for ordinal, item in enumerate(ordered):
+            item["spec_ordinal"] = ordinal
+    return items
+
+
+def derive_spec_derivation(command_kind: str, typed_payload=(), *,
+                           business_effective_date=None,
+                           calendar_prev=None,
+                           derivation_context=None) -> tuple:
+    """SS2.11.1 SpecDerivation in dict form (design-shaped keys and
+    full draft-stage typed bodies; see derive_expected_effect_specs
+    for the binding tuple form)."""
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    payload = _payload_mapping(typed_payload)
+    bed = business_effective_date
+    if hasattr(bed, "isoformat"):
+        bed = bed.isoformat()
+    if bed is None:
+        bed = payload.get("business_effective_date")
+    items = _assign_spec_ordinals(_derive_items(
+        command_kind, payload, bed=bed, calendar_prev=calendar_prev,
+        ctx=dict(derivation_context or {})))
     out = []
-    for spec in specs or ():
-        if isinstance(spec, Mapping):
-            raise CmdContractError(
-                "expected_effect_specs entries must be positional "
-                "8-tuples (SS2.11.1 ExpectedEffectSpec)")
-        items = tuple(spec)
-        if len(items) == 3:
-            raise CmdContractError(
-                "expected_effect_specs carries a signature-only "
-                "(object_kind, domain, spec_ordinal) triple; the "
-                "SS2.11.1 ExpectedEffectSpec full binding "
-                "(expected_key / expected_object_id / typed_body / "
-                "body_digest) is required (slice-2 fix round item 3)")
-        if len(items) != 8:
-            raise CmdContractError(
-                "expected_effect_specs entries must have exactly 8 "
-                f"fields, got {len(items)} (SS2.11.1)")
-        (object_kind, domain, ordinal, expected_key, expected_object_id,
-         typed_body, body_digest, lock_keys) = items
-        out.append((
-            str(object_kind), str(domain), int(ordinal),
-            _spec_norm(expected_key), expected_object_id,
-            _spec_norm(typed_body), str(body_digest),
-            tuple(str(k) for k in lock_keys)))
+    for item in items:
+        entry = {
+            "object_kind": item["object_kind"],
+            "domain": item["domain"],
+            "spec_ordinal": item["spec_ordinal"],
+            "expected_key": item["expected_key"],
+            "expected_object_id": item["expected_object_id"],
+            "typed_body": item["typed_body"],
+            "body_digest": _body_digest(item["typed_body"]),
+            "lock_derived_keys": item["lock_derived_keys"],
+        }
+        if item["object_kind"] == "POOL_EXIT_EVENT":
+            entry["segment_id"] = \
+                item["typed_body"].get("qualification_segment_id")
+        out.append(entry)
+    out.sort(key=lambda e: (
+        _SPEC_KIND_ORDER.get(e["object_kind"], 99),
+        e["spec_ordinal"]))
     return tuple(out)
 
 
-def derive_expected_effect_specs(command_kind: str, typed_payload=(), *,
-                                 business_effective_date=None,
-                                 calendar_prev=None) -> tuple:
-    """Derive the full SS2.11.1 ExpectedEffectSpec tuple set.
+_SPEC_KIND_ORDER = {
+    "REGISTRY_RECORD": 0, "SCOPE_RECORD": 1, "LIVE_EXIT_EVENT": 2,
+    "FADE_CONFIRMATION_EVENT": 2, "MAINLINE_ANNOTATION": 2,
+    "ROLE_TENURE": 2, "POOL_QUALIFICATION_RECORD": 2,
+    "POOL_EXIT_EVENT": 3, "ROLE_CHANGE_EVENT": 4,
+    "INTERMEDIATE_STATE_REGISTRATION": 5,
+}
 
-    ``business_effective_date`` is the draft's frozen business date;
-    ``calendar_prev`` is the M01 fixed-calendar previous trading day
-    of that date (REPLACE_ROLE old-tenure valid_to).  When the
-    calendar value is not supplied, valid_to joins lock_derived_keys
-    instead of being guessed (SS2.9.3: never derived from natural
-    days or from the payload's self-report)."""
+
+def spec_object_kinds(command_kind: str, typed_payload=(), *,
+                      derivation_context=None) -> tuple:
     _closed(command_kind, COMMAND_KINDS, "command_kind")
     payload = _payload_mapping(typed_payload)
-    bed = _spec_norm(business_effective_date)
-    change_kind = {
-        "APPOINT_ROLE": "APPOINT", "REPLACE_ROLE": "REPLACE",
-        "REVOKE_ROLE": "REVOKE", "NORMAL_END_ROLE": "NORMAL_END",
-    }.get(command_kind)
-    specs = []
-    for spec in derive_spec_derivation(command_kind, typed_payload):
-        object_kind = spec["object_kind"]
-        domain = spec["domain"]
-        ordinal = spec["spec_ordinal"]
-        lock_keys = list(spec["lock_derived_keys"])
-        body: dict = {}
-        object_id = None
-        key_parts: tuple = ()
-        mid = payload.get("mainline_id")
+    if not payload:
+        return tuple(kind for kind, _ in
+                     _SPEC_DERIVATION_ROWS[command_kind])
+    specs = derive_spec_derivation(
+        command_kind, payload, derivation_context=derivation_context)
+    return tuple(s["object_kind"] for s in specs)
 
-        def _refs(name):
-            value = payload.get(name) or ()
-            if isinstance(value, str) or \
-                    not isinstance(value, (tuple, list)):
-                raise CmdContractError(
-                    f"typed_payload.{name} must be a tuple of refs "
-                    "(SS3.1)")
-            return tuple(value)
 
-        if object_kind == "REGISTRY_RECORD" and \
-                command_kind in ("ESTABLISH_MAINLINE",
-                                 "RESTART_MAINLINE"):
-            body = {"mainline_id": mid,
-                    "member_root_ids": _refs("member_root_ids"),
-                    "business_effective_date": bed, "is_live": True}
-            if command_kind == "RESTART_MAINLINE":
-                body["identity_cycle_id"] = \
-                    payload.get("identity_cycle_id")
-            object_id = mid
-            key_parts = (mid,)
-        elif object_kind == "SCOPE_RECORD" and \
-                command_kind in ("ESTABLISH_MAINLINE",
-                                 "RESTART_MAINLINE"):
-            body = {"mainline_id": mid,
-                    "member_root_ids": _refs("member_root_ids"),
-                    "member_stock_ids": _refs("member_stock_ids"),
-                    "business_effective_date": bed}
-            key_parts = (mid,)
-        elif object_kind == "REGISTRY_RECORD" and \
-                command_kind == "EXIT_LIVE":
-            body = {"mainline_id": mid, "is_live": False}
-            object_id = mid
-            key_parts = (mid,)
-        elif object_kind == "SCOPE_RECORD" and \
-                command_kind == "EXIT_LIVE":
-            body = {"mainline_id": mid}
-            key_parts = (mid,)
-        elif object_kind == "LIVE_EXIT_EVENT":
-            body = {"mainline_id": mid,
-                    "exit_basis_kind": payload.get("exit_basis_kind"),
-                    "related_fade_event_ref":
-                        payload.get("related_fade_event_ref"),
-                    "evidence_refs": _refs("evidence_refs"),
-                    "business_effective_date": bed}
-            key_parts = (mid,)
-        elif object_kind == "FADE_CONFIRMATION_EVENT":
-            body = {"mainline_id": mid,
-                    "candidate_asset_ref":
-                        payload.get("candidate_asset_ref"),
-                    "candidate_version_ref":
-                        payload.get("candidate_version_ref"),
-                    "candidate_digest": payload.get("candidate_digest"),
-                    "candidate_scope_version":
-                        payload.get("candidate_scope_version"),
-                    "candidate_live_snapshot_version":
-                        payload.get("candidate_live_snapshot_version"),
-                    "evidence_refs": _refs("evidence_refs"),
-                    "business_effective_date": bed}
-            key_parts = (mid,)
-        elif object_kind == "INTERMEDIATE_STATE_REGISTRATION":
-            body = {"state_kind":
-                    "FADE_CONFIRMED_NOT_EXITED"
-                    if command_kind == "CONFIRM_FADE"
-                    else "LIVE_EXITED_POOL_PENDING",
-                    "mainline_id": mid}
-            key_parts = (mid,)
-        elif object_kind == "MAINLINE_ANNOTATION":
-            body = {"mainline_id": mid,
-                    "annotation_kind": payload.get("annotation_kind"),
-                    "proposal_ref": payload.get("proposal_ref"),
-                    "proposal_digest": payload.get("proposal_digest"),
-                    "evidence_refs": _refs("evidence_refs"),
-                    "business_effective_date": bed}
-            key_parts = (mid,)
-        elif object_kind == "ROLE_TENURE":
-            role_type = payload.get("role_type")
-            if command_kind == "APPOINT_ROLE":
-                body = {"mainline_id": mid, "role_type": role_type,
-                        "stock_id": payload.get("new_stock_id"),
-                        "valid_from": bed, "valid_to": None}
-            elif command_kind == "REPLACE_ROLE" and ordinal == 0:
-                body = {"role_record_id":
-                        payload.get("old_role_record_id"),
-                        "valid_to": calendar_prev}
-                object_id = payload.get("old_role_record_id")
-                if calendar_prev is None:
-                    lock_keys.append("valid_to")
-            elif command_kind == "REPLACE_ROLE":
-                body = {"mainline_id": mid, "role_type": role_type,
-                        "stock_id": payload.get("new_stock_id"),
-                        "valid_from": bed, "valid_to": None}
-            else:  # REVOKE_ROLE / NORMAL_END_ROLE closing tenure
-                body = {"role_record_id":
-                        payload.get("old_role_record_id")}
-                object_id = payload.get("old_role_record_id")
-            key_parts = (mid, role_type)
-        elif object_kind == "ROLE_CHANGE_EVENT":
-            body = {"change_kind": change_kind, "mainline_id": mid,
-                    "role_type": payload.get("role_type"),
-                    "business_effective_date": bed}
-            if command_kind == "APPOINT_ROLE":
-                body["new_stock_id"] = payload.get("new_stock_id")
-                body["old_stock_id"] = None
-            elif command_kind == "REPLACE_ROLE":
-                body["old_role_record_id"] = \
-                    payload.get("old_role_record_id")
-                body["new_stock_id"] = payload.get("new_stock_id")
-            else:
-                body["old_role_record_id"] = \
-                    payload.get("old_role_record_id")
-                body["new_stock_id"] = None
-            key_parts = (mid, payload.get("role_type"))
-        elif object_kind == "POOL_QUALIFICATION_RECORD":
-            body = {"stock_id": payload.get("stock_id"),
-                    "domain_type": payload.get("domain_type"),
-                    "domain_id": payload.get("domain_id"),
-                    "path_id": payload.get("path_id"),
-                    "identity_cycle_id":
-                        payload.get("identity_cycle_id"),
-                    "scope_version_ref":
-                        payload.get("scope_version_ref"),
-                    "registry_identity_ref":
-                        payload.get("registry_identity_ref"),
-                    "origin_attribution":
-                        payload.get("origin_attribution"),
-                    "entry_trade_date": bed}
-            key_parts = (payload.get("stock_id"),
-                         payload.get("domain_type"),
-                         payload.get("domain_id"),
-                         payload.get("path_id"))
-        elif object_kind == "POOL_EXIT_EVENT":
-            if command_kind == "EXIT_LIVE":
-                body = {"qualification_segment_id":
-                        spec.get("segment_id"),
-                        "exit_reason":
-                            "EXIT_MAINLINE_NON_FADE_LIVE_EXIT"}
-                key_parts = (spec.get("segment_id"),)
-            else:
-                body = {"qualification_segment_id":
-                        payload.get("target_qualification_segment_id"),
-                        "stock_id": payload.get("stock_id"),
-                        "domain_type": payload.get("domain_type"),
-                        "domain_id": payload.get("domain_id"),
-                        "path_id": payload.get("path_id"),
-                        "exit_reason": payload.get("exit_reason"),
-                        "related_fade_event_ref":
-                            payload.get("related_fade_event_ref"),
-                        "exit_trade_date": bed}
-                key_parts = (payload.get("stock_id"),
-                             payload.get("domain_type"),
-                             payload.get("domain_id"),
-                             payload.get("path_id"))
-        else:
+def normalize_effect_specs(specs) -> tuple:
+    """Validate and canonicalise a carried ExpectedEffectSpec set.
+
+    Each spec must be the full SS2.11.1 8-tuple ``(object_kind,
+    domain, spec_ordinal, expected_key, expected_object_id,
+    typed_body, body_digest, lock_derived_keys)``; the
+    signature-only triple of the first slice-2 draft is rejected,
+    never upgraded silently.  ``body_digest`` must recompute from
+    the carried typed_body.
+    """
+    if specs is None:
+        return ()
+    out = []
+    for spec in specs:
+        if not isinstance(spec, (tuple, list)) or len(spec) != 8:
             raise CmdContractError(
-                f"no ExpectedEffectSpec typed_body derivation for "
-                f"{command_kind}/{object_kind} (SS2.11.1)")
+                "expected_effect_specs entries must be full "
+                "SS2.11.1 ExpectedEffectSpec 8-tuples (object_kind, "
+                "domain, spec_ordinal, expected_key, "
+                "expected_object_id, typed_body, body_digest, "
+                "lock_derived_keys); signature-only triples are "
+                "rejected")
+        (object_kind, domain, ordinal, expected_key, object_id,
+         typed_body, body_digest, lock_keys) = spec
+        _closed(object_kind, EFFECT_OBJECT_KINDS, "object_kind")
+        domain = _domain_value(domain)
+        if type(ordinal) is not int or ordinal < 0:
+            raise CmdContractError(
+                "spec_ordinal must be a non-negative int (SS2.11.1)")
         body_tuple = tuple(sorted(
-            (k, _spec_norm(v)) for k, v in body.items()))
+            (k, _spec_norm(v)) for k, v in _payload_mapping(
+                typed_body).items()))
+        if body_digest != sha256_hex(canonical_encode(body_tuple)):
+            raise CmdContractError(
+                "spec body_digest does not recompute from its "
+                "typed_body (SS2.11.1)")
+        out.append((object_kind, domain, ordinal,
+                    _spec_norm(expected_key), object_id, body_tuple,
+                    body_digest, tuple(lock_keys)))
+    return tuple(out)
+
+
+def derive_expected_effect_specs(command_kind: str, typed_payload=(),
+                                 *, business_effective_date=None,
+                                 calendar_prev=None,
+                                 derivation_context=None) -> tuple:
+    """The full SS2.11.1 ExpectedEffectSpec set for a command kind
+    and typed_payload: 8-tuples ``(object_kind, domain,
+    spec_ordinal, expected_key, expected_object_id, typed_body,
+    body_digest, lock_derived_keys)``.
+
+    Design shape (fix round 2, pre-review group 2): ``expected_key``
+    is the SS2.2.0 ObjectKey -- an EstablishTargetKey five-tuple for
+    the ESTABLISH pair, the domain component tuple elsewhere (role
+    and exit keys carry the identity cycle, pool exits carry the
+    four-part qualification key); ``spec_ordinal`` is 0-based
+    within each (object_kind, domain, expected_key) group;
+    ``typed_body`` is the full draft-stage field set of the
+    persisted body with lock-derived fields at their design
+    placeholders.  ``derivation_context`` carries the values only
+    registered records can supply; derivation fails closed without
+    them.
+    """
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    payload = _payload_mapping(typed_payload)
+    bed = business_effective_date
+    if hasattr(bed, "isoformat"):
+        bed = bed.isoformat()
+    if bed is None:
+        bed = payload.get("business_effective_date")
+    items = _assign_spec_ordinals(_derive_items(
+        command_kind, payload, bed=bed, calendar_prev=calendar_prev,
+        ctx=dict(derivation_context or {})))
+    specs = []
+    for item in items:
+        body_tuple = tuple(sorted(
+            (k, _spec_norm(v))
+            for k, v in item["typed_body"].items()))
         specs.append((
-            object_kind, domain, ordinal, (domain, key_parts),
-            object_id, body_tuple,
+            item["object_kind"], item["domain"],
+            item["spec_ordinal"], _spec_norm(item["expected_key"]),
+            item["expected_object_id"], body_tuple,
             sha256_hex(canonical_encode(body_tuple)),
-            tuple(lock_keys)))
+            item["lock_derived_keys"]))
+    specs.sort(key=lambda s: (
+        _SPEC_KIND_ORDER.get(s[0], 99), s[2],
+        canonical_encode(s[3])))
     return tuple(specs)
 
 
@@ -2033,7 +2261,10 @@ def build_readback_record(*, command_id: str, command_kind: str,
                           reduction_preview_digest: str | None,
                           cmd_applied_at, registry_digests=None,
                           snapshot_refs=(), result_set_ref=None,
-                          snapshot_domain=None) -> dict:
+                          snapshot_domain=None,
+                          envelope_field_digests=None,
+                          production_digests=None,
+                          companion_bindings_verified=None) -> dict:
     """Assemble one PostCommitReadbackRecord body (AC-06 dual shape).
 
     SNAPSHOT_READBACK verifies per-domain (SS7.5 three-way, slice-2
@@ -2067,6 +2298,10 @@ def build_readback_record(*, command_id: str, command_kind: str,
             (_domain_value(d), v) for d, v in (snapshot_refs or ())),
         "result_set_ref": result_set_ref,
         "registry_digests": dict(registry_digests or {}),
+        "envelope_field_digests": dict(envelope_field_digests or {}),
+        "production_digests": dict(production_digests or {}),
+        "companion_bindings_verified": dict(
+            companion_bindings_verified or {}),
     }
     if shape == "SNAPSHOT_READBACK":
         check_domains = (record["snapshot_domain"],) \
@@ -2079,6 +2314,22 @@ def build_readback_record(*, command_id: str, command_kind: str,
                 return True
             if registry_digests is not None and \
                     registry_digests.get(d) != snapshot_digests.get(d):
+                return True
+            # Fix round 2 group 4: the envelope's OWN content_digest
+            # field, the SnapshotProductionRegistration leg and the
+            # companion bindings are part of the verdict whenever
+            # the caller supplies them -- a missing or divergent
+            # leg is a mismatch, never a skipped check.
+            if envelope_field_digests is not None and \
+                    envelope_field_digests.get(d) != \
+                    snapshot_digests.get(d):
+                return True
+            if production_digests is not None and \
+                    production_digests.get(d) != \
+                    snapshot_digests.get(d):
+                return True
+            if companion_bindings_verified is not None and \
+                    companion_bindings_verified.get(d) is not True:
                 return True
             return False
 

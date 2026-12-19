@@ -81,6 +81,14 @@ class CmdSlice2DbTest(unittest.TestCase):
                          "slice2-group-execute-blocked",
                          "slice2-baselines-duplicate-refused",
                          "slice2-baselines-formal-refused",
+                         "slice2-baselines-kind-records-refused",
+                         "slice2-baselines-coverage-missing-refused",
+                         "slice2-baselines-roots-unverified-refused",
+                         "slice2-restart-live-exited-pending-blocked",
+                         "slice2-rootgrid-blocked-releases",
+                         "slice2-restart-void-duplicate-blocked",
+                         "slice2-readback-event-tamper-blocked",
+                         "slice2-unique-index-null-guard",
                          "slice2-tallies", "public-0/0/0"):
             self.assertIn(required, labels)
         store = CmdLedgerStore(schema=schema)

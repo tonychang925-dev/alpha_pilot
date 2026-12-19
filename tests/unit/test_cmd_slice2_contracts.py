@@ -39,6 +39,28 @@ class SpecDerivationTest(unittest.TestCase):
         self.assertEqual(
             kinds, ("ROLE_TENURE", "ROLE_TENURE", "ROLE_CHANGE_EVENT"))
 
+    _EXIT_CTX = {
+        "identity_cycle_id": "ml-a:cycle-1",
+        "current_registry_body": {
+            "record_kind": "REGISTRY_RECORD", "mainline_id": "ml-a",
+            "identity_cycle_id": "ml-a:cycle-1", "is_live": True,
+            "identity_status": None,
+            "current_scope_version": "scope:ml-a:ml-a:cycle-1:v1",
+            "member_root_ids": ("root-a1",),
+            "business_effective_date": "2026-12-17"},
+        "current_scope_body": {
+            "record_kind": "SCOPE_RECORD", "mainline_id": "ml-a",
+            "identity_cycle_id": "ml-a:cycle-1",
+            "scope_version": "scope:ml-a:ml-a:cycle-1:v1",
+            "member_root_ids": ("root-a1",),
+            "member_stock_ids": ("000001.SZ",),
+            "scope_members_verified": True, "member_overrides": (),
+            "business_effective_date": "2026-12-17"},
+        "pool_segment_keys": {
+            "seg-1": ("000001.SZ", "MAINLINE", "ml-a", "PATH_GENE"),
+            "seg-2": ("000002.SZ", "MAINLINE", "ml-a", "PATH_GENE")},
+    }
+
     def test_exit_live_fade_form_spec_order_and_fourth_item(self):
         # SS2.11.1 (fix round item 2): the derivation order is
         # REGISTRY_RECORD, SCOPE_RECORD, LIVE_EXIT_EVENT, and the
@@ -50,7 +72,8 @@ class SpecDerivationTest(unittest.TestCase):
             (("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
              ("active_pool_segment_ids", ("seg-1",)),
              ("mainline_id", "ml-a"),
-             ("identity_cycle_id", "ml-a:cycle-1")))
+             ("identity_cycle_id", "ml-a:cycle-1")),
+            derivation_context=self._EXIT_CTX)
         self.assertEqual(
             [s["object_kind"] for s in specs],
             ["REGISTRY_RECORD", "SCOPE_RECORD", "LIVE_EXIT_EVENT",
@@ -58,12 +81,18 @@ class SpecDerivationTest(unittest.TestCase):
         self.assertEqual(specs[3]["domain"], "REGISTRY_LIVE_IDENTITY")
         self.assertIn("intermediate_state_id",
                       specs[3]["lock_derived_keys"])
+        # Fix round 2 group 2: the exit event key carries the
+        # identity cycle (SS2.2.0 ObjectKey shape).
+        self.assertEqual(
+            specs[2]["expected_key"],
+            ("FORMAL_FADE_CMD", ("ml-a", "ml-a:cycle-1")))
 
     def test_exit_live_fade_form_without_pool_has_three_items(self):
         kinds = spec_object_kinds(
             "EXIT_LIVE",
             (("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
-             ("active_pool_segment_ids", ())))
+             ("active_pool_segment_ids", ())),
+            derivation_context=self._EXIT_CTX)
         self.assertEqual(
             kinds,
             ("REGISTRY_RECORD", "SCOPE_RECORD", "LIVE_EXIT_EVENT"))
@@ -72,12 +101,19 @@ class SpecDerivationTest(unittest.TestCase):
         specs = derive_spec_derivation(
             "EXIT_LIVE",
             (("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
-             ("active_pool_segment_ids", ("seg-1", "seg-2"))))
+             ("active_pool_segment_ids", ("seg-1", "seg-2"))),
+            derivation_context=self._EXIT_CTX)
         self.assertEqual(
             [s["object_kind"] for s in specs],
             ["REGISTRY_RECORD", "SCOPE_RECORD", "LIVE_EXIT_EVENT",
              "POOL_EXIT_EVENT", "POOL_EXIT_EVENT"])
         self.assertEqual(specs[-1]["segment_id"], "seg-2")
+        # Fix round 2 group 2: pool exit keys are the four-part
+        # qualification keys, never bare segment ids.
+        self.assertEqual(
+            specs[-1]["expected_key"],
+            ("ACTIVE_POOL_T_MINUS_1",
+             ("000002.SZ", "MAINLINE", "ml-a", "PATH_GENE")))
 
     def test_blocked_kinds_derive_empty(self):
         for kind in ("REVOKE_MAINLINE", "DELIST_MAINLINE",
@@ -89,14 +125,21 @@ class SpecDerivationTest(unittest.TestCase):
         # ExpectedEffectSpec -- (object_kind, domain, spec_ordinal,
         # expected_key, expected_object_id, typed_body, body_digest,
         # lock_derived_keys) -- never a bare (kind, domain, ordinal)
-        # triple.
+        # triple.  Fix round 2 group 2: the role expected_key is
+        # the SS2.2.0 ObjectKey (mainline_id, identity_cycle_id,
+        # role_type) -- the cycle comes from the record-sourced
+        # derivation context, and derivation without it fails
+        # closed.
         from core.contracts.cmd import canonical_encode, sha256_hex
         sig = spec_signature(
             "APPOINT_ROLE",
             (("mainline_id", "ml-a"), ("role_type", "FORMAL_LEADER"),
              ("new_stock_id", "000001.SZ"),
              ("evidence_refs", ("ev-1",))),
-            business_effective_date="2026-12-18")
+            business_effective_date="2026-12-18",
+            derivation_context={
+                "identity_cycle_id": "ml-a:cycle-1",
+                "command_id": "cmd-unit-1"})
         self.assertEqual(len(sig), 2)
         for spec in sig:
             self.assertEqual(len(spec), 8)
@@ -107,9 +150,40 @@ class SpecDerivationTest(unittest.TestCase):
         self.assertEqual(sig[0][2], 0)
         self.assertEqual(sig[0][3],
                          ("SAME_DAY_ROLE_AS_OF_T",
-                          ("ml-a", "FORMAL_LEADER")))
+                          ("ml-a", "ml-a:cycle-1", "FORMAL_LEADER")))
         self.assertEqual(sig[1][0], "ROLE_CHANGE_EVENT")
         self.assertIn("role_record_id", sig[0][7])
+        with self.assertRaises(CmdContractError):
+            spec_signature(
+                "APPOINT_ROLE",
+                (("mainline_id", "ml-a"),
+                 ("role_type", "FORMAL_LEADER"),
+                 ("new_stock_id", "000001.SZ"),
+                 ("evidence_refs", ("ev-1",))),
+                business_effective_date="2026-12-18")
+
+    def test_establish_signature_uses_establish_target_key(self):
+        # Fix round 2 group 2: the ESTABLISH pair's expected_key
+        # is the SS3.1 EstablishTargetKey five-tuple, not a bare
+        # ObjectKey.
+        sig = spec_signature(
+            "ESTABLISH_MAINLINE",
+            (("root_identity_refs", ("r1",)),
+             ("member_root_ids", ("r1",)),
+             ("member_stock_ids", ("000001.SZ",)),
+             ("mainline_id", "ml-a"),
+             ("evidence_refs", ("ev-1",))),
+            business_effective_date="2026-12-18",
+            derivation_context={
+                "proposal_ref": "prop-1", "proposal_version": 1,
+                "command_id": "cmd-unit-2"})
+        self.assertEqual(
+            sig[0][3],
+            ("ESTABLISH_TARGET", "REGISTRY_LIVE_IDENTITY",
+             ("r1",), "prop-1", 1))
+        self.assertEqual(
+            sig[1][3],
+            ("ESTABLISH_TARGET", "LIVE_SCOPE", ("r1",), "prop-1", 1))
 
     def test_signature_rejects_signature_only_triples(self):
         from core.contracts.cmd import normalize_effect_specs

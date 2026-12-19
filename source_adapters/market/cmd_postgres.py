@@ -1188,6 +1188,39 @@ class CmdLedgerStore:
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "
                     f"active_pool_projection_env_qkey_idx ON {proj} "
                     f"(environment_binding_digest, qualification_key)")
+                # Fix round 2 group 5: NULL-bypass closure.  The
+                # plain unique indexes above treat NULLs as
+                # distinct (PostgreSQL semantics), so rows whose
+                # key columns are NULL -- LEDGER_ONLY / FAILED
+                # readback records (snapshot_domain always None),
+                # registry rows without trade_date / basis,
+                # projections without qualification_key -- could
+                # be inserted twice.  PG 14 has no NULLS NOT
+                # DISTINCT, so the closure is a COALESCE-expression
+                # unique index per table: NULL maps to a sentinel
+                # outside every legal value set, and a second
+                # insert violates the index.  The plain indexes
+                # stay (they remain the non-NULL enforcement and
+                # the historical shape of existing schemas).
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"post_commit_readback_env_resultset_domain_nnd_idx "
+                    f"ON {pcr} (environment_binding_digest, "
+                    f"result_set_ref, "
+                    f"COALESCE(snapshot_domain, '__LEDGER_ONLY__'))")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"snapshot_version_registry_env_domain_date_basis_rev_nnd_idx "
+                    f"ON {svr} (environment_binding_digest, "
+                    f"snapshot_domain, "
+                    f"COALESCE(trade_date, DATE '0001-01-01'), "
+                    f"COALESCE(snapshot_as_of_basis, '__NO_BASIS__'), "
+                    f"revision)")
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"active_pool_projection_env_qkey_nnd_idx "
+                    f"ON {proj} (environment_binding_digest, "
+                    f"COALESCE(qualification_key, '__NO_KEY__'))")
 
     # -- generic row helpers (static SQL, bound values only) ----------------
 
