@@ -27,6 +27,7 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from engines.cmd_engine.write_set import (
     SNAPSHOT_AS_OF_BASIS,
+    source_asset_content_digest,
     spec_signature,
 )
 from runtime.cmd_slice1_probe import _default_matrix_entry, _public_snapshot
@@ -123,7 +124,35 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # read_calendar port (5432 trade_calendar); role commands and
     # the initialization trade_date verify against it.
     calendar_port = build_m01_calendar_port()
-    svc = CmdChainService(store, binding, calendar_port=calendar_port)
+    # Fix round 3 item 4: the historical source asset is a real
+    # spec-external custodian in this isolated construction.  The
+    # port resolves a bound (ref, digest) to the asset's attested
+    # historical-identity enumeration; the registrar binds
+    # H_source_enum and every entry's roots / status to it, and
+    # the digest the spec binds is the CONTENT digest of that
+    # enumeration (source_asset_content_digest), never a
+    # self-declared value.
+    hist_ref = "asset-hist-1"
+    _HIST_IDENTITIES = (
+        {"mainline_id": "ml-hist-1",
+         "identity_cycle_id": "ml-hist-1:cycle-1",
+         "identity_status": "confirmed",
+         "canonical_member_root_ids": ("root-h1", "root-h2")},
+        {"mainline_id": "ml-void-1",
+         "identity_cycle_id": "ml-void-1:cycle-1",
+         "identity_status": "void_duplicate",
+         "canonical_member_root_ids": ("root-v1",)},
+    )
+    _ASSETS = {hist_ref: _HIST_IDENTITIES}
+
+    def _source_asset_port(ref, digest):
+        identities = _ASSETS.get(ref)
+        if identities is None:
+            return None
+        return {"historical_identities": identities}
+
+    svc = CmdChainService(store, binding, calendar_port=calendar_port,
+                          source_asset_port=_source_asset_port)
     scope = binding.binding_digest
 
     seed_fields = {
@@ -178,8 +207,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
                 "source_digests": (_asset_digest(ref),),
                 "baseline_coverage": _COVERAGE}
 
-    hist_ref = "asset-hist-1"
-    hist_digest = _asset_digest(hist_ref)
+    hist_digest = source_asset_content_digest(
+        hist_ref, _HIST_IDENTITIES)
     _registry_records = [{
         "record_kind": "REGISTRY_RECORD",
         "mainline_id": "ml-hist-1",
@@ -287,6 +316,20 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-1"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-1"),
     }
+    # Fix round 3 item 5 (probe positive repair): the
+    # LIVE_SCOPE spec carries its SourceFactBody pairing like
+    # REGISTRY -- one fact per constructed record, digest
+    # recomputed from the record body itself.
+    domain_specs["LIVE_SCOPE"]["source_fact_bodies"] = [{
+        "object_kind": r["record_kind"],
+        "domain": "LIVE_SCOPE",
+        "object_key": (r["mainline_id"],),
+        "object_id": r["scope_version"],
+        "typed_body": r,
+        "body_digest": sha256_hex(canonical_encode(tuple(
+            sorted((k, _spec_norm(v))
+                   for k, v in r.items())))),
+    } for r in domain_specs["LIVE_SCOPE"]["records"]]
     # The PRIOR shared ref must equal the SAME_DAY baseline_id,
     # which is minted inside the registration; the registrar
     # requires the caller to declare the binding intent and itself
@@ -449,8 +492,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
 
     roots_a = ("root-a1", "root-a2")
     stocks_a = ("000001.SZ", "000002.SZ")
-    cycle_a1 = "ml-a:cycle-1"
-    scope_a1 = f"scope:ml-a:{cycle_a1}:v1"
+    cycle_a1 = "cmd-test-ml-a:cycle-1"
+    scope_a1 = f"scope:cmd-test-ml-a:{cycle_a1}:v1"
 
     # -- domain 1: ESTABLISH (Root grid NEW cell) ----------------------------
     out = chain(
@@ -459,7 +502,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             "prop-s2-establish", "PROPOSE_NEW_MAINLINE", "M08", "1",
             identity_classification="FIRST_TIME",
             recommendation_action="PROPOSE_NEW_MAINLINE",
-            target_identity_key="ml-a"),
+            target_identity_key="cmd-test-ml-a"),
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "1" * 64,
             "root_identity_refs": roots_a},
@@ -467,9 +510,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("root_identity_refs", roots_a),
             ("member_root_ids", roots_a),
             ("member_stock_ids", stocks_a),
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("evidence_refs", ("ev-establish",))),
-        target_identity_key="ml-a")
+        target_identity_key="cmd-test-ml-a")
     assert out["state"] == "APPLIED", out
     assert out["readback_records"][0]["readback_kind"] == \
         "SNAPSHOT_READBACK"
@@ -487,11 +530,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "2" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a1,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a1,
                 "role_type": "FORMAL_LEADER",
                 "previous_tenure_id": None}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("new_stock_id", "000001.SZ"),
             ("trading_calendar_ref", "trade_calendar:SSE"),
@@ -506,7 +549,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         store.fetch_rows("snapshot_version_registry",
                          {"snapshot_domain": "REGISTRY_LIVE_IDENTITY"}),
         key=lambda r: r["revision"])[-1]["snapshot_version"]
-    qual_key = "000001.SZ|MAINLINE|ml-a|PATH_GENE"
+    qual_key = "000001.SZ|MAINLINE|cmd-test-ml-a|PATH_GENE"
     out = chain(
         command_id="cmd-s2-admit", command_kind="ADMIT_POOL_QUALIFICATION",
         proposal_kwargs=system_proposal(
@@ -520,7 +563,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         typed_payload=(
             ("stock_id", "000001.SZ"),
             ("domain_type", "MAINLINE"),
-            ("domain_id", "ml-a"),
+            ("domain_id", "cmd-test-ml-a"),
             ("path_id", "PATH_GENE"),
             ("identity_cycle_id", cycle_a1),
             ("scope_version_ref", scope_a1),
@@ -546,10 +589,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "4" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a1}},
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a1}},
         typed_payload=(
             ("fade_source_kind", "FORMAL"),
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("candidate_asset_ref", "fade-r1-asset-1"),
             ("candidate_version_ref", "r1-v1"),
             ("candidate_digest", "a" * 64),
@@ -587,7 +630,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("target_qualification_segment_id", segment_id),
             ("stock_id", "000001.SZ"),
             ("domain_type", "MAINLINE"),
-            ("domain_id", "ml-a"),
+            ("domain_id", "cmd-test-ml-a"),
             ("path_id", "PATH_GENE"),
             ("exit_reason", "EXIT_RECOMMENDED_FORMAL_FADE"),
             ("related_fade_event_ref", fade_event_id)),
@@ -604,16 +647,16 @@ def run_probe(schema: str, run_scope: str) -> dict:
 
     # -- domain 1: EXIT_LIVE (fade form, P_active non-empty) ---------
     kwargs, _mp = manual_proposal("EXIT_LIVE", "prop-s2-exitlive", "6",
-                                  "ml-a")
+                                  "cmd-test-ml-a")
     out = chain(
         command_id="cmd-s2-exitlive", command_kind="EXIT_LIVE",
         proposal_kwargs=kwargs,
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "6" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a1}},
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a1}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("exit_basis_kind", "CONFIRMED_FORMAL_FADE"),
             ("related_fade_event_ref", fade_event_id),
             ("active_pool_segment_ids", (segment_id,)),
@@ -636,7 +679,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "same transaction (SS2.11.1 item 4)"))
 
     # Fix round 2 group 1: RESTART while the LIVE_EXITED_POOL_
-    # PENDING of ml-a is still unreleased finalises BLOCKED
+    # PENDING of cmd-test-ml-a is still unreleased finalises BLOCKED
     # (Contract L88); the compliant restart below only becomes
     # possible after EXIT_POOL resolves the pending segments.
     out = chain(
@@ -646,21 +689,21 @@ def run_probe(schema: str, run_scope: str) -> dict:
             "prop-s2-restart-pending", "PROPOSE_HISTORICAL_RESTART",
             "M08", "5", identity_classification="HISTORICAL_RESTART",
             recommendation_action="PROPOSE_HISTORICAL_RESTART",
-            target_identity_key="ml-a"),
+            target_identity_key="cmd-test-ml-a"),
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "5" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a",
+                "mainline_id": "cmd-test-ml-a",
                 "previous_identity_cycle_id": cycle_a1,
                 "previous_exit_event_id": exit_event_id}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
-            ("identity_cycle_id", "ml-a:cycle-2"),
+            ("mainline_id", "cmd-test-ml-a"),
+            ("identity_cycle_id", "cmd-test-ml-a:cycle-2"),
             ("root_identity_refs", roots_a),
             ("member_root_ids", roots_a),
             ("member_stock_ids", stocks_a),
             ("evidence_refs", ("ev-restart-pending",))),
-        target_identity_key="ml-a")
+        target_identity_key="cmd-test-ml-a")
     assert out["state"] == "BLOCKED", out
     assert out["failure_code"] == \
         "RESTART_LIVE_EXITED_POOL_PENDING", out
@@ -685,7 +728,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("target_qualification_segment_id", segment_id),
             ("stock_id", "000001.SZ"),
             ("domain_type", "MAINLINE"),
-            ("domain_id", "ml-a"),
+            ("domain_id", "cmd-test-ml-a"),
             ("path_id", "PATH_GENE"),
             ("exit_reason", "EXIT_RECOMMENDED_FORMAL_FADE"),
             ("related_fade_event_ref", fade_event_id)),
@@ -702,28 +745,28 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "1) and the pending state released"))
 
     # -- domain 1: RESTART (same-set cell) --------------------------------------
-    cycle_a2 = "ml-a:cycle-2"
+    cycle_a2 = "cmd-test-ml-a:cycle-2"
     out = chain(
         command_id="cmd-s2-restart", command_kind="RESTART_MAINLINE",
         proposal_kwargs=system_proposal(
             "prop-s2-restart", "PROPOSE_HISTORICAL_RESTART", "M08", "7",
             identity_classification="HISTORICAL_RESTART",
             recommendation_action="PROPOSE_HISTORICAL_RESTART",
-            target_identity_key="ml-a"),
+            target_identity_key="cmd-test-ml-a"),
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "7" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a",
+                "mainline_id": "cmd-test-ml-a",
                 "previous_identity_cycle_id": cycle_a1,
                 "previous_exit_event_id": exit_event_id}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("identity_cycle_id", cycle_a2),
             ("root_identity_refs", roots_a),
             ("member_root_ids", roots_a),
             ("member_stock_ids", stocks_a),
             ("evidence_refs", ("ev-restart",))),
-        target_identity_key="ml-a")
+        target_identity_key="cmd-test-ml-a")
     assert out["state"] == "APPLIED", out
     results.append(("slice2-restart-applied", "OK",
                     "same-set restart applied with a new identity "
@@ -731,17 +774,17 @@ def run_probe(schema: str, run_scope: str) -> dict:
 
     # -- domain 1: ANNOTATE (OBSERVATION) ---------------------------------------
     kwargs, mp2 = manual_proposal("ANNOTATE_MAINLINE", "prop-s2-annotate",
-                                  "8", "ml-a")
+                                  "8", "cmd-test-ml-a")
     out = chain(
         command_id="cmd-s2-annotate", command_kind="ANNOTATE_MAINLINE",
         proposal_kwargs=kwargs,
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "8" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
                 "annotation_kind": "OBSERVATION"}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("annotation_kind", "OBSERVATION"),
             ("proposal_ref", mp2["manual_proposal_id"]),
             ("proposal_digest", "8" * 64),
@@ -760,11 +803,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "9" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
                 "role_type": "FORMAL_LEADER",
                 "previous_tenure_id": None}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("new_stock_id", "000002.SZ"),
             ("trading_calendar_ref", "trade_calendar:SSE"),
@@ -785,11 +828,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "b" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
                 "role_type": "FORMAL_LEADER",
                 "target_tenure_id": tenure_id_2}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("old_role_record_id", tenure_id_2),
             ("new_stock_id", "000001.SZ"),
@@ -816,11 +859,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "c" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
                 "role_type": "FORMAL_LEADER",
                 "target_tenure_id": new_tenure_id}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("role_type", "FORMAL_LEADER"),
             ("old_role_record_id", new_tenure_id),
             ("trading_calendar_ref", "trade_calendar:SSE"),
@@ -1015,7 +1058,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             proposal_version=1, proposal_digest="d" * 64,
             actor=builder,
             subject_key_parts={
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
                 "role_type": "FORMAL_ZHONGJUN",
                 "previous_tenure_id": None}),
         "slice2-ub04-zhongjun-blocked", results,
@@ -1153,7 +1196,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     SnapshotDomain.LIVE_SCOPE),
                 review_ref=review_x["review_id"],
                 typed_payload=(
-                    ("mainline_id", "ml-a"),
+                    ("mainline_id", "cmd-test-ml-a"),
                     ("role_type", "FORMAL_LEADER"),
                     ("new_stock_id", "000001.SZ"),
                     ("evidence_refs", ("ev-spec",))),
@@ -1172,17 +1215,17 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # holds its enqueue with APPROVED_OR_APPLIED_COEXISTENCE
     # (SS10.7.1), asserted separately below.
     kwargs, mp3 = manual_proposal("ANNOTATE_MAINLINE",
-                                  "prop-s2-annotate2", "3", "ml-a")
+                                  "prop-s2-annotate2", "3", "cmd-test-ml-a")
     out = chain(
         command_id="cmd-s2-annotate2", command_kind="ANNOTATE_MAINLINE",
         proposal_kwargs=kwargs,
         enqueue_kwargs={
             "proposal_version": 1, "proposal_digest": "3" * 64,
             "subject_key_parts": {
-                "mainline_id": "ml-a", "identity_cycle_id": cycle_a1,
+                "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a1,
                 "annotation_kind": "OBSERVATION"}},
         typed_payload=(
-            ("mainline_id", "ml-a"),
+            ("mainline_id", "cmd-test-ml-a"),
             ("annotation_kind", "OBSERVATION"),
             ("proposal_ref", mp3["manual_proposal_id"]),
             ("proposal_digest", "3" * 64),
@@ -1193,14 +1236,14 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "second OBSERVATION annotation for the current "
                     "cycle finalised BLOCKED"))
     kwargs, _mp4 = manual_proposal("ANNOTATE_MAINLINE",
-                                   "prop-s2-annotate3", "9", "ml-a")
+                                   "prop-s2-annotate3", "9", "cmd-test-ml-a")
     prop_dup = svc.register_proposal(**kwargs)
     enq_dup = svc.enqueue(
         command_kind="ANNOTATE_MAINLINE",
         proposal_ref=prop_dup["registration_id"], proposal_version=1,
         proposal_digest="9" * 64, actor=builder,
         subject_key_parts={
-            "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+            "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
             "annotation_kind": "OBSERVATION"})
     assert enq_dup["state"] == "HELD_FOR_REVIEW", enq_dup
     results.append(("slice2-annotate-duplicate-held", "OK",
@@ -1223,7 +1266,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("target_qualification_segment_id", "qseg-missing-1"),
             ("stock_id", "000001.SZ"),
             ("domain_type", "MAINLINE"),
-            ("domain_id", "ml-a"),
+            ("domain_id", "cmd-test-ml-a"),
             ("path_id", "PATH_GENE"),
             ("exit_reason", "EXIT_RECOMMENDED_MA10_BREAK")),
         direct_ruling=True)
@@ -1248,7 +1291,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     SnapshotDomain.LIVE_SCOPE),
                 review_ref=review_x["review_id"],
                 typed_payload=(
-                    ("mainline_id", "ml-a"),
+                    ("mainline_id", "cmd-test-ml-a"),
                     ("role_type", "FORMAL_LEADER"),
                     ("new_stock_id", "000001.SZ"),
                     ("evidence_refs", ("ev-catchup",))),
@@ -1322,7 +1365,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         proposal_ref=prop_g["registration_id"], proposal_version=1,
         proposal_digest="3" * 64, actor=builder,
         subject_key_parts={
-            "mainline_id": "ml-a", "identity_cycle_id": cycle_a2,
+            "mainline_id": "cmd-test-ml-a", "identity_cycle_id": cycle_a2,
             "role_type": "FORMAL_LEADER",
             "previous_tenure_id": new_tenure_id})
     review_g = svc.submit_review(
@@ -1330,7 +1373,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         proposal_digest="3" * 64, decision="CONFIRMED",
         reviewer=analyst, evidence_refs=("ev-group",))
     _g_payload = (
-        ("mainline_id", "ml-a"),
+        ("mainline_id", "cmd-test-ml-a"),
         ("role_type", "FORMAL_LEADER"),
         ("new_stock_id", "000001.SZ"),
         ("trading_calendar_ref", "trade_calendar:SSE"),
@@ -1405,7 +1448,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         neg_binding = store.derive_environment_binding(
             "ISOLATED", f"{run_scope}-{tag}")
         neg_svc = CmdChainService(
-            store, neg_binding, calendar_port=calendar_port)
+            store, neg_binding, calendar_port=calendar_port,
+            source_asset_port=_source_asset_port)
         neg_scope = neg_binding.binding_digest
         neg_seed = {
             "allowed_formal_history_domains": (),
@@ -1474,6 +1518,201 @@ def run_probe(schema: str, run_scope: str) -> dict:
             domain_specs=specs_c),
         "slice2-baselines-roots-unverified-refused", results,
         must_contain="canonical_member_root_ids do not equal the")
+
+    # Fix round 3 registration negatives (items 3 / 4 / 5),
+    # each on its own fresh environment binding via _neg_svc.
+    def _mk_fact(domain, object_key, object_id, record):
+        return {
+            "object_kind": record["record_kind"],
+            "domain": domain,
+            "object_key": tuple(object_key),
+            "object_id": object_id,
+            "typed_body": record,
+            "body_digest": sha256_hex(canonical_encode(tuple(
+                sorted((k, _spec_norm(v))
+                       for k, v in record.items())))),
+        }
+
+    # (item 4) omission: the caller deletes one historical
+    # identity from the records, the entries AND the reported
+    # set in lockstep; the bound source asset still enumerates
+    # it, so the bijection must now fire.
+    specs_d = _copy.deepcopy(domain_specs)
+    _reg_d = specs_d["REGISTRY_LIVE_IDENTITY"]
+    _reg_d["records"] = [
+        r for r in _reg_d["records"]
+        if r["mainline_id"] != "ml-void-1"]
+    _reg_d["historical_entries"] = [
+        e for e in _reg_d["historical_entries"]
+        if e["mainline_id"] != "ml-void-1"]
+    # the caller's reported set stays COMPLETE (it still names
+    # the omitted identity), so the refusal must come from the
+    # bijection itself, not the reported-set comparison
+    _reg_d["source_fact_bodies"] = [
+        f for f in _reg_d["source_fact_bodies"]
+        if f["object_id"] != "ml-void-1"]
+    _neg_d, _neg_builder_d = _neg_svc("neg-omit")
+    _expect_error(
+        lambda: _neg_d.register_initialization_baselines(
+            actor=_neg_builder_d, run_scope=f"{run_scope}-neg-omit",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-omit",
+            domain_specs=specs_d),
+        "slice2-baselines-source-omission-refused", results,
+        must_contain="bijection")
+    # (item 4) consistent tamper: entry roots and backing
+    # record roots altered to the SAME wrong set; only the
+    # source asset's attestation can catch it.
+    specs_e = _copy.deepcopy(domain_specs)
+    _reg_e = specs_e["REGISTRY_LIVE_IDENTITY"]
+    _reg_e["historical_entries"][0][
+        "canonical_member_root_ids"] = ["root-h1", "root-h9"]
+    _reg_e["records"][0]["member_root_ids"] = [
+        "root-h1", "root-h9"]
+    _reg_e["source_fact_bodies"][0] = _mk_fact(
+        "REGISTRY_LIVE_IDENTITY", ("ml-hist-1",), "ml-hist-1",
+        _reg_e["records"][0])
+    _neg_e, _neg_builder_e = _neg_svc("neg-tamper")
+    _expect_error(
+        lambda: _neg_e.register_initialization_baselines(
+            actor=_neg_builder_e,
+            run_scope=f"{run_scope}-neg-tamper",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-tamper",
+            domain_specs=specs_e),
+        "slice2-baselines-consistent-tamper-refused", results,
+        must_contain="do not equal the source-asset attested roots")
+    # (item 3) entry void_duplicate + backing record confirmed:
+    # refused at registration on the status pairing, before the
+    # pair can slip a UB-06-barred identity past RESTART.
+    specs_j = _copy.deepcopy(domain_specs)
+    specs_j["REGISTRY_LIVE_IDENTITY"]["historical_entries"][0][
+        "identity_status"] = "void_duplicate"
+    _neg_j, _neg_builder_j = _neg_svc("neg-status")
+    _expect_error(
+        lambda: _neg_j.register_initialization_baselines(
+            actor=_neg_builder_j,
+            run_scope=f"{run_scope}-neg-status",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-status",
+            domain_specs=specs_j),
+        "slice2-baselines-status-divergence-refused", results,
+        must_contain="identity_status does not equal the "
+                     "identity_status of its backing baseline "
+                     "record")
+    # (item 5) DERIVED_SHARED_BASELINE claimed by a non-PRIOR
+    # domain.
+    specs_f = _copy.deepcopy(domain_specs)
+    specs_f["FORMAL_FADE_CMD"]["kind"] = "DERIVED_SHARED_BASELINE"
+    _neg_f, _neg_builder_f = _neg_svc("neg-derived")
+    _expect_error(
+        lambda: _neg_f.register_initialization_baselines(
+            actor=_neg_builder_f,
+            run_scope=f"{run_scope}-neg-derived",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-derived",
+            domain_specs=specs_f),
+        "slice2-baselines-derived-misuse-refused", results,
+        must_contain="DERIVED_SHARED_BASELINE is reserved")
+    # (item 5) UNKNOWN_INITIAL attesting its own coverage
+    # VERIFIED.
+    specs_g = _copy.deepcopy(domain_specs)
+    specs_g["FORMAL_ANNOTATION"]["kind"] = "UNKNOWN_INITIAL"
+    _neg_g, _neg_builder_g = _neg_svc("neg-unknown")
+    _expect_error(
+        lambda: _neg_g.register_initialization_baselines(
+            actor=_neg_builder_g,
+            run_scope=f"{run_scope}-neg-unknown",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-unknown",
+            domain_specs=specs_g),
+        "slice2-baselines-unknown-verified-refused", results,
+        must_contain="may not attest coverage VERIFIED")
+    # (item 5) LIVE_SCOPE SourceFactBody pairing dropped: the
+    # per-domain pairing now runs for every domain, not only
+    # REGISTRY.
+    specs_h = _copy.deepcopy(domain_specs)
+    specs_h["LIVE_SCOPE"]["source_fact_bodies"] = []
+    _neg_h, _neg_builder_h = _neg_svc("neg-scopefacts")
+    _expect_error(
+        lambda: _neg_h.register_initialization_baselines(
+            actor=_neg_builder_h,
+            run_scope=f"{run_scope}-neg-scopefacts",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-scopefacts",
+            domain_specs=specs_h),
+        "slice2-baselines-scope-facts-refused", results,
+        must_contain="LIVE_SCOPE source_fact_bodies must pair 1:1")
+    # (item 5) multi-cycle fact folding: two non-Live records
+    # of ONE mainline in different cycles share a fact key; a
+    # duplicated cycle-0 fact must not attest the cycle-1
+    # record -- body-exact multiset pairing refuses.
+    _hist_c0 = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "ml-hist-1",
+        "identity_cycle_id": "ml-hist-1:cycle-0",
+        "is_live": False,
+        "identity_status": "confirmed",
+        "current_scope_version":
+            "scope:ml-hist-1:ml-hist-1:cycle-0:v1",
+        "member_root_ids": ["root-h0"],
+        "business_effective_date": "2026-12-16",
+    }
+    _ASSETS["asset-hist-i"] = (
+        {"mainline_id": "ml-hist-1",
+         "identity_cycle_id": "ml-hist-1:cycle-1",
+         "identity_status": "confirmed",
+         "canonical_member_root_ids": ("root-h1", "root-h2")},
+        {"mainline_id": "ml-hist-1",
+         "identity_cycle_id": "ml-hist-1:cycle-0",
+         "identity_status": "confirmed",
+         "canonical_member_root_ids": ("root-h0",)},
+    )
+    _hist_i_digest = source_asset_content_digest(
+        "asset-hist-i", _ASSETS["asset-hist-i"])
+    specs_i = _copy.deepcopy(domain_specs)
+    _reg_i = specs_i["REGISTRY_LIVE_IDENTITY"]
+    _reg_i["source_asset_refs"] = ("asset-hist-i",)
+    _reg_i["source_digests"] = (_hist_i_digest,)
+    _reg_i["records"] = [
+        _registry_records[0], _hist_c0, _registry_records[1]]
+    _reg_i["historical_entries"] = [{
+        "mainline_id": "ml-hist-1",
+        "identity_cycle_id": "ml-hist-1:cycle-1",
+        "identity_status": "confirmed",
+        "canonical_member_root_ids": ["root-h1", "root-h2"],
+        "source_ref": "asset-hist-i",
+        "source_digest": _hist_i_digest,
+    }, {
+        "mainline_id": "ml-hist-1",
+        "identity_cycle_id": "ml-hist-1:cycle-0",
+        "identity_status": "confirmed",
+        "canonical_member_root_ids": ["root-h0"],
+        "source_ref": "asset-hist-i",
+        "source_digest": _hist_i_digest,
+    }]
+    _reg_i["source_enum_keys"] = [
+        ("ml-hist-1", "ml-hist-1:cycle-1"),
+        ("ml-hist-1", "ml-hist-1:cycle-0")]
+    _reg_i["source_fact_bodies"] = [
+        _mk_fact("REGISTRY_LIVE_IDENTITY", ("ml-hist-1",),
+                 "ml-hist-1", _hist_c0),
+        _mk_fact("REGISTRY_LIVE_IDENTITY", ("ml-hist-1",),
+                 "ml-hist-1", _hist_c0),
+        _mk_fact("REGISTRY_LIVE_IDENTITY", ("ml-base-live",),
+                 "ml-base-live", _registry_records[1]),
+    ]
+    _neg_i, _neg_builder_i = _neg_svc("neg-folding")
+    _expect_error(
+        lambda: _neg_i.register_initialization_baselines(
+            actor=_neg_builder_i,
+            run_scope=f"{run_scope}-neg-folding",
+            trade_date="2026-12-17",
+            initialization_manifest_id="init-manifest-neg-folding",
+            domain_specs=specs_i),
+        "slice2-baselines-fact-folding-refused", results,
+        must_contain="REGISTRY_LIVE_IDENTITY source_fact_bodies "
+                     "must pair 1:1")
 
     # -- final tallies ------------------------------------------------------------
     applied = store.count_rows("command_ledger")
@@ -1584,6 +1823,21 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "post_commit_readback_record",
         {**readback_row, "readback_id": "rbk-nnd-2"},
         "readback NULL snapshot_domain duplicate")
+    # Fix round 3 item 7: result_set_ref NULL was the missed
+    # leg of the round-2 closure -- two rows with
+    # result_set_ref NULL in one environment must also collide
+    # (COALESCE sentinel under the new index name).
+    null_ref_row = {**readback_row, "readback_id": "rbk-nnd-3",
+                    "result_set_ref": None}
+    store.insert_row("post_commit_readback_record", null_ref_row)
+    _expect_unique_violation(
+        "post_commit_readback_record",
+        {**null_ref_row, "readback_id": "rbk-nnd-4"},
+        "readback NULL result_set_ref duplicate")
+    results.append(("slice2-readback-resultset-null-guard", "OK",
+                    "duplicate inserts with result_set_ref NULL "
+                    "are refused (COALESCE sentinel, new index "
+                    "name)"))
     registry_row = {
         "environment_binding_digest": scope,
         "snapshot_domain": "REGISTRY_LIVE_IDENTITY",
@@ -1602,7 +1856,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "environment_binding_digest": scope,
         "qualification_segment_id": "qseg-nnd-1",
         "qualification_key": None, "stock_id": "000001.SZ",
-        "domain_type": "MAINLINE", "domain_id": "ml-a",
+        "domain_type": "MAINLINE", "domain_id": "cmd-test-ml-a",
         "path_id": "PATH_GENE", "identity_cycle_id": None,
         "scope_version_ref": None,
         "entry_trade_date": date(2026, 12, 18),
@@ -1619,6 +1873,673 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "duplicate inserts through NULL key columns "
                     "are refused on readback / registry / "
                     "projection (COALESCE unique indexes)"))
+    # -- fix round 3: item 2 evidence (main environment) -----
+    # The persisted FADE_CONFIRMED_NOT_EXITED registration
+    # carries the full design field set; the spec/planner
+    # binding over the full planner body is what the APPLIED
+    # fade command above already proved (the registration row's
+    # environment_binding_digest column is the persisted form
+    # of the body's environment_binding field).
+    _fade_regs = store.fetch_rows(
+        "intermediate_state_registration",
+        {"state_kind": "FADE_CONFIRMED_NOT_EXITED"})
+    assert _fade_regs, "fade registration missing"
+    _design_fields = {
+        "intermediate_state_id", "environment_binding_digest",
+        "state_kind", "mainline_id", "identity_cycle_id",
+        "affected_consumer_scopes", "lineage_root_command_ref",
+        "origin_command_ref", "origin_correction_command_ref",
+        "related_event_refs", "release_condition", "created_at",
+        "registration_digest"}
+    assert _design_fields <= set(_fade_regs[0]), set(_fade_regs[0])
+    results.append(("slice2-intermediate-full-fields", "OK",
+                    "persisted intermediate registration carries "
+                    "the full 13-field planner body set; the "
+                    "fade and fade-exit commands applied under "
+                    "the full-body spec binding"))
+
+    # =====================================================================
+    # Fix round 3 dedicated environment (own schema): items 1,
+    # 3, 5e end-to-end and the item 6 tamper legs.  Everything
+    # below runs against store3 / svc3 only; the main
+    # environment's tallies above are untouched.
+    # =====================================================================
+    store3 = CmdLedgerStore(schema=f"{schema}3")
+    if store3.schema_exists():
+        raise SchemaExistsError(
+            f"schema {schema}3 already exists; the slice-2 "
+            "probe refuses to rerun over preserved evidence")
+    store3.create_schema_and_tables()
+    binding3 = store3.derive_environment_binding(
+        "ISOLATED", f"{run_scope}-fix3")
+    _HIST3_IDENTITIES = _HIST_IDENTITIES + (
+        {"mainline_id": "ml-z",
+         "identity_cycle_id": "ml-z:cycle-1",
+         "identity_status": "confirmed",
+         "canonical_member_root_ids": ("root-z1",)},)
+    _ASSETS3 = {**_ASSETS, "asset-hist-3": _HIST3_IDENTITIES}
+
+    def _source_asset_port3(ref, digest):
+        identities = _ASSETS3.get(ref)
+        if identities is None:
+            return None
+        return {"historical_identities": identities}
+
+    svc3 = CmdChainService(
+        store3, binding3, calendar_port=calendar_port,
+        source_asset_port=_source_asset_port3)
+    scope3 = binding3.binding_digest
+    _hist3_digest = source_asset_content_digest(
+        "asset-hist-3", _HIST3_IDENTITIES)
+    seed3_fields = {
+        "allowed_formal_history_domains": (),
+        "credential_binding_ref": "cred-registrar-3",
+        "db_role_name": "role_registrar-3",
+        "environment_scope": scope3,
+        "identity_provider_ref": "isolated-probe-idp",
+        "identity_registration_id": "idir-seed-registrar-3",
+        "principal_id": "registrar-3",
+        "principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "verified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    seed3_row = dict(seed3_fields)
+    seed3_row["allowed_formal_history_domains"] = []
+    seed3_row["registration_digest"] = digest_of(
+        "TrustedIdentityRegistration", seed3_fields)
+    store3.insert_row("trusted_identity_registration", seed3_row)
+    registrar3 = {"principal_id": "registrar-3",
+                  "principal_kind": "CMD_IDENTITY_REGISTRAR",
+                  "identity_registration_id": "idir-seed-registrar-3"}
+
+    def ident3(pid, kind):
+        return svc3.register_identity(
+            principal_id=pid, principal_kind=kind,
+            environment_scope=scope3, db_role_name=f"role_{pid}",
+            credential_binding_ref=f"cred-{pid}",
+            identity_provider_ref="isolated-probe-idp",
+            registrar=registrar3)
+
+    producer3 = ident3("producer-3", "SYSTEM_PROPOSAL_PRODUCER")
+    manual3 = ident3("manual-3", "MANUAL_PROPOSER")
+    builder3 = ident3("builder-3", "CMD_DRAFT_BUILDER")
+    analyst3 = ident3("analyst-3", "ANALYST_REVIEWER")
+    approver3 = ident3("approver-3", "OWNER_APPROVER")
+    executor3 = ident3("executor-3", "CMD_EXECUTOR")
+    auditor3 = ident3("auditor-3", "CMD_FAILURE_AUDITOR")
+
+    specs3 = _copy.deepcopy(domain_specs)
+    _z_live = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "ml-z",
+        "identity_cycle_id": "ml-z:cycle-2",
+        "is_live": True,
+        "identity_status": "confirmed",
+        "current_scope_version": "scope:ml-z:ml-z:cycle-2:v1",
+        "member_root_ids": ["root-z1"],
+        "business_effective_date": "2026-12-17",
+    }
+    _z_hist = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "ml-z",
+        "identity_cycle_id": "ml-z:cycle-1",
+        "is_live": False,
+        "identity_status": "confirmed",
+        "current_scope_version": "scope:ml-z:ml-z:cycle-1:v1",
+        "member_root_ids": ["root-z1"],
+        "business_effective_date": "2026-12-16",
+    }
+    _reg3 = specs3["REGISTRY_LIVE_IDENTITY"]
+    # Item 5e trap: the Live record is listed BEFORE the
+    # non-Live record of the same mainline; list-order seeding
+    # would reduce ml-z to its exited cycle.
+    _reg3["records"] = [_z_live, _z_hist] + _reg3["records"]
+    _reg3["source_asset_refs"] = ("asset-hist-3",)
+    _reg3["source_digests"] = (_hist3_digest,)
+    for _e in _reg3["historical_entries"]:
+        _e["source_ref"] = "asset-hist-3"
+        _e["source_digest"] = _hist3_digest
+    _reg3["historical_entries"].append({
+        "mainline_id": "ml-z",
+        "identity_cycle_id": "ml-z:cycle-1",
+        "identity_status": "confirmed",
+        "canonical_member_root_ids": ["root-z1"],
+        "source_ref": "asset-hist-3",
+        "source_digest": _hist3_digest,
+    })
+    _reg3["source_enum_keys"] = [
+        ("ml-hist-1", "ml-hist-1:cycle-1"),
+        ("ml-void-1", "ml-void-1:cycle-1"),
+        ("ml-z", "ml-z:cycle-1")]
+    _reg3["source_fact_bodies"] = [
+        _mk_fact("REGISTRY_LIVE_IDENTITY", (r["mainline_id"],),
+                 r["mainline_id"], r)
+        for r in _reg3["records"]]
+    _z_scope = {
+        "record_kind": "SCOPE_RECORD",
+        "mainline_id": "ml-z",
+        "identity_cycle_id": "ml-z:cycle-2",
+        "scope_version": "scope:ml-z:ml-z:cycle-2:v1",
+        "member_root_ids": ["root-z1"],
+        "member_stock_ids": ["600999.SH", "000111.SZ"],
+        "scope_members_verified": True,
+        "member_overrides": [],
+        "business_effective_date": "2026-12-17",
+    }
+    specs3["LIVE_SCOPE"]["records"] = (
+        specs3["LIVE_SCOPE"]["records"] + [_z_scope])
+    specs3["LIVE_SCOPE"]["source_fact_bodies"] = [
+        _mk_fact("LIVE_SCOPE", (r["mainline_id"],),
+                 r["scope_version"], r)
+        for r in specs3["LIVE_SCOPE"]["records"]]
+    # Item 1 trap: segment_id order (aaa < zzz) and stock-key
+    # order (000111 < 600999) disagree.
+    _seg_aaa = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg3-aaa",
+        "previous_qualification_segment_id": None,
+        "stock_id": "600999.SH",
+        "domain_type": "MAINLINE",
+        "domain_id": "ml-z",
+        "path_id": "PATH_GENE",
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr-fix3-aaa",
+        "related_observation_ref": None,
+        "scope_version_ref": "scope:ml-z:ml-z:cycle-2:v1",
+        "identity_cycle_id": "ml-z:cycle-2",
+        "registry_identity_ref":
+            "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "is_effective": True,
+    }
+    _seg_zzz = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "qseg3-zzz",
+        "previous_qualification_segment_id": None,
+        "stock_id": "000111.SZ",
+        "domain_type": "MAINLINE",
+        "domain_id": "ml-z",
+        "path_id": "PATH_GENE",
+        "entry_trade_date": "2026-12-17",
+        "admitted_trade_date": "2026-12-17",
+        "origin_attribution": "attr-fix3-zzz",
+        "related_observation_ref": None,
+        "scope_version_ref": "scope:ml-z:ml-z:cycle-2:v1",
+        "identity_cycle_id": "ml-z:cycle-2",
+        "registry_identity_ref":
+            "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "is_effective": True,
+    }
+    specs3["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS",
+        "records": [_seg_aaa, _seg_zzz],
+        "source_asset_refs": ("asset-pool-3",),
+        "source_digests": (_asset_digest("asset-pool-3"),),
+        "baseline_coverage": _COVERAGE,
+        "source_fact_bodies": [
+            _mk_fact("ACTIVE_POOL_T_MINUS_1",
+                     (r["stock_id"], r["domain_type"],
+                      r["domain_id"], r["path_id"]),
+                     r["qualification_segment_id"], r)
+            for r in (_seg_aaa, _seg_zzz)],
+    }
+    baselines3 = svc3.register_initialization_baselines(
+        actor=builder3, run_scope=f"{run_scope}-fix3",
+        trade_date="2026-12-17",
+        initialization_manifest_id="init-manifest-fix3",
+        domain_specs=specs3)
+    assert len(baselines3) == 7
+    results.append(("slice2-fix3-baselines", "OK",
+                    "dedicated fix3 environment initialized "
+                    "(ml-z Live-first baseline, two pool "
+                    "segments with reversed orders)"))
+
+    def _latest_version3(domain):
+        rows = store3.fetch_rows(
+            "snapshot_version_registry", {"snapshot_domain": domain})
+        if not rows:
+            return None, None
+        row = sorted(rows, key=lambda r: r["revision"])[-1]
+        env_row = store3.fetch_one(
+            "formal_history_snapshot",
+            {"snapshot_domain": domain,
+             "snapshot_version": row["snapshot_version"]})
+        return row["snapshot_version"], env_row["snapshot"][
+            "trade_date"]
+
+    def _expectations3(command_kind, fade_pool_exit, non_fade_pool):
+        row54 = derive_section54_row(
+            command_kind, exit_pool_fade_reason=fade_pool_exit,
+            exit_live_non_fade_with_active_pool=non_fade_pool)
+        expectations = []
+        for domain in row54.produced_snapshot_domains:
+            parent, _td = _latest_version3(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "PRODUCED_IN_TRANSACTION", "APPLIED_LOCAL_DATE",
+                None, None, parent, "SAME_LEDGER_AS_OF"))
+        for domain in row54.carried_companion_domains:
+            version, trade_date = _latest_version3(domain)
+            expectations.append((
+                domain, _ROLE_FOR_DOMAIN[domain],
+                SNAPSHOT_AS_OF_BASIS[domain],
+                "CARRIED_VERSION", "EXPLICIT_DATE",
+                trade_date, version, None,
+                "CARRIED_PRIOR_WATERMARK"))
+        return tuple(expectations), row54
+
+    def _signed_fields3(fields):
+        fields["expected_effect_specs"] = spec_signature(
+            fields["command_kind"], fields["typed_payload"],
+            business_effective_date=fields[
+                "business_effective_date"],
+            derivation_context=svc3._derivation_context(fields))
+        _inc, _exc = DIGEST_KEY_SETS["CMD-COMMAND-DIGEST-v1"]
+        fields["draft_digest"] = digest_of(
+            "CMD-COMMAND-DIGEST-v1", {k: fields[k] for k in _inc})
+        return fields
+
+    def chain3(*, command_id, command_kind, proposal_kwargs,
+               enqueue_kwargs, typed_payload,
+               business_date=date(2026, 12, 18),
+               direct_ruling=False, fade_pool_exit=False,
+               non_fade_pool=False,
+               target_identity_key="mainline-probe-1"):
+        prop = svc3.register_proposal(**proposal_kwargs)
+        enq = svc3.enqueue(
+            command_kind=command_kind,
+            proposal_ref=prop["registration_id"], actor=builder3,
+            **enqueue_kwargs)
+        review_ref = None
+        if not direct_ruling:
+            review = svc3.submit_review(
+                proposal_ref=prop["registration_id"],
+                proposal_version=proposal_kwargs["proposal_version"],
+                proposal_digest=proposal_kwargs["proposal_digest"],
+                decision="CONFIRMED", reviewer=analyst3,
+                evidence_refs=(f"ev-{command_id}",))
+            review_ref = review["review_id"]
+        expectations, row54 = _expectations3(
+            command_kind, fade_pool_exit, non_fade_pool)
+        _draft = _fields(
+            command_id=command_id, command_kind=command_kind,
+            queue_version_id=enq["queue_version_id"],
+            proposal_ref=prop["registration_id"],
+            proposal_version=proposal_kwargs["proposal_version"],
+            proposal_digest=proposal_kwargs["proposal_digest"],
+            submitter=builder3, binding=binding3,
+            target_domain=row54.target_domain,
+            affected_domains=row54.affected_domains,
+            review_ref=review_ref,
+            typed_payload=typed_payload,
+            companion_expectations=expectations,
+            business_date=business_date,
+            target_identity_key=target_identity_key)
+        svc3.register_draft(
+            draft_fields=_signed_fields3(_draft), builder=builder3)
+        if direct_ruling:
+            svc3.approve(
+                command_id=command_id, owner=approver3,
+                decision="APPROVED",
+                review_mode="OWNER_DIRECT_RULING",
+                direct_ruling_basis_refs=(f"basis-{command_id}",),
+                direct_ruling_declaration="pool direct ruling")
+        else:
+            svc3.approve(command_id=command_id, owner=approver3,
+                         decision="APPROVED")
+        return svc3.execute(command_id=command_id,
+                            executor=executor3, auditor=auditor3,
+                            builder=builder3)
+
+    def system_proposal3(pid, kind, module, digest_ch, **extra):
+        kwargs = {
+            "exact_key": ExactProposalKey(module, pid, "asset-v1"),
+            "proposal_kind": kind, "proposal_source_kind": "SYSTEM",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": module, "producer": producer3,
+        }
+        kwargs.update(extra)
+        return kwargs
+
+    def manual_proposal3(command_kind, pid, digest_ch, subject_ref):
+        mp = svc3.register_manual_proposal(
+            command_kind=command_kind, proposer=manual3,
+            physical_subject_ref=subject_ref,
+            payload={"note": f"slice2-{pid}"},
+            payload_digest=digest_ch * 64,
+            evidence_refs=(f"ev-{pid}",))
+        kwargs = {
+            "exact_key": ExactProposalKey(
+                "MANUAL_PROPOSER", pid, mp["manual_proposal_id"]),
+            "proposal_kind": command_kind,
+            "proposal_source_kind": "MANUAL",
+            "proposal_version": 1,
+            "proposal_digest": digest_ch * 64,
+            "producer_module": "MANUAL_PROPOSER",
+            "producer": manual3,
+            "target_identity_key": subject_ref,
+        }
+        return kwargs, mp
+
+    # -- items 1 + 5e: multi-segment non-fade EXIT_LIVE -------
+    kwargs, _mp = manual_proposal3(
+        "EXIT_LIVE", "prop-f3-exitlive-z", "a", "ml-z")
+    out = chain3(
+        command_id="cmd-f3-exitlive-z", command_kind="EXIT_LIVE",
+        proposal_kwargs=kwargs,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "a" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-z",
+                "identity_cycle_id": "ml-z:cycle-2"}},
+        typed_payload=(
+            ("mainline_id", "ml-z"),
+            ("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
+            ("active_pool_segment_ids",
+             ("qseg3-aaa", "qseg3-zzz")),
+            ("evidence_refs", ("ev-f3-exitlive-z",))),
+        non_fade_pool=True,
+        target_identity_key="ml-z")
+    assert out["state"] == "APPLIED", out
+    _z_exits = [r for r in store3.fetch_rows(
+        "domain_event_ledger", {})
+        if r["event_kind"] == "POOL_EXIT_EVENT"]
+    assert len(_z_exits) == 2, _z_exits
+    assert store3.fetch_rows(
+        "active_pool_segment_projection", {}) == []
+    _z_exit_event_id = [r for r in store3.fetch_rows(
+        "domain_event_ledger", {})
+        if r["event_kind"] == "LIVE_EXIT_EVENT"][0]["event_body"][
+            "live_exit_event_id"]
+    results.append(("slice2-fix3-exitlive-multisegment", "OK",
+                    "multi-segment non-fade EXIT_LIVE applied "
+                    "with segment_id order reversed vs "
+                    "stock-key order (key-paired binding), on a "
+                    "baseline whose Live record precedes its "
+                    "non-Live record (Live-last seeding)"))
+
+    # -- item 3 negative: RESTART of a None-status identity
+    # outside the cmd-test- namespace ---------------------------
+    out = chain3(
+        command_id="cmd-f3-establish-plain",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal3(
+            "prop-f3-establish-plain", "PROPOSE_NEW_MAINLINE",
+            "M08", "b", identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="ml-plain"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "b" * 64,
+            "root_identity_refs": ("root-p1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-p1",)),
+            ("member_root_ids", ("root-p1",)),
+            ("member_stock_ids", stocks_a),
+            ("mainline_id", "ml-plain"),
+            ("evidence_refs", ("ev-f3-establish-plain",))),
+        target_identity_key="ml-plain")
+    assert out["state"] == "APPLIED", out
+    kwargs, _mp = manual_proposal3(
+        "EXIT_LIVE", "prop-f3-exitlive-plain", "c", "ml-plain")
+    out = chain3(
+        command_id="cmd-f3-exitlive-plain",
+        command_kind="EXIT_LIVE",
+        proposal_kwargs=kwargs,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "c" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-plain",
+                "identity_cycle_id": "ml-plain:cycle-1"}},
+        typed_payload=(
+            ("mainline_id", "ml-plain"),
+            ("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
+            ("active_pool_segment_ids", ()),
+            ("evidence_refs", ("ev-f3-exitlive-plain",))),
+        target_identity_key="ml-plain")
+    assert out["state"] == "APPLIED", out
+    _plain_exit_id = [r for r in store3.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f3-exitlive-plain"
+        and r["event_kind"] == "LIVE_EXIT_EVENT"][0]["event_body"][
+            "live_exit_event_id"]
+    out = chain3(
+        command_id="cmd-f3-restart-plain",
+        command_kind="RESTART_MAINLINE",
+        proposal_kwargs=system_proposal3(
+            "prop-f3-restart-plain",
+            "PROPOSE_HISTORICAL_RESTART", "M08", "d",
+            identity_classification="HISTORICAL_RESTART",
+            recommendation_action="PROPOSE_HISTORICAL_RESTART",
+            target_identity_key="ml-plain"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "d" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-plain",
+                "previous_identity_cycle_id": "ml-plain:cycle-1",
+                "previous_exit_event_id": _plain_exit_id}},
+        typed_payload=(
+            ("mainline_id", "ml-plain"),
+            ("identity_cycle_id", "ml-plain:cycle-2"),
+            ("root_identity_refs", ("root-p1",)),
+            ("member_root_ids", ("root-p1",)),
+            ("member_stock_ids", stocks_a),
+            ("evidence_refs", ("ev-f3-restart-plain",))),
+        target_identity_key="ml-plain")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "RESTART_IDENTITY_NOT_CONFIRMED", out
+    results.append(("slice2-fix3-restart-not-confirmed-blocked",
+                    "OK",
+                    "RESTART of a None-status non-cmd-test "
+                    "identity finalised BLOCKED "
+                    "(SS2.5.2 confirmed / cmd-test-None gate)"))
+
+    # -- item 3 positive: RESTART of the confirmed ml-z keeps
+    # identity_status confirmed --------------------------------
+    out = chain3(
+        command_id="cmd-f3-restart-z",
+        command_kind="RESTART_MAINLINE",
+        proposal_kwargs=system_proposal3(
+            "prop-f3-restart-z", "PROPOSE_HISTORICAL_RESTART",
+            "M08", "e",
+            identity_classification="HISTORICAL_RESTART",
+            recommendation_action="PROPOSE_HISTORICAL_RESTART",
+            target_identity_key="ml-z"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "e" * 64,
+            "subject_key_parts": {
+                "mainline_id": "ml-z",
+                "previous_identity_cycle_id": "ml-z:cycle-2",
+                "previous_exit_event_id": _z_exit_event_id}},
+        typed_payload=(
+            ("mainline_id", "ml-z"),
+            ("identity_cycle_id", "ml-z:cycle-3"),
+            ("root_identity_refs", ("root-z1",)),
+            ("member_root_ids", ("root-z1",)),
+            ("member_stock_ids", ("000111.SZ", "600999.SH")),
+            ("evidence_refs", ("ev-f3-restart-z",))),
+        target_identity_key="ml-z")
+    assert out["state"] == "APPLIED", out
+    _z_restart_body = [r for r in store3.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f3-restart-z"
+        and r["event_kind"] == "REGISTRY_RECORD"][0]["event_body"]
+    assert _z_restart_body["identity_status"] == "confirmed", \
+        _z_restart_body
+    assert _z_restart_body["identity_cycle_id"] == "ml-z:cycle-3"
+    results.append(("slice2-fix3-restart-confirmed-preserved",
+                    "OK",
+                    "RESTART of a confirmed baseline identity "
+                    "applied; the new cycle's REGISTRY record "
+                    "keeps identity_status confirmed (never "
+                    "reset to None)"))
+
+    # -- item 3 cmd-test exception: full lifecycle, status
+    # stays None -------------------------------------------------
+    out = chain3(
+        command_id="cmd-f3-establish-t1",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal3(
+            "prop-f3-establish-t1", "PROPOSE_NEW_MAINLINE",
+            "M08", "f", identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="cmd-test-fix3-1"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "f" * 64,
+            "root_identity_refs": ("root-t1",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-t1",)),
+            ("member_root_ids", ("root-t1",)),
+            ("member_stock_ids", stocks_a),
+            ("mainline_id", "cmd-test-fix3-1"),
+            ("evidence_refs", ("ev-f3-establish-t1",))),
+        target_identity_key="cmd-test-fix3-1")
+    assert out["state"] == "APPLIED", out
+    kwargs, _mp = manual_proposal3(
+        "EXIT_LIVE", "prop-f3-exitlive-t1", "0", "cmd-test-fix3-1")
+    out = chain3(
+        command_id="cmd-f3-exitlive-t1", command_kind="EXIT_LIVE",
+        proposal_kwargs=kwargs,
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "0" * 64,
+            "subject_key_parts": {
+                "mainline_id": "cmd-test-fix3-1",
+                "identity_cycle_id": "cmd-test-fix3-1:cycle-1"}},
+        typed_payload=(
+            ("mainline_id", "cmd-test-fix3-1"),
+            ("exit_basis_kind", "OWNER_APPROVED_NON_FADE"),
+            ("active_pool_segment_ids", ()),
+            ("evidence_refs", ("ev-f3-exitlive-t1",))),
+        target_identity_key="cmd-test-fix3-1")
+    assert out["state"] == "APPLIED", out
+    _t_exit_id = [r for r in store3.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f3-exitlive-t1"
+        and r["event_kind"] == "LIVE_EXIT_EVENT"][0]["event_body"][
+            "live_exit_event_id"]
+    out = chain3(
+        command_id="cmd-f3-restart-t1",
+        command_kind="RESTART_MAINLINE",
+        proposal_kwargs=system_proposal3(
+            "prop-f3-restart-t1", "PROPOSE_HISTORICAL_RESTART",
+            "M08", "1",
+            identity_classification="HISTORICAL_RESTART",
+            recommendation_action="PROPOSE_HISTORICAL_RESTART",
+            target_identity_key="cmd-test-fix3-1"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "1" * 64,
+            "subject_key_parts": {
+                "mainline_id": "cmd-test-fix3-1",
+                "previous_identity_cycle_id":
+                    "cmd-test-fix3-1:cycle-1",
+                "previous_exit_event_id": _t_exit_id}},
+        typed_payload=(
+            ("mainline_id", "cmd-test-fix3-1"),
+            ("identity_cycle_id", "cmd-test-fix3-1:cycle-2"),
+            ("root_identity_refs", ("root-t1",)),
+            ("member_root_ids", ("root-t1",)),
+            ("member_stock_ids", stocks_a),
+            ("evidence_refs", ("ev-f3-restart-t1",))),
+        target_identity_key="cmd-test-fix3-1")
+    assert out["state"] == "APPLIED", out
+    _t_body = [r for r in store3.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f3-restart-t1"
+        and r["event_kind"] == "REGISTRY_RECORD"][0]["event_body"]
+    assert _t_body["identity_status"] is None, _t_body
+    results.append(("slice2-fix3-cmdtest-restart", "OK",
+                    "isolated cmd-test- identity completed "
+                    "ESTABLISH -> EXIT_LIVE -> RESTART in the "
+                    "same ISOLATED environment; identity_status "
+                    "stays None (no forged confirmed)"))
+
+    # -- item 6: payload / envelope tampers (each isolated) ---
+    from engines.cmd_engine.write_set import (
+        _build_readback_records as _brr3)
+    from psycopg2.extras import Json as _Json3
+    _t_receipt = store3.fetch_one(
+        "applied_command_receipt",
+        {"command_id": "cmd-f3-restart-t1"})
+    _records = _brr3(svc3, outcome={
+        "receipt_id": _t_receipt["receipt_id"]})
+    assert _records and all(
+        r["readback_status"] == "VERIFIED"
+        for r in _records), _records
+    # (a) baseline payload tamper: rewrite a record inside
+    # baseline_payload; the baseline_digest column is left
+    # untouched.
+    _base_row = store3.fetch_one(
+        "initialization_baseline",
+        {"snapshot_domain": "REGISTRY_LIVE_IDENTITY"})
+    _orig_payload = _base_row["baseline_payload"]
+    _payload = dict(_orig_payload)
+    _tampered_records = [dict(r) for r in _payload[
+        "baseline_records"]]
+    _tampered_records[0] = {
+        **_tampered_records[0],
+        "member_root_ids": ["root-TAMPERED"]}
+    _payload["baseline_records"] = _tampered_records
+    with store3._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE {store3._table("initialization_baseline")} '
+                "SET baseline_payload = %s WHERE baseline_id = %s",
+                (_Json3(_payload), _base_row["baseline_id"]))
+    _records = _brr3(svc3, outcome={
+        "receipt_id": _t_receipt["receipt_id"]})
+    assert _records and all(
+        r["readback_status"] == "BLOCKED"
+        for r in _records), _records
+    assert any("REDUCTION_PREVIEW_DIVERGENCE" in str(
+        r.get("diagnostics")) for r in _records), _records
+    results.append(("slice2-fix3-baseline-tamper-blocked", "OK",
+                    "baseline_payload tamper (digest column "
+                    "untouched) turns readback BLOCKED via the "
+                    "rebound reduction preview"))
+    with store3._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE {store3._table("initialization_baseline")} '
+                "SET baseline_payload = %s WHERE baseline_id = %s",
+                (_Json3(_orig_payload), _base_row["baseline_id"]))
+    # (b) envelope tamper: rewrite origin_kind inside one
+    # persisted snapshot envelope; the content_digest column
+    # is left untouched.
+    _z_receipt = store3.fetch_one(
+        "applied_command_receipt",
+        {"command_id": "cmd-f3-exitlive-z"})
+    _records = _brr3(svc3, outcome={
+        "receipt_id": _z_receipt["receipt_id"]})
+    assert _records and all(
+        r["readback_status"] == "VERIFIED"
+        for r in _records), _records
+    _env_row = store3.fetch_one(
+        "formal_history_snapshot",
+        {"snapshot_domain": "REGISTRY_LIVE_IDENTITY",
+         "snapshot_version": "REGISTRY_LIVE_IDENTITY:v1"})
+    _envelope = dict(_env_row["snapshot"])
+    _envelope["origin_kind"] = "TAMPERED"
+    with store3._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE {store3._table("formal_history_snapshot")} '
+                "SET snapshot = %s WHERE snapshot_domain = %s "
+                "AND snapshot_version = %s",
+                (_Json3(_envelope), "REGISTRY_LIVE_IDENTITY",
+                 "REGISTRY_LIVE_IDENTITY:v1"))
+    _records = _brr3(svc3, outcome={
+        "receipt_id": _z_receipt["receipt_id"]})
+    assert _records and all(
+        r["readback_status"] == "BLOCKED"
+        for r in _records), _records
+    assert any("REDUCTION_PREVIEW_DIVERGENCE" in str(
+        r.get("diagnostics")) for r in _records), _records
+    results.append(("slice2-fix3-envelope-tamper-blocked", "OK",
+                    "snapshot envelope tamper (content_digest "
+                    "column untouched) turns readback BLOCKED "
+                    "via the rebound reduction preview"))
+
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,
             "readback_records": len(readbacks)}

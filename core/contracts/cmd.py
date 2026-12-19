@@ -1603,6 +1603,35 @@ def _ctx_value(ctx: dict, name: str, command_kind: str):
     return value
 
 
+# SS2.13.1 deterministic affected-consumer-scope map per state kind
+# (mirrors engines.cmd_engine.write_set._INTERMEDIATE_SCOPES; the
+# spec body and the planner body must agree field-for-field).
+_INTERMEDIATE_SCOPES = {
+    "FADE_CONFIRMED_NOT_EXITED": (
+        "REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE", "PRIOR_ROLE_T_MINUS_1",
+        "SAME_DAY_ROLE_AS_OF_T", "ACTIVE_POOL_T_MINUS_1"),
+    "LIVE_EXITED_POOL_PENDING": ("ACTIVE_POOL_T_MINUS_1",),
+    "SCOPE_CHANGED_ROLE_POOL_PENDING": (
+        "LIVE_SCOPE", "PRIOR_ROLE_T_MINUS_1", "SAME_DAY_ROLE_AS_OF_T",
+        "ACTIVE_POOL_T_MINUS_1"),
+}
+
+
+def _intermediate_scopes(state_kind, mainline_id, cycle_id):
+    return tuple(
+        {"domain": domain, "mainline_id": mainline_id,
+         "identity_cycle_id": cycle_id}
+        for domain in _INTERMEDIATE_SCOPES[state_kind])
+
+
+def _restart_identity_status(ctx):
+    """SS2.5.2: a RESTART registry body keeps the target's existing
+    identity_status, sourced from the current registry body in the
+    derivation context (never invented at draft time)."""
+    body = ctx.get("current_registry_body") or {}
+    return body.get("identity_status")
+
+
 def _derive_items(command_kind: str, payload: dict, *, bed,
                   calendar_prev, ctx: dict) -> list:
     """Build the SS2.11.1 ExpectedEffectSpec items in design shape.
@@ -1665,7 +1694,8 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
             ("REGISTRY_LIVE_IDENTITY", (mid,)), None,
             {"record_kind": "REGISTRY_RECORD", "mainline_id": mid,
              "identity_cycle_id": None, "is_live": True,
-             "identity_status": None, "current_scope_version": None,
+             "identity_status": _restart_identity_status(ctx),
+             "current_scope_version": None,
              "member_root_ids": roots,
              "business_effective_date": bed},
             ("identity_cycle_id", "current_scope_version"))
@@ -1702,8 +1732,17 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
              "intermediate_state_id": None,
              "state_kind": "FADE_CONFIRMED_NOT_EXITED",
              "mainline_id": mid, "identity_cycle_id": cycle,
-             "origin_command_ref": None, "related_event_refs": (),
-             "release_condition": "EXIT_LIVE_APPLIED"},
+             "environment_binding": _ctx_value(
+                 ctx, "environment_binding", command_kind),
+             "affected_consumer_scopes": _intermediate_scopes(
+                 "FADE_CONFIRMED_NOT_EXITED", mid, cycle),
+             "lineage_root_command_ref": _ctx_value(
+                 ctx, "command_id", command_kind),
+             "origin_command_ref": None,
+             "origin_correction_command_ref": None,
+             "related_event_refs": (),
+             "release_condition": "EXIT_LIVE_APPLIED",
+             "created_at": None, "registration_digest": None},
             _INTERMEDIATE_LOCK_KEYS)
     elif command_kind == "EXIT_LIVE":
         cycle = _ctx_value(ctx, "identity_cycle_id", command_kind)
@@ -1739,8 +1778,17 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
                  "intermediate_state_id": None,
                  "state_kind": "LIVE_EXITED_POOL_PENDING",
                  "mainline_id": mid, "identity_cycle_id": cycle,
-                 "origin_command_ref": None, "related_event_refs": (),
-                 "release_condition": "POOL_QUALIFICATIONS_RESOLVED"},
+                 "environment_binding": _ctx_value(
+                     ctx, "environment_binding", command_kind),
+                 "affected_consumer_scopes": _intermediate_scopes(
+                     "LIVE_EXITED_POOL_PENDING", mid, cycle),
+                 "lineage_root_command_ref": _ctx_value(
+                     ctx, "command_id", command_kind),
+                 "origin_command_ref": None,
+                 "origin_correction_command_ref": None,
+                 "related_event_refs": (),
+                 "release_condition": "POOL_QUALIFICATIONS_RESOLVED",
+                 "created_at": None, "registration_digest": None},
                 _INTERMEDIATE_LOCK_KEYS)
         elif basis == "OWNER_APPROVED_NON_FADE":
             segment_keys = _ctx_value(

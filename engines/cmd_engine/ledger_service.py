@@ -557,9 +557,17 @@ def _redacted_replay_row(row: dict) -> dict:
 
 class CmdChainService:
     def __init__(self, store: CmdLedgerStore, binding: EnvironmentBinding,
-                 calendar_port=None):
+                 calendar_port=None, source_asset_port=None):
         self._store = store
         self._binding = binding
+        # SS2.14 source-asset enumeration port (slice-2 fix round 3
+        # item 4): callable(source_ref, source_digest) ->
+        # {"historical_identities": (...)} or None, resolving the
+        # spec-external source assets a baseline binds.  The
+        # initialization registrar verifies H_source_enum and
+        # every historical entry against it and fails closed when
+        # it is absent or a ref cannot be resolved.
+        self._source_asset_port = source_asset_port
         # SS2.9.3 / SS6.1 fixed-calendar port (slice-2 fix round
         # item 4): callable(iso_date) -> (is_open, prev_trade_date)
         # backed by the real M01 read_calendar adapter, or None.
@@ -600,6 +608,7 @@ class CmdChainService:
                 if isinstance(value, (list, tuple)) else value
         ctx = {
             "command_id": draft_fields["command_id"],
+            "environment_binding": self._binding.binding_digest,
             "proposal_ref": draft_fields["proposal_ref"],
             "proposal_version": draft_fields["proposal_version"],
         }
@@ -608,6 +617,7 @@ class CmdChainService:
         mid = typed.get("mainline_id") or typed.get("domain_id")
         registry_body = None
         scope_body = None
+        scope_candidates = []
         for row in store.fetch_rows(
                 "initialization_baseline",
                 {"environment_binding_digest": env}):
@@ -616,10 +626,27 @@ class CmdChainService:
                 if row["snapshot_domain"] == \
                         "REGISTRY_LIVE_IDENTITY" and \
                         record.get("mainline_id") == mid:
-                    registry_body = record
+                    # Fix round 3 item 5: a mainline may carry
+                    # both a Live and a non-Live baseline
+                    # record; the current body is the Live one
+                    # -- a non-Live record listed later must
+                    # not overwrite it (same Live-last rule as
+                    # the write-set reduction).
+                    if registry_body is None or \
+                            record.get("is_live") is True or \
+                            registry_body.get("is_live") \
+                            is not True:
+                        registry_body = record
                 elif row["snapshot_domain"] == "LIVE_SCOPE" and \
                         record.get("mainline_id") == mid:
-                    scope_body = record
+                    scope_candidates.append(record)
+        if scope_candidates:
+            scope_body = scope_candidates[-1]
+            if registry_body is not None:
+                for record in scope_candidates:
+                    if record.get("identity_cycle_id") == \
+                            registry_body.get("identity_cycle_id"):
+                        scope_body = record
         events = store.fetch_rows(
             "domain_event_ledger",
             {"environment_binding_digest": env})
@@ -651,6 +678,11 @@ class CmdChainService:
                 registry_body.get("identity_cycle_id")
         if kind == "RESTART_MAINLINE":
             ctx["identity_cycle_id"] = typed.get("identity_cycle_id")
+        if kind == "RESTART_MAINLINE" and registry_body is not None:
+            # SS2.5.2 (fix round 3 item 3): the RESTART registry
+            # spec body binds the target's existing identity_status
+            # from its current registry body.
+            ctx["current_registry_body"] = registry_body
         if kind == "EXIT_LIVE":
             if registry_body is not None:
                 ctx["current_registry_body"] = registry_body

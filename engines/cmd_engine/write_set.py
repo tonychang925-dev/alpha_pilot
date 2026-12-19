@@ -221,6 +221,7 @@ def _reduce(store, binding_digest: str) -> dict:
     # event ledger.  Baseline records seed the state first (identity,
     # scope and pool domains), ledger events then apply on top.
     registry_baseline_records = []
+    scope_baseline_records = []
     for domain, bucket in (("REGISTRY_LIVE_IDENTITY", "registry"),
                            ("LIVE_SCOPE", "scopes"),
                            ("ACTIVE_POOL_T_MINUS_1", "pool_segments")):
@@ -231,7 +232,6 @@ def _reduce(store, binding_digest: str) -> dict:
                 "baseline_records") or []:
             if bucket == "registry":
                 registry_baseline_records.append(record)
-                state["registry"][record["mainline_id"]] = record
             elif bucket == "scopes":
                 # SS2.14 (fix round 2 group 3): a baseline Scope
                 # record seeds the reduction ONLY when it pairs
@@ -254,10 +254,30 @@ def _reduce(store, binding_digest: str) -> dict:
                         f"{record.get('scope_version')} pairs with "
                         "no baseline REGISTRY record; the reduction "
                         "fails closed")
-                state["scopes"][record["mainline_id"]] = record
+                scope_baseline_records.append(record)
             else:
                 state["pool_segments"][
                     record["qualification_segment_id"]] = record
+    # Fix round 3 item 5: the baseline record list order is
+    # caller-controlled; seeding in list order let a non-Live
+    # record listed AFTER the Live record of the same mainline
+    # overwrite it in the reduction.  Seed non-Live records first
+    # and Live records last, in both the registry and the scope
+    # buckets, so the Live record always wins.
+    for record in sorted(
+            registry_baseline_records,
+            key=lambda r: bool(r.get("is_live"))):
+        state["registry"][record["mainline_id"]] = record
+    _live_by_scope_key = {
+        (r["mainline_id"], r["identity_cycle_id"],
+         r.get("current_scope_version")): bool(r.get("is_live"))
+        for r in registry_baseline_records}
+    for record in sorted(
+            scope_baseline_records,
+            key=lambda r: _live_by_scope_key.get(
+                (r["mainline_id"], r["identity_cycle_id"],
+                 r["scope_version"]), False)):
+        state["scopes"][record["mainline_id"]] = record
     for row in rows:
         body = row["event_body"]
         if isinstance(body, list):
@@ -522,7 +542,8 @@ def evaluate_root_grid(store, binding_digest, *, root_refs,
 
 
 def _plan_registry_scope(*, state, typed, business_date, mainline_id,
-                         cycle_id, scope_version, is_live=True):
+                         cycle_id, scope_version, is_live=True,
+                         identity_status=None):
     roots = _refs(typed, "member_root_ids")
     stocks = _refs(typed, "member_stock_ids")
     registry_body = {
@@ -530,7 +551,7 @@ def _plan_registry_scope(*, state, typed, business_date, mainline_id,
         "mainline_id": mainline_id,
         "identity_cycle_id": cycle_id,
         "is_live": is_live,
-        "identity_status": None,
+        "identity_status": identity_status,
         "current_scope_version": scope_version,
         "member_root_ids": list(roots),
         "business_effective_date": business_date,
@@ -697,14 +718,57 @@ def _plan_restart(ctx):
             "SS10.4/C5.3:RESTART requires restart_root_ids == the "
             "target historical canonical Root set; a changed Root "
             "set is UB-18 UNKNOWN/BLOCKED")
+    # Fix round 3 item 3 (SS2.5.2): the reduced record's
+    # identity_status must sit inside the closed set, and the
+    # baseline historical entry for the same cycle must agree
+    # with it -- a baseline pairing a void entry with a confirmed
+    # record (or the reverse) must never let the target slip
+    # past the UB-06 gate on one side's say-so alone.
+    _old_status = old.get("identity_status")
+    if _old_status not in ("confirmed", "void_duplicate", None):
+        raise Slice2Blocked(
+            "IDENTITY_STATUS_OUT_OF_SET",
+            "SS2.5.2:identity_status outside the closed set "
+            "{confirmed, void_duplicate, None}")
+    for _entry in _historical_entries(baseline_row) or []:
+        if _entry["mainline_id"] == mainline_id and \
+                _entry["identity_cycle_id"] == \
+                old["identity_cycle_id"]:
+            if _entry.get("identity_status") != _old_status:
+                raise Slice2Blocked(
+                    "IDENTITY_STATUS_DIVERGENCE",
+                    "SS2.5.2:the baseline historical entry and "
+                    "the reduced REGISTRY record disagree on "
+                    "identity_status for the restart target; "
+                    "fail-closed")
+            if _entry.get("identity_status") == "void_duplicate":
+                raise Slice2Blocked(
+                    "RESTART_VOID_DUPLICATE",
+                    "SS2.5.2/UB-06:a void_duplicate identity can "
+                    "never be restarted (Contract L88)")
     # Contract L88 / UB-06 (fix round 2 group 1): a void_duplicate
     # identity is permanently barred from RESTART -- the same Root
     # set re-establishing under it stays UNKNOWN/BLOCKED.
-    if old.get("identity_status") == "void_duplicate":
+    if _old_status == "void_duplicate":
         raise Slice2Blocked(
             "RESTART_VOID_DUPLICATE",
             "SS2.5.2/UB-06:a void_duplicate identity can never be "
             "restarted (Contract L88)")
+    # Fix round 3 item 3 (SS2.5.2, design L493 / L652): RESTART
+    # requires a confirmed stock identity, or -- in an ISOLATED
+    # environment only -- an isolated cmd-test- identity whose
+    # status stays None.  Any other status fails closed; the
+    # formal environment never admits a None status or a
+    # cmd-test- prefix.
+    if _old_status != "confirmed" and not (
+            _old_status is None
+            and ctx["environment_kind"] == "ISOLATED"
+            and mainline_id.startswith("cmd-test-")):
+        raise Slice2Blocked(
+            "RESTART_IDENTITY_NOT_CONFIRMED",
+            "SS2.5.2:RESTART requires identity_status confirmed "
+            "(formal / stock) or an isolated cmd-test- identity "
+            "with status None in an ISOLATED environment")
     # Contract L88 (fix round 2 group 1): an unreleased
     # LIVE_EXITED_POOL_PENDING for the target mainline bars
     # RESTART until the pending pool segments are resolved.
@@ -737,7 +801,8 @@ def _plan_restart(ctx):
     registry_body, scope_body = _plan_registry_scope(
         state=state, typed=typed,
         business_date=ctx["business_date"], mainline_id=mainline_id,
-        cycle_id=cycle_id, scope_version=scope_version)
+        cycle_id=cycle_id, scope_version=scope_version,
+        identity_status=_old_status)
     return {
         "events": [
             ("REGISTRY_LIVE_IDENTITY", ("REGISTRY_LIVE_IDENTITY",
@@ -841,15 +906,29 @@ def _plan_confirm_fade(ctx):
         }) if False else sha256_hex(canonical_encode(_tuplify({
             k: v for k, v in registration.items()
             if k != "registration_digest"})))
+    # Fix round 3 item 2: the plan body is the FULL planner
+    # field set of the persisted registration (design fractal
+    # table, CONFIRM_FADE row): the seven draft-determined fields
+    # bind exactly, the six lock-derived fields ride along under
+    # their lock names.
     reg_body = {
         "record_kind": "INTERMEDIATE_STATE_REGISTRATION",
         "intermediate_state_id": registration["intermediate_state_id"],
         "state_kind": "FADE_CONFIRMED_NOT_EXITED",
         "mainline_id": mainline_id,
         "identity_cycle_id": cycle_id,
-        "origin_command_ref": ctx["command_id"],
-        "related_event_refs": [fade_event_id],
+        "environment_binding": ctx["binding_digest"],
+        "affected_consumer_scopes":
+            registration["affected_consumer_scopes"],
+        "lineage_root_command_ref":
+            registration["lineage_root_command_ref"],
+        "origin_command_ref": registration["origin_command_ref"],
+        "origin_correction_command_ref":
+            registration["origin_correction_command_ref"],
+        "related_event_refs": registration["related_event_refs"],
         "release_condition": "EXIT_LIVE_APPLIED",
+        "created_at": registration["created_at"].isoformat(),
+        "registration_digest": registration["registration_digest"],
     }
     return {
         "events": [
@@ -981,6 +1060,8 @@ def _plan_exit_live(ctx):
                 canonical_encode(_tuplify({
                     k: v for k, v in registration.items()
                     if k != "registration_digest"})))
+            # Fix round 3 item 2: full planner field set, as
+            # in _plan_confirm_fade.
             reg_body = {
                 "record_kind": "INTERMEDIATE_STATE_REGISTRATION",
                 "intermediate_state_id":
@@ -988,9 +1069,21 @@ def _plan_exit_live(ctx):
                 "state_kind": "LIVE_EXITED_POOL_PENDING",
                 "mainline_id": mainline_id,
                 "identity_cycle_id": cycle_id,
-                "origin_command_ref": ctx["command_id"],
-                "related_event_refs": [live_exit_event_id],
+                "environment_binding": ctx["binding_digest"],
+                "affected_consumer_scopes":
+                    registration["affected_consumer_scopes"],
+                "lineage_root_command_ref":
+                    registration["lineage_root_command_ref"],
+                "origin_command_ref":
+                    registration["origin_command_ref"],
+                "origin_correction_command_ref":
+                    registration["origin_correction_command_ref"],
+                "related_event_refs":
+                    registration["related_event_refs"],
                 "release_condition": "POOL_QUALIFICATIONS_RESOLVED",
+                "created_at": registration["created_at"].isoformat(),
+                "registration_digest":
+                    registration["registration_digest"],
             }
             # SS2.13.1 (slice-2 fix round item 2): the
             # LIVE_EXITED_POOL_PENDING registration event lives in
@@ -1921,6 +2014,50 @@ def _companion_bindings(store, binding, *, expectations, produced,
     return tuple(bindings), refs_by_domain
 
 
+def _pair_plan_to_specs(lock_specs, effect_refs, plan_events, *,
+                        command_kind):
+    """Fix round 3 item 1: pair plan effects / events to the
+    W_lock specs by (object_kind, domain, expected_key) instead
+    of by position.  The planner emits non-fade pool exits in
+    segment_id order while derive_expected_effect_specs sorts
+    specs by canonical key; when the two orders disagree
+    (multi-segment EXIT_LIVE), positional pairing falsely raised
+    EFFECT_KEY_MISMATCH on a legal write set.  Pairing never
+    reorders plan["events"] itself -- event emission order is
+    untouched; only the binding comparison pairs by key.  A spec
+    whose key cannot match a plan key (the ESTABLISH
+    EstablishTargetKey resolves through the plan's own bindings)
+    falls back to the first unused pair of the same
+    (object_kind, domain), preserving the previous behaviour
+    there."""
+    pairs = list(zip(effect_refs, plan_events))
+    used = [False] * len(pairs)
+    ordered = []
+    for spec in lock_specs:
+        s_kind, s_domain, s_key = spec[0], spec[1], spec[3]
+        chosen = None
+        if command_kind != "ESTABLISH_MAINLINE":
+            for idx, (effect, _event) in enumerate(pairs):
+                if used[idx] or effect[0] != s_kind or \
+                        effect[1] != s_domain:
+                    continue
+                if _spec_norm(effect[3]) == s_key:
+                    chosen = idx
+                    break
+        if chosen is None:
+            for idx, (effect, _event) in enumerate(pairs):
+                if not used[idx] and effect[0] == s_kind and \
+                        effect[1] == s_domain:
+                    chosen = idx
+                    break
+        if chosen is None:
+            return tuple(effect_refs), tuple(plan_events)
+        used[chosen] = True
+        ordered.append(pairs[chosen])
+    return (tuple(effect for effect, _event in ordered),
+            tuple(event for _effect, event in ordered))
+
+
 def apply_write_set(service, *, draft, approval, executor) -> dict:
     """SS7.3 main-transaction write set.  Runs inside the caller's
     environment-lock transaction; Slice2Blocked raised during the
@@ -1982,6 +2119,7 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
     state = _reduce(store, binding.binding_digest)
     ctx = {
         "store": store, "binding_digest": binding.binding_digest,
+        "environment_kind": binding.environment_kind,
         "typed": typed, "state": state,
         "business_date": business_date,
         "cmd_applied_at": cmd_applied_at,
@@ -2009,6 +2147,8 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
             "EFFECT_SET_MISMATCH",
             f"SS2.11.1:plan effects {len(effect_refs)} != W_lock "
             f"{len(lock_specs)}")
+    effect_refs, plan_events = _pair_plan_to_specs(
+        lock_specs, effect_refs, plan_events, command_kind=kind)
     # Fix round 2 group 2: the binding now compares the design
     # expected_key itself (the ESTABLISH EstablishTargetKey resolves
     # through the plan's own binding to the real ObjectKey), the
@@ -2546,7 +2686,97 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _validate_registry_baseline(store, binding, *, spec, scope_spec):
+def source_asset_content_digest(source_ref, identities) -> str:
+    """Content digest of a source asset's historical-identity
+    enumeration (fix round 3 item 4): the digest a baseline spec
+    binds in source_digests for the asset named source_ref.  The
+    registrar recomputes it from the enumeration the port
+    resolves, so a caller's claimed digest is verified against
+    the asset content, never trusted."""
+    normalized = tuple(sorted(
+        ((ident["mainline_id"], ident["identity_cycle_id"],
+          ident.get("identity_status"),
+          tuple(ident.get("canonical_member_root_ids") or ()))
+         for ident in identities),
+        key=lambda item: (item[0], item[1])))
+    return sha256_hex(canonical_encode(
+        ("SourceAssetEnumeration", source_ref, normalized)))
+
+
+def _record_fact_key(domain, record):
+    """The SourceFactBody (object_kind, domain, object_key,
+    object_id) a baseline record must be attested by."""
+    kind = record.get("record_kind")
+    if kind == "REGISTRY_RECORD":
+        return (kind, domain, (record["mainline_id"],),
+                record["mainline_id"])
+    if kind == "SCOPE_RECORD":
+        return (kind, domain, (record["mainline_id"],),
+                record["scope_version"])
+    if kind == "ROLE_TENURE":
+        return (kind, domain,
+                (record["mainline_id"], record["identity_cycle_id"],
+                 record["role_type"]),
+                record["role_record_id"])
+    if kind == "POOL_QUALIFICATION_RECORD":
+        return (kind, domain,
+                (record["stock_id"], record["domain_type"],
+                 record["domain_id"], record["path_id"]),
+                record["qualification_segment_id"])
+    raise CmdContractError(
+        f"SS2.14:no SourceFactBody key derivation for record_kind "
+        f"{kind!r} in {domain}; fail-closed")
+
+
+def _validate_source_facts(domain, spec):
+    """SS2.14 SourceFactBody pairing for one baseline domain
+    (design L1583; fix round 3 item 5).  For CONSTRUCTED_RECORDS
+    the source_fact_bodies must pair with the baseline records
+    as a multiset on (object_kind, domain, object_key,
+    object_id, full typed_body): two records of one mainline in
+    different identity cycles share a fact key, so key-only
+    pairing folds them and lets one record go unattested.
+    Every body_digest must recompute from its typed_body.  For
+    every other baseline kind the facts must be empty."""
+    facts = spec.get("source_fact_bodies") or []
+    if spec.get("kind") != "CONSTRUCTED_RECORDS":
+        if facts:
+            raise CmdContractError(
+                f"SS2.14:{domain} source_fact_bodies must be "
+                "empty unless the baseline kind is "
+                "CONSTRUCTED_RECORDS")
+        return
+    expected = []
+    for record in spec.get("records") or []:
+        expected.append((
+            _record_fact_key(domain, record),
+            canonical_encode(_spec_norm(_payload_mapping(record)))))
+    seen = []
+    for fact in facts:
+        fact_key = (fact["object_kind"], fact["domain"],
+                    tuple(fact["object_key"]), fact["object_id"])
+        fact_body = _payload_mapping(fact["typed_body"])
+        recomputed = sha256_hex(canonical_encode(tuple(
+            sorted((k, _spec_norm(v))
+                   for k, v in fact_body.items()))))
+        if fact["body_digest"] != recomputed:
+            raise CmdContractError(
+                f"SS2.14:{domain} SourceFactBody {fact_key} "
+                "body_digest does not recompute from its "
+                "typed_body")
+        seen.append((fact_key, canonical_encode(
+            _spec_norm(fact_body))))
+    if sorted(seen) != sorted(expected):
+        raise CmdContractError(
+            f"SS2.14:{domain} source_fact_bodies must pair 1:1 "
+            "with the baseline records on (object_kind, "
+            "object_key, object_id, typed_body); facts="
+            f"{sorted(k for k, _b in seen)} records="
+            f"{sorted(k for k, _b in expected)}")
+
+
+def _validate_registry_baseline(store, binding, *, spec, scope_spec,
+                                source_port=None):
     """SS2.14 five-point completeness verification for the identity
     baseline (fix round item 5).  Raises CmdContractError on any
     failure; returns the normalised payload pieces."""
@@ -2607,12 +2837,48 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec):
     non_live_keys = {
         (r["mainline_id"], r["identity_cycle_id"])
         for r in records if r.get("is_live") is False}
-    # Fix round 2 group 3: H_source_enum is DERIVED from the
-    # entries' own source bindings, never taken from the caller's
-    # self-report; a caller-supplied source_enum_keys is verified
-    # against the derived set, not trusted.
-    source_enum_keys = {
-        (e["mainline_id"], e["identity_cycle_id"]) for e in entries}
+    # Fix round 3 item 4: H_source_enum is the enumeration of
+    # the bound source assets THEMSELVES, resolved through the
+    # source-asset enumeration port injected into the service --
+    # a spec-external source (design L1614 / L1617-1619).  The
+    # round-2 shape derived it from the entries' own bindings,
+    # which made the bijection an identity that could never
+    # fire: a caller deleting one historical identity from the
+    # records, the entries and the reported set in lockstep
+    # passed undetected.  No port bound, an unresolvable ref,
+    # or a content digest that does not recompute from the
+    # resolved asset all fail closed.
+    if source_port is None:
+        raise CmdContractError(
+            "SS2.14:no source-asset enumeration port is bound "
+            "to the service; H_source_enum cannot be verified "
+            "against a spec-external source and initialization "
+            "fails closed (five-point check 1)")
+    attested = {}
+    for ref in source_refs:
+        asset = source_port(ref, digest_by_ref[ref])
+        if asset is None:
+            raise CmdContractError(
+                f"SS2.14:source asset {ref} cannot be resolved "
+                "through the enumeration port; fail-closed "
+                "(five-point check 1)")
+        identities = asset.get("historical_identities") or ()
+        if source_asset_content_digest(ref, identities) != \
+                digest_by_ref[ref]:
+            raise CmdContractError(
+                f"SS2.14:source asset {ref} content does not "
+                "recompute to the bound source_digest; "
+                "fail-closed (five-point check 1)")
+        for ident in identities:
+            ident_key = (ident["mainline_id"],
+                         ident["identity_cycle_id"])
+            if ident_key in attested:
+                raise CmdContractError(
+                    f"SS2.14:the bound source assets enumerate "
+                    f"{ident_key} twice; fail-closed "
+                    "(five-point check 1)")
+            attested[ident_key] = (ref, ident)
+    source_enum_keys = set(attested)
     if spec.get("source_enum_keys") is not None:
         reported_keys = {
             tuple(k) for k in spec["source_enum_keys"]}
@@ -2620,7 +2886,7 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec):
             raise CmdContractError(
                 "SS2.14:caller-reported source_enum_keys "
                 f"{sorted(reported_keys)} do not equal the set "
-                f"derived from the entries' source bindings "
+                f"enumerated by the bound source assets "
                 f"{sorted(source_enum_keys)} (five-point check 1; "
                 "the report is verified, never trusted)")
     if seen_keys != non_live_keys | source_enum_keys:
@@ -2638,6 +2904,16 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec):
     records_by_key = {
         (r["mainline_id"], r["identity_cycle_id"]): r
         for r in records}
+    # Fix round 3 item 3: the record-side identity_status closed
+    # set (the entry side is checked above).
+    for record in records:
+        if record.get("identity_status") not in (
+                "confirmed", "void_duplicate", None):
+            raise CmdContractError(
+                "SS2.14:REGISTRY baseline record identity_status "
+                "outside the closed set {confirmed, "
+                "void_duplicate, None} (five-point check 1, "
+                "status closed set)")
     for entry in entries:
         entry_key = (entry["mainline_id"],
                      entry["identity_cycle_id"])
@@ -2656,56 +2932,47 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec):
                 "source-attested member_root_ids of its backing "
                 "baseline record element-for-element (five-point "
                 "check 1, source attestation)")
-    # SourceFactBody pairing (SS2.14, fix round 2 group 3): for
-    # CONSTRUCTED_RECORDS the source_fact_bodies must pair 1:1 with
-    # the baseline records on (object_kind, object_key, object_id),
-    # each typed_body exactly the record body and each body_digest
-    # recomputing from it; for every other kind they must be empty.
-    facts = spec.get("source_fact_bodies") or []
-    if spec.get("kind") == "CONSTRUCTED_RECORDS":
-        expected_facts = {}
-        for record in records:
-            fact_key = (record["record_kind"],
-                        "REGISTRY_LIVE_IDENTITY",
-                        (record["mainline_id"],),
-                        record["mainline_id"])
-            expected_facts[fact_key] = record
-        seen_facts = {}
-        for fact in facts:
-            fact_key = (fact["object_kind"], fact["domain"],
-                        tuple(fact["object_key"]),
-                        fact["object_id"])
-            if fact_key in seen_facts:
-                raise CmdContractError(
-                    f"SS2.14:duplicate SourceFactBody key "
-                    f"{fact_key}")
-            seen_facts[fact_key] = fact
-            fact_body = _payload_mapping(fact["typed_body"])
-            recomputed = sha256_hex(canonical_encode(tuple(
-                sorted((k, _spec_norm(v))
-                       for k, v in fact_body.items()))))
-            if fact["body_digest"] != recomputed:
-                raise CmdContractError(
-                    f"SS2.14:SourceFactBody {fact_key} body_digest "
-                    "does not recompute from its typed_body")
-        if set(seen_facts) != set(expected_facts):
+        # Fix round 3 item 3: entry status must equal the
+        # backing record's status -- a void entry paired with a
+        # confirmed record would otherwise slip a UB-06-barred
+        # identity past the restart gate on the record's say-so.
+        if backing.get("identity_status") != \
+                entry.get("identity_status"):
             raise CmdContractError(
-                "SS2.14:source_fact_bodies must pair 1:1 with the "
-                f"baseline records; facts={sorted(seen_facts)} "
-                f"records={sorted(expected_facts)}")
-        for fact_key, fact in seen_facts.items():
-            if canonical_encode(_spec_norm(_payload_mapping(
-                    fact["typed_body"]))) != canonical_encode(
-                    _spec_norm(_payload_mapping(
-                        expected_facts[fact_key]))):
-                raise CmdContractError(
-                    f"SS2.14:SourceFactBody {fact_key} typed_body "
-                    "is not exactly the paired baseline record "
-                    "body")
-    elif facts:
-        raise CmdContractError(
-            "SS2.14:source_fact_bodies must be empty unless the "
-            "baseline kind is CONSTRUCTED_RECORDS")
+                f"SS2.14:historical entry {entry_key} "
+                "identity_status does not equal the "
+                "identity_status of its backing baseline record "
+                "(five-point check 1, status pairing)")
+        # Fix round 3 item 4: the entry must be enumerated by
+        # the very source asset it binds, with the attested
+        # roots and status -- caller data (entries and records
+        # alike) can no longer certify itself.
+        _att = attested.get(entry_key)
+        if _att is None or _att[0] != entry["source_ref"]:
+            raise CmdContractError(
+                f"SS2.14:historical entry {entry_key} is not "
+                "enumerated by the source asset it binds "
+                f"({entry['source_ref']}); fail-closed "
+                "(five-point check 1, source enumeration)")
+        if tuple(_att[1].get("canonical_member_root_ids")
+                 or ()) != entry["canonical_member_root_ids"]:
+            raise CmdContractError(
+                f"SS2.14:historical entry {entry_key} "
+                "canonical_member_root_ids do not equal the "
+                "source-asset attested roots element-for-element "
+                "(five-point check 1, source enumeration)")
+        if _att[1].get("identity_status") != \
+                entry.get("identity_status"):
+            raise CmdContractError(
+                f"SS2.14:historical entry {entry_key} "
+                "identity_status does not equal the source-asset "
+                "attested status (five-point check 1, source "
+                "enumeration)")
+    # SourceFactBody pairing (SS2.14; fix round 3 item 5:
+    # the pairing lives in _validate_source_facts, pairs on key
+    # AND full body, and runs for every domain -- the registrar
+    # invokes it for the other six domains in its domain loop).
+    _validate_source_facts("REGISTRY_LIVE_IDENTITY", spec)
     # Point 3: entry cycle keys differ from every Live cycle key,
     # and baseline Live identities are pairwise Root-disjoint via
     # the cross-baseline LIVE_SCOPE pairing.
@@ -2859,7 +3126,9 @@ def register_initialization_baselines(service, *, actor, run_scope,
                 "historical_identity_root_sets to be non-None")
         entries = _validate_registry_baseline(
             store, binding, spec=registry_spec,
-            scope_spec=domain_specs["LIVE_SCOPE"])
+            scope_spec=domain_specs["LIVE_SCOPE"],
+            source_port=getattr(
+                service, "_source_asset_port", None))
         # SAME_DAY first: its real baseline_id is the one and only
         # role_baseline_id the PRIOR domain may bind.
         ordered = ["SAME_DAY_ROLE_AS_OF_T"] + [
@@ -2875,6 +3144,15 @@ def register_initialization_baselines(service, *, actor, run_scope,
                 raise CmdContractError(
                     f"SS2.14:baseline_kind {kind!r} outside the "
                     "four-value closed set")
+            # Fix round 3 item 5: DERIVED_SHARED_BASELINE is the
+            # PRIOR_ROLE_T_MINUS_1 shape only (design C6.2); any
+            # other domain claiming it is refused.
+            if kind == "DERIVED_SHARED_BASELINE" and \
+                    domain != "PRIOR_ROLE_T_MINUS_1":
+                raise CmdContractError(
+                    "SS2.14:DERIVED_SHARED_BASELINE is reserved "
+                    f"for PRIOR_ROLE_T_MINUS_1; domain {domain} "
+                    "may not claim it")
             records = list(spec.get("records") or [])
             # SS2.14 (fix round 2 group 3): kind / records
             # consistency -- VERIFIED_LEGAL_EMPTY, UNKNOWN_INITIAL
@@ -2903,6 +3181,22 @@ def register_initialization_baselines(service, *, actor, run_scope,
                     "attestation (VERIFIED or UNKNOWN); a missing "
                     "coverage is refused, never defaulted to "
                     "VERIFIED")
+            # Fix round 3 item 5: an UNKNOWN_INITIAL spec may not
+            # attest its own coverage as VERIFIED -- an unknown
+            # initial state cannot verify its own enumeration.
+            if kind == "UNKNOWN_INITIAL" and \
+                    enumeration_status == "VERIFIED":
+                raise CmdContractError(
+                    "SS2.14:UNKNOWN_INITIAL baseline for "
+                    f"{domain} may not attest coverage VERIFIED; "
+                    "an unknown initial state cannot verify its "
+                    "own enumeration")
+            # Fix round 3 item 5: SourceFactBody pairing runs
+            # for every domain, not only REGISTRY (design
+            # L1583); REGISTRY's runs inside
+            # _validate_registry_baseline above.
+            if domain != "REGISTRY_LIVE_IDENTITY":
+                _validate_source_facts(domain, spec)
             baseline_id = _uid("base")
             baseline_ids[domain] = baseline_id
             payload = {
@@ -3062,8 +3356,13 @@ def _full_reduction_preview_digest(store, binding_digest,
     for row in store.fetch_rows(
             "initialization_baseline",
             {"environment_binding_digest": binding_digest}):
+        # Fix round 3 item 6: bind the baseline PAYLOAD itself,
+        # not only the baseline_digest column -- a tamper that
+        # rewrites baseline_payload while leaving the digest
+        # column untouched must move this preview.
         parts.append(("BASELINE", row["snapshot_domain"],
-                      row["baseline_digest"]))
+                      row["baseline_digest"],
+                      _spec_norm(row["baseline_payload"])))
     events = store.fetch_rows(
         "domain_event_ledger",
         {"environment_binding_digest": binding_digest})
@@ -3084,9 +3383,14 @@ def _full_reduction_preview_digest(store, binding_digest,
         envelope = row["snapshot"]
         if envelope.get("ledger_as_of") and \
                 envelope["ledger_as_of"] <= watermark_iso:
+            # Fix round 3 item 6: bind the full envelope body,
+            # not only the content_digest column -- a tamper
+            # that rewrites the envelope's records while leaving
+            # the column untouched must move this preview.
             parts.append(("SNAPSHOT", row["snapshot_domain"],
                           row["snapshot_version"],
-                          row["content_digest"]))
+                          row["content_digest"],
+                          _spec_norm(envelope)))
     parts.sort(key=lambda p: canonical_encode(_spec_norm(p)))
     return sha256_hex(canonical_encode(tuple(parts)))
 

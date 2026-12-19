@@ -40,6 +40,8 @@ class SpecDerivationTest(unittest.TestCase):
             kinds, ("ROLE_TENURE", "ROLE_TENURE", "ROLE_CHANGE_EVENT"))
 
     _EXIT_CTX = {
+        "environment_binding": "binding-test-exit",
+        "command_id": "cmd-test-exit",
         "identity_cycle_id": "ml-a:cycle-1",
         "current_registry_body": {
             "record_kind": "REGISTRY_RECORD", "mainline_id": "ml-a",
@@ -81,6 +83,22 @@ class SpecDerivationTest(unittest.TestCase):
         self.assertEqual(specs[3]["domain"], "REGISTRY_LIVE_IDENTITY")
         self.assertIn("intermediate_state_id",
                       specs[3]["lock_derived_keys"])
+        # Fix round 3 item 2: the intermediate spec body carries
+        # the full planner field set (design lines 1121-1122
+        # draft columns), not the former 8-field subset.
+        body3 = dict(specs[3]["typed_body"])
+        self.assertEqual(body3["environment_binding"],
+                         "binding-test-exit")
+        self.assertEqual(body3["lineage_root_command_ref"],
+                         "cmd-test-exit")
+        self.assertEqual(
+            body3["affected_consumer_scopes"],
+            ({"domain": "ACTIVE_POOL_T_MINUS_1",
+              "mainline_id": "ml-a",
+              "identity_cycle_id": "ml-a:cycle-1"},))
+        self.assertIsNone(body3["created_at"])
+        self.assertIsNone(body3["origin_correction_command_ref"])
+        self.assertIsNone(body3["registration_digest"])
         # Fix round 2 group 2: the exit event key carries the
         # identity cycle (SS2.2.0 ObjectKey shape).
         self.assertEqual(

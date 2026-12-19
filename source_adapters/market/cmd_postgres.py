@@ -1208,6 +1208,20 @@ class CmdLedgerStore:
                     f"ON {pcr} (environment_binding_digest, "
                     f"result_set_ref, "
                     f"COALESCE(snapshot_domain, '__LEDGER_ONLY__'))")
+                # Fix round 3 item 7: the index above still
+                # leaves result_set_ref itself NULL-distinct, so
+                # two readback rows with result_set_ref NULL in
+                # one environment could both be inserted.  Close
+                # the leg with a COALESCE on result_set_ref under
+                # a NEW index name -- redefining the existing
+                # name would be silently skipped by
+                # IF NOT EXISTS on already-created schemas.
+                cursor.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS "
+                    f"post_commit_readback_env_resultset2_domain_nnd_idx "
+                    f"ON {pcr} (environment_binding_digest, "
+                    f"COALESCE(result_set_ref, '__NO_RESULT_SET__'), "
+                    f"COALESCE(snapshot_domain, '__LEDGER_ONLY__'))")
                 cursor.execute(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS "
                     f"snapshot_version_registry_env_domain_date_basis_rev_nnd_idx "
