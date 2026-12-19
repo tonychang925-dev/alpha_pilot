@@ -523,6 +523,28 @@ def _check_refs_shape(value, field_name: str) -> None:
                 f"got {element!r} (SS3.1, round-5 group 6/8)")
 
 
+def _persisted_theme_root_set(value) -> tuple:
+    """Fix round 12 item 2: a PERSISTED theme Root set
+    (queue_theme_registration.root_identity_refs) read by the
+    enqueue conflict scan.  An EMPTY set is legal here -- a
+    non-ESTABLISH enqueue registers its theme with no Roots --
+    so the non-empty _root_id_tuple must NOT be reused; what
+    fails closed is a value that is not a list / tuple of id
+    strings at all: a bare string would unpack into one-letter
+    roots (every intersection empty, ROOT_CONFLICT silently
+    erased) and a non-string element is not a Root id.  The
+    element discipline is _check_refs_shape, the same
+    non-empty-string rule the enqueue entry applies to this
+    call's own Root set.  A missing / None field keeps the
+    historical empty-set reading of the bare ``or []`` this
+    replaces."""
+    if value is None:
+        return ()
+    _check_refs_shape(
+        value, "queue_theme_registration.root_identity_refs")
+    return tuple(value)
+
+
 def _redacted_identity_row(row: dict) -> dict:
     """Round-4 group 1: an identity REPLAY return never carries the
     row's identity_registration_id.  Round 3 gated the replay but
@@ -2225,7 +2247,8 @@ class CmdChainService:
                          self._binding.binding_digest})
                     mine = set(root_identity_refs)
                     if not any(mine.intersection(
-                            other["root_identity_refs"] or [])
+                            _persisted_theme_root_set(
+                                other["root_identity_refs"]))
                             for other in others):
                         raise CmdContractError(
                             "themeless replay refused: this call's "
@@ -2259,7 +2282,8 @@ class CmdChainService:
                     mine = set(root_identity_refs)
                     for other in others:
                         if mine.intersection(
-                                other["root_identity_refs"] or []):
+                                _persisted_theme_root_set(
+                                    other["root_identity_refs"])):
                             diagnostics.append("ROOT_CONFLICT")
                             break
                 if "ROOT_CONFLICT" in diagnostics:
@@ -2289,7 +2313,8 @@ class CmdChainService:
                 # unconditionally, so an enqueue carrying a
                 # different (even disjoint) Root set was answered
                 # with the old theme's generation.
-                if set(theme["root_identity_refs"] or []) != \
+                if set(_persisted_theme_root_set(
+                        theme["root_identity_refs"])) != \
                         set(root_identity_refs):
                     raise CmdContractError(
                         "enqueue Root set does not match the "
@@ -2329,7 +2354,8 @@ class CmdChainService:
                         if other["theme_id"] == theme_id:
                             continue
                         if mine.intersection(
-                                other["root_identity_refs"] or []):
+                                _persisted_theme_root_set(
+                                    other["root_identity_refs"])):
                             if "ROOT_CONFLICT" not in diagnostics:
                                 diagnostics.append("ROOT_CONFLICT")
                             break
@@ -3220,14 +3246,29 @@ class CmdChainService:
                 # planner handling is unchanged).
                 from core.contracts.cmd import _payload_mapping
                 from engines.cmd_engine.write_set import (
-                    evaluate_root_grid)
+                    _root_id_tuple, evaluate_root_grid)
                 _typed = _payload_mapping(
                     payload.get("typed_payload") or ())
-                _roots = _typed.get("root_identity_refs") or \
-                    _typed.get("restart_root_ids") or ()
+                # Fix round 12 item 1 (the fifth leg): the queue
+                # Root set is read by the one Root-set reader,
+                # exactly as the approved-pending leg since
+                # round 11.  The old truthiness chain normalised
+                # a tampered [] to () -- and a bare string into
+                # one-letter roots -- so the grid classified NEW
+                # and the approval-entry HELD_UB17 /
+                # UNKNOWN_BLOCKED refusal was silently erased
+                # while the approval burned.  A gated draft
+                # legally declares a non-empty Root set, so a
+                # draft declaring NO Root field at all fails
+                # closed here too.
+                _roots = _typed.get("root_identity_refs")
+                if _roots is None:
+                    _roots = _typed.get("restart_root_ids")
                 _verdict = evaluate_root_grid(
                     self._store, self._binding.binding_digest,
-                    root_refs=tuple(_roots),
+                    root_refs=_root_id_tuple(
+                        _roots,
+                        "the approval-entry queue Root set"),
                     exclude_command_id=command_id,
                     exclude_group_id=draft["command_group_id"])
                 if _verdict["status"] in (

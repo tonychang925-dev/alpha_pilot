@@ -5597,6 +5597,315 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "UB-17 block (round 11)")
     _set_pending_roots11(["root-p11"])
 
+    # =====================================================================
+    # Slice-2 fix round 12 (Mira #15 7868773414): the two
+    # remaining persisted Root-set readers in ledger_service.
+    #   1. The APPROVAL entry read the queue Root set off the
+    #      persisted draft typed_payload through a truthiness
+    #      chain + bare tuple() -- a tampered [] normalised to
+    #      (), a bare string unpacked into one-letter roots, the
+    #      grid classified NEW and the approval burned over the
+    #      HELD_UB17 / UNKNOWN_BLOCKED refusal.  It now reads
+    #      through _root_id_tuple, exactly like the
+    #      approved-pending leg since round 11.
+    #   2. The enqueue conflict scan read PERSISTED theme Root
+    #      sets (queue_theme_registration.root_identity_refs)
+    #      with no shape guard: a string tamper unpacked into
+    #      characters, every intersection came back empty and
+    #      ROOT_CONFLICT was silently erased.  The guard allows
+    #      a legal EMPTY set (a non-ESTABLISH theme registers
+    #      with no Roots) and refuses only strings / non-string
+    #      elements.
+    # =====================================================================
+    def _expect_plain_contract_error12(fn, label, detail,
+                                       must_contain=None):
+        try:
+            fn()
+        except CmdContractError as exc:
+            if type(exc) is not CmdContractError:
+                raise AssertionError(
+                    f"{label}: expected a plain CmdContractError, "
+                    f"got {type(exc).__name__}: {exc!r}")
+            if must_contain is not None and \
+                    must_contain not in str(exc):
+                raise AssertionError(
+                    f"{label}: error does not contain "
+                    f"{must_contain!r}: {exc!r}")
+            results.append((label, "OK", detail))
+            return
+        except Exception as exc:  # noqa: BLE001 - bare-type audit
+            raise AssertionError(
+                f"{label}: bare {type(exc).__name__} escaped "
+                f"instead of CmdContractError: {exc!r}")
+        raise AssertionError(
+            f"{label}: expected CmdContractError, none raised")
+
+    # -- round-12 part 1: the approval entry (fifth leg) ------
+    _prop12 = svc7.register_proposal(**system_proposal7(
+        "prop-f12-approve", "PROPOSE_NEW_MAINLINE", "M08", "c",
+        identity_classification="FIRST_TIME",
+        recommendation_action="PROPOSE_NEW_MAINLINE",
+        target_identity_key="ml-f12"))
+    _enq12 = svc7.enqueue(
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_ref=_prop12["registration_id"], proposal_version=1,
+        proposal_digest="c" * 64, actor=builder7,
+        root_identity_refs=("root-t1",))
+    _review12 = svc7.submit_review(
+        proposal_ref=_prop12["registration_id"], proposal_version=1,
+        proposal_digest="c" * 64, decision="CONFIRMED",
+        reviewer=analyst7, evidence_refs=("ev-f12-approve",))
+    _exp12, _row54_12 = _expectations7(
+        "ESTABLISH_MAINLINE", False, False)
+    svc7.register_draft(
+        draft_fields=_signed_fields7(_fields(
+            command_id="cmd-f12-approve",
+            command_kind="ESTABLISH_MAINLINE",
+            queue_version_id=_enq12["queue_version_id"],
+            proposal_ref=_prop12["registration_id"],
+            proposal_version=1, proposal_digest="c" * 64,
+            submitter=builder7, binding=binding7,
+            target_domain=_row54_12.target_domain,
+            affected_domains=_row54_12.affected_domains,
+            review_ref=_review12["review_id"],
+            typed_payload=_with_scope_defaults(
+                "ESTABLISH_MAINLINE", (
+                    ("root_identity_refs", ("root-t1",)),
+                    ("member_root_ids", ("root-t1",)),
+                    ("member_stock_ids", ("000111.SZ",)),
+                    ("mainline_id", "ml-f12"),
+                    ("evidence_refs", ("ev-f12-approve",)))),
+            companion_expectations=_exp12,
+            target_identity_key="ml-f12")),
+        builder=builder7)
+    _expect_plain_contract_error12(
+        lambda: svc7.approve(command_id="cmd-f12-approve",
+                             owner=approver7, decision="APPROVED"),
+        "slice2-fix12-approve-legal-held",
+        "an untampered ESTABLISH draft whose Root set meets "
+        "the baseline Live Scope is refused at the approval "
+        "entry with HELD_UB17 (round 12 legal control)",
+        must_contain="HELD_UB17")
+    assert store7.fetch_one(
+        "owner_approval_record",
+        {"command_id": "cmd-f12-approve"}) is None
+
+    def _set_approve_typed12(typed):
+        from psycopg2.extras import Json as _Json12
+        rows = store7.fetch_rows(
+            "command_draft", {"command_id": "cmd-f12-approve"})
+        assert len(rows) == 1, rows
+        payload = rows[0]["payload"]
+        if isinstance(payload, list):
+            payload = {k: v for k, v in payload}
+        payload = dict(payload or {})
+        if typed is None:
+            payload.pop("typed_payload", None)
+        else:
+            payload["typed_payload"] = typed
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("command_draft")} '
+                    "SET payload = %s WHERE command_id = %s",
+                    (_Json12(payload), "cmd-f12-approve"))
+
+    _set_approve_typed12({"root_identity_refs": []})
+    _expect_plain_contract_error12(
+        lambda: svc7.approve(command_id="cmd-f12-approve",
+                             owner=approver7, decision="APPROVED"),
+        "slice2-fix12-approve-roots-empty",
+        "a persisted draft whose declared Root set was "
+        "tampered to [] is refused with a plain "
+        "CmdContractError at the approval entry, never "
+        "normalised to () and approved over the HELD_UB17 "
+        "refusal (round 12)",
+        must_contain="approval-entry")
+    assert store7.fetch_one(
+        "owner_approval_record",
+        {"command_id": "cmd-f12-approve"}) is None
+    _set_approve_typed12({"root_identity_refs": "root-t1"})
+    _expect_plain_contract_error12(
+        lambda: svc7.approve(command_id="cmd-f12-approve",
+                             owner=approver7, decision="APPROVED"),
+        "slice2-fix12-approve-roots-string",
+        "a persisted draft whose declared Root set was "
+        "tampered to a bare string is refused with a plain "
+        "CmdContractError at the approval entry, never "
+        "unpacked into one-letter roots and approved over "
+        "the HELD_UB17 refusal (round 12)",
+        must_contain="approval-entry")
+    assert store7.fetch_one(
+        "owner_approval_record",
+        {"command_id": "cmd-f12-approve"}) is None
+    _set_approve_typed12({"mainline_id": "ml-f12"})
+    _expect_plain_contract_error12(
+        lambda: svc7.approve(command_id="cmd-f12-approve",
+                             owner=approver7, decision="APPROVED"),
+        "slice2-fix12-approve-roots-missing",
+        "a persisted gated draft declaring NO Root field at "
+        "all is refused with a plain CmdContractError at the "
+        "approval entry -- a gated draft legally declares a "
+        "non-empty Root set (round 12)",
+        must_contain="approval-entry")
+    assert store7.fetch_one(
+        "owner_approval_record",
+        {"command_id": "cmd-f12-approve"}) is None
+    results.append((
+        "slice2-fix12-approve-draft-unburned", "OK",
+        "all three approval-entry tamper forms wrote no "
+        "approval record; the draft stays DRAFT (round 12)"))
+
+    # -- round-12 part 2: the enqueue conflict scan -----------
+    def _enqueue12(pid, digest_ch, target, roots):
+        prop = svc7.register_proposal(**system_proposal7(
+            pid, "PROPOSE_NEW_MAINLINE", "M08", digest_ch,
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key=target))
+        return svc7.enqueue(
+            command_kind="ESTABLISH_MAINLINE",
+            proposal_ref=prop["registration_id"],
+            proposal_version=1, proposal_digest=digest_ch * 64,
+            actor=builder7, root_identity_refs=roots), prop
+
+    def _theme_row12(theme_id):
+        rows = store7.fetch_rows(
+            "queue_theme_registration", {"theme_id": theme_id})
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    def _tamper_theme_roots12(theme_id, value):
+        from psycopg2.extras import Json as _Json12
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("queue_theme_registration")} '
+                    "SET root_identity_refs = %s "
+                    "WHERE theme_id = %s",
+                    (_Json12(value), theme_id))
+
+    _enq_t1, _prop_t1 = _enqueue12(
+        "prop-f12-t1", "d", "ml-f12-t1",
+        ("root-f12a", "root-f12x"))
+    _theme_t1 = _enq_t1["theme_id"]
+    assert _theme_t1 is not None, _enq_t1
+    _enq_conf, _prop_conf = _enqueue12(
+        "prop-f12-t2", "e", "ml-f12-t2",
+        ("root-f12a", "root-f12y"))
+    assert _enq_conf["theme_id"] is None and \
+        _enq_conf["state"] == "HELD_FOR_REVIEW", _enq_conf
+    results.append((
+        "slice2-fix12-enqueue-conflict-legal", "OK",
+        "an untampered registered theme still holds a "
+        "partially-overlapping enqueue ROOT_CONFLICT / "
+        "HELD_FOR_REVIEW with theme_id None (round 12 legal "
+        "control)"))
+    # themeless replay leg (2228): replay the held proposal
+    # while the conflicting theme's persisted roots are a
+    # bare string -- the fresh-conflict re-check must hit the
+    # shape guard, not an empty character intersection.
+    _tamper_theme_roots12(_theme_t1, "root-f12a")
+    _expect_plain_contract_error12(
+        lambda: svc7.enqueue(
+            command_kind="ESTABLISH_MAINLINE",
+            proposal_ref=_prop_conf["registration_id"],
+            proposal_version=1, proposal_digest="e" * 64,
+            actor=builder7,
+            root_identity_refs=("root-f12a", "root-f12y")),
+        "slice2-fix12-enqueue-themeless-string-tamper",
+        "a themeless replay whose conflicting theme carries "
+        "a bare-string persisted Root set is refused with a "
+        "plain CmdContractError from the conflict-scan shape "
+        "guard, never an empty character intersection that "
+        "dissolves the conflict (round 12)",
+        must_contain="queue_theme_registration")
+    _tamper_theme_roots12(_theme_t1, ["root-f12a", "root-f12x"])
+    # fresh-theme intersection leg (2262)
+    _tamper_theme_roots12(_theme_t1, "root-f12a")
+    _expect_plain_contract_error12(
+        lambda: _enqueue12(
+            "prop-f12-t3", "f", "ml-f12-t3",
+            ("root-f12a", "root-f12z")),
+        "slice2-fix12-enqueue-intersect-string-tamper",
+        "a fresh enqueue intersecting a theme whose "
+        "persisted Root set was tampered to a bare string is "
+        "refused with a plain CmdContractError from the "
+        "conflict-scan shape guard, never classified "
+        "conflict-free by a character intersection (round 12)",
+        must_contain="queue_theme_registration")
+    _tamper_theme_roots12(_theme_t1, ["root-f12a", "root-f12x"])
+    # equal-set leg (2292): replay the theme's own proposal
+    _tamper_theme_roots12(_theme_t1, "root-f12a")
+    _expect_plain_contract_error12(
+        lambda: svc7.enqueue(
+            command_kind="ESTABLISH_MAINLINE",
+            proposal_ref=_prop_t1["registration_id"],
+            proposal_version=1, proposal_digest="d" * 64,
+            actor=builder7,
+            root_identity_refs=("root-f12a", "root-f12x")),
+        "slice2-fix12-enqueue-equalset-string-tamper",
+        "replaying a theme's own proposal while its "
+        "persisted Root set is a bare string is refused by "
+        "the conflict-scan shape guard itself, not by a "
+        "character-set mismatch downstream (round 12)",
+        must_contain="queue_theme_registration")
+    _tamper_theme_roots12(_theme_t1, ["root-f12a", "root-f12x"])
+    # theme-exists intersection leg (2332): a second theme
+    # whose persisted Root set is first tampered to a LEGAL
+    # intersecting list (the scan must find the conflict),
+    # then to a bare string (the scan must hit the guard).
+    _enq_t2, _prop_t2 = _enqueue12(
+        "prop-f12-t4", "0", "ml-f12-t4", ("root-f12b",))
+    _theme_t2 = _enq_t2["theme_id"]
+    assert _theme_t2 is not None, _enq_t2
+    _tamper_theme_roots12(_theme_t2, ["root-f12a"])
+    _enq_t5, _prop_t5 = _enqueue12(
+        "prop-f12-t5", "1", "ml-f12-t1",
+        ("root-f12a", "root-f12x"))
+    assert _enq_t5["theme_id"] == _theme_t1 and \
+        _enq_t5["state"] == "HELD_FOR_REVIEW", _enq_t5
+    results.append((
+        "slice2-fix12-enqueue-exists-intersect-legal", "OK",
+        "the theme-exists conflict scan finds a conflict "
+        "against another theme whose persisted Root set was "
+        "tampered to a legal intersecting list; the enqueue "
+        "is held on the first theme (round 12 legal "
+        "control)"))
+    _tamper_theme_roots12(_theme_t2, "root-f12a")
+    _expect_plain_contract_error12(
+        lambda: _enqueue12(
+            "prop-f12-t6", "2", "ml-f12-t1",
+            ("root-f12a", "root-f12x")),
+        "slice2-fix12-enqueue-exists-intersect-string-tamper",
+        "the theme-exists conflict scan refuses a plain "
+        "CmdContractError when ANOTHER theme's persisted "
+        "Root set is a bare string, never an empty character "
+        "intersection (round 12)",
+        must_contain="queue_theme_registration")
+    _tamper_theme_roots12(_theme_t2, ["root-f12b"])
+
+    # legal empty-set theme: a persisted theme row whose
+    # Root set is [] (the non-ESTABLISH registration shape)
+    # must not disturb a later conflict scan.
+    store7.insert_row("queue_theme_registration", {
+        "theme_id": "theme-f12-empty",
+        "environment_binding_digest": binding7.binding_digest,
+        "subject_key_digest": "9" * 64,
+        "subject_key": {"parts": ["ml-f12-empty"]},
+        "root_identity_refs": [],
+        "group_member_subject_keys": [],
+        "registered_at": "2026-12-19T00:00:00+00:00"})
+    _enq_fresh, _prop_fresh = _enqueue12(
+        "prop-f12-t7", "3", "ml-f12-t7", ("root-fresh-12",))
+    assert _enq_fresh["theme_id"] is not None, _enq_fresh
+    results.append((
+        "slice2-fix12-enqueue-empty-theme-legal", "OK",
+        "a persisted theme with a legal EMPTY Root set does "
+        "not disturb a later enqueue conflict scan; the "
+        "fresh theme registers normally (round 12)"))
+
+
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,
             "readback_records": len(readbacks)}

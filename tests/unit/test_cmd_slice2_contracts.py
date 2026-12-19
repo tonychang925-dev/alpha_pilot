@@ -1391,3 +1391,52 @@ class FixRound10ResidualTest(unittest.TestCase):
             lambda: _paired_scope_record(
                 "garbage-body", [self._scope_record()],
                 mainline_id="ml-t"))
+
+
+class FixRound12ResidualTest(unittest.TestCase):
+    """Mira #15 7868773414 (round 12): the enqueue conflict scan
+    reads a PERSISTED theme Root set
+    (queue_theme_registration.root_identity_refs).  The shape
+    guard allows a legal EMPTY set (a non-ESTABLISH enqueue
+    registers its theme with no Roots) and refuses only a value
+    that is not a list / tuple of id strings at all -- a bare
+    string (would unpack into one-letter roots) or a non-string
+    element -- with a plain CmdContractError.  The non-empty
+    _root_id_tuple must NOT be reused here."""
+
+    def _guard(self):
+        from engines.cmd_engine.ledger_service import (
+            _persisted_theme_root_set)
+        return _persisted_theme_root_set
+
+    def test_persisted_theme_roots_allow_empty_and_missing(self):
+        guard = self._guard()
+        self.assertEqual(guard([]), ())
+        self.assertEqual(guard(()), ())
+        self.assertEqual(guard(None), ())
+
+    def test_persisted_theme_roots_pass_legal_sets(self):
+        guard = self._guard()
+        self.assertEqual(guard(["root-a", "root-b"]),
+                         ("root-a", "root-b"))
+        self.assertEqual(guard(("root-a",)), ("root-a",))
+
+    def test_persisted_theme_roots_reject_string(self):
+        guard = self._guard()
+        with self.assertRaises(CmdContractError) as caught:
+            guard("root-a")
+        self.assertIs(type(caught.exception), CmdContractError)
+
+    def test_persisted_theme_roots_reject_non_string_elements(self):
+        guard = self._guard()
+        for bad in (["root-a", 5], ["root-a", None], [b"root-a"]):
+            with self.assertRaises(CmdContractError) as caught:
+                guard(bad)
+            self.assertIs(type(caught.exception), CmdContractError)
+
+    def test_persisted_theme_roots_reject_scalars(self):
+        guard = self._guard()
+        for bad in (123, 4.5, {"root-a": 1}, True):
+            with self.assertRaises(CmdContractError) as caught:
+                guard(bad)
+            self.assertIs(type(caught.exception), CmdContractError)
