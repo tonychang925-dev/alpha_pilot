@@ -4973,6 +4973,176 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "and no projection key is derived for it (group 3)"))
 
 
+    # =====================================================================
+    # Fix round 9 (Mira #15 comment 7866501824): the three
+    # residual groups of the eighth pre-review.
+    #   Group 1 (A8-1): inner-member guards -- the coverage
+    #     members of a persisted baseline payload fail closed
+    #     (the duplicate-key and historical-entries legs are
+    #     pure and covered by unit tests).
+    #   Group 2 (R-B1): the derivation entrance reads the
+    #     baseline Registry key-field guard -- a persisted
+    #     Registry record whose identity_cycle_id is missing,
+    #     unhashable or None fails closed with a plain
+    #     CmdContractError at _derivation_context.
+    #   Group 3 (C leg): the derivation-context container
+    #     guard for active_pool_segment_ids (the derivation
+    #     and planner element legs are pure and covered by
+    #     unit tests).
+    # =====================================================================
+    from engines.cmd_engine.write_set import (
+        _baseline_coverage_status as _coverage_status9)
+
+    def _expect_plain_contract_error9(fn, label, detail):
+        try:
+            fn()
+        except CmdContractError as exc:
+            if type(exc) is not CmdContractError:
+                raise AssertionError(
+                    f"{label}: expected a plain CmdContractError, "
+                    f"got {type(exc).__name__}: {exc!r}")
+            results.append((label, "OK", detail))
+            return
+        except Exception as exc:  # noqa: BLE001 - bare-type audit
+            raise AssertionError(
+                f"{label}: bare {type(exc).__name__} escaped "
+                f"instead of CmdContractError: {exc!r}")
+        raise AssertionError(
+            f"{label}: expected CmdContractError, none raised")
+
+    # -- group 1: coverage inner members on a persisted payload
+    _orig_cov9 = _baseline_payload_now8()
+    _mut_cov9 = _copy.deepcopy(_orig_cov9)
+    _mut_cov9["baseline_coverage"] = 5
+    _replace_baseline_payload8(_mut_cov9)
+    _expect_plain_contract_error9(
+        lambda: _coverage_status9(
+            store7, binding7.binding_digest,
+            "ACTIVE_POOL_T_MINUS_1"),
+        "slice2-fix9-coverage-scalar",
+        "a persisted baseline_coverage of 5 is refused with "
+        "CmdContractError, never a bare AttributeError (A8-1)")
+    _replace_baseline_payload8(_orig_cov9)
+    _mut_cov9 = _copy.deepcopy(_orig_cov9)
+    _mut_cov9["baseline_coverage"] = {"coverage_enumeration": 5}
+    _replace_baseline_payload8(_mut_cov9)
+    _expect_plain_contract_error9(
+        lambda: _coverage_status9(
+            store7, binding7.binding_digest,
+            "ACTIVE_POOL_T_MINUS_1"),
+        "slice2-fix9-coverage-enumeration-scalar",
+        "a persisted coverage_enumeration of 5 is refused "
+        "with CmdContractError, never a bare AttributeError "
+        "(A8-1)")
+    _replace_baseline_payload8(_orig_cov9)
+
+    # -- group 2: derivation entrance Registry guard ----------
+    def _replace_registry_payload9(new_payload):
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": "REGISTRY_LIVE_IDENTITY"})
+        assert len(rows) == 1, rows
+        row = rows[0]
+        with store7._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f'UPDATE {store7._table("initialization_baseline")} '
+                    "SET baseline_payload = %s "
+                    "WHERE baseline_id = %s",
+                    (_Json8(new_payload), row["baseline_id"]))
+
+    def _registry_payload_now9():
+        rows = store7.fetch_rows(
+            "initialization_baseline",
+            {"snapshot_domain": "REGISTRY_LIVE_IDENTITY"})
+        assert len(rows) == 1, rows
+        payload = rows[0]["baseline_payload"]
+        if isinstance(payload, list):
+            payload = {k: v for k, v in payload}
+        return payload
+
+    def _tamper_registry9(mutator):
+        current = _registry_payload_now9()
+        mutated = _copy.deepcopy(current)
+        hit = 0
+        for record in mutated.get("baseline_records") or []:
+            if isinstance(record, dict) and \
+                    record.get("mainline_id") == "cmd-test-ml-t":
+                mutator(record)
+                hit += 1
+        assert hit >= 1
+        _replace_registry_payload9(mutated)
+        return current
+
+    def _drop_cycle9(record):
+        record.pop("identity_cycle_id", None)
+
+    _orig_reg9 = _tamper_registry9(_drop_cycle9)
+    _expect_plain_contract_error9(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix9-registry-cycle-missing-derivation",
+        "a persisted baseline Registry record without "
+        "identity_cycle_id is refused with CmdContractError "
+        "at the derivation entrance, never a bare KeyError "
+        "(R-B1)")
+    _replace_registry_payload9(_orig_reg9)
+
+    def _list_cycle9(record):
+        record["identity_cycle_id"] = ["cmd-test-ml-t:cycle-1"]
+
+    _orig_reg9 = _tamper_registry9(_list_cycle9)
+    _expect_plain_contract_error9(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix9-registry-cycle-unhashable-derivation",
+        "a persisted baseline Registry record with a list "
+        "identity_cycle_id is refused with CmdContractError "
+        "at the derivation entrance, never a bare TypeError "
+        "(R-B1)")
+    _replace_registry_payload9(_orig_reg9)
+
+    def _none_cycle9(record):
+        record["identity_cycle_id"] = None
+
+    _orig_reg9 = _tamper_registry9(_none_cycle9)
+    _expect_plain_contract_error9(
+        lambda: svc7._derivation_context(_admit_fields7),
+        "slice2-fix9-registry-cycle-none-derivation",
+        "a persisted baseline Registry record with "
+        "identity_cycle_id None is refused with a plain "
+        "CmdContractError at the derivation entrance, never "
+        "a silent wrong-type pass (R-B1)")
+    _replace_registry_payload9(_orig_reg9)
+
+    # -- group 3: derivation-context container guard ----------
+    _exit_fields9 = {
+        "command_id": "cmd-f9-exit-live",
+        "command_kind": "EXIT_LIVE",
+        "proposal_ref": "prop-f9-exit-live",
+        "proposal_version": 1,
+        "business_effective_date": "2026-12-18",
+        "typed_payload": (
+            ("mainline_id", "cmd-test-ml-t"),
+            ("active_pool_segment_ids", 5)),
+    }
+    _expect_plain_contract_error9(
+        lambda: svc7._derivation_context(_exit_fields9),
+        "slice2-fix9-exit-live-container-int-derivation",
+        "an EXIT_LIVE typed active_pool_segment_ids of 5 is "
+        "refused with CmdContractError at the derivation "
+        "context, never a bare TypeError (C leg)")
+    _exit_fields9b = dict(_exit_fields9)
+    _exit_fields9b["typed_payload"] = (
+        ("mainline_id", "cmd-test-ml-t"),
+        ("active_pool_segment_ids", "seg-1"))
+    _expect_plain_contract_error9(
+        lambda: svc7._derivation_context(_exit_fields9b),
+        "slice2-fix9-exit-live-container-str-derivation",
+        "an EXIT_LIVE typed active_pool_segment_ids bare "
+        "string is refused with CmdContractError at the "
+        "derivation context, never silently unpacked into "
+        "one-character segment ids (C leg)")
+
+
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,
             "readback_records": len(readbacks)}

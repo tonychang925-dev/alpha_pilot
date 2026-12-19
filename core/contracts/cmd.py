@@ -1794,8 +1794,29 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
                  payload.get("related_fade_event_ref"),
              "evidence_refs": refs("evidence_refs")},
             ("live_exit_event_id",))
-        segment_ids = tuple(payload.get("active_pool_segment_ids")
-                            or ())
+        # Fix round 9 (C leg; choice stated: CmdContractError
+        # at the derivation entrance, never a silent skip or
+        # filter): the typed active_pool_segment_ids is read
+        # ONCE here under a container + element guard, before
+        # either basis leg consumes it -- a non-list container
+        # (an int is not iterable, a bare string would unpack
+        # into characters, a mapping would iterate its keys)
+        # and a non-string element (unhashable at the
+        # segment_keys.get fetch below, garbage driving the
+        # fade leg's intermediate registration) both fail
+        # closed.  The round-8 shape tuple()-converted the
+        # raw value, so all of those escaped or mis-derived.
+        _raw_segment_ids = payload.get("active_pool_segment_ids")
+        if _raw_segment_ids is None:
+            segment_ids = ()
+        elif isinstance(_raw_segment_ids, (list, tuple)) and \
+                all(type(s) is str for s in _raw_segment_ids):
+            segment_ids = tuple(_raw_segment_ids)
+        else:
+            raise CmdContractError(
+                "SS2.11.1 derivation for EXIT_LIVE: "
+                "active_pool_segment_ids must be a list of "
+                "segment id strings; fail-closed")
         if basis == "CONFIRMED_FORMAL_FADE" and segment_ids:
             add("INTERMEDIATE_STATE_REGISTRATION",
                 "REGISTRY_LIVE_IDENTITY",
@@ -1819,6 +1840,12 @@ def _derive_items(command_kind: str, payload: dict, *, bed,
         elif basis == "OWNER_APPROVED_NON_FADE":
             segment_keys = _ctx_value(
                 ctx, "pool_segment_keys", command_kind)
+            if not isinstance(segment_keys, Mapping):
+                raise CmdContractError(
+                    "SS2.11.1 derivation for EXIT_LIVE: "
+                    "derivation_context['pool_segment_keys'] "
+                    "must be a mapping of segment id to "
+                    "qualification key; fail-closed")
             for segment_id in segment_ids:
                 seg_key = segment_keys.get(segment_id)
                 if seg_key is None:

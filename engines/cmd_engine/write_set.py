@@ -251,6 +251,26 @@ def _select_current_registry_record(records, *, mainline_id):
     baseline listing [cycle-2 void_duplicate, cycle-1
     confirmed] reduced to the OLD confirmed body and the void
     identity slipped the UB-06 restart gate."""
+    # Fix round 9 (R-B1): the key-field guard of the
+    # baseline seeding (_require_baseline_identity_record)
+    # lives in the selection itself, so EVERY entrance --
+    # the write-set reduction caller below and the
+    # derivation context in the ledger service -- reads the
+    # same discipline: a record whose mainline_id /
+    # identity_cycle_id is missing or mistyped (an
+    # unhashable list / dict, or a silent None / int / bool)
+    # fails closed with CmdContractError here, never a bare
+    # KeyError / TypeError from the grouping reads below and
+    # never a silent wrong-type pass.  The round-8 shape
+    # guarded only the reduction seeding loop, so the
+    # derivation entrance still crashed or mis-read the
+    # same input.
+    for record in records:
+        if not isinstance(record, dict):
+            raise CmdContractError(
+                "SS2.14:a baseline REGISTRY entry is not a "
+                "record; the selection fails closed")
+        _require_baseline_identity_record(record, "registry")
     # Fix round 5 residual R1: the selection is fail-closed on
     # ANY record whose is_live is not an exact bool -- the
     # round-4 shape only partitioned True / False and silently
@@ -482,7 +502,12 @@ def _record_set(value, what):
     accepted list pairs the reduction crashed on, a string
     element of a list payload was silently unpacked into a
     one-letter key, and a non-iterable baseline_records member
-    escaped both entrances as a bare TypeError."""
+    escaped both entrances as a bare TypeError.
+    Fix round 9 (A8-1): a duplicate key in the pairs form
+    fails closed too -- the round-8 shape silently let a
+    later pair overwrite an earlier one (a good
+    baseline_records pair wiped by a trailing empty pair),
+    where _payload_mapping refuses duplicates outright."""
     if isinstance(value, dict):
         return value
     if isinstance(value, (list, tuple)):
@@ -494,6 +519,11 @@ def _record_set(value, what):
                 raise CmdContractError(
                     f"SS2.14:{what} is not a record set; the "
                     "entrance fails closed")
+            if pair[0] in out:
+                raise CmdContractError(
+                    f"SS2.14:{what} carries the key "
+                    f"{pair[0]!r} twice; the entrance fails "
+                    "closed")
             out[pair[0]] = pair[1]
         return out
     raise CmdContractError(
@@ -809,12 +839,36 @@ def _baseline_payload(store, binding_digest, domain):
     return rows[0]
 
 
+def _root_id_tuple(value, what):
+    """Fix round 9 (A8-1): a historical Root id set is a list
+    / tuple of id strings.  A bare scalar is not iterable, a
+    string would silently unpack into one-letter roots and a
+    non-string element is not a Root id -- all fail closed
+    with CmdContractError, never a bare TypeError / ValueError
+    and never a silent character split."""
+    if not isinstance(value, (list, tuple)) or \
+            any(type(root) is not str for root in value):
+        raise CmdContractError(
+            f"SS2.14:{what} is not a Root id list; the "
+            "entrance fails closed")
+    return tuple(value)
+
+
 def _historical_entries(baseline_row):
     """historical_identity_root_sets as a list of entry dicts
     (SS2.14 HistoricalIdentityRootSetEntry six-field form), or None
     when the identity baseline is missing / UNKNOWN_INITIAL -- the
     SS10.4 baseline-missing gate.  The legacy {mainline_id: roots}
-    mapping shape is normalised with cycle/status/source None."""
+    mapping shape is normalised with cycle/status/source None.
+    Fix round 9 (A8-1): the inner members carry the same
+    guard discipline as every other entrance -- a scalar or
+    string sets member, a non-record entry, an entry missing
+    the fields the readers index (mainline_id,
+    identity_cycle_id, canonical_member_root_ids) and a Root
+    set that is not a list of id strings all fail closed with
+    CmdContractError, never a bare TypeError / ValueError /
+    KeyError and never a silent character split of a string
+    Root set."""
     if baseline_row is None:
         return None
     payload = _record_set(
@@ -826,19 +880,43 @@ def _historical_entries(baseline_row):
     if sets is None:
         return None
     if isinstance(sets, dict):
+        for mainline_id in sets:
+            if type(mainline_id) is not str:
+                raise CmdContractError(
+                    "SS2.14:a historical Root set carries a "
+                    "non-string mainline id; the entrance "
+                    "fails closed")
         return [{
             "mainline_id": mainline_id,
             "identity_cycle_id": None,
             "identity_status": None,
-            "canonical_member_root_ids": tuple(roots),
+            "canonical_member_root_ids": _root_id_tuple(
+                roots, "a historical Root set"),
             "source_ref": None,
             "source_digest": None,
         } for mainline_id, roots in sorted(sets.items())]
+    if not isinstance(sets, (list, tuple)):
+        raise CmdContractError(
+            "SS2.14:historical_identity_root_sets is "
+            "neither a mapping nor an entry list; the "
+            "entrance fails closed")
     out = []
     for entry in sets:
+        if not isinstance(entry, dict):
+            raise CmdContractError(
+                "SS2.14:a historical Root set entry is not "
+                "a record; the entrance fails closed")
         entry = dict(entry)
-        entry["canonical_member_root_ids"] = tuple(
-            entry["canonical_member_root_ids"])
+        if type(entry.get("mainline_id")) is not str or \
+                "identity_cycle_id" not in entry or \
+                "canonical_member_root_ids" not in entry:
+            raise CmdContractError(
+                "SS2.14:a historical Root set entry carries "
+                "a missing or mistyped key field; the "
+                "entrance fails closed")
+        entry["canonical_member_root_ids"] = _root_id_tuple(
+            entry["canonical_member_root_ids"],
+            "a historical Root set entry")
         out.append(entry)
     return out
 
@@ -1602,6 +1680,15 @@ def _plan_exit_live(ctx):
         raise Slice2Blocked(
             "PAYLOAD_FIELD_MALFORMED",
             "SS2.11.1:active_pool_segment_ids")
+    # Fix round 9 (C leg): the element guard beside the
+    # container guard -- an unhashable or non-string element
+    # is a malformed payload (Slice2Blocked), never a bare
+    # TypeError from the set(declared) comparison below.
+    if any(type(segment_id) is not str
+           for segment_id in declared):
+        raise Slice2Blocked(
+            "PAYLOAD_FIELD_MALFORMED",
+            "SS2.11.1:active_pool_segment_ids")
     if {s["qualification_segment_id"] for s in p_active} != set(declared):
         raise Slice2Blocked(
             "ACTIVE_POOL_SET_MISMATCH",
@@ -2356,11 +2443,21 @@ def _baseline_coverage_status(store, binding_digest, domain):
     baseline_row = _baseline_payload(store, binding_digest, domain)
     if baseline_row is None:
         return None
-    coverage = _record_set(
+    payload = _record_set(
         baseline_row["baseline_payload"],
-        "an initialization baseline payload").get(
-        "baseline_coverage") or {}
-    enumeration = coverage.get("coverage_enumeration") or {}
+        "an initialization baseline payload")
+    # Fix round 9 (A8-1): the inner members are read through
+    # the same record-set discipline -- a baseline_coverage
+    # or coverage_enumeration that is not a record (a bare
+    # scalar, a string) fails closed with CmdContractError,
+    # never a bare AttributeError from the .get chain; an
+    # absent member still means no coverage recorded.
+    raw_coverage = payload.get("baseline_coverage")
+    coverage = {} if raw_coverage is None else _record_set(
+        raw_coverage, "a baseline coverage record")
+    raw_enumeration = coverage.get("coverage_enumeration")
+    enumeration = {} if raw_enumeration is None else _record_set(
+        raw_enumeration, "a baseline coverage enumeration")
     return enumeration.get("enumeration_status")
 
 

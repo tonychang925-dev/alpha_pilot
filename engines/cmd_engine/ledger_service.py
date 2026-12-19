@@ -816,8 +816,24 @@ class CmdChainService:
             if scope_body is not None:
                 ctx["current_scope_body"] = scope_body
             segment_keys = {}
-            for segment_id in \
-                    typed.get("active_pool_segment_ids") or ():
+            # Fix round 9 (C leg, same-class closure): the
+            # container itself is guarded before the element
+            # loop -- the round-8 shape iterated the raw
+            # value, so an int container escaped as a bare
+            # TypeError, a bare string silently unpacked into
+            # one-character segment ids and a mapping silently
+            # iterated its keys.  Elements keep the round-8
+            # skip discipline below.
+            _declared_segment_ids = typed.get(
+                "active_pool_segment_ids")
+            if _declared_segment_ids is not None and \
+                    not isinstance(_declared_segment_ids,
+                                   (list, tuple)):
+                raise CmdContractError(
+                    "SS2.11.1:active_pool_segment_ids must be "
+                    "a list of segment id strings; the "
+                    "derivation context fails closed")
+            for segment_id in _declared_segment_ids or ():
                 # Fix round 8 group 3: an element that is not a
                 # string is simply not a persisted segment id
                 # (segment ids are strings by contract) -- the

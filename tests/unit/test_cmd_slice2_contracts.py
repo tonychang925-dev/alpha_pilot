@@ -1014,3 +1014,215 @@ class FixRound8ResidualTest(unittest.TestCase):
             _require_baseline_identity_record(
                 {"mainline_id": "ml-x",
                  "identity_cycle_id": "c"}, "scopes")
+
+
+class FixRound9ResidualTest(unittest.TestCase):
+    """Mira #15 comment 7866501824 (fix round 9): the three
+    residual groups of the eighth pre-review -- inner-member
+    guards of the shared record-set readers (A8-1), the
+    derivation baseline Registry guard (R-B1), and the
+    remaining active_pool_segment_ids reads (C leg).  The
+    store-bound legs (coverage status on a persisted payload,
+    the derivation entrance on a persisted baseline, the
+    derivation-context container guard) are proven by the
+    slice-2 DB probe."""
+
+    # -- group 1: inner-member guards -------------------------
+
+    def test_record_set_rejects_duplicate_keys(self):
+        from engines.cmd_engine.write_set import _record_set
+        with self.assertRaises(CmdContractError):
+            _record_set([["a", 1], ["a", 2]], "x")
+        # The wipe shape: a good baseline_records pair silently
+        # overwritten by a later empty pair must fail closed,
+        # exactly as _payload_mapping refuses duplicate keys.
+        with self.assertRaises(CmdContractError):
+            _record_set(
+                [["baseline_records", [{"a": 1}]],
+                 ["baseline_records", []]], "x")
+        # Distinct keys still normalise.
+        self.assertEqual(
+            _record_set([["a", 1], ["b", 2]], "x"),
+            {"a": 1, "b": 2})
+
+    def _historical(self, sets):
+        from engines.cmd_engine.write_set import _historical_entries
+        return _historical_entries(
+            {"baseline_payload":
+             {"historical_identity_root_sets": sets}})
+
+    def test_historical_entries_rejects_scalar_and_string_sets(self):
+        for bad in (5, "ab", 1.5, True):
+            with self.assertRaises(CmdContractError):
+                self._historical(bad)
+
+    def test_historical_entries_dict_form_root_guards(self):
+        # roots=5 bare TypeError and roots="ab" silently split
+        # into ('a', 'b') on the old shape; both fail closed
+        # now, as do non-string elements and non-string
+        # mainline keys.
+        for bad in ({"ml-t": 5}, {"ml-t": "ab"},
+                    {"ml-t": ["root-a", 5]},
+                    {"ml-t": [["root-a"]]},
+                    {5: ["root-a"]}):
+            with self.assertRaises(CmdContractError):
+                self._historical(bad)
+        entries = self._historical({"ml-t": ["root-a", "root-b"]})
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["mainline_id"], "ml-t")
+        self.assertEqual(
+            entries[0]["canonical_member_root_ids"],
+            ("root-a", "root-b"))
+
+    def test_historical_entries_list_form_guards(self):
+        good = {"mainline_id": "ml-t",
+                "identity_cycle_id": "ml-t:cycle-1",
+                "identity_status": "confirmed",
+                "canonical_member_root_ids": ["root-a"],
+                "source_ref": None, "source_digest": None}
+        entries = self._historical([good])
+        self.assertEqual(
+            entries[0]["canonical_member_root_ids"], ("root-a",))
+        missing = dict(good)
+        del missing["canonical_member_root_ids"]
+        with self.assertRaises(CmdContractError):
+            self._historical([missing])
+        no_mid = dict(good)
+        del no_mid["mainline_id"]
+        with self.assertRaises(CmdContractError):
+            self._historical([no_mid])
+        no_cycle = dict(good)
+        del no_cycle["identity_cycle_id"]
+        with self.assertRaises(CmdContractError):
+            self._historical([no_cycle])
+        for bad_entry in (5, "ab", ["mainline_id", "ml-t"]):
+            with self.assertRaises(CmdContractError):
+                self._historical([bad_entry])
+        for bad_roots in (5, "ab", ["root-a", None]):
+            bad = dict(good)
+            bad["canonical_member_root_ids"] = bad_roots
+            with self.assertRaises(CmdContractError):
+                self._historical([bad])
+
+    # -- group 2: derivation baseline Registry guard ----------
+
+    def _registry_record(self, cycle="ml-t:cycle-1", **over):
+        record = {
+            "record_kind": "REGISTRY_RECORD",
+            "mainline_id": "ml-t",
+            "canonical_subject_key": "root-t1",
+            "identity_cycle_id": cycle,
+            "identity_status": "confirmed",
+            "is_live": True,
+            "valid_from": "2026-12-16",
+            "valid_to": None,
+            "current_scope_version": "scope:ml-t:ml-t:cycle-1:v1"}
+        record.update(over)
+        return record
+
+    def test_select_current_registry_record_rejects_mistyped_cycle(self):
+        from engines.cmd_engine.write_set import (
+            _select_current_registry_record)
+        good = self._registry_record()
+        self.assertIs(
+            _select_current_registry_record(
+                [good], mainline_id="ml-t"), good)
+        missing = self._registry_record()
+        del missing["identity_cycle_id"]
+        bad_records = [
+            missing,
+            self._registry_record(cycle=["ml-t:cycle-1"]),
+            self._registry_record(cycle={"x": 1}),
+            self._registry_record(cycle=None),
+            self._registry_record(cycle=5),
+            self._registry_record(cycle=True),
+            "garbage-record",
+        ]
+        for bad in bad_records:
+            with self.assertRaises(CmdContractError):
+                _select_current_registry_record(
+                    [bad], mainline_id="ml-t")
+
+    # -- group 3: active_pool_segment_ids remaining reads -----
+
+    def test_derivation_exit_live_segment_id_guards(self):
+        ctx = SpecDerivationTest._EXIT_CTX
+
+        def derive(basis, ids):
+            return derive_spec_derivation(
+                "EXIT_LIVE",
+                (("exit_basis_kind", basis),
+                 ("active_pool_segment_ids", ids),
+                 ("mainline_id", "ml-a"),
+                 ("identity_cycle_id", "ml-a:cycle-1")),
+                derivation_context=ctx)
+
+        # Unhashable / non-string elements fail closed on both
+        # basis legs (fix-round-9 choice: CmdContractError at
+        # the derivation entrance, never a silent skip): no
+        # bare TypeError at the segment_keys fetch on the
+        # non-fade leg, no garbage-driven
+        # INTERMEDIATE_STATE_REGISTRATION on the fade leg.
+        for bad_ids in ((["seg-1"],), ({"seg-1": 1},), (123,),
+                        (None,)):
+            for basis in ("CONFIRMED_FORMAL_FADE",
+                          "OWNER_APPROVED_NON_FADE"):
+                with self.assertRaises(CmdContractError):
+                    derive(basis, bad_ids)
+        # Malformed containers fail closed: an int is not
+        # iterable, a bare string would unpack into characters,
+        # a mapping would iterate its keys.
+        for bad_container in (5, "seg-1", {"seg-1": 1}):
+            with self.assertRaises(CmdContractError):
+                derive("CONFIRMED_FORMAL_FADE", bad_container)
+        # A well-formed shape still derives the fade
+        # intermediate registration.
+        kinds = [s["object_kind"] for s in derive(
+            "CONFIRMED_FORMAL_FADE", ("seg-1",))]
+        self.assertIn("INTERMEDIATE_STATE_REGISTRATION", kinds)
+
+    def test_planner_exit_live_segment_id_element_guard(self):
+        from engines.cmd_engine.write_set import (
+            Slice2Blocked, _plan_exit_live)
+        state = {
+            "registry": {"ml-a": {
+                "record_kind": "REGISTRY_RECORD",
+                "mainline_id": "ml-a",
+                "identity_cycle_id": "ml-a:cycle-1",
+                "is_live": True,
+                "current_scope_version":
+                    "scope:ml-a:ml-a:cycle-1:v1",
+                "valid_from": "2026-12-17", "valid_to": None}},
+            "scopes": {"ml-a": {
+                "record_kind": "SCOPE_RECORD",
+                "mainline_id": "ml-a",
+                "identity_cycle_id": "ml-a:cycle-1",
+                "scope_version": "scope:ml-a:ml-a:cycle-1:v1",
+                "valid_from": "2026-12-17", "valid_to": None}},
+            "fades": {}, "pool_segments": {}, "pool_exits": {}}
+
+        def plan(ids):
+            typed = {"mainline_id": "ml-a",
+                     "exit_basis_kind": "OWNER_APPROVED_NON_FADE",
+                     "active_pool_segment_ids": ids}
+            return _plan_exit_live(
+                {"typed": typed, "state": state,
+                 "business_date": "2026-12-18"})
+
+        # Unhashable / non-string elements are a malformed
+        # payload (Slice2Blocked), never a bare TypeError from
+        # set(declared).
+        for bad_ids in ((["seg-1"],), ({"seg-1": 1},), (123,)):
+            with self.assertRaises(Slice2Blocked) as caught:
+                plan(bad_ids)
+            self.assertEqual(
+                caught.exception.failure_code,
+                "PAYLOAD_FIELD_MALFORMED")
+        # A well-formed but unknown id is a set mismatch, not a
+        # malformed payload: the element guard must not
+        # over-block string elements.
+        with self.assertRaises(Slice2Blocked) as caught:
+            plan(("seg-absent",))
+        self.assertEqual(
+            caught.exception.failure_code,
+            "ACTIVE_POOL_SET_MISMATCH")
