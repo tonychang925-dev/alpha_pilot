@@ -410,6 +410,7 @@ from core.contracts.cmd import (
     canonical_encode,
     derive_conflict_domains,
     derive_section54_row,
+    derive_spec_derivation,
     digest_of,
     environment_lock_key,
     execution_idempotency_key,
@@ -2295,6 +2296,34 @@ class CmdChainService:
         _check_refs_shape(
             draft_fields["prior_applied_dependency_refs"],
             "prior_applied_dependency_refs")
+        # Slice 2 (SS2.11.1): a draft that CARRIES expected_effect_
+        # specs must carry exactly the SpecDerivation of its kind and
+        # typed_payload -- the draft-stage derivation is frozen into
+        # the command digest, and the write-set stage recomputes
+        # W_lock and requires exact equality.  A mismatched carried
+        # set is refused here, never silently overwritten.
+        _carried_specs = draft_fields["expected_effect_specs"]
+        if _carried_specs:
+            try:
+                _carried_sig = tuple(
+                    (str(_s[0]), str(_s[1]), int(_s[2]))
+                    for _s in _carried_specs)
+            except (TypeError, ValueError, IndexError) as _exc:
+                raise CmdContractError(
+                    "expected_effect_specs must be (object_kind, "
+                    f"domain, spec_ordinal) triples (SS2.11.1): {_exc}")
+            _derived_sig = tuple(
+                (spec["object_kind"], spec["domain"],
+                 spec["spec_ordinal"])
+                for spec in derive_spec_derivation(
+                    command_kind, draft_fields["typed_payload"]))
+            if _carried_sig != _derived_sig:
+                raise CmdContractError(
+                    "expected_effect_specs do not equal the SS2.11.1 "
+                    f"SpecDerivation for {command_kind}: carried "
+                    f"{_carried_sig} != derived {_derived_sig}; "
+                    "less-or-more spec sets are BLOCKED, never "
+                    "rewritten")
         # Round-2 item 12: the draft's environment_binding must equal
         # the service binding exactly (all fields, digest included);
         # round 1 never compared them.
@@ -4802,9 +4831,37 @@ class CmdChainService:
                 draft=draft, approval=approval, executor=executor,
                 auditor=auditor, failure_code="DIGEST_MISMATCH",
                 detail_ref="SS3.13:approval-digest-differs-from-draft")
-        return self._cas_stage(
+        outcome = self._cas_stage(
             draft=draft, approval=approval, executor=executor,
             auditor=auditor, builder=builder)
+        if outcome.get("state") == "APPLIED":
+            # Contract AC-06 / SS7.10: the dual-shape post-commit
+            # readback record is produced AFTER the main transaction
+            # commits, by re-reading the persisted sections.
+            outcome["readback_records"] = \
+                self._produce_post_commit_readback(outcome)
+        return outcome
+
+    # -- slice 2: initialization baselines + AC-06 readback ------------
+
+    def register_initialization_baselines(
+            self, *, actor: dict, historical_identity_root_sets: dict,
+            run_scope: str) -> list:
+        """SS2.14 / SS6.1 isolated-construction baselines for the
+        seven formal domains.  Formal-environment initialization
+        stays BLOCKED and has no entry here."""
+        actor = self._verify(actor, "CMD_DRAFT_BUILDER")
+        from engines.cmd_engine.write_set import (
+            register_initialization_baselines as _register_baselines)
+        return _register_baselines(
+            self, actor=actor,
+            historical_identity_root_sets=historical_identity_root_sets,
+            run_scope=run_scope)
+
+    def _produce_post_commit_readback(self, outcome: dict) -> list:
+        from engines.cmd_engine.write_set import (
+            produce_readback_records)
+        return produce_readback_records(self, outcome=outcome)
 
     def _check_approval_axis(self, *, approval: dict, command_id: str,
                              key: str, context: str) -> None:
@@ -5283,11 +5340,29 @@ class CmdChainService:
             if not has_newer_conflicting_command(
                     shaped, conflict_domains=conflict_domains,
                     parent_ledger_as_of=parent_as_of):
-                raise CmdContractError(
-                    "no domain executor registered for the write-set "
-                    "stage; APPLIED write sets are slice-2 material "
-                    "and are not faked by the skeleton (fail-closed "
-                    "before attempt registration)")
+                # Slice 2 (issue #15 dispatch 7859533600): the
+                # four-domain write-set stage.  Deterministic guard
+                # rejections (Slice2Blocked, raised by the planners
+                # BEFORE any write) receive the same audited
+                # finalisation trio as every other SS5.3 rejection;
+                # a successful plan commits its whole write set in
+                # this transaction.
+                from engines.cmd_engine.write_set import (
+                    Slice2Blocked, apply_write_set)
+                try:
+                    return apply_write_set(
+                        self, draft=draft, approval=approval,
+                        executor=executor)
+                except Slice2Blocked as blocked:
+                    attempt = self._register_attempt(
+                        draft=draft, approval=approval,
+                        executor=executor)
+                    outcome = self._finalise_blocked_in_tx(
+                        draft=draft, attempt=attempt, auditor=auditor,
+                        failure_code=blocked.failure_code,
+                        detail_ref=blocked.detail_ref)
+                    outcome["failure_code"] = blocked.failure_code
+                    return outcome
             attempt = self._register_attempt(
                 draft=draft, approval=approval, executor=executor)
             outcome = self._finalise_blocked_in_tx(

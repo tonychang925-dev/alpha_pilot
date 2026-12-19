@@ -1,0 +1,73 @@
+"""CMD slice-2 isolated real-database probe entry (fresh schema
+per run, bound to the current HEAD).
+
+Environment gate ``ALPHAPILOT_CMD_SLICE2_PROBE=1``; see
+``runtime.cmd_slice2_probe`` for the exact real coverage.  The
+probe always runs the current implementation on a fresh isolated
+schema whose name carries the current HEAD short sha and the pid;
+the schema is dropped on success and kept on failure for
+diagnosis.  No doubles at any layer.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+import unittest
+from pathlib import Path
+
+
+def _head_short_sha() -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True, text=True, timeout=30)
+        sha = out.stdout.strip()
+        if out.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    return f"nogit{int(time.time())}"
+
+
+@unittest.skipUnless(os.environ.get("ALPHAPILOT_CMD_SLICE2_PROBE") == "1",
+                     "ALPHAPILOT_CMD_SLICE2_PROBE=1 required")
+class CmdSlice2DbTest(unittest.TestCase):
+    def test_slice2_probe(self):
+        from runtime.cmd_slice2_probe import run_probe
+        from source_adapters.market.cmd_postgres import CmdLedgerStore
+        sha = _head_short_sha()
+        schema = f"cmd_iso_slice2_it_{sha}_{os.getpid()}"
+        run_scope = f"slice2-it-{sha}-{os.getpid()}"
+        out = run_probe(schema=schema, run_scope=run_scope)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["schema"], schema)
+        labels = [step[0] for step in out["steps"]]
+        for required in ("initialization-baselines",
+                         "slice2-establish-applied",
+                         "slice2-appoint-applied",
+                         "slice2-admit-applied",
+                         "slice2-fade-applied",
+                         "slice2-exitpool-applied",
+                         "slice2-exitlive-applied",
+                         "slice2-restart-applied",
+                         "slice2-annotate-applied",
+                         "slice2-replace-applied",
+                         "slice2-revoke-applied",
+                         "slice2-ub04-zhongjun-blocked",
+                         "slice2-ub15-blocked",
+                         "slice2-ub09-blocked",
+                         "slice2-ub18-held",
+                         "slice2-spec-mismatch-refused",
+                         "slice2-tallies", "public-0/0/0"):
+            self.assertIn(required, labels)
+        store = CmdLedgerStore(schema=schema)
+        with store._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+if __name__ == "__main__":
+    unittest.main()

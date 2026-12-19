@@ -528,6 +528,112 @@ _DDL = (
         PRIMARY KEY (environment_binding_digest, snapshot_domain, snapshot_version)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        projection_id text PRIMARY KEY,
+        environment_binding_digest text NOT NULL,
+        qualification_segment_id text NOT NULL UNIQUE,
+        stock_id text NOT NULL,
+        domain_type text NOT NULL,
+        domain_id text NOT NULL,
+        path_id text NOT NULL,
+        identity_cycle_id text,
+        scope_version_ref text,
+        entry_trade_date date NOT NULL,
+        segment_payload jsonb NOT NULL,
+        projected_at timestamptz NOT NULL,
+        projection_digest text NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        intermediate_state_id text PRIMARY KEY,
+        environment_binding_digest text NOT NULL,
+        state_kind text NOT NULL,
+        mainline_id text NOT NULL,
+        identity_cycle_id text NOT NULL,
+        origin_command_ref text NOT NULL,
+        origin_correction_command_ref text,
+        lineage_root_command_ref text NOT NULL,
+        related_event_refs jsonb NOT NULL,
+        affected_consumer_scopes jsonb NOT NULL,
+        release_condition text NOT NULL,
+        created_at timestamptz NOT NULL,
+        registration_digest text NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        release_event_id text PRIMARY KEY,
+        environment_binding_digest text NOT NULL,
+        intermediate_state_ref text NOT NULL UNIQUE,
+        release_command_ref text NOT NULL,
+        release_condition_met text NOT NULL,
+        released_at timestamptz NOT NULL,
+        release_digest text NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        audit_id text PRIMARY KEY,
+        command_id text NOT NULL,
+        environment_binding_digest text NOT NULL,
+        audit_kind text NOT NULL,
+        audit_payload jsonb NOT NULL,
+        audited_at timestamptz NOT NULL,
+        audit_digest text NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        manifest_id text PRIMARY KEY,
+        command_id text NOT NULL,
+        environment_binding_digest text NOT NULL,
+        manifest_payload jsonb NOT NULL,
+        cmd_applied_at timestamptz NOT NULL,
+        manifest_digest text NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        baseline_id text PRIMARY KEY,
+        environment_binding_digest text NOT NULL,
+        snapshot_domain text NOT NULL,
+        baseline_kind text NOT NULL,
+        baseline_payload jsonb NOT NULL,
+        snapshot_version text NOT NULL,
+        created_at timestamptz NOT NULL,
+        baseline_digest text NOT NULL,
+        UNIQUE (environment_binding_digest, snapshot_domain, snapshot_version)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        production_id text PRIMARY KEY,
+        command_id text NOT NULL,
+        environment_binding_digest text NOT NULL,
+        snapshot_domain text NOT NULL,
+        snapshot_version text NOT NULL,
+        production_kind text NOT NULL,
+        cmd_applied_at timestamptz NOT NULL,
+        production_digest text NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS {t} (
+        readback_id text PRIMARY KEY,
+        command_id text NOT NULL,
+        environment_binding_digest text NOT NULL,
+        readback_kind text NOT NULL,
+        snapshot_domain text,
+        readback_status text NOT NULL,
+        verified_ledger_event_refs jsonb NOT NULL,
+        reduction_preview_digest text,
+        cmd_applied_at timestamptz NOT NULL,
+        readback_payload jsonb NOT NULL,
+        readback_digest text NOT NULL
+    )
+    """,
 )
 
 _TABLES = (
@@ -540,6 +646,10 @@ _TABLES = (
     "failed_attempt_audit_record", "command_ledger", "domain_event_ledger",
     "applied_command_receipt", "publication_set",
     "snapshot_version_registry", "formal_history_snapshot",
+    "active_pool_segment_projection", "intermediate_state_registration",
+    "intermediate_state_release_event", "command_audit_ledger",
+    "cmd_manifest", "initialization_baseline",
+    "snapshot_production_registration", "post_commit_readback_record",
 )
 
 # Round-2 item 31: per-table column whitelist.  insert_row / fetch_rows
@@ -677,6 +787,42 @@ _TABLE_COLUMNS: dict[str, frozenset] = {
     "formal_history_snapshot": frozenset({
         "environment_binding_digest", "snapshot_domain",
         "snapshot_version", "content_digest", "snapshot"}),
+    "active_pool_segment_projection": frozenset({
+        "projection_id", "environment_binding_digest",
+        "qualification_segment_id", "stock_id", "domain_type",
+        "domain_id", "path_id", "identity_cycle_id", "scope_version_ref",
+        "entry_trade_date", "segment_payload", "projected_at",
+        "projection_digest"}),
+    "intermediate_state_registration": frozenset({
+        "intermediate_state_id", "environment_binding_digest",
+        "state_kind", "mainline_id", "identity_cycle_id",
+        "origin_command_ref", "origin_correction_command_ref",
+        "lineage_root_command_ref", "related_event_refs",
+        "affected_consumer_scopes", "release_condition", "created_at",
+        "registration_digest"}),
+    "intermediate_state_release_event": frozenset({
+        "release_event_id", "environment_binding_digest",
+        "intermediate_state_ref", "release_command_ref",
+        "release_condition_met", "released_at", "release_digest"}),
+    "command_audit_ledger": frozenset({
+        "audit_id", "command_id", "environment_binding_digest",
+        "audit_kind", "audit_payload", "audited_at", "audit_digest"}),
+    "cmd_manifest": frozenset({
+        "manifest_id", "command_id", "environment_binding_digest",
+        "manifest_payload", "cmd_applied_at", "manifest_digest"}),
+    "initialization_baseline": frozenset({
+        "baseline_id", "environment_binding_digest", "snapshot_domain",
+        "baseline_kind", "baseline_payload", "snapshot_version",
+        "created_at", "baseline_digest"}),
+    "snapshot_production_registration": frozenset({
+        "production_id", "command_id", "environment_binding_digest",
+        "snapshot_domain", "snapshot_version", "production_kind",
+        "cmd_applied_at", "production_digest"}),
+    "post_commit_readback_record": frozenset({
+        "readback_id", "command_id", "environment_binding_digest",
+        "readback_kind", "snapshot_domain", "readback_status",
+        "verified_ledger_event_refs", "reduction_preview_digest",
+        "cmd_applied_at", "readback_payload", "readback_digest"}),
 }
 
 

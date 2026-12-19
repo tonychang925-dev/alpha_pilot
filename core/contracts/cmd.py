@@ -591,7 +591,7 @@ COMMAND_PERSISTENT_STATES = frozenset({
 # item 2 hard gate): until the slice-2 Root grid (SS10.4 full table) is
 # landed, ESTABLISH_MAINLINE / RESTART_MAINLINE must not be approved or
 # executed.  The ledger service enforces this constant at both entries.
-SLICE2_ROOT_GRID_LANDED = False
+SLICE2_ROOT_GRID_LANDED = True
 ESTABLISH_RESTART_GATE = "BLOCKED_UNTIL_SLICE2_ROOT_GRID"
 
 ENVIRONMENT_KINDS = frozenset({"FORMAL", "ISOLATED"})
@@ -1452,3 +1452,310 @@ def has_newer_conflicting_command(ledger_rows, *, conflict_domains,
         if guards.intersection(row["conflict_domains"]):
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Slice 2 (issue #15 dispatch 7859533600): four-domain write-set pure
+# functions.  Every table below is copied from the frozen design:
+# SS2.11.1 SpecDerivation table (design lines 1114-1154), SS10.4 Root
+# three-way grid (lines 6205-6253), Contract AC-06 / SS7.10 dual-shape
+# post-commit readback (Contract line 389).  No business rule is
+# invented here: kinds the design keeps BLOCKED stay BLOCKED, and any
+# payload shape outside the frozen rows raises CmdContractError.
+# ---------------------------------------------------------------------------
+
+# SS2.11.1 SpecDerivation: command_kind -> tuple of
+# (object_kind, domain, lock_derived_keys).  spec_ordinal is the
+# position in the tuple.  EXIT_LIVE carries the conditional pool-exit
+# items separately (design SS2.11.1: the UB-14 non-fade form adds one
+# POOL_EXIT_EVENT per active MAINLINE segment in P_active).
+_SPEC_DERIVATION_ROWS: dict[str, tuple] = {
+    "ESTABLISH_MAINLINE": (
+        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
+         ("allocated_mainline_id", "identity_cycle_id",
+          "current_scope_version")),
+        ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
+    ),
+    "RESTART_MAINLINE": (
+        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
+         ("identity_cycle_id", "current_scope_version")),
+        ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
+    ),
+    "CONFIRM_FADE": (
+        ("FADE_CONFIRMATION_EVENT", "FORMAL_FADE_CMD", ("fade_event_id",)),
+        ("INTERMEDIATE_STATE_REGISTRATION", "FORMAL_FADE_CMD",
+         ("intermediate_state_id", "origin_command_ref",
+          "related_event_refs", "created_at", "registration_digest")),
+    ),
+    "EXIT_LIVE": (
+        ("LIVE_EXIT_EVENT", "FORMAL_FADE_CMD", ("live_exit_event_id",)),
+        ("REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY",
+         ("current_scope_version",)),
+        ("SCOPE_RECORD", "LIVE_SCOPE", ("scope_version",)),
+    ),
+    "ANNOTATE_MAINLINE": (
+        ("MAINLINE_ANNOTATION", "FORMAL_ANNOTATION", ("annotation_id",)),
+    ),
+    "APPOINT_ROLE": (
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ("role_record_id",)),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
+         ("role_change_event_id", "new_role_record_id")),
+    ),
+    "REPLACE_ROLE": (
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ("role_record_id",)),
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ("role_record_id",)),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
+         ("role_change_event_id", "old_role_record_id",
+          "new_role_record_id")),
+    ),
+    "REVOKE_ROLE": (
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ()),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
+         ("role_change_event_id", "old_role_record_id")),
+    ),
+    "NORMAL_END_ROLE": (
+        ("ROLE_TENURE", "SAME_DAY_ROLE_AS_OF_T", ()),
+        ("ROLE_CHANGE_EVENT", "SAME_DAY_ROLE_AS_OF_T",
+         ("role_change_event_id", "old_role_record_id")),
+    ),
+    "ADMIT_POOL_QUALIFICATION": (
+        ("POOL_QUALIFICATION_RECORD", "ACTIVE_POOL_T_MINUS_1",
+         ("qualification_segment_id",)),
+    ),
+    "EXIT_POOL_QUALIFICATION": (
+        ("POOL_EXIT_EVENT", "ACTIVE_POOL_T_MINUS_1",
+         ("pool_exit_event_id",)),
+    ),
+    "REVOKE_MAINLINE": (),
+    "DELIST_MAINLINE": (),
+    "CHANGE_SCOPE": (),
+    "CORRECT_FORMAL_HISTORY": (),
+}
+
+# Commands whose write set the slice-2 executors may apply.  The three
+# permanently blocked kinds and CORRECT_FORMAL_HISTORY (whose executor
+# ownership is registered as pending a ruling in the slice-2 receipt)
+# are absent on purpose.
+SLICE2_EXECUTABLE_KINDS = frozenset(
+    kind for kind, rows in _SPEC_DERIVATION_ROWS.items() if rows)
+
+ROLE_COMMAND_KINDS = frozenset({
+    "APPOINT_ROLE", "REPLACE_ROLE", "REVOKE_ROLE", "NORMAL_END_ROLE"})
+POOL_COMMAND_KINDS = frozenset({
+    "ADMIT_POOL_QUALIFICATION", "EXIT_POOL_QUALIFICATION"})
+
+
+def _payload_mapping(typed_payload) -> dict:
+    """Normalise a draft typed_payload (tuple of pairs, list of pairs
+    or mapping) to a plain dict; any other shape fails closed."""
+    if isinstance(typed_payload, Mapping):
+        return dict(typed_payload)
+    if isinstance(typed_payload, (tuple, list)):
+        out = {}
+        for item in typed_payload:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise CmdContractError(
+                    "typed_payload entries must be (key, value) pairs "
+                    "(SS3.1)")
+            key, value = item
+            if type(key) is not str or not key:
+                raise CmdContractError(
+                    "typed_payload keys must be non-empty strings (SS3.1)")
+            if key in out:
+                raise CmdContractError(
+                    f"typed_payload key {key!r} is duplicated (SS3.1)")
+            out[key] = value
+        return out
+    raise CmdContractError(
+        "typed_payload must be a mapping or a tuple of (key, value) "
+        "pairs (SS3.1)")
+
+
+def derive_spec_derivation(command_kind: str, typed_payload=()) -> tuple:
+    """SS2.11.1 SpecDerivation, mechanical per command kind.
+
+    Returns a tuple of spec dicts with keys object_kind / domain /
+    spec_ordinal / lock_derived_keys.  The EXIT_LIVE UB-14 conditional
+    items are appended when the payload names active pool segments
+    under a non-fade exit (design SS2.11.1 item for EXIT_LIVE: one
+    POOL_EXIT_EVENT spec per segment in P_active, zero intermediate
+    states).  Permanently blocked kinds and CORRECT_FORMAL_HISTORY
+    derive the empty tuple (their specs are () by design).
+    """
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    payload = _payload_mapping(typed_payload)
+    rows = _SPEC_DERIVATION_ROWS[command_kind]
+    specs = [
+        {"object_kind": object_kind, "domain": domain,
+         "spec_ordinal": ordinal, "lock_derived_keys": tuple(lock_keys)}
+        for ordinal, (object_kind, domain, lock_keys) in enumerate(rows)
+    ]
+    if command_kind == "EXIT_LIVE":
+        segment_ids = payload.get("active_pool_segment_ids") or ()
+        if isinstance(segment_ids, str) or \
+                not isinstance(segment_ids, (tuple, list)):
+            raise CmdContractError(
+                "EXIT_LIVE active_pool_segment_ids must be a tuple of "
+                "segment ids (SS2.11.1)")
+        if payload.get("exit_basis_kind") == "CONFIRMED_FORMAL_FADE":
+            # The fade form registers LIVE_EXITED_POOL_PENDING
+            # instead of writing pool exit events (SS2.11.1 /
+            # SS2.13.2), so its spec set never gains pool items;
+            # the declared segment set is checked against the
+            # in-lock reduction by the executor, not here.
+            pass
+        else:
+            for segment_id in segment_ids:
+                if type(segment_id) is not str or not segment_id:
+                    raise CmdContractError(
+                        "EXIT_LIVE active_pool_segment_ids entries "
+                        "must be non-empty strings (SS2.11.1)")
+                specs.append({
+                    "object_kind": "POOL_EXIT_EVENT",
+                    "domain": "ACTIVE_POOL_T_MINUS_1",
+                    "spec_ordinal": len(specs),
+                    "lock_derived_keys": ("pool_exit_event_id",),
+                    "segment_id": segment_id})
+    return tuple(specs)
+
+
+def spec_object_kinds(command_kind: str, typed_payload=()) -> tuple:
+    """The ordered object_kind tuple of the SS2.11.1 derivation."""
+    return tuple(spec["object_kind"]
+                 for spec in derive_spec_derivation(
+                     command_kind, typed_payload))
+
+
+def classify_root_overlap(*, queue_root_refs, baseline_root_refs) -> dict:
+    """SS10.4 Root three-way grid, single-cell classification.
+
+    queue_root_refs: the enqueue-side Root set (QueueThemeRegistration
+    root_identity_refs union the ledger-reduced Scope member roots is
+    assembled by the caller; this pure function classifies one queue
+    set against the baseline historical set).
+    baseline_root_refs: InitializationBaseline
+    historical_identity_root_sets for the identity domain, or None
+    when the baseline is missing -- the design's baseline-missing gate
+    (SS10.4) then fails closed UNKNOWN/BLOCKED.
+
+    Returns a dict with the frozen disposition vocabulary:
+    status in {NEW, RESTART_SAME_SET, HELD_UB18, UNKNOWN_BLOCKED},
+    diagnostics naming UB-17 / UB-18 precedence where applicable.
+    """
+    queue_set = frozenset(queue_root_refs or ())
+    if any(type(r) is not str or not r for r in queue_set):
+        raise CmdContractError(
+            "Root refs must be non-empty strings (SS10.4)")
+    if baseline_root_refs is None:
+        return {"status": "UNKNOWN_BLOCKED",
+                "diagnostic": "UB-18:BASELINE_HISTORICAL_ROOT_SET_MISSING",
+                "queue_root_refs": tuple(sorted(queue_set)),
+                "baseline_root_refs": None,
+                "overlap_root_refs": ()}
+    baseline_set = frozenset(baseline_root_refs)
+    if any(type(r) is not str or not r for r in baseline_set):
+        raise CmdContractError(
+            "baseline Root refs must be non-empty strings (SS10.4)")
+    overlap = queue_set & baseline_set
+    if not overlap:
+        return {"status": "NEW", "diagnostic": None,
+                "queue_root_refs": tuple(sorted(queue_set)),
+                "baseline_root_refs": tuple(sorted(baseline_set)),
+                "overlap_root_refs": ()}
+    if queue_set == baseline_set:
+        return {"status": "RESTART_SAME_SET",
+                "diagnostic": "SS10.4:SAME_SET_RESTART",
+                "queue_root_refs": tuple(sorted(queue_set)),
+                "baseline_root_refs": tuple(sorted(baseline_set)),
+                "overlap_root_refs": tuple(sorted(overlap))}
+    return {"status": "HELD_UB18",
+            "diagnostic": "UB-18:HISTORICAL_ROOT_OVERLAP_NON_SAME_SET",
+            "queue_root_refs": tuple(sorted(queue_set)),
+            "baseline_root_refs": tuple(sorted(baseline_set)),
+            "overlap_root_refs": tuple(sorted(overlap))}
+
+
+def root_grid_union(*, queue_root_refs, ledger_scope_root_refs,
+                    baseline_root_refs) -> tuple:
+    """SS10.4 three-way union: queue Roots, ledger-reduced Scope Roots
+    and baseline historical Roots.  A missing baseline (None) fails
+    closed instead of silently shrinking the grid."""
+    if baseline_root_refs is None:
+        raise CmdContractError(
+            "the Root three-way grid requires the baseline historical "
+            "Root set; a missing baseline fails closed UNKNOWN/BLOCKED "
+            "(SS10.4 baseline-missing gate)")
+    union = set(queue_root_refs or ()) | set(ledger_scope_root_refs or ()) \
+        | set(baseline_root_refs)
+    if any(type(r) is not str or not r for r in union):
+        raise CmdContractError("Root refs must be non-empty strings (SS10.4)")
+    return tuple(sorted(union))
+
+
+def derive_readback_shape(command_kind: str, produced_snapshot_domains
+                          ) -> str:
+    """Contract AC-06 / design SS7.10: the post-commit readback shape.
+
+    Commands that produced snapshot domains in the transaction take
+    SNAPSHOT_READBACK; pure ledger commands (the two pool kinds, whose
+    SS5.4 produced set is ()) take LEDGER_ONLY_READBACK.
+    """
+    _closed(command_kind, COMMAND_KINDS, "command_kind")
+    produced = {_domain_value(d) for d in (produced_snapshot_domains or ())}
+    if produced:
+        return "SNAPSHOT_READBACK"
+    if command_kind in POOL_COMMAND_KINDS:
+        return "LEDGER_ONLY_READBACK"
+    raise CmdContractError(
+        f"{command_kind} produced no snapshot domains and is not a "
+        "pure ledger command; no AC-06 readback shape exists "
+        "(fail-closed)")
+
+
+def build_readback_record(*, command_id: str, command_kind: str,
+                          produced_snapshot_domains, snapshot_digests,
+                          recomputed_digests, ledger_event_refs,
+                          reduction_preview_digest: str | None,
+                          cmd_applied_at) -> dict:
+    """Assemble one PostCommitReadbackRecord body (AC-06 dual shape).
+
+    SNAPSHOT_READBACK verifies per-domain: the persisted snapshot
+    digest recomputed in-repository equals the digest recorded at
+    production time.  LEDGER_ONLY_READBACK binds the receipt
+    watermark: the verified ledger event refs and the reduction
+    preview digest must both be present.  Any mismatch is reported
+    as BLOCKED in the record itself -- never silently VERIFIED.
+    """
+    shape = derive_readback_shape(command_kind, produced_snapshot_domains)
+    record = {
+        "command_id": command_id,
+        "command_kind": command_kind,
+        "readback_kind": shape,
+        "cmd_applied_at": cmd_applied_at,
+        "verified_ledger_event_refs": tuple(ledger_event_refs or ()),
+        "reduction_preview_digest": reduction_preview_digest,
+        "snapshot_domains": tuple(sorted(
+            {_domain_value(d) for d in (produced_snapshot_domains or ())},
+            key=lambda d: DOMAIN_ORDER.index(d))),
+    }
+    if shape == "SNAPSHOT_READBACK":
+        mismatched = tuple(sorted(
+            d for d in record["snapshot_domains"]
+            if snapshot_digests.get(d) is None
+            or snapshot_digests.get(d) != recomputed_digests.get(d)))
+        record["mismatched_domains"] = mismatched
+        record["readback_status"] = "BLOCKED" if mismatched else "VERIFIED"
+    else:
+        ok = bool(record["verified_ledger_event_refs"]) and \
+            type(reduction_preview_digest) is str and \
+            len(reduction_preview_digest) == 64
+        record["mismatched_domains"] = ()
+        record["readback_status"] = "VERIFIED" if ok else "BLOCKED"
+    record["readback_digest"] = sha256_hex(canonical_encode((
+        record["command_id"], record["command_kind"],
+        record["readback_kind"], record["readback_status"],
+        record["snapshot_domains"], record["mismatched_domains"],
+        record["verified_ledger_event_refs"],
+        record["reduction_preview_digest"],
+        record["cmd_applied_at"])))
+    return record
