@@ -127,19 +127,26 @@
 - **观察 O4 余项（登记）**：任期 `valid_from` 的严格 ISO 形已于第四批在覆盖校验器与基线值校验两处收口；REGISTRY 正文的 `valid_from` 现行只有非空白守卫与类型守卫、未验严格 ISO 形，其字典序比较点在 `_registry_live_on`——登记待后续轮次处置，第四批不扩围。
 - **TM-03 入口守卫（第四批补钉）**：未来业务日守卫（`FUTURE_BUSINESS_EFFECTIVE_DATE`）自第四批起由探针步 `slice2-fix17-tm03-future-business-date-blocked` 端到端钉住（删守卫即红，变异验证见第四批回执）；此前批次文案中「探针已端到端钉住」类表述不实，已在 r16 测试 docstring 一并更正。
 
+## 第十三轮残留第五批（Mira 7883564378）
+
+- **残留必修（已修）**：`record_applied` 戳元组元素为 None 时 fail-open——(None, None) / (None, 有戳) / (有戳, None) 三形任期曾全入 PRIOR records 成 VERIFIED_PRESENT、unknown 为空，绕过 UB-13（第四批的畸形戳守卫逐元素显式豁免 None）。收口按 Mira 二选一中的 BLOCKED 带码形：新增整元组校验 `_require_applied_stamp_tuple`，任一元素不可用（None、畸形串、naive 等）即以 `RECORD_APPLIED_STAMP_MALFORMED`（自选码，沿用第四批第 7 项）拒绝，元数不对或裸非元组值同拒、不再逃逸为裸 IndexError / TypeError。落点三处：PRIOR 任期腿、PRIOR registry origin 槽位门（元组缺席仍为基线合法无戳、只有在场元组受检）、section 戳复制（REGISTRY / LIVE_SCOPE / FADE / ANNOTATION 四域的 §2.4 规则 3 contains 派生入口）。反例见 `tests/unit/test_cmd_slice2_r18.py`：基线头 e221ccd2 上 10 红 / 5 对照绿，新头全绿。
+- **观察 1（登记）**：active 任期体带合形结束字段（aware 未来戳 + valid_to=None）现行被 section 与覆盖校验器放行——结束字段验形只验形状不验语义，未设「五字段全 None」守卫。理由：结束效力由 `_tenure_ended_by` 的合取判定在 valid_to 非空时把关，active 体的结束戳不参与任何现行判定；影响面：带未来结束戳的 active 体可入信封 records，其结束效力在 valid_to 仍为空时不被任何下游读取。是否增设五字段全 None 守卫，待后续轮次裁定。
+- **观察 2（登记）**：attestation 的 domain 守卫缺位（`_require_attested_coverage` 不验 domain 字段，生产调用点恒传内部常量、外部不可达）；覆盖校验器对 coverage 其余字段值与 diagnostics code 的码形不验。理由：三处均为现行构造入口不产出坏形的形状/值面，扩展校验面涉及校验器冻结职责边界；影响面：仅手建坏形输入可达，无现行产出差异。是否扩展，待后续轮次裁定。
+- **观察 3（登记）**：PRIOR 初始化腿 valid_from > prev 的任期以 `continue` 静默跳过、其槽位不在全集时由覆盖层派生 ABSENT；命令腿回滚版本 valid_from > prev 同形静默跳过（`effective["valid_from"] > prev_trade_date: continue`）。理由：T-1 全集按 §2.2.4 来源集定义，valid_from 晚于 T-1 的对象在 T-1 不存在，ABSENT 为定义内读法；影响面：无现行产出差异。是否改显式登记或 UNKNOWN，待后续轮次裁定。
+
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: ac284710d853fc0b17430fb693ef2edc9660937b
-generated_at: 2026-12-20T16:02:10+08:00
+head: e9a7f06a5cf17b6becf20a6182a145f7112117f5
+generated_at: 2026-12-20T17:00:13+08:00
 probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
-pytest_collected: 926
-pytest_passed: 808
+pytest_collected: 942
+pytest_passed: 824
 pytest_skipped: 118
 pytest_subtests: 567
-unittest_discover_tests: 899
+unittest_discover_tests: 915
 MACHINE-COUNTS-END -->
 
 - 历史口径（仅存档、非现行证据）：切片 2 首版回执（评论 7859996695）记 610 passed / 118 skipped / 551 subtests；其后一轮登记口径为 617 passed / 708 tests / 收集 735 项 / 探针 36 个步骤标签，该组数字已被 AP-CMD-S2-04 判为陈旧（36 标签与当时代码即已不符），不得再作现行数字引用。
