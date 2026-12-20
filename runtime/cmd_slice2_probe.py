@@ -14,7 +14,7 @@ runs the real service against the real database.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from core.contracts.cmd import (
     CmdContractError,
@@ -28,15 +28,20 @@ from core.contracts.m12 import SnapshotDomain
 from engines.cmd_engine.ledger_service import CmdChainService
 from engines.cmd_engine.write_set import (
     SNAPSHOT_AS_OF_BASIS,
+    fade_candidate_content_digest,
+    scope_asset_content_digest,
     source_asset_content_digest,
     spec_signature,
 )
 from runtime.cmd_slice1_probe import _default_matrix_entry, _public_snapshot
 from source_adapters.market.cmd_postgres import (
     CmdLedgerStore,
+    build_isolated_fixed_asset_port,
     build_isolated_source_asset_port,
     build_m01_calendar_port,
+    create_isolated_fixed_asset_storage,
     create_isolated_source_asset_storage,
+    seed_isolated_fixed_asset,
     seed_isolated_source_asset,
 )
 
@@ -157,9 +162,20 @@ def run_probe(schema: str, run_scope: str) -> dict:
     create_isolated_source_asset_storage(store)
     seed_isolated_source_asset(store, hist_ref, _HIST_IDENTITIES)
     _source_asset_port = build_isolated_source_asset_port(store)
+    create_isolated_fixed_asset_storage(store)
+    _fixed_asset_port = build_isolated_fixed_asset_port(store)
+
+    # SS2.3.1 / TM-09a (round-13 fix batch 7): the approved
+    # manifest watermark for the two T-1 domains -- its UTC+8
+    # local date (2026-12-16) is strictly before every probe
+    # registration trade_date (2026-12-17).
+    _T1_LEDGER_AS_OF = datetime(
+        2026, 12, 16, 23, 59, 59,
+        tzinfo=timezone(timedelta(hours=8)))
 
     svc = CmdChainService(store, binding, calendar_port=calendar_port,
-                          source_asset_port=_source_asset_port)
+                          source_asset_port=_source_asset_port,
+                          fixed_asset_port=_fixed_asset_port)
     scope = binding.binding_digest
 
     seed_fields = {
@@ -260,6 +276,69 @@ def run_probe(schema: str, run_scope: str) -> dict:
                          "components": list(k)} for k in keys],
                     "enumeration_is_empty": len(keys) == 0}}
         return specs
+
+    def _seed_fixed_asset(store, content):
+        # Custodian-side seeding of one fixed asset version
+        # into the caller's isolated fixed-asset storage
+        # (round-13 fix batch 7): an identical re-seed is a
+        # no-op, a conflicting one is a probe bug and raises.
+        create_isolated_fixed_asset_storage(store)
+        port = build_isolated_fixed_asset_port(store)
+        existing = port(content["asset_ref"],
+                        content["version_ref"])
+        if existing is None:
+            seed_isolated_fixed_asset(
+                store, content["asset_ref"],
+                content["version_ref"], content)
+        elif existing != content:
+            raise AssertionError(
+                f"fixed asset {content['asset_ref']!r}@"
+                f"{content['version_ref']!r} already stored "
+                "with different content")
+
+    def _bind_baseline_scope_assets(store, specs):
+        # Round-13 fix batch 7: bind every constructed
+        # baseline Scope record of one spec set to a real
+        # fixed asset in the caller's isolated storage -- the
+        # record's source_digest becomes the production
+        # scope_asset_content_digest over the asset content
+        # built from the record itself, and the asset is
+        # seeded custodian-side, so the registrar's
+        # registration-time verification resolves it through
+        # the formal read-only port.
+        for record in specs["LIVE_SCOPE"].get("records") or []:
+            if record.get("record_kind") != "SCOPE_RECORD":
+                continue
+            content = {
+                "asset_ref": record["source_asset_ref"],
+                "version_ref": record["source_version_ref"],
+                "member_root_ids": list(
+                    record["member_root_ids"]),
+                "member_stock_ids": list(
+                    record["member_stock_ids"]),
+                "root_member_mapping_ref":
+                    record["root_member_mapping_ref"],
+                "source_as_of": record["source_as_of"],
+                "source_cutoff_at": record["source_cutoff_at"],
+            }
+            record["source_digest"] = \
+                scope_asset_content_digest(content)
+            _seed_fixed_asset(store, content)
+        # The spec's Scope SourceFactBody digests were
+        # computed over the records BEFORE this binding (the
+        # fact typed_body is the same record object, its
+        # body_digest a build-time value): recompute them over
+        # the bound records with the registrar's own formula.
+        for fact in specs["LIVE_SCOPE"].get(
+                "source_fact_bodies") or []:
+            if fact.get("object_kind") != "SCOPE_RECORD":
+                continue
+            fact["body_digest"] = sha256_hex(canonical_encode(
+                tuple(sorted(
+                    (k, _spec_norm(v))
+                    for k, v in fact["typed_body"].items()))))
+        return specs
+
 
     hist_digest = source_asset_content_digest(
         hist_ref, _HIST_IDENTITIES)
@@ -411,10 +490,12 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # check runs against the created id (see registrar: the spec
     # value is replaced by the created baseline_id when None is
     # declared as "bind-to-batch").
+    _bind_baseline_scope_assets(store, domain_specs)
     _attest_specs(domain_specs, "2026-12-17")
     baselines = svc.register_initialization_baselines(
         actor=builder, run_scope=run_scope,
         trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
         initialization_manifest_id="init-manifest-slice2-probe",
         domain_specs=domain_specs)
     assert len(baselines) == 7
@@ -492,25 +573,70 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # values (the guard negatives do).
     _SCOPE_SOURCE_DEFAULTS = (
         ("source_asset_ref", "asset-scope-cmd-1"),
-        ("source_version_ref", "v1"),
-        ("source_digest", "cd" * 32),
         ("source_as_of", "2026-12-18T00:00:00+00:00"),
         ("source_cutoff_at", "2026-12-18T23:59:59+00:00"),
         ("root_member_mapping_ref", "asset-scope-cmd-1:mapping"),
     )
 
-    def _with_scope_defaults(command_kind, typed_payload):
+    def _with_scope_defaults(command_kind, typed_payload,
+                             store=None):
         if command_kind not in ("ESTABLISH_MAINLINE",
                                 "RESTART_MAINLINE"):
             return typed_payload
         have = {k for k, _v in typed_payload}
-        roots = dict(typed_payload).get("member_root_ids") or ()
+        fields = dict(typed_payload)
+        roots = fields.get("member_root_ids") or ()
         extra = []
         if "canonical_subject_key" not in have and roots:
             extra.append(("canonical_subject_key", roots[0]))
         for field, value in _SCOPE_SOURCE_DEFAULTS:
             if field not in have:
                 extra.append((field, value))
+                fields[field] = value
+        # Codex round-2 R2-04 (round-13 fix batch 7): the
+        # defaulted source version / digest are no longer
+        # fixture constants ("v1" / "cd"*32 -- a fake digest
+        # the old shape-only guard accepted).  The version is
+        # a fixed token derived from the asset content and
+        # the digest is the production
+        # scope_asset_content_digest over the asset the
+        # defaults describe; the asset itself is seeded into
+        # the caller's isolated fixed-asset storage so the
+        # in-lock planner verification resolves it through
+        # the formal read-only port.  A step that states its
+        # own version / digest keeps them (the guard
+        # negatives do).
+        if "source_version_ref" not in have or \
+                "source_digest" not in have:
+            content = {
+                "asset_ref": fields["source_asset_ref"],
+                "version_ref": fields.get("source_version_ref"),
+                "member_root_ids": list(
+                    fields.get("member_root_ids") or ()),
+                "member_stock_ids": list(
+                    fields.get("member_stock_ids") or ()),
+                "root_member_mapping_ref":
+                    fields["root_member_mapping_ref"],
+                "source_as_of": fields["source_as_of"],
+                "source_cutoff_at": fields["source_cutoff_at"],
+            }
+            if "source_version_ref" not in have:
+                content["version_ref"] = "v-" + sha256_hex(
+                    canonical_encode((
+                        content["asset_ref"],
+                        tuple(content["member_root_ids"]),
+                        tuple(content["member_stock_ids"]),
+                        content["root_member_mapping_ref"],
+                        content["source_as_of"],
+                        content["source_cutoff_at"])))[:12]
+                extra.append(
+                    ("source_version_ref", content["version_ref"]))
+            if "source_digest" not in have:
+                extra.append((
+                    "source_digest",
+                    scope_asset_content_digest(content)))
+            if store is not None:
+                _seed_fixed_asset(store, content)
         return tuple(typed_payload) + tuple(extra)
 
     def chain(*, command_id, command_kind, proposal_kwargs, enqueue_kwargs,
@@ -519,7 +645,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
               non_fade_pool=False,
               target_identity_key="mainline-probe-1"):
         typed_payload = _with_scope_defaults(
-            command_kind, typed_payload)
+            command_kind, typed_payload, store=store)
         prop = svc.register_proposal(**proposal_kwargs)
         enq = svc.enqueue(command_kind=command_kind,
                           proposal_ref=prop["registration_id"],
@@ -803,6 +929,23 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "LEDGER_ONLY_READBACK VERIFIED"))
 
     # -- domain 1: CONFIRM_FADE ----------------------------------------------
+    # Round-13 fix batch 7: the M09 candidate is a real fixed
+    # asset in isolated storage (custodian-seeded here), its
+    # handover guards all in the confirmable position, and the
+    # payload digest is the production
+    # fade_candidate_content_digest over that content -- the
+    # old "a"*64 fixture digest is gone.
+    _fade_asset_1 = {
+        "asset_ref": "fade-r1-asset-1", "version_ref": "r1-v1",
+        "entry_kind": "E3_FADE_R1",
+        "mainline_id": "cmd-test-ml-a",
+        "live_snapshot_version": registry_version,
+        "scope_version": scope_a1,
+        "direct_candidate_eligible": True,
+        "required_next_step": "HANDOVER_R1_CANDIDATE_TO_AP_R11B",
+        "formal_fade_confirmed": False,
+        "live_exit_applied": False}
+    _seed_fixed_asset(store, _fade_asset_1)
     out = chain(
         command_id="cmd-s2-fade", command_kind="CONFIRM_FADE",
         proposal_kwargs=system_proposal(
@@ -816,7 +959,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("mainline_id", "cmd-test-ml-a"),
             ("candidate_asset_ref", "fade-r1-asset-1"),
             ("candidate_version_ref", "r1-v1"),
-            ("candidate_digest", "a" * 64),
+            ("candidate_digest",
+             fade_candidate_content_digest(_fade_asset_1)),
             ("candidate_live_snapshot_version", registry_version),
             ("candidate_scope_version", scope_a1),
             ("evidence_refs", ("ev-fade",))))
@@ -1648,6 +1792,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: svc.register_initialization_baselines(
             actor=builder, run_scope=run_scope,
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-duplicate",
             domain_specs=domain_specs),
         "slice2-baselines-duplicate-refused", results,
@@ -1659,6 +1804,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: formal_svc.register_initialization_baselines(
             actor=builder, run_scope="formal-probe",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-formal",
             domain_specs=domain_specs),
         "slice2-baselines-formal-refused", results,
@@ -1677,7 +1823,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
             "ISOLATED", f"{run_scope}-{tag}")
         neg_svc = CmdChainService(
             store, neg_binding, calendar_port=calendar_port,
-            source_asset_port=_source_asset_port)
+            source_asset_port=_source_asset_port,
+            fixed_asset_port=_fixed_asset_port)
         neg_scope = neg_binding.binding_digest
         neg_seed = {
             "allowed_formal_history_domains": (),
@@ -1719,6 +1866,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: _neg_a.register_initialization_baselines(
             actor=_neg_builder_a, run_scope=f"{run_scope}-neg-kind",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-kind",
             domain_specs=specs_a),
         "slice2-baselines-kind-records-refused", results,
@@ -1730,6 +1878,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: _neg_b.register_initialization_baselines(
             actor=_neg_builder_b, run_scope=f"{run_scope}-neg-cov",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-cov",
             domain_specs=specs_b),
         "slice2-baselines-coverage-missing-refused", results,
@@ -1742,6 +1891,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: _neg_c.register_initialization_baselines(
             actor=_neg_builder_c, run_scope=f"{run_scope}-neg-roots",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-roots",
             domain_specs=specs_c),
         "slice2-baselines-roots-unverified-refused", results,
@@ -1784,6 +1934,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         lambda: _neg_d.register_initialization_baselines(
             actor=_neg_builder_d, run_scope=f"{run_scope}-neg-omit",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-omit",
             domain_specs=specs_d),
         "slice2-baselines-source-omission-refused", results,
@@ -1811,6 +1962,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_e,
             run_scope=f"{run_scope}-neg-tamper",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-tamper",
             domain_specs=specs_e),
         "slice2-baselines-consistent-tamper-refused", results,
@@ -1827,6 +1979,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_j,
             run_scope=f"{run_scope}-neg-status",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-status",
             domain_specs=specs_j),
         "slice2-baselines-status-divergence-refused", results,
@@ -1843,6 +1996,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_f,
             run_scope=f"{run_scope}-neg-derived",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-derived",
             domain_specs=specs_f),
         "slice2-baselines-derived-misuse-refused", results,
@@ -1857,6 +2011,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_g,
             run_scope=f"{run_scope}-neg-unknown",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-unknown",
             domain_specs=specs_g),
         "slice2-baselines-unknown-verified-refused", results,
@@ -1872,6 +2027,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_h,
             run_scope=f"{run_scope}-neg-scopefacts",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-scopefacts",
             domain_specs=specs_h),
         "slice2-baselines-scope-facts-refused", results,
@@ -1943,6 +2099,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_i,
             run_scope=f"{run_scope}-neg-folding",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-folding",
             domain_specs=specs_i),
         "slice2-baselines-fact-folding-refused", results,
@@ -1973,6 +2130,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_k,
             run_scope=f"{run_scope}-neg-doublelive",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-doublelive",
             domain_specs=specs_k),
         "slice2-fix4-baselines-double-live-refused", results,
@@ -1988,6 +2146,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_l,
             run_scope=f"{run_scope}-neg-ghost",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-ghost",
             domain_specs=specs_l),
         "slice2-fix4-baselines-ghost-record-refused", results,
@@ -2005,6 +2164,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_m,
             run_scope=f"{run_scope}-neg-dupreg",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-dupreg",
             domain_specs=specs_m),
         "slice2-fix4-baselines-duplicate-registry-key-refused",
@@ -2044,6 +2204,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_n,
             run_scope=f"{run_scope}-neg-duppool",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-duppool",
             domain_specs=specs_n),
         "slice2-fix4-baselines-duplicate-pool-key-refused",
@@ -2063,6 +2224,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_o,
             run_scope=f"{run_scope}-neg-kindomain",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-kindomain",
             domain_specs=specs_o),
         "slice2-fix4-baselines-kind-domain-mismatch-refused",
@@ -2081,6 +2243,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_p,
             run_scope=f"{run_scope}-neg-duprefs",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-duprefs",
             domain_specs=specs_p),
         "slice2-fix4-baselines-duplicate-source-refs-refused",
@@ -2111,6 +2274,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_r,
             run_scope=f"{run_scope}-neg-oldshape",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-oldshape",
             domain_specs=specs_r),
         "slice2-fix5-baselines-legacy-registry-shape-refused",
@@ -2126,6 +2290,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_s,
             run_scope=f"{run_scope}-neg-scopefield",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-scopefield",
             domain_specs=specs_s),
         "slice2-fix5-baselines-scope-source-field-refused",
@@ -2142,6 +2307,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_t,
             run_scope=f"{run_scope}-neg-latest",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-latest",
             domain_specs=specs_t),
         "slice2-fix5-baselines-scope-latest-refused", results,
@@ -2177,6 +2343,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_u,
             run_scope=f"{run_scope}-neg-poolflat",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-poolflat",
             domain_specs=specs_u),
         "slice2-fix5-baselines-pool-flat-shape-refused",
@@ -2205,6 +2372,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_v,
             run_scope=f"{run_scope}-neg-poolkey5",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-poolkey5",
             domain_specs=specs_v),
         "slice2-fix5-baselines-pool-key-closed-set-refused",
@@ -2221,6 +2389,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _rows_q = _neg_q.register_initialization_baselines(
         actor=_neg_builder_q, run_scope=f"{run_scope}-neg-gen",
         trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
         initialization_manifest_id="init-manifest-neg-gen",
         domain_specs=specs_q)
     _reg_row_q = next(
@@ -2253,6 +2422,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_w,
             run_scope=f"{run_scope}-neg-backingcanon",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-backingcanon",
             domain_specs=specs_w),
         "slice2-fix6-baselines-backing-canonical-refused",
@@ -2273,6 +2443,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_y,
             run_scope=f"{run_scope}-neg-livecanon",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-livecanon",
             domain_specs=specs_y),
         "slice2-fix6-baselines-live-canonical-refused",
@@ -2313,6 +2484,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_z,
             run_scope=f"{run_scope}-neg-dupqkey",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-dupqkey",
             domain_specs=specs_z),
         "slice2-fix6-baselines-duplicate-qkey-refused",
@@ -2337,6 +2509,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_z2,
             run_scope=f"{run_scope}-neg-noteffective",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-noteffective",
             domain_specs=specs_z2),
         "slice2-fix6-baselines-pool-not-effective-refused",
@@ -2381,11 +2554,13 @@ def run_probe(schema: str, run_scope: str) -> dict:
             "ISOLATED", f"{run_scope}-{tag}")
         if port == "absent":
             neg_svc = CmdChainService(
-                store, neg_binding, calendar_port=calendar_port)
+                store, neg_binding, calendar_port=calendar_port,
+                fixed_asset_port=_fixed_asset_port)
         else:
             neg_svc = CmdChainService(
                 store, neg_binding, calendar_port=calendar_port,
-                source_asset_port=port)
+                source_asset_port=port,
+                fixed_asset_port=_fixed_asset_port)
         neg_scope = neg_binding.binding_digest
         neg_seed = {
             "allowed_formal_history_domains": (),
@@ -2426,6 +2601,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_q,
             run_scope=f"{run_scope}-neg-noport",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id="init-manifest-neg-noport",
             domain_specs=_copy.deepcopy(domain_specs)),
         "slice2-fix4-baselines-no-port-refused", results,
@@ -2442,6 +2618,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_r,
             run_scope=f"{run_scope}-neg-unresolvable",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id=
             "init-manifest-neg-unresolvable",
             domain_specs=_copy.deepcopy(domain_specs)),
@@ -2462,6 +2639,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             actor=_neg_builder_s,
             run_scope=f"{run_scope}-neg-portdigest",
             trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
             initialization_manifest_id=
             "init-manifest-neg-portdigest",
             domain_specs=_copy.deepcopy(domain_specs)),
@@ -2866,9 +3044,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
         store3, "asset-hist-3", _HIST3_IDENTITIES)
     _source_asset_port3 = build_isolated_source_asset_port(store3)
 
+    create_isolated_fixed_asset_storage(store3)
     svc3 = CmdChainService(
         store3, binding3, calendar_port=calendar_port,
-        source_asset_port=_source_asset_port3)
+        source_asset_port=_source_asset_port3,
+        fixed_asset_port=build_isolated_fixed_asset_port(store3))
     scope3 = binding3.binding_digest
     _hist3_digest = source_asset_content_digest(
         "asset-hist-3", _HIST3_IDENTITIES)
@@ -3032,10 +3212,12 @@ def run_probe(schema: str, run_scope: str) -> dict:
                      r["qualification_segment_id"], r)
             for r in (_seg_aaa, _seg_zzz)],
     }
+    _bind_baseline_scope_assets(store3, specs3)
     _attest_specs(specs3, "2026-12-17")
     baselines3 = svc3.register_initialization_baselines(
         actor=builder3, run_scope=f"{run_scope}-fix3",
         trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
         initialization_manifest_id="init-manifest-fix3",
         domain_specs=specs3)
     assert len(baselines3) == 7
@@ -3097,7 +3279,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                non_fade_pool=False,
                target_identity_key="mainline-probe-1"):
         typed_payload = _with_scope_defaults(
-            command_kind, typed_payload)
+            command_kind, typed_payload, store=store3)
         prop = svc3.register_proposal(**proposal_kwargs)
         enq = svc3.enqueue(
             command_kind=command_kind,
@@ -3537,9 +3719,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
         store4, "asset-hist-4", _HIST4_IDENTITIES)
     _source_asset_port4 = build_isolated_source_asset_port(store4)
 
+    create_isolated_fixed_asset_storage(store4)
     svc4 = CmdChainService(
         store4, binding4, calendar_port=calendar_port,
-        source_asset_port=_source_asset_port4)
+        source_asset_port=_source_asset_port4,
+        fixed_asset_port=build_isolated_fixed_asset_port(store4))
     scope4 = binding4.binding_digest
     _hist4_digest = source_asset_content_digest(
         "asset-hist-4", _HIST4_IDENTITIES)
@@ -3634,10 +3818,12 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-4"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-4"),
     }
+    _bind_baseline_scope_assets(store4, specs4)
     _attest_specs(specs4, "2026-12-17")
     baselines4 = svc4.register_initialization_baselines(
         actor=builder4, run_scope=f"{run_scope}-fix4",
         trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
         initialization_manifest_id="init-manifest-fix4",
         domain_specs=specs4)
     assert len(baselines4) == 7
@@ -3697,7 +3883,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                business_date=date(2026, 12, 18),
                target_identity_key="mainline-probe-1"):
         typed_payload = _with_scope_defaults(
-            command_kind, typed_payload)
+            command_kind, typed_payload, store=store4)
         prop = svc4.register_proposal(**proposal_kwargs)
         enq = svc4.enqueue(
             command_kind=command_kind,
@@ -3848,9 +4034,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
     seed_isolated_source_asset(store6, "asset-hist-6", ())
     _source_asset_port6 = build_isolated_source_asset_port(store6)
 
+    create_isolated_fixed_asset_storage(store6)
     svc6 = CmdChainService(
         store6, binding6, calendar_port=calendar_port,
-        source_asset_port=_source_asset_port6)
+        source_asset_port=_source_asset_port6,
+        fixed_asset_port=build_isolated_fixed_asset_port(store6))
     scope6 = binding6.binding_digest
     seed6_fields = {
         "allowed_formal_history_domains": (),
@@ -3977,10 +4165,12 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-6"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-6"),
     }
+    _bind_baseline_scope_assets(store6, specs6)
     _attest_specs(specs6, "2026-12-17")
     baselines6 = svc6.register_initialization_baselines(
         actor=builder6, run_scope=f"{run_scope}-fix6",
         trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
         initialization_manifest_id="init-manifest-fix6",
         domain_specs=specs6)
     assert len(baselines6) == 7
@@ -4041,7 +4231,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                direct_ruling=False, non_fade_pool=False,
                target_identity_key="mainline-probe-1"):
         typed_payload = _with_scope_defaults(
-            command_kind, typed_payload)
+            command_kind, typed_payload, store=store6)
         prop = svc6.register_proposal(**proposal_kwargs)
         enq = svc6.enqueue(
             command_kind=command_kind,
@@ -4368,9 +4558,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
     seed_isolated_source_asset(store7, "asset-hist-7", ())
     _source_asset_port7 = build_isolated_source_asset_port(store7)
 
+    create_isolated_fixed_asset_storage(store7)
     svc7 = CmdChainService(
         store7, binding7, calendar_port=calendar_port,
-        source_asset_port=_source_asset_port7)
+        source_asset_port=_source_asset_port7,
+        fixed_asset_port=build_isolated_fixed_asset_port(store7))
     scope7 = binding7.binding_digest
     seed7_fields = {
         "allowed_formal_history_domains": (),
@@ -4497,10 +4689,12 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-7"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-7"),
     }
+    _bind_baseline_scope_assets(store7, specs7)
     _attest_specs(specs7, "2026-12-17")
     baselines7 = svc7.register_initialization_baselines(
         actor=builder7, run_scope=f"{run_scope}-fix7",
         trade_date="2026-12-17",
+            ledger_as_of=_T1_LEDGER_AS_OF,
         initialization_manifest_id="init-manifest-fix7",
         domain_specs=specs7)
     assert len(baselines7) == 7
@@ -4562,7 +4756,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                direct_ruling=False, non_fade_pool=False,
                target_identity_key="mainline-probe-1"):
         typed_payload = _with_scope_defaults(
-            command_kind, typed_payload)
+            command_kind, typed_payload, store=store7)
         prop = svc7.register_proposal(**proposal_kwargs)
         enq = svc7.enqueue(
             command_kind=command_kind,
@@ -5957,7 +6151,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     ("member_root_ids", ("root-t1",)),
                     ("member_stock_ids", ("000111.SZ",)),
                     ("mainline_id", "ml-f12"),
-                    ("evidence_refs", ("ev-f12-approve",)))),
+                    ("evidence_refs", ("ev-f12-approve",))),
+                store=store7),
             companion_expectations=_exp12,
             target_identity_key="ml-f12")),
         builder=builder7)

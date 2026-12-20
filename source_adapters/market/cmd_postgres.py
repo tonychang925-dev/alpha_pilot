@@ -1486,3 +1486,83 @@ def build_isolated_source_asset_port(store):
         return {"historical_identities": identities}
 
     return _port
+
+
+# ---------------------------------------------------------------------------
+# Fixed-asset storage for the command-period asset verification
+# (SS2.6.2 / SS2.7.1; Codex round-2 R2-04, round-13 fix batch
+# 7).  This is a NEW asset-read contract, deliberately separate
+# from the enumeration port above: the enumeration port answers
+# "which historical identities does this ref enumerate", while
+# the planners need "the fixed content of asset (ref, version)"
+# -- a Scope source asset (member sets, mapping ref, as-of /
+# cutoff) or an M09 fade candidate (entry kind and the six
+# handover guards).  The storage table is again NOT part of the
+# CMD ledger table set: it is the custodian's store.  The formal
+# authoritative asset source is NOT decided; this adapter's
+# remit is exactly the isolated fixed-asset storage created
+# here.
+# ---------------------------------------------------------------------------
+
+FIXED_ASSET_TABLE = "isolated_fixed_asset"
+
+
+def _fixed_asset_table(store) -> str:
+    return f'"{store.schema}"."{FIXED_ASSET_TABLE}"'
+
+
+def create_isolated_fixed_asset_storage(store) -> None:
+    """Create the isolated fixed-asset storage table
+    (idempotent).  One row per (asset_ref, version_ref): the
+    asset's fixed content as a JSONB object.  The primary key
+    makes a duplicate (ref, version) row impossible -- a second
+    custodian write for the same fixed version fails, never
+    silently overwrites."""
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"CREATE TABLE IF NOT EXISTS "
+                f"{_fixed_asset_table(store)} ("
+                "asset_ref text NOT NULL, "
+                "version_ref text NOT NULL, "
+                "content jsonb NOT NULL, "
+                "PRIMARY KEY (asset_ref, version_ref))")
+
+
+def seed_isolated_fixed_asset(store, asset_ref, version_ref,
+                              content) -> None:
+    """Store one fixed asset version's content (custodian-side
+    write; the read adapter below never writes).  A duplicate
+    (asset_ref, version_ref) fails on the primary key."""
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO {_fixed_asset_table(store)} "
+                "(asset_ref, version_ref, content) "
+                "VALUES (%s, %s, %s)",
+                (asset_ref, version_ref,
+                 json.dumps(content, sort_keys=True)))
+
+
+def build_isolated_fixed_asset_port(store):
+    """Formal read-only fixed-asset port over the isolated
+    fixed-asset storage: resolves (asset_ref, version_ref) to
+    the stored content dict, or None when that fixed version
+    was never stored.  Content recomputation (the digest and
+    field-by-field binding checks) is the consuming planner's
+    job, exactly as with the enumeration port.  Read-only:
+    SELECTs only."""
+    def _port(asset_ref, version_ref):
+        with store._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT content FROM "
+                    f"{_fixed_asset_table(store)} "
+                    "WHERE asset_ref = %s AND version_ref = %s",
+                    (asset_ref, version_ref))
+                row = cursor.fetchone()
+        if row is None:
+            return None
+        return row[0]
+
+    return _port

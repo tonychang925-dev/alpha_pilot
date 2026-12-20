@@ -41,14 +41,29 @@ FADE = {
     "fade_event_id": "fade-1",
     "mainline_id": "ml-1",
     "identity_cycle_id": "cyc-1",
+    # Round-13 fix batch 7 (R2-01 item 2): completed to the
+    # SS2.7.1 full body form -- the write-side closed key set
+    # now refuses partial bodies at _validate_snapshot_coverage.
+    "business_effective_date": "2026-12-18",
+    "candidate_asset_ref": "fade-r1-asset-1",
+    "candidate_version_ref": "r1-v1",
+    "candidate_digest": "a" * 64,
+    "candidate_live_snapshot_version":
+        "REGISTRY_LIVE_IDENTITY:v1",
+    "candidate_scope_version": "scope:ml-1:cyc-1:v1",
+    "evidence_refs": ["ev-fade"],
 }
 EXIT_CONFIRMED = {
     "record_kind": "LIVE_EXIT_EVENT",
     "live_exit_event_id": "lexit-1",
     "mainline_id": "ml-1",
     "identity_cycle_id": "cyc-1",
+    # Round-13 fix batch 7 (R2-01 item 2): completed to the
+    # SS2.7.2 full body form (see FADE above).
+    "business_effective_date": "2026-12-18",
     "exit_basis_kind": "CONFIRMED_FORMAL_FADE",
     "related_fade_event_ref": "fade-1",
+    "evidence_refs": ["ev-exit"],
 }
 
 

@@ -123,7 +123,19 @@ class EnumerationNotReverseDerivedTest(unittest.TestCase):
             "record_kind": "ROLE_TENURE", "role_record_id": "rr-old",
             "mainline_id": "ml-1", "identity_cycle_id": "cyc-1",
             "role_type": "FORMAL_LEADER",
+            # Round-13 fix batch 7 (R2-01 item 2): completed
+            # to the SS2.9 full body form -- the shape claim of
+            # this test (records empty + historical non-empty
+            # is legal) is unchanged; only the fixture body
+            # now carries the full design field set the
+            # write-side closed key set requires.
+            "stock_id": "stk-rr-old",
             "valid_from": "2026-12-10", "valid_to": "2026-12-16",
+            "effective_from": "2026-12-10",
+            "revoked_or_replaced_trade_date": None,
+            "revoked_cmd_applied_at": None,
+            "ended_trade_date": None,
+            "ended_cmd_applied_at": None,
         }
         enumeration, items, status, legal_empty = \
             _build_snapshot_coverage(

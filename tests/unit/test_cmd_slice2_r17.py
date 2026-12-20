@@ -119,7 +119,13 @@ def _tenure(rid, mid, cycle, role, valid_from, valid_to,
         "record_kind": "ROLE_TENURE", "role_record_id": rid,
         "mainline_id": mid, "identity_cycle_id": cycle,
         "role_type": role,
+        # Round-13 fix batch 7 (R2-01 item 2): completed to
+        # the SS2.9 full body form (stock_id / effective_from)
+        # -- the write-side closed key set now refuses partial
+        # bodies at _validate_snapshot_coverage.
+        "stock_id": f"stk-{rid}",
         "valid_from": valid_from, "valid_to": valid_to,
+        "effective_from": valid_from,
         "revoked_or_replaced_trade_date": revoked_date,
         "revoked_cmd_applied_at": revoked_stamp,
         "ended_trade_date": ended_date,

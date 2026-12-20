@@ -317,6 +317,17 @@ class Batch6RegistryDocTest(unittest.TestCase):
         self.assertIn("SAME_DAY_CHANGE_APPLIED_STAMP_MALFORMED",
                       text)
         self.assertIn("裁认记录", text)
+        # Batch-7 pin extension (Mira 7884429123 footnote 2): the
+        # batch-6 observation headings 4-6, the corrected batch-5
+        # red count (11, not 10) and observation 3's third
+        # `continue` location are pinned as well -- a deleted or
+        # reworded line turns this red.
+        self.assertIn("观察 4（登记）", text)
+        self.assertIn("观察 5（登记）", text)
+        self.assertIn("观察 6（登记）", text)
+        self.assertIn("11 红", text)
+        self.assertIn("PRIOR 命令腿本体过滤", text)
+        self.assertIn("为第三处", text)
 
 
 if __name__ == "__main__":

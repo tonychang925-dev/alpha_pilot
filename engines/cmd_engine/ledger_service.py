@@ -589,7 +589,8 @@ def _redacted_replay_row(row: dict) -> dict:
 
 class CmdChainService:
     def __init__(self, store: CmdLedgerStore, binding: EnvironmentBinding,
-                 calendar_port=None, source_asset_port=None):
+                 calendar_port=None, source_asset_port=None,
+                 fixed_asset_port=None):
         self._store = store
         self._binding = binding
         # SS2.14 source-asset enumeration port (slice-2 fix round 3
@@ -600,6 +601,18 @@ class CmdChainService:
         # every historical entry against it and fails closed when
         # it is absent or a ref cannot be resolved.
         self._source_asset_port = source_asset_port
+        # SS2.6.2 / SS2.7.1 fixed-asset port (Codex round-2
+        # R2-04; round-13 fix batch 7): callable(asset_ref,
+        # version_ref) -> content dict or None, resolving the
+        # FIXED version of a Scope source asset or an M09 fade
+        # candidate through the dedicated asset-read contract
+        # (build_isolated_fixed_asset_port) -- deliberately NOT
+        # the enumeration port above, whose contract answers a
+        # different question.  The Scope / CONFIRM_FADE planners
+        # and the baseline registrar verify against it in-lock
+        # and fail closed when it is absent or a fixed version
+        # cannot be resolved.
+        self._fixed_asset_port = fixed_asset_port
         # SS2.9.3 / SS6.1 fixed-calendar port (slice-2 fix round
         # item 4): callable(iso_date) -> (is_open, prev_trade_date)
         # backed by the real M01 read_calendar adapter, or None.
@@ -5275,7 +5288,7 @@ class CmdChainService:
     def register_initialization_baselines(
             self, *, actor: dict, run_scope: str, trade_date: str,
             initialization_manifest_id: str,
-            domain_specs: dict) -> list:
+            domain_specs: dict, ledger_as_of=None) -> list:
         """SS2.14 / SS6.1 initialization baselines for the seven
         formal domains (slice-2 fix round item 5).  Formal-
         environment initialization stays BLOCKED inside the
@@ -5295,7 +5308,7 @@ class CmdChainService:
             self, actor=actor, run_scope=run_scope,
             trade_date=trade_date,
             initialization_manifest_id=initialization_manifest_id,
-            domain_specs=domain_specs)
+            domain_specs=domain_specs, ledger_as_of=ledger_as_of)
 
     def _produce_post_commit_readback(self, outcome: dict) -> list:
         from engines.cmd_engine.write_set import (
