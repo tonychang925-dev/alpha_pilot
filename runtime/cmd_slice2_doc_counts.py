@@ -113,9 +113,22 @@ def _unittest_count() -> int:
         [sys.executable, "-m", "unittest", "discover", "-s", "tests",
          "-t", "."], timeout=1200)
     match = re.search(r"Ran (\d+) tests", out.stderr)
-    if match is None or "OK" not in out.stderr:
+    if match is None:
         raise SystemExit(
-            f"unittest discover not OK: {out.stderr[-500:]}")
+            f"unittest discover produced no summary: "
+            f"{out.stderr[-500:]}")
+    if "OK" not in out.stderr:
+        # Same bootstrap discipline as the pytest leg: the only
+        # tolerated failures are the registry-doc count tests,
+        # red because the block being regenerated is stale.
+        fail_lines = [line for line in out.stderr.splitlines()
+                      if line.startswith(("FAIL:", "ERROR:"))]
+        foreign = [line for line in fail_lines
+                   if "test_cmd_slice2_doc_counts" not in line]
+        if foreign or not fail_lines:
+            raise SystemExit(
+                "unittest discover has failures outside the "
+                f"registry-doc count tests: {fail_lines}")
     return int(match.group(1))
 
 
