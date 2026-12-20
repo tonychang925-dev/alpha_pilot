@@ -6080,6 +6080,32 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "historical_records and CMD_ROLE_CHANGE events sit in "
         "same_day_role_changes with the derived refs / contains "
         "equalities (round 13 item 2)"))
+    # -- round-13 residual R2: every persisted envelope carries
+    # the full SS2.3.1 field set (the SS7.4.1 28 digest fields
+    # plus content_digest), and the stored content_digest
+    # recomputes exactly from those 28 fields on the persisted
+    # (post-JSON-round-trip) form.
+    from engines.cmd_engine.write_set import (
+        _SNAPSHOT_DIGEST_KEYS, _envelope_digest)
+    _r2_fields = set(_SNAPSHOT_DIGEST_KEYS) | {"content_digest"}
+    for _env in _s201_envelopes:
+        assert _r2_fields <= set(_env), (
+            _env["snapshot_domain"],
+            sorted(_r2_fields - set(_env)))
+        assert _env["digest_schema_version"] == \
+            "CMD-SNAPSHOT-DIGEST-v1"
+        assert _env["environment_binding"]["database_identity"]
+        assert _env["authorization_refs"], _env["snapshot_domain"]
+        assert _envelope_digest(_env) == _env["content_digest"], (
+            _env["snapshot_domain"], _env["snapshot_version"])
+    results.append((
+        "slice2-fix14-r2-envelope-fields-digest", "OK",
+        "every persisted envelope carries the SS2.3.1 fields "
+        "(environment_binding, parent/command/authorization "
+        "refs, run_manifest_ref, seed_provenance, diagnostics, "
+        "digest_schema_version) and its content_digest "
+        "recomputes from exactly the SS7.4.1 28 fields "
+        "(round-13 residual R2)"))
     # -- round-13 item 3 (S2-02, this-slice small fix): the
     # persisted post-commit readback records are produced
     # output legs; every persisted payload must carry the

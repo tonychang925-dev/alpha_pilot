@@ -1,0 +1,135 @@
+"""CMD slice-2 registry-document machine counts generator
+(round-13 residual S2-04).
+
+Recomputes every number in the MACHINE-COUNTS block of
+docs/cmd-slice2-section13-3-registry.md from the live tree and
+rewrites the block in place:
+
+- head: `git rev-parse HEAD` of this repository at generation
+  time (tests/unit/test_cmd_slice2_doc_counts.py binds the
+  block to the current HEAD -- a later code commit turns that
+  test red until this script is re-run);
+- probe_steps / probe_applied_commands / probe_readback_records:
+  the exact constants tests/integration/test_cmd_slice2_db.py
+  asserts against the live probe run;
+- pytest_collected: a fresh `pytest --collect-only` recount;
+- pytest_passed / pytest_skipped / pytest_subtests: a full
+  `pytest tests/ -q` run (the probe integration tests skip
+  without their environment gate, exactly as in the delivery
+  runs);
+- unittest_discover_tests: a full `python -m unittest discover`
+  run.
+
+Usage: python runtime/cmd_slice2_doc_counts.py
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REGISTRY_DOC = REPO_ROOT / "docs" / "cmd-slice2-section13-3-registry.md"
+
+_BLOCK = re.compile(
+    r"<!-- MACHINE-COUNTS-BEGIN\n.*?MACHINE-COUNTS-END -->",
+    re.DOTALL)
+
+
+def _run(argv, timeout=1200):
+    out = subprocess.run(
+        argv, cwd=REPO_ROOT, capture_output=True, text=True,
+        timeout=timeout)
+    return out
+
+
+def _git_head() -> str:
+    out = _run(["git", "rev-parse", "HEAD"], timeout=60)
+    head = out.stdout.strip()
+    if out.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise SystemExit(f"git rev-parse HEAD failed: {out.stderr}")
+    return head
+
+
+def _integration_constants() -> dict:
+    spec = importlib.util.spec_from_file_location(
+        "cmd_slice2_db_constants",
+        REPO_ROOT / "tests" / "integration" / "test_cmd_slice2_db.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {
+        "probe_steps": module.EXPECTED_PROBE_STEPS,
+        "probe_applied_commands": module.EXPECTED_APPLIED_COMMANDS,
+        "probe_readback_records": module.EXPECTED_READBACK_RECORDS,
+    }
+
+
+def _pytest_counts() -> dict:
+    collected = _run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q",
+         "tests/"], timeout=600)
+    match = re.search(r"(\d+) tests collected", collected.stdout)
+    if collected.returncode != 0 or match is None:
+        raise SystemExit(
+            f"pytest --collect-only failed: {collected.stdout[-500:]} "
+            f"{collected.stderr[-500:]}")
+    counts = {"pytest_collected": int(match.group(1))}
+    full = _run([sys.executable, "-m", "pytest", "tests/", "-q"],
+                timeout=1200)
+    tail = full.stdout[-2000:]
+    passed = re.search(r"(\d+) passed", tail)
+    skipped = re.search(r"(\d+) skipped", tail)
+    subtests = re.search(r"(\d+) subtests passed", tail)
+    failed = re.search(r"(\d+) failed", tail)
+    if passed is None or (failed is not None and int(failed.group(1))):
+        raise SystemExit(
+            "full pytest run is not green; refusing to stamp "
+            f"counts: {tail}")
+    counts["pytest_passed"] = int(passed.group(1))
+    counts["pytest_skipped"] = int(skipped.group(1)) if skipped else 0
+    counts["pytest_subtests"] = int(subtests.group(1)) if subtests else 0
+    return counts
+
+
+def _unittest_count() -> int:
+    out = _run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests",
+         "-t", "."], timeout=1200)
+    match = re.search(r"Ran (\d+) tests", out.stderr)
+    if match is None or "OK" not in out.stderr:
+        raise SystemExit(
+            f"unittest discover not OK: {out.stderr[-500:]}")
+    return int(match.group(1))
+
+
+def main() -> int:
+    counts = {}
+    counts["head"] = _git_head()
+    counts["generated_at"] = datetime.now(
+        timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    counts.update(_integration_constants())
+    counts.update(_pytest_counts())
+    counts["unittest_discover_tests"] = _unittest_count()
+    order = ["head", "generated_at", "probe_steps",
+             "probe_applied_commands", "probe_readback_records",
+             "pytest_collected", "pytest_passed", "pytest_skipped",
+             "pytest_subtests", "unittest_discover_tests"]
+    block = "<!-- MACHINE-COUNTS-BEGIN\n" + "\n".join(
+        f"{key}: {counts[key]}" for key in order) + \
+        "\nMACHINE-COUNTS-END -->"
+    text = REGISTRY_DOC.read_text(encoding="utf-8")
+    new_text, n = _BLOCK.subn(block, text)
+    if n != 1:
+        raise SystemExit(
+            f"expected exactly one MACHINE-COUNTS block, found {n}")
+    REGISTRY_DOC.write_text(new_text, encoding="utf-8")
+    print(block)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
