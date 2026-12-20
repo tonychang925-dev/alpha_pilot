@@ -2872,30 +2872,38 @@ def _t_minus_1_tenure_body(state, body, business_date):
     creation-state body.  Returns None when no pre-T version
     exists (the caller fails closed): once a tenure was
     changed on/after T, its current body is never its own
-    T-1 version."""
+    T-1 version.
+
+    Every candidate version is shape-validated IN PRESENCE
+    before its stamps are read (round-13 residual fix batch
+    6, Mira 7884096217 item 2): the batch-4 form read only
+    the first non-None end stamp, so a well-formed revoked
+    stamp masked a garbage / naive ended stamp, and a
+    both-stamps-None version smuggled a garbage business
+    end date into the section, where the caller's five-field
+    reset erased it -- while the same bad body with valid_to
+    present was refused by the in-presence validator.  The
+    walk now runs _validate_tenure_end_shapes on each
+    candidate first (both end stamps, both business end
+    dates and valid_to), so the selection below only ever
+    reads usable stamps; the old first-stamp malformed
+    branch is subsumed by the validator's
+    ROLE_TENURE_END_STAMP_MALFORMED refusal.  The
+    double-None creation form stays legal (Mira ruling
+    7884096217)."""
     chosen = None
     for version in state.get("tenure_versions") or []:
         if version.get("role_record_id") != \
                 body.get("role_record_id"):
             continue
+        _validate_tenure_end_shapes(version)
         stamp = version.get("revoked_cmd_applied_at")
         if stamp is None:
             stamp = version.get("ended_cmd_applied_at")
         if stamp is None:
             chosen = version
             continue
-        stamp_date = _local_date8(stamp)
-        if stamp_date is None:
-            raise Slice2Blocked(
-                "RECORD_APPLIED_STAMP_MALFORMED",
-                "UB-12:a version of tenure "
-                f"{body.get('role_record_id')} carries the "
-                f"malformed end applied stamp {stamp!r}; the "
-                "T-1 rollback fails closed, never by treating "
-                "the version as unselectable (round-13 "
-                "residual fix batch 4, item 7; the code is "
-                "SELF-CHOSEN)")
-        if stamp_date < business_date:
+        if _local_date8(stamp) < business_date:
             chosen = version
     if chosen is body:
         return None
@@ -3199,7 +3207,33 @@ def _section_for_domain(state, domain, business_date,
                     "ledger applied stamp; same-day selection is "
                     "by applied date only and fails closed, never "
                     "by a business-date comparison")
-            if _local_date8(stamp) == anchor:
+            stamp_date = _local_date8(stamp)
+            if stamp_date is None:
+                # Round-13 residual fix batch 6 (Mira
+                # 7884096217 item 1): a PRESENT but unusable
+                # stamp is not an absent stamp -- the batch-5
+                # form let _local_date8's None fall through to
+                # the != anchor comparison, so a garbage /
+                # naive / integer / date-object / empty /
+                # bytes stamp silently dropped the event from
+                # the same-day set with no code at all, while
+                # the absent stamp beside it failed closed.
+                # Present-but-unusable refuses with the
+                # SELF-CHOSEN malformed code (Mira offered the
+                # missing code or a declared self-chosen
+                # malformed code; the missing code keeps its
+                # exact no-stamp meaning).
+                raise Slice2Blocked(
+                    "SAME_DAY_CHANGE_APPLIED_STAMP_MALFORMED",
+                    "SS2.9.5:role change event "
+                    f"{body['role_change_event_id']} carries "
+                    f"the ledger applied stamp {stamp!r}, "
+                    "which is not a usable aware timestamp; "
+                    "same-day selection fails closed on a "
+                    "malformed stamp, never by silently "
+                    "excluding the event (round-13 residual "
+                    "fix batch 6; the code is SELF-CHOSEN)")
+            if stamp_date == anchor:
                 changes.append(body)
         changes.sort(key=lambda b: b["role_change_event_id"])
         slots |= {_record_object_key(b) for b in changes}
