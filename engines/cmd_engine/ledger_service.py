@@ -666,6 +666,7 @@ class CmdChainService:
         scope_candidates = []
         registry_candidates = []
         baseline_segments = {}
+        baseline_tenures = {}
         from engines.cmd_engine.write_set import (
             _baseline_records, _record_set,
             _require_baseline_pool_segment,
@@ -696,6 +697,38 @@ class CmdChainService:
                 elif row["snapshot_domain"] == "LIVE_SCOPE" and \
                         record.get("mainline_id") == mid:
                     scope_candidates.append(record)
+                elif row["snapshot_domain"] == \
+                        "SAME_DAY_ROLE_AS_OF_T":
+                    # Round-13 fix batch 8 (7886681103
+                    # item 1): the derivation context now
+                    # seeds the baseline role tenures exactly
+                    # as _reduce does -- the pre-fix context
+                    # read tenures from the ledger alone, so a
+                    # baseline leader was invisible to the
+                    # REPLACE / REVOKE / NORMAL_END derivation
+                    # and those lawful commands were
+                    # unreachable (planning and derivation
+                    # read different truths).  The body is
+                    # seeded AS-IS, effective_from and the
+                    # end fields intact, and ledger events
+                    # below overwrite it by role_record_id --
+                    # baseline first, events on top, the
+                    # reduction's own order.  A malformed
+                    # persisted tenure fails closed here,
+                    # symmetric with the pool segment guard.
+                    if record.get("record_kind") != \
+                            "ROLE_TENURE" or \
+                            type(record.get(
+                                "role_record_id")) is not str:
+                        raise CmdContractError(
+                            "SS2.11.1:a SAME_DAY baseline "
+                            "record carries a record_kind "
+                            "other than ROLE_TENURE or a "
+                            "missing / mistyped "
+                            "role_record_id; the derivation "
+                            "context fails closed")
+                    baseline_tenures[
+                        record["role_record_id"]] = record
                 elif row["snapshot_domain"] == \
                         "ACTIVE_POOL_T_MINUS_1":
                     # Fix round 6 item 3: baseline pool segments
@@ -758,7 +791,7 @@ class CmdChainService:
             {"environment_binding_digest": env})
         events.sort(key=lambda r: (r["cmd_applied_at"],
                                    r["domain_event_id"]))
-        tenure_by_id = {}
+        tenure_by_id = dict(baseline_tenures)
         segments = dict(baseline_segments)
         exit_segment_ids = set()
         for row in events:

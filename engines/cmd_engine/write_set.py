@@ -735,30 +735,59 @@ def _reduce(store, binding_digest: str) -> dict:
                 _seed_payload,
                 "an initialization baseline payload"):
             _seed_kind = _seed_record.get("record_kind")
-            if _seed_domain == "SAME_DAY_ROLE_AS_OF_T" and \
-                    _seed_kind == "ROLE_TENURE" and \
-                    type(_seed_record.get(
-                        "role_record_id")) is str:
+            # Round-13 fix batch 8 (7886681103 item 1): a
+            # persisted baseline record that matches NONE of
+            # its domain's seed shapes is malformed persisted
+            # state -- the batch-7 conditions SKIPPED it
+            # silently, so a tampered or corrupt baseline
+            # quietly changed the reduction.  Every non-match
+            # now fails the reduction closed, exactly as the
+            # Registry / Scope / Pool seed entrances do.
+            if _seed_domain == "SAME_DAY_ROLE_AS_OF_T":
+                if _seed_kind != "ROLE_TENURE" or \
+                        type(_seed_record.get(
+                            "role_record_id")) is not str:
+                    raise CmdContractError(
+                        "SS2.14:a SAME_DAY baseline record "
+                        f"carries record_kind {_seed_kind!r} "
+                        "or a missing / mistyped "
+                        "role_record_id; the reduction fails "
+                        "closed")
                 state["tenures"][
                     _seed_record["role_record_id"]] = _seed_record
                 state["tenure_versions"].append(_seed_record)
-            elif _seed_domain == "FORMAL_FADE_CMD" and \
-                    type(_seed_record.get(
-                        "mainline_id")) is str and \
-                    type(_seed_record.get(
-                        "identity_cycle_id")) is str:
+            elif _seed_domain == "FORMAL_FADE_CMD":
+                if _seed_kind not in (
+                        "FADE_CONFIRMATION_EVENT",
+                        "LIVE_EXIT_EVENT") or \
+                        type(_seed_record.get(
+                            "mainline_id")) is not str or \
+                        type(_seed_record.get(
+                            "identity_cycle_id")) is not str:
+                    raise CmdContractError(
+                        "SS2.14:a FORMAL_FADE_CMD baseline "
+                        f"record carries record_kind "
+                        f"{_seed_kind!r} or a missing / "
+                        "mistyped identity key; the reduction "
+                        "fails closed")
                 _seed_key = (_seed_record["mainline_id"],
                              _seed_record["identity_cycle_id"])
                 if _seed_kind == "FADE_CONFIRMATION_EVENT":
                     state["fades"][_seed_key] = _seed_record
-                elif _seed_kind == "LIVE_EXIT_EVENT":
+                else:
                     state["exits"][_seed_key] = _seed_record
-            elif _seed_domain == "FORMAL_ANNOTATION" and \
-                    _seed_kind == "MAINLINE_ANNOTATION" and \
-                    type(_seed_record.get(
-                        "mainline_id")) is str and \
-                    type(_seed_record.get(
-                        "identity_cycle_id")) is str:
+            elif _seed_domain == "FORMAL_ANNOTATION":
+                if _seed_kind != "MAINLINE_ANNOTATION" or \
+                        type(_seed_record.get(
+                            "mainline_id")) is not str or \
+                        type(_seed_record.get(
+                            "identity_cycle_id")) is not str:
+                    raise CmdContractError(
+                        "SS2.14:a FORMAL_ANNOTATION baseline "
+                        f"record carries record_kind "
+                        f"{_seed_kind!r} or a missing / "
+                        "mistyped identity key; the reduction "
+                        "fails closed")
                 state["annotations"][
                     (_seed_record["mainline_id"],
                      _seed_record["identity_cycle_id"])] = \
@@ -900,6 +929,27 @@ def _reduce(store, binding_digest: str) -> dict:
             state["pool_segments"][body["qualification_segment_id"]] = body
         elif kind == "POOL_EXIT_EVENT":
             state["pool_exits"][body["qualification_segment_id"]] = body
+        elif kind == "INTERMEDIATE_STATE_REGISTRATION":
+            # Companion registration events (SS2.13
+            # intermediate states): the fade / exit planners
+            # persist them on the fade domain's ledger and
+            # the envelopes consume them through their
+            # intermediate refs; they are filed into no
+            # reduction bucket BY DESIGN.
+            pass
+        else:
+            # Round-13 fix batch 8 (7886681103 item 1,
+            # same-class): a persisted ledger event whose
+            # record_kind belongs to no filing bucket and is
+            # not the one companion kind was silently dropped
+            # from the reduction; it now fails the reduction
+            # closed.
+            raise CmdContractError(
+                "SS2.14:ledger event "
+                f"{row['domain_event_id']} carries "
+                f"record_kind {kind!r}, which belongs to no "
+                "reduction bucket; the reduction fails "
+                "closed")
     return state
 
 
@@ -1273,8 +1323,21 @@ def _verify_scope_source_asset(port, *, source_fields, roots,
             "SS2.6.2:no fixed-asset port is bound; the Scope "
             "source asset cannot be verified and the command "
             "fails closed")
-    asset = port(source_fields["source_asset_ref"],
-                 source_fields["source_version_ref"])
+    try:
+        asset = port(source_fields["source_asset_ref"],
+                     source_fields["source_version_ref"])
+    except Slice2Blocked:
+        raise
+    except Exception as exc:
+        # Round-13 fix batch 8 (7886681103 item 2): a port
+        # that raises must not leak a bare exception through
+        # the planner; the asset is unreadable and the
+        # command BLOCKS with the UNREADABLE code family.
+        raise Slice2Blocked(
+            "SCOPE_SOURCE_ASSET_UNREADABLE",
+            "SS2.6.2:the fixed-asset port raised "
+            f"{type(exc).__name__} reading the Scope source "
+            "asset; the command fails closed") from exc
     if asset is None:
         raise Slice2Blocked(
             "SCOPE_SOURCE_ASSET_MISSING",
@@ -1292,8 +1355,19 @@ def _verify_scope_source_asset(port, *, source_fields, roots,
             "SS2.6.2:the resolved Scope source asset content "
             "does not carry its own (asset_ref, version_ref) "
             "identity; the command fails closed")
-    if scope_asset_content_digest(asset) != \
-            source_fields["source_digest"]:
+    try:
+        _recomputed_digest = scope_asset_content_digest(asset)
+    except Exception as exc:
+        # Round-13 fix batch 8 (7886550728 item 3 +
+        # 7886681103 item 2): malformed member fields and any
+        # other unreadable asset content surface as the
+        # UNREADABLE code family, never a bare TypeError.
+        raise Slice2Blocked(
+            "SCOPE_SOURCE_ASSET_UNREADABLE",
+            "SS2.6.2:the Scope source asset content is "
+            f"unreadable ({type(exc).__name__}: {exc}); the "
+            "command fails closed") from exc
+    if _recomputed_digest != source_fields["source_digest"]:
         raise Slice2Blocked(
             "SCOPE_SOURCE_ASSET_DIGEST_MISMATCH",
             "SS2.6.2:the recomputed Scope source asset digest "
@@ -1358,7 +1432,19 @@ def _verify_fade_candidate_asset(ctx, *, candidate_asset_ref,
             "SS2.7.1:no fixed-asset port is bound; the M09 "
             "candidate cannot be verified and the command "
             "fails closed")
-    asset = port(candidate_asset_ref, candidate_version_ref)
+    try:
+        asset = port(candidate_asset_ref, candidate_version_ref)
+    except Slice2Blocked:
+        raise
+    except Exception as exc:
+        # Round-13 fix batch 8 (7886681103 item 2): port
+        # exceptions convert to the UNREADABLE code family;
+        # no bare exception crosses the planner.
+        raise Slice2Blocked(
+            "FADE_CANDIDATE_ASSET_UNREADABLE",
+            "SS2.7.1:the fixed-asset port raised "
+            f"{type(exc).__name__} reading the M09 "
+            "candidate; the command fails closed") from exc
     if asset is None:
         raise Slice2Blocked(
             "FADE_CANDIDATE_ASSET_MISSING",
@@ -1407,7 +1493,19 @@ def _verify_fade_candidate_asset(ctx, *, candidate_asset_ref,
             "mainline_id / live_snapshot_version / "
             "scope_version must exactly equal the target "
             "mainline and the parent section versions")
-    if fade_candidate_content_digest(asset) != candidate_digest:
+    try:
+        _recomputed_candidate_digest = \
+            fade_candidate_content_digest(asset)
+    except Exception as exc:
+        # Round-13 fix batch 8 (7886681103 item 2): asset
+        # content of an unencodable type is unreadable
+        # content, converted to the code family.
+        raise Slice2Blocked(
+            "FADE_CANDIDATE_ASSET_UNREADABLE",
+            "SS2.7.1:the M09 candidate content is "
+            f"unreadable ({type(exc).__name__}: {exc}); the "
+            "command fails closed") from exc
+    if _recomputed_candidate_digest != candidate_digest:
         raise Slice2Blocked(
             "FADE_CANDIDATE_DIGEST_MISMATCH",
             "SS2.7.1:handover guard 6: the recomputed "
@@ -1440,8 +1538,21 @@ def _verify_baseline_scope_assets(service, spec):
             "initialization fails closed (Codex round-2 "
             "R2-04)")
     for record in records:
-        asset = port(record["source_asset_ref"],
-                     record["source_version_ref"])
+        try:
+            asset = port(record["source_asset_ref"],
+                         record["source_version_ref"])
+        except CmdContractError:
+            raise
+        except Exception as exc:
+            # Round-13 fix batch 8 (7886681103 item 2): the
+            # baseline leg converts port failures to its own
+            # error type carrying the UNREADABLE code family.
+            raise CmdContractError(
+                "SCOPE_SOURCE_ASSET_UNREADABLE:SS2.6.2:the "
+                "fixed-asset port raised "
+                f"{type(exc).__name__} reading a baseline "
+                "Scope source asset; the initialization "
+                "fails closed") from exc
         if asset is None:
             raise CmdContractError(
                 "SS2.6.2:the fixed Scope source asset "
@@ -1459,8 +1570,18 @@ def _verify_baseline_scope_assets(service, spec):
                 "content does not carry its own (asset_ref, "
                 "version_ref) identity; the initialization "
                 "fails closed")
-        if scope_asset_content_digest(asset) != \
-                record["source_digest"]:
+        try:
+            _baseline_recomputed = scope_asset_content_digest(
+                asset)
+        except CmdContractError:
+            raise
+        except Exception as exc:
+            raise CmdContractError(
+                "SCOPE_SOURCE_ASSET_UNREADABLE:SS2.6.2:the "
+                "baseline Scope source asset content is "
+                f"unreadable ({type(exc).__name__}: {exc}); "
+                "the initialization fails closed") from exc
+        if _baseline_recomputed != record["source_digest"]:
             raise CmdContractError(
                 "SS2.6.2:the recomputed Scope source asset "
                 "digest diverges from the baseline Scope "
@@ -2132,6 +2253,25 @@ def _plan_exit_live(ctx):
             "ACTIVE_POOL_SET_MISMATCH",
             "SS2.13.2:the declared P_active set must equal the "
             "in-lock reduced active MAINLINE pool set")
+    # Round-13 fix batch 8 (7886550728 item 2): the duplicate
+    # presence guard the fade and annotation planners already
+    # carry (FADE_ALREADY_CONFIRMED / ANNOTATION_ALREADY_PRESENT)
+    # was missing here -- a baseline that already carries a
+    # LIVE_EXIT_EVENT for this cycle while its Registry record
+    # still reads Live let a second EXIT_LIVE apply and
+    # silently replace the baseline exit in the reduction.
+    # The frozen text names no literal code for this guard;
+    # LIVE_EXIT_ALREADY_PRESENT is SELF-CHOSEN, same shape as
+    # its two siblings.  The guard sits after the payload
+    # shape guards, before any write-set construction.
+    if (mainline_id, cycle_id) in state["exits"]:
+        raise Slice2Blocked(
+            "LIVE_EXIT_ALREADY_PRESENT",
+            "SS2.7.2:a LIVE_EXIT_EVENT for "
+            f"{mainline_id} / {cycle_id} is already in force "
+            "(initialization baseline or ledger); a second "
+            "EXIT_LIVE for the same identity cycle fails "
+            "closed")
     live_exit_event_id = _uid("lexit")
     exit_body = {
         "record_kind": "LIVE_EXIT_EVENT",
@@ -3729,6 +3869,16 @@ def _build_snapshot_coverage(domain, *, universe_keys, records,
                     "observed_at": ledger_as_of_iso,
                 })
             else:
+                # Round-13 fix batch 8 (7886550728 item 1,
+                # evidence leg): an ABSENT item may cite the
+                # attested enumeration ref ONLY when the
+                # enumeration itself is verified for THIS
+                # envelope; after a downgrade (enumeration
+                # UNKNOWN -- e.g. the combined-proof touched
+                # set cannot explain the growth) the attested
+                # ref does not cover the key and must not be
+                # cited; the item cites this section's own
+                # snapshot version instead.
                 items.append({
                     "object_key": {"domain": domain,
                                    "components": list(key)},
@@ -3739,7 +3889,8 @@ def _build_snapshot_coverage(domain, *, universe_keys, records,
                          ledger_as_of_iso))),
                     "evidence_refs": [
                         enumeration_source_ref
-                        if enumeration_source_ref is not None
+                        if enumeration_verified and
+                        enumeration_source_ref is not None
                         else snapshot_version],
                     "reason_code": None,
                     "observed_at": ledger_as_of_iso,
@@ -4693,6 +4844,32 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
     # cmd_applied_at on the command's own trade date by
     # design, and the T-1 discipline on that leg is the
     # record-level UB-12 gate, not an envelope watermark rule.
+    if production_kind == "INITIALIZATION":
+        # SS2.3.1 / TM-11 (round-13 fix batch 8, 7886681103
+        # item 3): an initialization watermark may not exceed
+        # the real assembly clock -- a future ledger_as_of
+        # (injected directly, or paired with a future
+        # trade_date) would let an envelope claim a ledger
+        # state that cannot exist yet.  The frozen text
+        # states the rule (ledger_as_of <= assembly clock)
+        # but names no literal code; the code is
+        # SELF-CHOSEN.
+        if not isinstance(ledger_as_of, datetime) or \
+                ledger_as_of.tzinfo is None or \
+                ledger_as_of.utcoffset() is None:
+            raise CmdContractError(
+                "INITIALIZATION_LEDGER_AS_OF_MALFORMED:"
+                "SS2.3.1:an INITIALIZATION envelope "
+                "ledger_as_of must be a timezone-aware "
+                f"datetime, got {ledger_as_of!r}")
+        if ledger_as_of > _now():
+            raise CmdContractError(
+                "LEDGER_AS_OF_AFTER_ASSEMBLY_CLOCK:SS2.3.1:"
+                f"{domain} initialization envelope "
+                f"ledger_as_of {ledger_as_of.isoformat()} "
+                "exceeds the real assembly clock (TM-11); "
+                "the watermark comes from the approved "
+                "manifest, never from a future clock")
     if production_kind == "INITIALIZATION" and \
             domain in _T_MINUS_1_DOMAINS:
         _t1_local = _local_date8(ledger_as_of)
@@ -4817,6 +4994,79 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
                         _touched_keys.add(tuple(_ok[1]))
                     else:
                         _touched_keys.add(tuple(_ok))
+            if domain != "REGISTRY_LIVE_IDENTITY":
+                # SS2.2.4 (round-13 fix batch 8, 7886550728
+                # item 1): the section universes of LIVE_SCOPE,
+                # FORMAL_FADE_CMD, FORMAL_ANNOTATION and the
+                # two role domains are DEFINED over the
+                # identity ledger / companion identity set,
+                # not over their own domain ledger -- a second
+                # mainline established by an ESTABLISH writes
+                # NO event into those domains' ledgers, so a
+                # same-domain touched set can never explain
+                # the growth and every post-growth envelope
+                # degraded to UNKNOWN (the pre-fix claim that
+                # uncovered growth was unreachable through the
+                # production entrance was wrong: ESTABLISH is
+                # the production entrance, and the growth is
+                # its direct output).  The touched set
+                # therefore also carries the REGISTRY-domain
+                # ledger events at or before the watermark,
+                # projected onto the target domain exactly as
+                # SS2.2.4 defines its universe source: the
+                # Scope universe is the companion live
+                # mainline set; the fade / annotation
+                # universes are the identity ledger's full
+                # (mainline_id, identity_cycle_id) set; the
+                # role universes are the live mainline set
+                # crossed with the two formal slots.  The pool
+                # domains' universes are defined over the pool
+                # ledger itself, so no identity projection
+                # applies to them.
+                for _id_row in store.fetch_rows(
+                        "domain_event_ledger",
+                        {"environment_binding_digest":
+                         binding.binding_digest,
+                         "snapshot_domain":
+                         "REGISTRY_LIVE_IDENTITY"}):
+                    if _id_row["cmd_applied_at"] > ledger_as_of:
+                        continue
+                    _ok = _id_row["object_key"]
+                    if isinstance(_ok, (list, tuple)) and \
+                            len(_ok) == 2 and \
+                            isinstance(_ok[1], (list, tuple)) and \
+                            isinstance(_ok[0], str):
+                        _components = tuple(_ok[1])
+                    elif isinstance(_ok, (list, tuple)):
+                        _components = tuple(_ok)
+                    else:
+                        continue
+                    if not _components or \
+                            type(_components[0]) is not str:
+                        continue
+                    _ml = _components[0]
+                    if domain == "LIVE_SCOPE":
+                        _touched_keys.add((_ml,))
+                        continue
+                    if domain not in (
+                            "FORMAL_FADE_CMD",
+                            "FORMAL_ANNOTATION",
+                            "PRIOR_ROLE_T_MINUS_1",
+                            "SAME_DAY_ROLE_AS_OF_T"):
+                        continue
+                    _id_body = _record_set(
+                        _id_row["event_body"],
+                        "a registry ledger event body")
+                    _cycle = _id_body.get("identity_cycle_id")
+                    if type(_cycle) is not str:
+                        continue
+                    if domain in ("FORMAL_FADE_CMD",
+                                  "FORMAL_ANNOTATION"):
+                        _touched_keys.add((_ml, _cycle))
+                    else:
+                        for _slot in _ROLE_DOMAIN_SLOTS:
+                            _touched_keys.add(
+                                (_ml, _cycle, _slot))
             if (_universe_keys ^ _attested_keys) <= _touched_keys:
                 enumeration_source_ref = (
                     f"{attested_enumeration['enumeration_source_ref']}"
@@ -5935,6 +6185,26 @@ def source_asset_content_digest(source_ref, identities) -> str:
         ("SourceAssetEnumeration", source_ref, normalized)))
 
 
+def _scope_asset_member_ids(asset, field):
+    """Round-13 fix batch 8 (7886550728 item 3): a Scope
+    source asset's member id fields are lists of strings or
+    absent.  A scalar (e.g. 123) died as a bare TypeError
+    inside sorted(); a string (e.g. "r1") was silently split
+    into characters and impersonated a two-member set.  Both
+    shapes now fail with the UNREADABLE code family BEFORE
+    any digest or set comparison reads them."""
+    value = asset.get(field)
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or \
+            any(type(v) is not str for v in value):
+        raise CmdContractError(
+            "SCOPE_SOURCE_ASSET_UNREADABLE:SS2.6.2:scope "
+            f"source asset {field} must be a list of member "
+            f"id strings or absent, got {value!r}")
+    return tuple(sorted(value))
+
+
 def scope_asset_content_digest(asset) -> str:
     """Content digest of a fixed Scope source asset (SS2.6.2;
     Codex round-2 R2-04, round-13 fix batch 7), in the same
@@ -5948,8 +6218,8 @@ def scope_asset_content_digest(asset) -> str:
     return sha256_hex(canonical_encode((
         "ScopeSourceAsset",
         asset["asset_ref"], asset["version_ref"],
-        tuple(sorted(asset.get("member_root_ids") or ())),
-        tuple(sorted(asset.get("member_stock_ids") or ())),
+        _scope_asset_member_ids(asset, "member_root_ids"),
+        _scope_asset_member_ids(asset, "member_stock_ids"),
         asset.get("root_member_mapping_ref"),
         asset.get("source_as_of"),
         asset.get("source_cutoff_at"))))
@@ -6580,7 +6850,11 @@ def _validate_baseline_record_shapes(domain, spec, *,
                 f"SS2.14:{domain} baseline record is not a "
                 f"mapping: {type(record).__name__}; fail-closed")
         kind = record.get("record_kind")
-        if kind not in allowed:
+        # Round-13 fix batch 8 (7886681103 Minor): an
+        # unhashable record_kind (a list, a dict) died as a
+        # bare TypeError from the set membership test; the
+        # type guard refuses it with the registrar's error.
+        if type(kind) is not str or kind not in allowed:
             raise CmdContractError(
                 f"SS2.14:{domain} baseline record_kind "
                 f"{kind!r} does not belong to this domain "
@@ -6592,13 +6866,19 @@ def _validate_baseline_record_shapes(domain, spec, *,
         # guards of _validate_baseline_body_values must hold.
         design_keys = _BASELINE_BODY_KEYS[kind] | {"record_kind"}
         if set(record) != design_keys:
+            # Round-13 fix batch 8 (7886681103 Minor): the
+            # diagnostic sorts the record's keys BY REPR --
+            # a record carrying a non-string key made the
+            # plain sorted() in this very error message die
+            # as a bare TypeError, masking the coded refusal.
             raise CmdContractError(
                 f"SS2.14:{domain} baseline {kind} key set "
-                f"{sorted(record)} does not equal the design "
-                f"closed set {sorted(design_keys)}; missing="
+                f"{sorted(record, key=repr)} does not equal "
+                f"the design closed set {sorted(design_keys)}"
+                f"; missing="
                 f"{sorted(design_keys - set(record))} surplus="
-                f"{sorted(set(record) - design_keys)}; a "
-                "legacy-shape record is refused, never "
+                f"{sorted(set(record) - design_keys, key=repr)}"
+                "; a legacy-shape record is refused, never "
                 "silently carried")
         _validate_baseline_body_values(
             domain, kind, record, business_date=business_date)
@@ -6722,6 +7002,78 @@ def _normalize_domain_specs(domain_specs):
                 spec, domain, "historical_entries", item_kind=dict)
         normalized[domain] = spec
     return normalized
+
+
+def _validate_baseline_cross_domain_pairing(domain_specs,
+                                            entries):
+    """Round-13 fix batch 8 (7886550728 item 2, same-batch
+    close-out): the companion domains' baseline records must
+    pair with the identity baseline they extend.  A FADE /
+    ANNOTATION / ROLE_TENURE baseline record whose
+    (mainline_id, identity_cycle_id) appears in NO Registry
+    baseline record and NO historical identity entry is a
+    ghost cycle -- it would seed reduction state for an
+    identity that never existed (the pre-fix registration
+    accepted all three shapes silently).  And two ACTIVE
+    tenures for one (mainline_id, identity_cycle_id,
+    role_type) slot make the active-tenure read arbitrary.
+    Both shapes are refused at registration.  The codes are
+    SELF-CHOSEN (the frozen text carries no literal for a
+    registration pairing guard)."""
+    cycles = set()
+    for record in domain_specs[
+            "REGISTRY_LIVE_IDENTITY"].get("records") or []:
+        if isinstance(record, dict) and \
+                type(record.get("mainline_id")) is str and \
+                type(record.get("identity_cycle_id")) is str:
+            cycles.add((record["mainline_id"],
+                        record["identity_cycle_id"]))
+    for entry in entries or []:
+        if isinstance(entry, dict) and \
+                type(entry.get("mainline_id")) is str and \
+                type(entry.get("identity_cycle_id")) is str:
+            cycles.add((entry["mainline_id"],
+                        entry["identity_cycle_id"]))
+
+    def _require_paired(domain, record):
+        key = (record.get("mainline_id"),
+               record.get("identity_cycle_id"))
+        if key not in cycles:
+            raise CmdContractError(
+                "BASELINE_RECORD_CYCLE_UNPAIRED:SS2.14:"
+                f"{domain} baseline record "
+                f"{record.get('record_kind')} names identity "
+                f"cycle {key}, which no Registry baseline "
+                "record and no historical identity entry "
+                "carries; the initialization fails closed")
+
+    active_slots = {}
+    for record in domain_specs[
+            "SAME_DAY_ROLE_AS_OF_T"].get("records") or []:
+        if not isinstance(record, dict):
+            continue
+        _require_paired("SAME_DAY_ROLE_AS_OF_T", record)
+        if record.get("valid_to") is None and \
+                record.get("ended_trade_date") is None and \
+                record.get(
+                    "revoked_or_replaced_trade_date") is None:
+            slot = (record.get("mainline_id"),
+                    record.get("identity_cycle_id"),
+                    record.get("role_type"))
+            if slot in active_slots:
+                raise CmdContractError(
+                    "BASELINE_TENURE_DOUBLE_ACTIVE:SS2.14:"
+                    "two ACTIVE baseline tenures for role "
+                    f"slot {slot} (records "
+                    f"{active_slots[slot]!r} and "
+                    f"{record.get('role_record_id')!r}); the "
+                    "initialization fails closed")
+            active_slots[slot] = record.get("role_record_id")
+    for domain in ("FORMAL_FADE_CMD", "FORMAL_ANNOTATION"):
+        for record in domain_specs[domain].get(
+                "records") or []:
+            if isinstance(record, dict):
+                _require_paired(domain, record)
 
 
 def _validate_registry_baseline(*, environment_kind, spec, scope_spec,
@@ -7140,6 +7492,28 @@ def register_initialization_baselines(service, *, actor, run_scope,
     if type(trade_date) is not str or not trade_date:
         raise CmdContractError(
             "SS6.1:InitializationManifest.trade_date is required")
+    # Round-13 fix batch 8 (7886681103 item 3 + 7886550728
+    # item 4): the manifest ledger watermark is REQUIRED and
+    # must be an aware datetime.  The pre-fix default minted
+    # _now() for the five non-T-1 domains (an assembly-clock
+    # watermark the manifest never approved) and a string
+    # watermark died as a bare AttributeError inside the T-1
+    # guard.  Both codes are SELF-CHOSEN (the frozen text
+    # states the SS2.3.1 rule but names no literal for the
+    # registrar entrance).
+    if ledger_as_of is None:
+        raise CmdContractError(
+            "INITIALIZATION_LEDGER_AS_OF_REQUIRED:SS2.3.1:"
+            "the initialization manifest must supply its "
+            "ledger_as_of watermark; the registrar never "
+            "mints an assembly-clock default")
+    if not isinstance(ledger_as_of, datetime) or \
+            ledger_as_of.tzinfo is None or \
+            ledger_as_of.utcoffset() is None:
+        raise CmdContractError(
+            "INITIALIZATION_LEDGER_AS_OF_MALFORMED:SS2.3.1:"
+            "ledger_as_of must be a timezone-aware datetime, "
+            f"got {ledger_as_of!r}")
     calendar = getattr(service, "_calendar_port", None)
     if calendar is None:
         raise CmdContractError(
@@ -7188,6 +7562,11 @@ def register_initialization_baselines(service, *, actor, run_scope,
             scope_spec=domain_specs["LIVE_SCOPE"],
             source_port=getattr(
                 service, "_source_asset_port", None))
+        # Round-13 fix batch 8 (7886550728 item 2): the
+        # cross-domain pairing guard runs on the validated
+        # specs before any baseline row is written.
+        _validate_baseline_cross_domain_pairing(
+            domain_specs, entries)
         # SAME_DAY first: its real baseline_id is the one and only
         # role_baseline_id the PRIOR domain may bind.
         ordered = ["SAME_DAY_ROLE_AS_OF_T"] + [
@@ -7352,10 +7731,7 @@ def register_initialization_baselines(service, *, actor, run_scope,
                 store, binding, domain=domain, records=records,
                 section=init_section,
                 trade_date=trade_date,
-                ledger_as_of=(
-                    ledger_as_of
-                    if domain in _T_MINUS_1_DOMAINS
-                    and ledger_as_of is not None else _now()),
+                ledger_as_of=ledger_as_of,
                 command_id=initialization_manifest_id,
                 production_kind="INITIALIZATION",
                 authorization_refs=(initialization_manifest_id,))
