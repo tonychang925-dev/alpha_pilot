@@ -256,7 +256,7 @@ class SectionReductionTest(unittest.TestCase):
             # APPLIED stamp only -- the fixture carries chg-1's
             # applied stamp (local date 2026-12-18) exactly as
             # the reduction records it; the business-date
-            # fallback is abolished.
+            # comparison is abolished.
             "change_applied_at": {
                 "chg-1": datetime(2026, 12, 18, 2, 0,
                                   tzinfo=timezone.utc)},

@@ -29,7 +29,7 @@ Item 5 / R4  _tenure_ended_by is conjunctive (the applied stamp
     transaction's applied date, so a backdated end applied today
     is historical, not a NOT_YET_EFFECTIVE mis-kill; a role
     change event without an applied stamp fails closed instead
-    of falling back to a business-date comparison; the PRIOR
+    of comparing business dates instead; the PRIOR
     section checks the UB-12 applied gates (a tenure whose
     origin was applied on/after T never enters the T-1 section)
     and files records as T-1 point-in-time bodies (valid_to and

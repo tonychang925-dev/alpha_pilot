@@ -2893,8 +2893,8 @@ def _section_for_domain(state, domain, business_date,
         # in the envelope its own application produces instead
         # of dying as NOT_YET_EFFECTIVE against the business
         # date.  An event whose ledger row carries no applied
-        # stamp fails closed -- the business-date fallback is
-        # abolished (fix batch 2): every real ledger row carries
+        # stamp fails closed -- the business-date comparison
+        # is abolished (fix batch 2): every real ledger row carries
         # cmd_applied_at, so a missing stamp is a broken
         # reduction input, never a licence to guess by business
         # date.
@@ -2909,7 +2909,7 @@ def _section_for_domain(state, domain, business_date,
                     f"{body['role_change_event_id']} carries no "
                     "ledger applied stamp; same-day selection is "
                     "by applied date only and fails closed, never "
-                    "by a business-date fallback")
+                    "by a business-date comparison")
             if _local_date8(stamp) == anchor:
                 changes.append(body)
         changes.sort(key=lambda b: b["role_change_event_id"])
