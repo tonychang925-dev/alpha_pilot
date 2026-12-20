@@ -1385,3 +1385,104 @@ def build_m01_calendar_port(*, purpose: str = CMD_CALENDAR_PURPOSE,
                 if row.prev_trade_date is not None else None)
 
     return _port
+
+
+# ---------------------------------------------------------------------------
+# Slice-2 fix round 13 item 4 (S2-03): the historical source asset
+# lives in REAL isolated source storage -- a table inside the same
+# isolated schema -- and is read back through the formal read-only
+# adapter built below.  The round-3 construction resolved the asset
+# from in-memory dicts through injected closures, i.e. test
+# doubles, which AP-CMD-S2-03 struck down: baseline /
+# historical-Root evidence must cross a real source adapter.  The
+# storage table is deliberately NOT part of the CMD ledger table
+# set (_TABLES): it is the spec-external custodian's store, not
+# ledger state.  The formal authoritative source for historical
+# assets is NOT decided; this adapter's remit is exactly the
+# isolated source storage created here, and nothing beyond it is
+# claimed.
+# ---------------------------------------------------------------------------
+
+SOURCE_ASSET_TABLE = "isolated_source_asset"
+
+
+def _source_asset_table(store) -> str:
+    return f'"{store.schema}"."{SOURCE_ASSET_TABLE}"'
+
+
+def create_isolated_source_asset_storage(store) -> None:
+    """Create the isolated source-asset storage table (idempotent).
+
+    One row per asset: the asset ref plus its attested
+    historical-identity enumeration as a JSONB array of
+    {mainline_id, identity_cycle_id, identity_status,
+    canonical_member_root_ids} objects.  An asset whose
+    enumeration is empty is stored as a row with an empty array --
+    existence and emptiness stay distinguishable, exactly as the
+    enumeration port contract requires (None only for an asset
+    that was never stored).
+    """
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"CREATE TABLE IF NOT EXISTS "
+                f"{_source_asset_table(store)} ("
+                "asset_ref text PRIMARY KEY, "
+                "identities jsonb NOT NULL)")
+
+
+def seed_isolated_source_asset(store, asset_ref, identities) -> None:
+    """Store one source asset's attested enumeration.
+
+    This is the custodian-side write into isolated source storage;
+    the read adapter below never writes.  A duplicate ref fails on
+    the primary key -- reseeding over an existing asset is an
+    error, never a silent overwrite.
+    """
+    payload = [{
+        "mainline_id": ident["mainline_id"],
+        "identity_cycle_id": ident["identity_cycle_id"],
+        "identity_status": ident.get("identity_status"),
+        "canonical_member_root_ids": list(
+            ident.get("canonical_member_root_ids") or ()),
+    } for ident in identities]
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO {_source_asset_table(store)} "
+                "(asset_ref, identities) VALUES (%s, %s)",
+                (asset_ref, json.dumps(payload, sort_keys=True)))
+
+
+def build_isolated_source_asset_port(store):
+    """Formal read-only source-asset enumeration port over the
+    isolated source storage created by
+    ``create_isolated_source_asset_storage``.
+
+    Resolves (asset_ref, bound_digest) to the stored asset's
+    attested enumeration, or None when the ref was never stored.
+    The digest argument is the caller's bound value; recomputation
+    against it is the registrar's job (SS2.14 five-point check 1),
+    exactly as with every other enumeration port.  Read-only: this
+    adapter issues SELECTs only.
+    """
+    def _port(asset_ref, bound_digest):
+        with store._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT identities FROM "
+                    f"{_source_asset_table(store)} "
+                    "WHERE asset_ref = %s", (asset_ref,))
+                row = cursor.fetchone()
+        if row is None:
+            return None
+        identities = tuple(
+            {"mainline_id": ident["mainline_id"],
+             "identity_cycle_id": ident["identity_cycle_id"],
+             "identity_status": ident.get("identity_status"),
+             "canonical_member_root_ids": tuple(
+                 ident.get("canonical_member_root_ids") or ())}
+            for ident in row[0])
+        return {"historical_identities": identities}
+
+    return _port

@@ -4511,11 +4511,23 @@ def _normalize_domain_specs(domain_specs):
     return normalized
 
 
-def _validate_registry_baseline(store, binding, *, spec, scope_spec,
+def _validate_registry_baseline(*, environment_kind, spec, scope_spec,
                                 source_port=None):
     """SS2.14 five-point completeness verification for the identity
     baseline (fix round item 5).  Raises CmdContractError on any
-    failure; returns the normalised payload pieces."""
+    failure; returns the normalised payload pieces.
+
+    Fix round 13 item 4 (S2-03): the port-resolution leg and the
+    pure validation leg are separate layers.  This entry point owns
+    the shape / pairing checks and the port resolution (through
+    _resolve_source_enum); every check after resolution lives in
+    _validate_registry_baseline_attested, which takes the resolved
+    enumeration as a pure value -- unit tests exercise that layer
+    directly, with no injected port, no stand-in binding and no
+    store.  The former ``store`` parameter was never used inside
+    this function and is removed; ``binding`` is narrowed to the
+    one field actually read, ``environment_kind``.
+    """
     # Fix round 4 item 2: shape checks run BEFORE the five-point
     # machinery, so it never operates on folded record sets.
     _validate_baseline_record_shapes(
@@ -4561,7 +4573,7 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec,
                 "confirmed", "void_duplicate", None):
             raise CmdContractError(
                 "SS2.14:identity_status outside the closed set")
-        if binding.environment_kind == "FORMAL" and \
+        if environment_kind == "FORMAL" and \
                 entry.get("identity_status") is None:
             raise CmdContractError(
                 "SS2.14:formal-environment historical entries "
@@ -4576,9 +4588,6 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec,
                 "source_digests item paired with its source_ref")
     entries.sort(key=lambda e: (e["mainline_id"], e["identity_cycle_id"]))
     # Point 1: entry keys == H_baseline_non_live U H_source_enum.
-    non_live_keys = {
-        (r["mainline_id"], r["identity_cycle_id"])
-        for r in records if r.get("is_live") is False}
     # Fix round 3 item 4: H_source_enum is the enumeration of
     # the bound source assets THEMSELVES, resolved through the
     # source-asset enumeration port injected into the service --
@@ -4596,6 +4605,23 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec,
             "to the service; H_source_enum cannot be verified "
             "against a spec-external source and initialization "
             "fails closed (five-point check 1)")
+    attested = _resolve_source_enum(
+        source_port, source_refs, digest_by_ref)
+    return _validate_registry_baseline_attested(
+        spec=spec, scope_spec=scope_spec, entries=entries,
+        attested=attested)
+
+
+def _resolve_source_enum(source_port, source_refs, digest_by_ref):
+    """Resolve the bound source assets through the enumeration
+    port (fix round 3 item 4, split out in fix round 13 item 4).
+
+    Returns {(mainline_id, identity_cycle_id): (ref, identity)}
+    covering every identity the bound assets enumerate.  An
+    unresolvable ref, a content digest that does not recompute
+    from the resolved asset, or one identity enumerated twice all
+    fail closed.
+    """
     attested = {}
     for ref in source_refs:
         asset = source_port(ref, digest_by_ref[ref])
@@ -4620,6 +4646,25 @@ def _validate_registry_baseline(store, binding, *, spec, scope_spec,
                     f"{ident_key} twice; fail-closed "
                     "(five-point check 1)")
             attested[ident_key] = (ref, ident)
+    return attested
+
+
+def _validate_registry_baseline_attested(*, spec, scope_spec,
+                                         entries, attested):
+    """Pure-value leg of the SS2.14 five-point verification (fix
+    round 13 item 4): every check that runs AFTER the source
+    enumeration has been resolved.  ``entries`` are the normalised
+    entries (Root sets as tuples, sorted) and ``attested`` is the
+    resolved enumeration mapping returned by
+    _resolve_source_enum -- both plain values, so this layer is
+    testable with no port, no store and no binding object.
+    """
+    records = spec.get("records") or []
+    seen_keys = {(e["mainline_id"], e["identity_cycle_id"])
+                 for e in entries}
+    non_live_keys = {
+        (r["mainline_id"], r["identity_cycle_id"])
+        for r in records if r.get("is_live") is False}
     source_enum_keys = set(attested)
     if spec.get("source_enum_keys") is not None:
         reported_keys = {
@@ -4899,7 +4944,8 @@ def register_initialization_baselines(service, *, actor, run_scope,
                 "CONSTRUCTED_RECORDS or VERIFIED_LEGAL_EMPTY for "
                 "historical_identity_root_sets to be non-None")
         entries = _validate_registry_baseline(
-            store, binding, spec=registry_spec,
+            environment_kind=binding.environment_kind,
+            spec=registry_spec,
             scope_spec=domain_specs["LIVE_SCOPE"],
             source_port=getattr(
                 service, "_source_asset_port", None))

@@ -17,6 +17,16 @@ import time
 import unittest
 from pathlib import Path
 
+# Slice-2 fix round 13 item 5 (S2-04): exact machine counts for
+# the current probe, asserted against the live run below.  The
+# registry document's machine-count block is asserted against
+# these same constants by tests/unit/test_cmd_slice2_doc_counts.py
+# -- a drift on either side turns a test red instead of silently
+# going stale in a delivery report (AP-CMD-S2-04).
+EXPECTED_PROBE_STEPS = 164
+EXPECTED_APPLIED_COMMANDS = 17
+EXPECTED_READBACK_RECORDS = 25
+
 
 def _head_short_sha() -> str:
     # Slice-2 fix round item 15: fail-closed -- a run that cannot
@@ -47,6 +57,12 @@ class CmdSlice2DbTest(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["schema"], schema)
         labels = [step[0] for step in out["steps"]]
+        self.assertEqual(len(labels), EXPECTED_PROBE_STEPS)
+        self.assertEqual(len(set(labels)), EXPECTED_PROBE_STEPS)
+        self.assertEqual(out["applied_commands"],
+                         EXPECTED_APPLIED_COMMANDS)
+        self.assertEqual(out["readback_records"],
+                         EXPECTED_READBACK_RECORDS)
         for required in ("identity-chain",
                          "initialization-baselines",
                          "slice2-establish-applied",

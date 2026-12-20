@@ -34,7 +34,10 @@ from engines.cmd_engine.write_set import (
 from runtime.cmd_slice1_probe import _default_matrix_entry, _public_snapshot
 from source_adapters.market.cmd_postgres import (
     CmdLedgerStore,
+    build_isolated_source_asset_port,
     build_m01_calendar_port,
+    create_isolated_source_asset_storage,
+    seed_isolated_source_asset,
 )
 
 
@@ -133,6 +136,13 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # the digest the spec binds is the CONTENT digest of that
     # enumeration (source_asset_content_digest), never a
     # self-declared value.
+    # Fix round 13 item 4 (S2-03): the asset itself now lives
+    # in real isolated source storage (a table inside this
+    # schema) and reaches the service through the formal
+    # read-only adapter build_isolated_source_asset_port.  The
+    # round-3..12 construction resolved it from in-memory dicts
+    # through injected closures -- test doubles, struck down by
+    # AP-CMD-S2-03; they are gone at every site below.
     hist_ref = "asset-hist-1"
     _HIST_IDENTITIES = (
         {"mainline_id": "ml-hist-1",
@@ -144,13 +154,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
          "identity_status": "void_duplicate",
          "canonical_member_root_ids": ("root-v1",)},
     )
-    _ASSETS = {hist_ref: _HIST_IDENTITIES}
-
-    def _source_asset_port(ref, digest):
-        identities = _ASSETS.get(ref)
-        if identities is None:
-            return None
-        return {"historical_identities": identities}
+    create_isolated_source_asset_storage(store)
+    seed_isolated_source_asset(store, hist_ref, _HIST_IDENTITIES)
+    _source_asset_port = build_isolated_source_asset_port(store)
 
     svc = CmdChainService(store, binding, calendar_port=calendar_port,
                           source_asset_port=_source_asset_port)
@@ -1743,7 +1749,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "valid_to": "2026-12-16",
         "current_scope_version": None,
     }
-    _ASSETS["asset-hist-i"] = (
+    _HIST_I_IDENTITIES = (
         {"mainline_id": "ml-hist-1",
          "identity_cycle_id": "ml-hist-1:cycle-1",
          "identity_status": "confirmed",
@@ -1753,8 +1759,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
          "identity_status": "confirmed",
          "canonical_member_root_ids": ("root-h0",)},
     )
+    seed_isolated_source_asset(
+        store, "asset-hist-i", _HIST_I_IDENTITIES)
     _hist_i_digest = source_asset_content_digest(
-        "asset-hist-i", _ASSETS["asset-hist-i"])
+        "asset-hist-i", _HIST_I_IDENTITIES)
     specs_i = _copy.deepcopy(domain_specs)
     _reg_i = specs_i["REGISTRY_LIVE_IDENTITY"]
     _reg_i["source_asset_refs"] = ("asset-hist-i",)
@@ -2196,6 +2204,36 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # legs have production code (round 3 item 4) but no probe
     # regression steps; each leg now has one, so a later
     # refactor cannot silently remove the gate.
+    # Fix round 13 item 4 (S2-03): the two broken-port legs
+    # below run the SAME formal read-only adapter over real
+    # isolated source storage in two auxiliary schemas -- one
+    # where the bound asset was never stored (unresolvable) and
+    # one where it was stored with a different enumeration
+    # (digest mismatch).  The round-4 lambda ports were test
+    # doubles and are gone.
+    store_np = CmdLedgerStore(schema=f"{schema}np")
+    if store_np.schema_exists():
+        raise SchemaExistsError(
+            f"schema {schema}np already exists; the slice-2 "
+            "probe refuses to rerun over preserved evidence")
+    store_np.create_schema_and_tables()
+    create_isolated_source_asset_storage(store_np)
+    _port_unresolvable = build_isolated_source_asset_port(store_np)
+    store_dm = CmdLedgerStore(schema=f"{schema}dm")
+    if store_dm.schema_exists():
+        raise SchemaExistsError(
+            f"schema {schema}dm already exists; the slice-2 "
+            "probe refuses to rerun over preserved evidence")
+    store_dm.create_schema_and_tables()
+    create_isolated_source_asset_storage(store_dm)
+    seed_isolated_source_asset(store_dm, hist_ref, (
+        {"mainline_id": "ml-other-1",
+         "identity_cycle_id": "ml-other-1:cycle-1",
+         "identity_status": "confirmed",
+         "canonical_member_root_ids": ("root-o1",)},))
+    _port_digest_mismatch = build_isolated_source_asset_port(
+        store_dm)
+
     def _neg_svc_port(tag, port):
         neg_binding = store.derive_environment_binding(
             "ISOLATED", f"{run_scope}-{tag}")
@@ -2256,7 +2294,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
          _binding_q.binding_digest}) == []
     # (b) the port cannot resolve the bound asset.
     _neg_r, _neg_builder_r, _binding_r = _neg_svc_port(
-        "neg-unresolvable", lambda ref, digest: None)
+        "neg-unresolvable", _port_unresolvable)
     _expect_error(
         lambda: _neg_r.register_initialization_baselines(
             actor=_neg_builder_r,
@@ -2276,8 +2314,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # (c) the resolved asset's content does not recompute to
     # the bound digest (empty enumeration vs the real one).
     _neg_s, _neg_builder_s, _binding_s = _neg_svc_port(
-        "neg-portdigest",
-        lambda ref, digest: {"historical_identities": ()})
+        "neg-portdigest", _port_digest_mismatch)
     _expect_error(
         lambda: _neg_s.register_initialization_baselines(
             actor=_neg_builder_s,
@@ -2568,13 +2605,13 @@ def run_probe(schema: str, run_scope: str) -> dict:
          "identity_cycle_id": "ml-z:cycle-1",
          "identity_status": "confirmed",
          "canonical_member_root_ids": ("root-z1",)},)
-    _ASSETS3 = {**_ASSETS, "asset-hist-3": _HIST3_IDENTITIES}
-
-    def _source_asset_port3(ref, digest):
-        identities = _ASSETS3.get(ref)
-        if identities is None:
-            return None
-        return {"historical_identities": identities}
+    create_isolated_source_asset_storage(store3)
+    seed_isolated_source_asset(store3, hist_ref, _HIST_IDENTITIES)
+    seed_isolated_source_asset(
+        store3, "asset-hist-i", _HIST_I_IDENTITIES)
+    seed_isolated_source_asset(
+        store3, "asset-hist-3", _HIST3_IDENTITIES)
+    _source_asset_port3 = build_isolated_source_asset_port(store3)
 
     svc3 = CmdChainService(
         store3, binding3, calendar_port=calendar_port,
@@ -3241,13 +3278,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
              _MC[ml][0] if n == 2 else "confirmed"),
          "canonical_member_root_ids": _MC[ml][1]}
         for ml in _MC_MAINLINES for n in (1, 2))
-    _ASSETS4 = {"asset-hist-4": _HIST4_IDENTITIES}
-
-    def _source_asset_port4(ref, digest):
-        identities = _ASSETS4.get(ref)
-        if identities is None:
-            return None
-        return {"historical_identities": identities}
+    create_isolated_source_asset_storage(store4)
+    seed_isolated_source_asset(
+        store4, "asset-hist-4", _HIST4_IDENTITIES)
+    _source_asset_port4 = build_isolated_source_asset_port(store4)
 
     svc4 = CmdChainService(
         store4, binding4, calendar_port=calendar_port,
@@ -3555,13 +3589,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
     store6.create_schema_and_tables()
     binding6 = store6.derive_environment_binding(
         "ISOLATED", f"{run_scope}-fix6")
-    _ASSETS6 = {"asset-hist-6": ()}
-
-    def _source_asset_port6(ref, digest):
-        identities = _ASSETS6.get(ref)
-        if identities is None:
-            return None
-        return {"historical_identities": identities}
+    create_isolated_source_asset_storage(store6)
+    seed_isolated_source_asset(store6, "asset-hist-6", ())
+    _source_asset_port6 = build_isolated_source_asset_port(store6)
 
     svc6 = CmdChainService(
         store6, binding6, calendar_port=calendar_port,
@@ -4078,13 +4108,9 @@ def run_probe(schema: str, run_scope: str) -> dict:
     store7.create_schema_and_tables()
     binding7 = store7.derive_environment_binding(
         "ISOLATED", f"{run_scope}-fix7")
-    _ASSETS7 = {"asset-hist-7": ()}
-
-    def _source_asset_port7(ref, digest):
-        identities = _ASSETS7.get(ref)
-        if identities is None:
-            return None
-        return {"historical_identities": identities}
+    create_isolated_source_asset_storage(store7)
+    seed_isolated_source_asset(store7, "asset-hist-7", ())
+    _source_asset_port7 = build_isolated_source_asset_port(store7)
 
     svc7 = CmdChainService(
         store7, binding7, calendar_port=calendar_port,
@@ -6078,6 +6104,58 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "formal_verification_status NOT_RUN; the formal verdict "
         "stays NOT_RUN until the slice-3/4 read gate exists "
         "(round 13 item 3)"))
+
+    # -- round-13 item 4 (S2-03): the historical source assets
+    # crossed real isolated source storage at every site.  Read
+    # the storage tables back directly, check the seeded refs and
+    # enumeration sizes, and check the formal read-only adapter
+    # resolves exactly what was stored (content digest recompute
+    # included).  The unresolvable leg's storage stays empty and
+    # the digest-mismatch storage carries only its own asset.
+    def _stored_assets(_store):
+        with _store._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT asset_ref, identities FROM "
+                    f'"{_store.schema}"."isolated_source_asset"')
+                return {r[0]: r[1] for r in cursor.fetchall()}
+
+    def _assert_stored(_store, _port, _expected):
+        _rows = _stored_assets(_store)
+        assert set(_rows) == set(_expected), (
+            sorted(_rows), sorted(_expected))
+        for _ref, _idents in _expected.items():
+            assert len(_rows[_ref]) == len(_idents), _ref
+            _resolved = _port(_ref, "0" * 64)
+            assert _resolved is not None, _ref
+            assert source_asset_content_digest(
+                _ref, _resolved["historical_identities"]) == \
+                source_asset_content_digest(_ref, _idents), _ref
+
+    _assert_stored(store, _source_asset_port, {
+        "asset-hist-1": _HIST_IDENTITIES,
+        "asset-hist-i": _HIST_I_IDENTITIES})
+    _assert_stored(store3, _source_asset_port3, {
+        "asset-hist-1": _HIST_IDENTITIES,
+        "asset-hist-i": _HIST_I_IDENTITIES,
+        "asset-hist-3": _HIST3_IDENTITIES})
+    _assert_stored(store4, _source_asset_port4, {
+        "asset-hist-4": _HIST4_IDENTITIES})
+    _assert_stored(store6, _source_asset_port6, {
+        "asset-hist-6": ()})
+    _assert_stored(store7, _source_asset_port7, {
+        "asset-hist-7": ()})
+    assert _stored_assets(store_np) == {}
+    assert set(_stored_assets(store_dm)) == {"asset-hist-1"}
+    assert _port_unresolvable("asset-hist-1", "0" * 64) is None
+    results.append((
+        "slice2-fix13-s203-source-assets-in-isolated-storage",
+        "OK",
+        "every historical source asset was seeded into real "
+        "isolated source storage (per-schema table) and read "
+        "back through the formal read-only adapter with content "
+        "digests recomputing; no in-memory asset dict or closure "
+        "port remains (round 13 item 4)"))
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

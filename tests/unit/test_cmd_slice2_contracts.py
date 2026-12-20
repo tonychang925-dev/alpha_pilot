@@ -538,7 +538,6 @@ class ReadbackShapeTest(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 from datetime import tzinfo
-from types import SimpleNamespace
 
 from engines.cmd_engine.write_set import (
     Slice2Blocked,
@@ -547,7 +546,7 @@ from engines.cmd_engine.write_set import (
     _scope_source_fields,
     _segment_key_string,
     _validate_baseline_record_shapes,
-    _validate_registry_baseline,
+    _validate_registry_baseline_attested,
     source_asset_content_digest,
 )
 
@@ -732,25 +731,29 @@ class FixRound6ResidualTest(unittest.TestCase):
                 "valid_from": "2026-12-01",
                 "valid_to": "2026-12-10"}
 
-        port = lambda ref, dg: {
-            "historical_identities": identities}
-        binding = SimpleNamespace(environment_kind="ISOLATED")
+        # Fix round 13 item 4 (S2-03): the resolved enumeration
+        # reaches the pure validation layer as a plain value --
+        # no injected port, no stand-in binding, no store.
+        attested = {("ml-h", "ml-h:cycle-1"): ("asset-h",
+                                               identities[0])}
         spec, digest = self._registry_spec(
             [backing("root-z")], [dict(entry, source_digest=None)],
             identities, [("ml-h", "ml-h:cycle-1")])
         spec["historical_entries"][0]["source_digest"] = digest
         with self.assertRaises(CmdContractError) as caught:
-            _validate_registry_baseline(
-                None, binding, spec=spec,
+            _validate_registry_baseline_attested(
+                spec=spec,
                 scope_spec={"kind": "HAND_BUILT", "records": []},
-                source_port=port)
+                entries=spec["historical_entries"],
+                attested=attested)
         self.assertIn("not a member of the attested",
                       str(caught.exception))
         spec["records"] = [backing("root-a")]
-        _validate_registry_baseline(
-            None, binding, spec=spec,
+        _validate_registry_baseline_attested(
+            spec=spec,
             scope_spec={"kind": "HAND_BUILT", "records": []},
-            source_port=port)
+            entries=spec["historical_entries"],
+            attested=attested)
 
     def test_live_canonical_must_be_scope_member(self):
         scope_version = "scope:ml-l:ml-l:cycle-1:v1"
@@ -785,8 +788,6 @@ class FixRound6ResidualTest(unittest.TestCase):
                 "valid_to": None}
 
         digest = source_asset_content_digest("asset-h0", ())
-        port = lambda ref, dg: {"historical_identities": ()}
-        binding = SimpleNamespace(environment_kind="ISOLATED")
         scope_spec = {"kind": "HAND_BUILT",
                       "records": [scope_record]}
         spec = {
@@ -799,16 +800,18 @@ class FixRound6ResidualTest(unittest.TestCase):
             "baseline_coverage": {
                 "coverage_enumeration": {
                     "enumeration_status": "VERIFIED"}}}
+        # Fix round 13 item 4 (S2-03): pure-value leg -- the
+        # empty resolved enumeration is the plain value {}.
         with self.assertRaises(CmdContractError) as caught:
-            _validate_registry_baseline(
-                None, binding, spec=spec, scope_spec=scope_spec,
-                source_port=port)
+            _validate_registry_baseline_attested(
+                spec=spec, scope_spec=scope_spec, entries=[],
+                attested={})
         self.assertIn("not a member of its paired Scope",
                       str(caught.exception))
         spec["records"] = [live("root-a")]
-        _validate_registry_baseline(
-            None, binding, spec=spec, scope_spec=scope_spec,
-            source_port=port)
+        _validate_registry_baseline_attested(
+            spec=spec, scope_spec=scope_spec, entries=[],
+            attested={})
 
 
 from engines.cmd_engine.write_set import (

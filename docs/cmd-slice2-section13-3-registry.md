@@ -120,9 +120,19 @@
 
 ## 全仓数字口径对账
 
-- 切片 2 首版回执（评论 7859996695）记：610 passed / 118 skipped / 551 subtests（pytest 全仓口径，首版时点）。该数在本轮可复算：本轮 pytest 全仓为 **617 passed / 118 skipped / 551 subtests**，差 +7 passed 恰为本轮新增的 7 项切片 2 合同测试（test_cmd_slice2_contracts.py 新增：EXIT_LIVE 退潮无池段 3 项形、签名全绑定拒三元组、UB-17 优先序 3 项中的新增项、§7.5 三方比对 registry 腿等，净增 7；另 2 项为旧断言改写不计数）。skipped 与 subtests 两口径不变。
-- unittest discover 口径：首版时点 701 项（Mira 预审复算），本轮实测 **Ran 708 tests, OK (skipped=118)**，同样 +7，与 pytest 的 +7 一致。
-- pytest 收集 735 项 vs discover 708 项，差 27 项：tests/unit/test_official_root_resolver.py 与 tests/unit/test_df07_split_statements.py 中的模块级函数式测试由 pytest 收集执行，unittest discover 只计 TestCase 方法、不计此 27 项。此即两口径的全部差额，无隐藏缺口。
-- 探针证据（本轮）：切片 2 探针集成测试在新隔离 schema 真跑通过（17 条 APPLIED、25 条 AC-06 产出腿读回记录全 VERIFIED、36 个步骤标签全 OK、public 0/0/0）；切片 1 探针门控实跑通过（新 schema，旧预期两处已按第 10 项更新）。
+<!-- MACHINE-COUNTS-BEGIN
+head: e3cdeb31dff5f0d8675fb08d0cca1cdc97e236e3
+generated_at: 2026-12-20T10:48:44+08:00
+probe_steps: 164
+probe_applied_commands: 17
+probe_readback_records: 25
+pytest_collected: 804
+MACHINE-COUNTS-END -->
+
+- 历史口径（仅存档、非现行证据）：切片 2 首版回执（评论 7859996695）记 610 passed / 118 skipped / 551 subtests；其后一轮登记口径为 617 passed / 708 tests / 收集 735 项 / 探针 36 个步骤标签，该组数字已被 AP-CMD-S2-04 判为陈旧（36 标签与当时代码即已不符），不得再作现行数字引用。
+- 现行口径（第十三轮 S2-04 机器生成，下方 MACHINE-COUNTS 块同源）：pytest 全仓为 **686 passed / 118 skipped / 551 subtests**，于 2026-12-20 在第十三轮交付树（基线 e3cdeb31＋本轮 S2-03/S2-04 改动）实测。较基线时点（683 passed）净增 3 passed，恰为本轮新增的文档计数断言测试 3 项（tests/unit/test_cmd_slice2_doc_counts.py）；skipped 与 subtests 两口径不变。
+- unittest discover 口径：现行实测 **Ran 777 tests, OK (skipped=118)**（同一交付树、同一时点）。
+- pytest 收集 804 项 vs discover 777 项，差 27 项：tests/unit/test_official_root_resolver.py 与 tests/unit/test_df07_split_statements.py 中的模块级函数式测试由 pytest 收集执行，unittest discover 只计 TestCase 方法、不计此 27 项。此即两口径的全部差额，无隐藏缺口。收集数由 tests/unit/test_cmd_slice2_doc_counts.py 每次运行以 --collect-only 机器复算断言，漂移即红。
+- 探针证据（现行）：切片 2 探针集成测试在新隔离 schema 真跑通过（**164 个步骤标签全 OK 且全唯一、17 条 APPLIED、25 条 AC-06 产出腿读回记录全 VERIFIED、public 0/0/0**）。三项计数由 tests/integration/test_cmd_slice2_db.py 对真跑结果精确断言（EXPECTED_PROBE_STEPS / EXPECTED_APPLIED_COMMANDS / EXPECTED_READBACK_RECORDS），并由文档计数测试与本块交叉断言；步数较 S2-01/S2-02 交付时点的 163 步净增 1，恰为本轮 S2-03 新增的隔离来源存储回读验证步（slice2-fix13-s203-source-assets-in-isolated-storage），其余步数无变化。另注：切片 1 探针集成测试在本轮基线 e3cdeb31 与本轮交付树上均为同一处失败（审批入口 Root 网格守卫的断言文案与第十二轮生产守卫文案不一致，establish-approval-root-grid-gate），系存量问题、与本轮 S2-03/S2-04 改动无关，本轮不扩围修，登记待切片 1 侧处理。
 
 落款：Julia（Muse）
