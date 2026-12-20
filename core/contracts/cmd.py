@@ -2448,6 +2448,13 @@ def build_readback_record(*, command_id: str, command_kind: str,
             len(reduction_preview_digest) == 64
         record["mismatched_domains"] = ()
         record["readback_status"] = "VERIFIED" if ok else "BLOCKED"
+    # S2-02 (slice-2 fix round 13 item 3): this record is a
+    # PRODUCED output leg of the writing command, not a formal
+    # verification verdict; without a consumer identity it must
+    # never be confusable with one.  The formal verdict stays
+    # NOT_RUN until the slice-3/4 read gate exists.
+    record["leg_marker"] = "PRODUCED_OUTPUT_LEG"
+    record["formal_verification_status"] = "NOT_RUN"
     record["readback_digest"] = sha256_hex(canonical_encode((
         record["command_id"], record["command_kind"],
         record["readback_kind"], record["readback_status"],

@@ -5947,6 +5947,137 @@ def run_probe(schema: str, run_scope: str) -> dict:
         must_contain="queue_theme_registration")
     _tamper_theme_roots12(_theme_t2, ["root-f12b"])
 
+    # -- round-13 item 2 (S2-01, Codex audit round 1 Blocker):
+    # every envelope the lifecycle above persisted must carry
+    # the frozen SS2.2 coverage structure.  On the pre-fix
+    # implementation these steps fail: coverage items had two
+    # fields, no coverage_status existed, no object universe
+    # was ever enumerated, a fade and its exit produced two
+    # items with the same key, and the SAME_DAY records were
+    # the change events themselves.
+    _s201_item_fields = {
+        "object_key", "coverage_state", "source_snapshot_ref",
+        "source_digest", "evidence_refs", "reason_code",
+        "observed_at"}
+    _s201_enum_fields = {
+        "enumeration_status", "enumeration_source_ref",
+        "enumeration_source_digest", "enumerated_object_keys",
+        "enumeration_is_empty"}
+    _s201_envelopes = [row["snapshot"] for row in
+                       store.fetch_rows("formal_history_snapshot",
+                                        {})]
+    assert _s201_envelopes
+    _s201_absent = 0
+    for _env in _s201_envelopes:
+        _enum = _env["coverage_enumeration"]
+        assert set(_enum) == _s201_enum_fields, (
+            _env["snapshot_domain"], sorted(_enum))
+        _enum_keys = sorted(
+            tuple(k["components"])
+            for k in _enum["enumerated_object_keys"])
+        _item_keys = sorted(
+            tuple(i["object_key"]["components"])
+            for i in _env["coverage_items"])
+        assert _item_keys == _enum_keys, _env["snapshot_domain"]
+        assert len(set(_item_keys)) == len(_item_keys), (
+            _env["snapshot_domain"])
+        for _item in _env["coverage_items"]:
+            assert set(_item) == _s201_item_fields, (
+                _env["snapshot_domain"], sorted(_item))
+            assert _item["object_key"]["domain"] == \
+                _env["snapshot_domain"]
+            if _item["coverage_state"] == "VERIFIED_ABSENT":
+                _s201_absent += 1
+        assert _env["coverage_status"] in ("VERIFIED", "UNKNOWN")
+        assert "historical_records" in _env
+        assert "same_day_role_changes" in _env
+        assert "same_day_role_cmd_change_refs" in _env
+    results.append((
+        "slice2-fix13-s201-envelope-coverage-shape", "OK",
+        "every persisted envelope carries CoverageItem seven "
+        "fields, CoverageEnumeration five fields, coverage_status "
+        "and the records / historical_records / "
+        "same_day_role_changes split; item keys correspond "
+        "exactly to the enumerated universe, unique per envelope "
+        "(round 13 item 2)"))
+    assert _s201_absent >= 1, _s201_absent
+    results.append((
+        "slice2-fix13-s201-absent-enumerated", "OK",
+        "objects with no coverage-decision record (cycles with "
+        "no fade/exit event, unannotated live cycles, empty role "
+        "slots) are enumerated as VERIFIED_ABSENT coverage items "
+        "instead of never appearing (round 13 item 2)"))
+    _s201_fade_envs = [e for e in _s201_envelopes
+                       if e["snapshot_domain"] == "FORMAL_FADE_CMD"]
+    _s201_fade = sorted(_s201_fade_envs,
+                        key=lambda e: e["revision"])[-1]
+    _s201_fade_items = _s201_fade["coverage_items"]
+    _s201_present = [i for i in _s201_fade_items
+                     if i["coverage_state"] == "VERIFIED_PRESENT"]
+    assert _s201_present
+    _s201_cycle1 = [i for i in _s201_fade_items
+                    if list(i["object_key"]["components"])[0] ==
+                    "mainline-probe-1"]
+    assert len(_s201_cycle1) == len(
+        {tuple(i["object_key"]["components"])
+         for i in _s201_cycle1})
+    results.append((
+        "slice2-fix13-s201-fade-single-item-per-cycle", "OK",
+        "the latest FORMAL_FADE_CMD envelope carries exactly "
+        "one coverage item per (mainline_id, identity_cycle_id): "
+        "a fade confirmation and its exit share one item, never "
+        "two items with the same key (round 13 item 2)"))
+    _s201_role_envs = [e for e in _s201_envelopes
+                       if e["snapshot_domain"] ==
+                       "SAME_DAY_ROLE_AS_OF_T"]
+    assert _s201_role_envs
+    for _env in _s201_role_envs:
+        assert all(b["record_kind"] == "ROLE_TENURE"
+                   for b in _env["records"]), (
+            _env["snapshot_version"],
+            [b["record_kind"] for b in _env["records"]])
+        assert all(b["record_kind"] == "ROLE_CHANGE_EVENT"
+                   for b in _env["same_day_role_changes"])
+    _s201_role_changed = [e for e in _s201_role_envs
+                          if e["same_day_role_changes"]]
+    assert _s201_role_changed
+    _s201_role = sorted(_s201_role_changed,
+                        key=lambda e: e["revision"])[-1]
+    assert _s201_role["contains_same_day_t_cmd_changes"] is True
+    assert _s201_role["same_day_role_cmd_change_refs"] == sorted(
+        b["role_change_event_id"]
+        for b in _s201_role["same_day_role_changes"])
+    results.append((
+        "slice2-fix13-s201-role-envelope-separation", "OK",
+        "SAME_DAY_ROLE_AS_OF_T envelopes carry active "
+        "FormalRoleTenure records only; ended tenures sit in "
+        "historical_records and CMD_ROLE_CHANGE events sit in "
+        "same_day_role_changes with the derived refs / contains "
+        "equalities (round 13 item 2)"))
+    # -- round-13 item 3 (S2-02, this-slice small fix): the
+    # persisted post-commit readback records are produced
+    # output legs; every persisted payload must carry the
+    # explicit leg marker and formal NOT_RUN, never a bare
+    # VERIFIED that could be mistaken for a formal verdict.
+    _s202_rows = [row for row in
+                  store.fetch_rows("post_commit_readback_record",
+                                   {})
+                  if row["readback_payload"].get(
+                      "readback_kind") is not None]
+    assert _s202_rows
+    for _row in _s202_rows:
+        _payload = _row["readback_payload"]
+        assert _payload.get("leg_marker") == \
+            "PRODUCED_OUTPUT_LEG", _payload
+        assert _payload.get("formal_verification_status") == \
+            "NOT_RUN", _payload
+    results.append((
+        "slice2-fix13-s202-readback-leg-marker", "OK",
+        "every persisted post-commit readback payload carries "
+        "leg_marker PRODUCED_OUTPUT_LEG and "
+        "formal_verification_status NOT_RUN; the formal verdict "
+        "stays NOT_RUN until the slice-3/4 read gate exists "
+        "(round 13 item 3)"))
 
     return {"ok": True, "schema": schema, "steps": results,
             "applied_commands": applied,

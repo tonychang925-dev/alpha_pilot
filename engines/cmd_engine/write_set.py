@@ -2463,30 +2463,6 @@ _PLANNERS = {
 # ---------------------------------------------------------------------------
 
 
-def _records_for_domain(state, domain, business_date):
-    if domain == "REGISTRY_LIVE_IDENTITY":
-        return [state["registry"][k] for k in sorted(state["registry"])]
-    if domain == "LIVE_SCOPE":
-        return [state["scopes"][k] for k in sorted(state["scopes"])]
-    if domain == "FORMAL_FADE_CMD":
-        records = list(state["fades"].values()) + \
-            list(state["exits"].values())
-        return sorted(records, key=lambda b: (
-            b["mainline_id"], b["identity_cycle_id"], b["record_kind"]))
-    if domain == "FORMAL_ANNOTATION":
-        live_cycles = {
-            (mid, body["identity_cycle_id"])
-            for mid, body in state["registry"].items()
-            if body["is_live"] is True}
-        return [body for key, body in sorted(state["annotations"].items())
-                if key in live_cycles]
-    if domain == "SAME_DAY_ROLE_AS_OF_T":
-        return [b for b in state["change_events"]
-                if b["business_effective_date"] == business_date]
-    raise CmdContractError(
-        f"no slice-2 snapshot record reduction for domain {domain}")
-
-
 def _record_object_key(body):
     kind = body["record_kind"]
     if kind in ("REGISTRY_RECORD", "SCOPE_RECORD"):
@@ -2494,20 +2470,504 @@ def _record_object_key(body):
     if kind in ("FADE_CONFIRMATION_EVENT", "LIVE_EXIT_EVENT",
                 "MAINLINE_ANNOTATION"):
         return (body["mainline_id"], body["identity_cycle_id"])
-    if kind == "ROLE_CHANGE_EVENT":
+    if kind in ("ROLE_CHANGE_EVENT", "ROLE_TENURE"):
         return (body["mainline_id"], body["identity_cycle_id"],
                 body["role_type"])
+    if kind == "POOL_QUALIFICATION_RECORD":
+        qk = body["qualification_key"]
+        return (qk["stock_id"], qk["domain_type"], qk["domain_id"],
+                qk["path_id"])
     return (body.get("mainline_id"),)
 
 
+_ROLE_DOMAIN_SLOTS = ("FORMAL_LEADER", "FORMAL_ZHONGJUN")
+_ROLE_DOMAINS = ("PRIOR_ROLE_T_MINUS_1", "SAME_DAY_ROLE_AS_OF_T")
+
+
+def _section_for_domain(state, domain, business_date):
+    """SS2.2.3 / SS2.2.4 snapshot section reduction (slice-2 fix
+    round 13 item 2, S2-01): per domain, the coverage object
+    universe from the SS2.2.4 source, the coverage-decision
+    records, the attached historical records (role domains only)
+    and the same-day role changes (SAME_DAY only) -- four sets
+    the frozen design keeps strictly apart.  Before this fix the
+    reduction returned one flat record list per domain: the
+    SAME_DAY records were the CMD_ROLE_CHANGE events themselves
+    (wrong record type), ended tenures had no historical set,
+    and no universe was ever enumerated."""
+    if domain == "REGISTRY_LIVE_IDENTITY":
+        records = [state["registry"][k]
+                   for k in sorted(state["registry"])]
+        return {"records": records, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys":
+                    [(k,) for k in sorted(state["registry"])]}
+    if domain == "LIVE_SCOPE":
+        live = sorted(mid for mid, body in state["registry"].items()
+                      if body["is_live"] is True)
+        records = [state["scopes"][mid] for mid in live
+                   if mid in state["scopes"]]
+        return {"records": records, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys": [(mid,) for mid in live]}
+    if domain == "FORMAL_FADE_CMD":
+        universe = {(body["mainline_id"], body["identity_cycle_id"])
+                    for body in state["registry"].values()}
+        universe |= set(state["fades"]) | set(state["exits"])
+        records = []
+        for key in sorted(universe):
+            if key in state["fades"]:
+                records.append(state["fades"][key])
+            if key in state["exits"]:
+                records.append(state["exits"][key])
+        return {"records": records, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys": sorted(universe)}
+    if domain == "FORMAL_ANNOTATION":
+        live_cycles = sorted(
+            {(mid, body["identity_cycle_id"])
+             for mid, body in state["registry"].items()
+             if body["is_live"] is True})
+        live_set = set(live_cycles)
+        records = [body for key, body in
+                   sorted(state["annotations"].items())
+                   if key in live_set]
+        return {"records": records, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys": live_cycles}
+    if domain in _ROLE_DOMAINS:
+        slots = {(body["mainline_id"], body["identity_cycle_id"],
+                  role)
+                 for body in state["registry"].values()
+                 if body["is_live"] is True
+                 for role in _ROLE_DOMAIN_SLOTS}
+        changes = []
+        if domain == "SAME_DAY_ROLE_AS_OF_T":
+            changes = [b for b in state["change_events"]
+                       if b["business_effective_date"] ==
+                       business_date]
+            changes.sort(key=lambda b: b["role_change_event_id"])
+            slots |= {_record_object_key(b) for b in changes}
+        records = [b for b in state["tenures"].values()
+                   if b["valid_to"] is None
+                   and _record_object_key(b) in slots]
+        records.sort(key=lambda b: (_record_object_key(b),
+                                    b["role_record_id"]))
+        historical = [b for b in state["tenures"].values()
+                      if b["valid_to"] is not None
+                      and _record_object_key(b) in slots]
+        historical.sort(key=lambda b: (_record_object_key(b),
+                                       b["role_record_id"]))
+        return {"records": records, "historical_records": historical,
+                "same_day_role_changes": changes,
+                "universe_keys": sorted(slots)}
+    if domain == "ACTIVE_POOL_T_MINUS_1":
+        universe = sorted({_record_object_key(b)
+                           for b in state["pool_segments"].values()})
+        records = [b for sid, b in state["pool_segments"].items()
+                   if sid not in state["pool_exits"]]
+        records.sort(key=_record_object_key)
+        return {"records": records, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys": universe}
+    raise CmdContractError(
+        f"no slice-2 snapshot record reduction for domain {domain}")
+
+
+_COVERAGE_ITEM_FIELDS = (
+    "object_key", "coverage_state", "source_snapshot_ref",
+    "source_digest", "evidence_refs", "reason_code", "observed_at")
+_COVERAGE_ENUMERATION_FIELDS = (
+    "enumeration_status", "enumeration_source_ref",
+    "enumeration_source_digest", "enumerated_object_keys",
+    "enumeration_is_empty")
+_COVERAGE_RECORD_ID_FIELDS = (
+    "fade_event_id", "live_exit_event_id", "role_record_id",
+    "qualification_segment_id", "annotation_id", "record_id",
+    "domain_event_id")
+
+
+def _canonical_key_order(key):
+    return canonical_encode(tuple(key))
+
+
+def _build_snapshot_coverage(domain, *, universe_keys, records,
+                             historical_records, snapshot_version,
+                             ledger_as_of_iso, enumeration_verified,
+                             enumeration_source_ref):
+    """SS2.2.1 / SS2.2.2 / SS2.2.3 coverage construction (S2-01):
+    one CoverageItem per enumerated object key of the SS2.2.4
+    universe -- a fade confirmation and its exit share ONE item,
+    objects with no coverage-decision record are VERIFIED_ABSENT
+    and are enumerated, never silently dropped, and the
+    enumeration is never reverse-derived from the records that
+    happen to be present (the universe is the caller's input,
+    computed from the domain reduction).  Returns (enumeration,
+    items, coverage_status, is_verified_legal_empty) with the
+    SS2.2.3 derivation equations applied."""
+    keys = sorted({tuple(k) for k in universe_keys},
+                  key=_canonical_key_order)
+    if enumeration_verified:
+        enumeration = {
+            "enumeration_status": "VERIFIED",
+            "enumeration_source_ref": enumeration_source_ref,
+            "enumeration_source_digest": sha256_hex(
+                canonical_encode(tuple(keys))),
+            "enumerated_object_keys": [
+                {"domain": domain, "components": list(k)}
+                for k in keys],
+            "enumeration_is_empty": len(keys) == 0,
+        }
+    else:
+        enumeration = {
+            "enumeration_status": "UNKNOWN",
+            "enumeration_source_ref": None,
+            "enumeration_source_digest": None,
+            "enumerated_object_keys": [],
+            "enumeration_is_empty": True,
+        }
+    present = {}
+    for body in records:
+        present.setdefault(_record_object_key(body), []).append(body)
+    items = []
+    if enumeration_verified:
+        for key in keys:
+            bodies = present.get(key)
+            if bodies:
+                evidence = {snapshot_version}
+                for body in bodies:
+                    for field in _COVERAGE_RECORD_ID_FIELDS:
+                        value = body.get(field)
+                        if type(value) is str and value:
+                            evidence.add(value)
+                            break
+                items.append({
+                    "object_key": {"domain": domain,
+                                   "components": list(key)},
+                    "coverage_state": "VERIFIED_PRESENT",
+                    "source_snapshot_ref": snapshot_version,
+                    "source_digest": sha256_hex(canonical_encode(
+                        _tuplify(bodies))),
+                    "evidence_refs": sorted(evidence),
+                    "reason_code": None,
+                    "observed_at": ledger_as_of_iso,
+                })
+            else:
+                items.append({
+                    "object_key": {"domain": domain,
+                                   "components": list(key)},
+                    "coverage_state": "VERIFIED_ABSENT",
+                    "source_snapshot_ref": snapshot_version,
+                    "source_digest": sha256_hex(canonical_encode(
+                        (domain, key, "VERIFIED_ABSENT",
+                         ledger_as_of_iso))),
+                    "evidence_refs": [enumeration_source_ref],
+                    "reason_code": None,
+                    "observed_at": ledger_as_of_iso,
+                })
+    coverage_status = "VERIFIED" if (
+        enumeration_verified
+        and all(i["coverage_state"] in
+                ("VERIFIED_PRESENT", "VERIFIED_ABSENT")
+                for i in items)) else "UNKNOWN"
+    if coverage_status != "VERIFIED":
+        is_verified_legal_empty = None
+    elif records:
+        is_verified_legal_empty = False
+    else:
+        is_verified_legal_empty = True
+    return (enumeration, items, coverage_status,
+            is_verified_legal_empty)
+
+
+def _validate_snapshot_coverage(domain, *, enumeration, items,
+                                records, historical_records,
+                                same_day_role_changes,
+                                coverage_status,
+                                is_verified_legal_empty):
+    """SS2.2.3 write-side structural validation (S2-01), with the
+    G09/G10 guard discipline: any structural violation raises
+    CmdContractError before the envelope is persisted, so the
+    whole transaction rolls back -- a malformed envelope is
+    never written and never defaulted."""
+    def refuse(message):
+        raise CmdContractError(
+            f"SS2.2.3 coverage validation: {message}")
+
+    if not isinstance(enumeration, dict):
+        refuse("coverage_enumeration is not a record")
+    for field in _COVERAGE_ENUMERATION_FIELDS:
+        if field not in enumeration:
+            refuse(f"coverage_enumeration missing field {field}")
+    enum_status = enumeration["enumeration_status"]
+    if enum_status not in ("VERIFIED", "UNKNOWN"):
+        refuse(f"enumeration_status {enum_status!r} outside the "
+               "closed set")
+    enum_keys = []
+    for entry in enumeration["enumerated_object_keys"]:
+        if not isinstance(entry, dict) or \
+                entry.get("domain") != domain or \
+                not isinstance(entry.get("components"),
+                               (list, tuple)):
+            refuse("an enumerated_object_keys entry is not an "
+                   "ObjectKey of the envelope domain")
+        enum_keys.append(tuple(entry["components"]))
+    if enum_keys != sorted(set(enum_keys),
+                           key=_canonical_key_order):
+        refuse("enumerated_object_keys are not strictly ascending "
+               "and unique in canonical byte order")
+    if enumeration["enumeration_is_empty"] != (len(enum_keys) == 0):
+        refuse("enumeration_is_empty contradicts "
+               "enumerated_object_keys")
+    if enum_status == "VERIFIED":
+        if type(enumeration["enumeration_source_ref"]) is not str \
+                or not enumeration["enumeration_source_ref"]:
+            refuse("a VERIFIED enumeration without a fixed source "
+                   "ref")
+        digest = enumeration["enumeration_source_digest"]
+        if type(digest) is not str or len(digest) != 64:
+            refuse("a VERIFIED enumeration without a source digest")
+    item_keys = []
+    states = {}
+    for item in items:
+        if not isinstance(item, dict):
+            refuse("a coverage item is not a record")
+        for field in _COVERAGE_ITEM_FIELDS:
+            if field not in item:
+                refuse(f"a coverage item is missing field {field}")
+        okey = item["object_key"]
+        if not isinstance(okey, dict) or \
+                okey.get("domain") != domain or \
+                not isinstance(okey.get("components"), (list, tuple)):
+            refuse("a coverage item object_key is not an ObjectKey "
+                   "of the envelope domain")
+        key = tuple(okey["components"])
+        item_keys.append(key)
+        state = item["coverage_state"]
+        if state not in ("VERIFIED_PRESENT", "VERIFIED_ABSENT",
+                         "UNKNOWN"):
+            refuse(f"coverage_state {state!r} outside the closed "
+                   "set")
+        states[key] = state
+        if state in ("VERIFIED_PRESENT", "VERIFIED_ABSENT"):
+            if type(item["source_snapshot_ref"]) is not str or \
+                    not item["source_snapshot_ref"]:
+                refuse("a VERIFIED coverage item without a fixed "
+                       "source_snapshot_ref")
+            digest = item["source_digest"]
+            if type(digest) is not str or len(digest) != 64:
+                refuse("a VERIFIED coverage item without a source "
+                       "digest")
+            if not item["evidence_refs"] or any(
+                    type(e) is not str or not e
+                    for e in item["evidence_refs"]):
+                refuse("a VERIFIED coverage item without evidence "
+                       "refs")
+            if item["reason_code"] is not None:
+                refuse("a VERIFIED coverage item carrying a "
+                       "reason_code")
+            if type(item["observed_at"]) is not str or \
+                    not item["observed_at"]:
+                refuse("a VERIFIED coverage item without "
+                       "observed_at")
+        elif type(item["reason_code"]) is not str or \
+                not item["reason_code"]:
+            refuse("an UNKNOWN coverage item without a reason_code")
+    if len(set(item_keys)) != len(item_keys):
+        refuse("duplicate coverage item object keys")
+    if item_keys != sorted(item_keys, key=_canonical_key_order):
+        refuse("coverage items are not in canonical key order")
+    if enum_status == "VERIFIED" and set(item_keys) != set(enum_keys):
+        refuse("coverage item keys do not correspond exactly to "
+               "the enumerated object keys")
+    derived_status = "VERIFIED" if (
+        enum_status == "VERIFIED"
+        and all(s in ("VERIFIED_PRESENT", "VERIFIED_ABSENT")
+                for s in states.values())) else "UNKNOWN"
+    if coverage_status != derived_status:
+        refuse("coverage_status contradicts its SS2.2.3 "
+               "derivation")
+    by_key = {}
+    for body in records:
+        by_key.setdefault(_record_object_key(body), []).append(body)
+    hist_by_key = {}
+    for body in historical_records:
+        hist_by_key.setdefault(
+            _record_object_key(body), []).append(body)
+    if domain not in _ROLE_DOMAINS and historical_records:
+        refuse("historical_records outside the two role domains")
+    for body in historical_records:
+        if body["record_kind"] != "ROLE_TENURE" or \
+                body["valid_to"] is None:
+            refuse("historical_records carry a record that is not "
+                   "an ended FormalRoleTenure")
+    if domain != "SAME_DAY_ROLE_AS_OF_T" and same_day_role_changes:
+        refuse("same_day_role_changes outside "
+               "SAME_DAY_ROLE_AS_OF_T")
+    for body in same_day_role_changes:
+        if body["record_kind"] != "ROLE_CHANGE_EVENT":
+            refuse("same_day_role_changes carry a record that is "
+                   "not a CMD_ROLE_CHANGE event")
+    for key, state in states.items():
+        bodies = by_key.get(key, [])
+        if state == "VERIFIED_ABSENT":
+            if bodies:
+                refuse(f"VERIFIED_ABSENT object {key} carries "
+                       "coverage-decision records")
+        elif state == "UNKNOWN":
+            if bodies or hist_by_key.get(key):
+                refuse(f"UNKNOWN object {key} carries records")
+        else:
+            if not bodies:
+                refuse(f"VERIFIED_PRESENT object {key} carries no "
+                       "record")
+            kinds = [b["record_kind"] for b in bodies]
+            if domain == "REGISTRY_LIVE_IDENTITY":
+                if kinds != ["REGISTRY_RECORD"]:
+                    refuse(f"REGISTRY object {key} must carry "
+                           "exactly one RegistryRecord")
+            elif domain == "LIVE_SCOPE":
+                if kinds != ["SCOPE_RECORD"]:
+                    refuse(f"LIVE_SCOPE object {key} must carry "
+                           "exactly one ScopeRecord")
+            elif domain == "FORMAL_ANNOTATION":
+                if kinds != ["MAINLINE_ANNOTATION"]:
+                    refuse(f"FORMAL_ANNOTATION object {key} must "
+                           "carry exactly one annotation")
+            elif domain == "ACTIVE_POOL_T_MINUS_1":
+                if kinds != ["POOL_QUALIFICATION_RECORD"]:
+                    refuse(f"pool object {key} must carry exactly "
+                           "one active qualification record")
+            elif domain == "FORMAL_FADE_CMD":
+                fades = [b for b in bodies
+                         if b["record_kind"] ==
+                         "FADE_CONFIRMATION_EVENT"]
+                exits = [b for b in bodies
+                         if b["record_kind"] == "LIVE_EXIT_EVENT"]
+                if len(fades) + len(exits) != len(bodies) or \
+                        len(fades) > 1 or len(exits) > 1:
+                    refuse(f"FORMAL_FADE_CMD object {key} carries "
+                           "records outside the closed combinations")
+                if exits and not fades and \
+                        exits[0].get("exit_basis_kind") != \
+                        "OWNER_APPROVED_NON_FADE":
+                    refuse(f"FORMAL_FADE_CMD object {key}: a "
+                           "CONFIRMED_FORMAL_FADE exit may not "
+                           "stand alone")
+                if exits and fades and \
+                        exits[0].get("exit_basis_kind") != \
+                        "CONFIRMED_FORMAL_FADE":
+                    refuse(f"FORMAL_FADE_CMD object {key}: a fade "
+                           "confirmation plus exit must be the "
+                           "CONFIRMED_FORMAL_FADE combination")
+            elif domain in _ROLE_DOMAINS:
+                if any(k != "ROLE_TENURE" for k in kinds):
+                    refuse(f"role object {key} carries a "
+                           "non-tenure record")
+                if any(b["valid_to"] is not None for b in bodies):
+                    refuse(f"role object {key}: an ended tenure "
+                           "sits in records, not "
+                           "historical_records")
+                if key[2] == "FORMAL_LEADER" and len(bodies) != 1:
+                    refuse(f"FORMAL_LEADER slot {key} must carry "
+                           "exactly one active tenure")
+    for key in by_key:
+        if states.get(key) != "VERIFIED_PRESENT":
+            refuse(f"records carry the uncovered object {key}")
+    for key in hist_by_key:
+        if key not in states:
+            refuse(f"historical_records carry the uncovered "
+                   f"object {key}")
+    if coverage_status != "VERIFIED":
+        if is_verified_legal_empty is not None:
+            refuse("is_verified_legal_empty must be None when "
+                   "coverage is UNKNOWN")
+    elif records:
+        if is_verified_legal_empty is not False:
+            refuse("is_verified_legal_empty must be False when "
+                   "records are non-empty under VERIFIED coverage")
+    elif is_verified_legal_empty is not True:
+        refuse("is_verified_legal_empty must be True for the "
+               "verified legal-empty combinations")
+    return True
+
+
+def _initialization_section(domain, records):
+    """Section shape for INITIALIZATION production (S2-01): the
+    baseline record list of a domain may carry several cycle
+    bodies of one object (the fix-round-3 ml-z trap: a Live
+    cycle-2 body and an exited cycle-1 body of the same
+    mainline), while the SS2.2.3 envelope records carry exactly
+    the selected current body per object key -- the remaining
+    cycle bodies stay in the baseline payload and the ledger,
+    they never enter the snapshot.  Role baselines split by
+    valid_to exactly like the domain reduction."""
+    if domain == "REGISTRY_LIVE_IDENTITY":
+        by_mainline = {}
+        for body in records:
+            by_mainline.setdefault(body["mainline_id"],
+                                   []).append(body)
+        selected = []
+        for mainline_id in sorted(by_mainline):
+            bodies = by_mainline[mainline_id]
+            chosen = bodies[0] if len(bodies) == 1 else                 _select_current_registry_record(
+                    bodies, mainline_id=mainline_id)
+            if chosen is not None:
+                selected.append(chosen)
+        return {"records": selected, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys":
+                    [(b["mainline_id"],) for b in selected]}
+    if domain == "LIVE_SCOPE":
+        by_mainline = {}
+        for body in records:
+            by_mainline.setdefault(body["mainline_id"],
+                                   []).append(body)
+        selected = []
+        for mainline_id in sorted(by_mainline):
+            bodies = by_mainline[mainline_id]
+            if len(bodies) == 1:
+                selected.append(bodies[0])
+                continue
+            current = [b for b in bodies
+                       if b.get("valid_to") is None]
+            if len(current) != 1:
+                raise CmdContractError(
+                    "SS2.2.3: initialization LIVE_SCOPE records "
+                    f"for {mainline_id} do not select exactly "
+                    "one current ScopeRecord")
+            selected.append(current[0])
+        return {"records": selected, "historical_records": [],
+                "same_day_role_changes": [],
+                "universe_keys":
+                    [(b["mainline_id"],) for b in selected]}
+    if domain in _ROLE_DOMAINS:
+        active = [b for b in records if b["valid_to"] is None]
+        ended = [b for b in records if b["valid_to"] is not None]
+        return {"records": active, "historical_records": ended,
+                "same_day_role_changes": [],
+                "universe_keys": sorted(
+                    {_record_object_key(b) for b in records},
+                    key=_canonical_key_order)}
+    return {"records": list(records), "historical_records": [],
+            "same_day_role_changes": [],
+            "universe_keys": sorted(
+                {_record_object_key(b) for b in records},
+                key=_canonical_key_order)}
+
+
 def _envelope_digest(domain, version, trade_date, basis, records,
-                     coverage, companion_refs=(),
-                     active_intermediate_refs=(),
-                     enumeration_status="VERIFIED"):
+                     historical_records, same_day_role_changes,
+                     enumeration, coverage, coverage_status,
+                     companion_refs=(),
+                     active_intermediate_refs=()):
     return sha256_hex(canonical_encode((
         domain, version, trade_date, basis, _tuplify(records),
-        _tuplify(coverage), _tuplify(companion_refs),
-        _tuplify(active_intermediate_refs), enumeration_status)))
+        _tuplify(historical_records),
+        _tuplify(same_day_role_changes), _tuplify(enumeration),
+        _tuplify(coverage), coverage_status,
+        _tuplify(companion_refs),
+        _tuplify(active_intermediate_refs))))
 
 
 def _baseline_coverage_status(store, binding_digest, domain):
@@ -2536,7 +2996,8 @@ def _baseline_coverage_status(store, binding_digest, domain):
 
 def _produce_snapshot(store, binding, *, domain, records, trade_date,
                       ledger_as_of, command_id, production_kind,
-                      companion_refs=(), active_intermediate_refs=()):
+                      companion_refs=(), active_intermediate_refs=(),
+                      section=None):
     existing = store.fetch_rows(
         "snapshot_version_registry",
         {"environment_binding_digest": binding.binding_digest,
@@ -2544,45 +3005,66 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
     revision = len(existing) + 1
     version = f"{domain}:v{revision}"
     basis = SNAPSHOT_AS_OF_BASIS[domain]
-    if records:
-        enumeration_status = "VERIFIED"
-        coverage = [
-            {"object_key": list(_record_object_key(b)),
-             "coverage_state": "VERIFIED_PRESENT"} for b in records]
-        is_verified_legal_empty = False
-    else:
-        # SS2.5 / SS6.5 (slice-2 fix round item 13): an empty section
-        # is VERIFIED_LEGAL_EMPTY only when the domain baseline's
-        # coverage enumeration is VERIFIED; otherwise the empty
-        # state stays UNKNOWN and is_verified_legal_empty is None,
-        # never a fabricated True.
-        baseline_status = _baseline_coverage_status(
-            store, binding.binding_digest, domain)
-        if baseline_status == "VERIFIED":
-            enumeration_status = "VERIFIED"
-            coverage = []
-            is_verified_legal_empty = True
-        else:
-            enumeration_status = "UNKNOWN"
-            coverage = []
-            is_verified_legal_empty = None
+    if section is None:
+        section = _initialization_section(domain, records)
+    records = section["records"]
+    historical_records = section["historical_records"]
+    same_day_role_changes = section["same_day_role_changes"]
+    # SS2.2.2 / SS2.5 / SS6.5 (slice-2 fix round item 13, extended
+    # by round 13 item 2 S2-01): the enumeration is VERIFIED when
+    # the domain baseline attests VERIFIED coverage or the
+    # section carries records from the domain reduction; the
+    # universe itself always comes from the SS2.2.4 reduction
+    # source, never reverse-derived from the records present.
+    # An empty section with no VERIFIED baseline stays UNKNOWN
+    # and is_verified_legal_empty stays None -- never a
+    # fabricated True.
+    baseline_status = _baseline_coverage_status(
+        store, binding.binding_digest, domain)
+    enumeration_verified = baseline_status == "VERIFIED" or \
+        bool(records)
+    enumeration, coverage, coverage_status, \
+        is_verified_legal_empty = _build_snapshot_coverage(
+            domain, universe_keys=section["universe_keys"],
+            records=records, historical_records=historical_records,
+            snapshot_version=version,
+            ledger_as_of_iso=ledger_as_of.isoformat(),
+            enumeration_verified=enumeration_verified,
+            enumeration_source_ref=(
+                f"snapshot-reduction:{domain}:"
+                f"{ledger_as_of.isoformat()}"))
+    _validate_snapshot_coverage(
+        domain, enumeration=enumeration, items=coverage,
+        records=records, historical_records=historical_records,
+        same_day_role_changes=same_day_role_changes,
+        coverage_status=coverage_status,
+        is_verified_legal_empty=is_verified_legal_empty)
     companion_refs = [dict(r) for r in companion_refs]
     content_digest = _envelope_digest(
-        domain, version, trade_date, basis, records, coverage,
-        companion_refs, tuple(active_intermediate_refs),
-        enumeration_status)
+        domain, version, trade_date, basis, records,
+        historical_records, same_day_role_changes, enumeration,
+        coverage, coverage_status, companion_refs,
+        tuple(active_intermediate_refs))
+    change_refs = sorted(
+        b["role_change_event_id"] for b in same_day_role_changes)
     envelope = {
         "snapshot_domain": domain,
         "snapshot_version": version,
         "revision": revision,
         "trade_date": trade_date,
+        "cutoff_at": ledger_as_of.isoformat(),
         "ledger_as_of": ledger_as_of.isoformat(),
         "snapshot_as_of_basis": basis,
+        "read_semantics": "CURRENT_READ",
         "origin_kind": production_kind,
         "records": records,
+        "historical_records": historical_records,
+        "same_day_role_changes": same_day_role_changes,
+        "same_day_role_cmd_change_refs": change_refs,
+        "contains_same_day_t_cmd_changes": bool(change_refs),
         "coverage_items": coverage,
-        "coverage_enumeration": {
-            "enumeration_status": enumeration_status},
+        "coverage_enumeration": enumeration,
+        "coverage_status": coverage_status,
         "is_verified_legal_empty": is_verified_legal_empty,
         # SS6.11.1 (fix round item 13): EnvelopeCompanionRef carries
         # no counterpart digest; the intermediate disclosure lists
@@ -3183,9 +3665,11 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
                 refs_by_domain.setdefault(produced_domain, []).append(ref)
     produced = []
     for domain in row54.produced_snapshot_domains:
-        records = _records_for_domain(state_after, domain, business_date)
+        section = _section_for_domain(state_after, domain,
+                                      business_date)
         version, content_digest, _envelope = _produce_snapshot(
-            store, binding, domain=domain, records=records,
+            store, binding, domain=domain, records=section["records"],
+            section=section,
             trade_date=business_date, ledger_as_of=cmd_applied_at,
             command_id=draft["command_id"],
             production_kind="COMMAND",
@@ -3232,11 +3716,13 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
         recomputed = _envelope_digest(
             domain, version, envelope["trade_date"],
             envelope["snapshot_as_of_basis"], envelope["records"],
+            envelope.get("historical_records") or (),
+            envelope.get("same_day_role_changes") or (),
+            envelope.get("coverage_enumeration") or {},
             envelope["coverage_items"],
+            envelope.get("coverage_status"),
             envelope.get("companion_snapshot_refs") or (),
-            envelope.get("active_intermediate_state_refs") or (),
-            (envelope.get("coverage_enumeration") or {}).get(
-                "enumeration_status", "VERIFIED"))
+            envelope.get("active_intermediate_state_refs") or ())
         if recomputed != stored["content_digest"] or \
                 recomputed != snapshot_digests[domain] or \
                 registry_row.get("content_digest") != recomputed:
@@ -4629,6 +5115,9 @@ def _readback_row(record, *, result_set_ref):
                               record["snapshot_refs"]],
             "mismatched_domains":
                 list(record["mismatched_domains"]),
+            "leg_marker": record.get("leg_marker"),
+            "formal_verification_status":
+                record.get("formal_verification_status"),
             "diagnostics": list(record.get("diagnostics") or ()),
         },
         "readback_digest": record["readback_digest"],
@@ -4754,11 +5243,13 @@ def _build_readback_records(service, *, outcome) -> list:
             recomputed = _envelope_digest(
                 domain, version, envelope["trade_date"],
                 envelope["snapshot_as_of_basis"], envelope["records"],
+                envelope.get("historical_records") or (),
+                envelope.get("same_day_role_changes") or (),
+                envelope.get("coverage_enumeration") or {},
                 envelope["coverage_items"],
+                envelope.get("coverage_status"),
                 envelope.get("companion_snapshot_refs") or (),
-                envelope.get("active_intermediate_state_refs") or (),
-                (envelope.get("coverage_enumeration") or {}).get(
-                    "enumeration_status", "VERIFIED"))
+                envelope.get("active_intermediate_state_refs") or ())
             # Fix round 2 group 4: the production-registration leg
             # (the row must exist for this command, and its
             # production_digest must recompute from (command_id,
@@ -4995,6 +5486,8 @@ def produce_readback_records(service, *, outcome) -> list:
             "reduction_preview_digest": None,
             "cmd_applied_at": known_applied_at,
             "environment_binding_digest": binding.binding_digest,
+            "leg_marker": "PRODUCED_OUTPUT_LEG",
+            "formal_verification_status": "NOT_RUN",
             "diagnostics": (
                 f"READBACK_BUILD_FAILED:{type(exc).__name__}:{exc}",),
         }
