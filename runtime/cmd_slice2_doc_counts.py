@@ -80,16 +80,29 @@ def _pytest_counts() -> dict:
     counts = {"pytest_collected": int(match.group(1))}
     full = _run([sys.executable, "-m", "pytest", "tests/", "-q"],
                 timeout=1200)
-    tail = full.stdout[-2000:]
+    tail = full.stdout[-4000:]
     passed = re.search(r"(\d+) passed", tail)
     skipped = re.search(r"(\d+) skipped", tail)
     subtests = re.search(r"(\d+) subtests passed", tail)
-    failed = re.search(r"(\d+) failed", tail)
-    if passed is None or (failed is not None and int(failed.group(1))):
+    if passed is None:
         raise SystemExit(
-            "full pytest run is not green; refusing to stamp "
-            f"counts: {tail}")
-    counts["pytest_passed"] = int(passed.group(1))
+            f"full pytest run produced no summary: {tail}")
+    # Bootstrap discipline: the only failures tolerated in this
+    # run are the registry-doc count tests themselves, red
+    # precisely because the block being regenerated is stale.
+    # Their post-generation pass is verified separately in
+    # main(); the stamped passed count is the projection
+    # (this run's passed + those stale-count failures).
+    failed_lines = [line for line in full.stdout.splitlines()
+                    if line.startswith("FAILED ")]
+    foreign = [line for line in failed_lines
+               if "test_cmd_slice2_doc_counts" not in line]
+    if foreign:
+        raise SystemExit(
+            "full pytest run has failures outside the "
+            f"registry-doc count tests; refusing to stamp: "
+            f"{foreign}")
+    counts["pytest_passed"] = int(passed.group(1)) + len(failed_lines)
     counts["pytest_skipped"] = int(skipped.group(1)) if skipped else 0
     counts["pytest_subtests"] = int(subtests.group(1)) if subtests else 0
     return counts
@@ -128,6 +141,15 @@ def main() -> int:
             f"expected exactly one MACHINE-COUNTS block, found {n}")
     REGISTRY_DOC.write_text(new_text, encoding="utf-8")
     print(block)
+    verify = _run(
+        [sys.executable, "-m", "pytest",
+         "tests/unit/test_cmd_slice2_doc_counts.py", "-q"],
+        timeout=600)
+    print(verify.stdout[-500:])
+    if verify.returncode != 0:
+        raise SystemExit(
+            "post-generation registry-doc count tests are not "
+            f"green: {verify.stdout[-1000:]} {verify.stderr[-500:]}")
     return 0
 
 
