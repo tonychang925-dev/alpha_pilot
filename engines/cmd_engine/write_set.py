@@ -2783,6 +2783,48 @@ def _record_applied_identity(kind, body):
     return None
 
 
+def _require_applied_stamp_tuple(identity, stamps):
+    """Validate one record_applied stamp tuple AS A WHOLE and
+    return its (origin_date, last_change_date) local ISO
+    dates (round-13 residual fix batch 5, Mira 7883564378):
+    the tuple is the reduction's record of a record's ledger
+    life, and BOTH elements must be usable aware timestamps.
+    The batch-4 guards read each element under an explicit
+    None exemption, so a tuple carrying a None element --
+    (None, None) / (None, stamp) / (stamp, None) -- read as
+    a fully stamped record and a stamp-less tenure entered
+    the PRIOR records as VERIFIED_PRESENT, bypassing UB-13;
+    a wrong-arity tuple or a bare non-tuple value escaped
+    as a bare IndexError / TypeError.  A present tuple with
+    any unusable element refuses with
+    RECORD_APPLIED_STAMP_MALFORMED (the batch-4 SELF-CHOSEN
+    code), exactly like a garbage stamp; an ABSENT tuple is
+    a different case at every call site (baseline no-stamp)
+    and never reaches this helper."""
+    if not isinstance(stamps, (tuple, list)) or \
+            len(stamps) != 2:
+        raise Slice2Blocked(
+            "RECORD_APPLIED_STAMP_MALFORMED",
+            f"UB-12/SS2.4:record {identity} carries the "
+            f"applied stamp value {stamps!r}, which is not "
+            "an (origin, last-change) stamp pair; the "
+            "applied gate fails closed, never open "
+            "(round-13 residual fix batch 5; the code is "
+            "SELF-CHOSEN)")
+    origin_date = _local_date8(stamps[0])
+    last_date = _local_date8(stamps[1])
+    if origin_date is None or last_date is None:
+        raise Slice2Blocked(
+            "RECORD_APPLIED_STAMP_MALFORMED",
+            f"UB-12/SS2.4:record {identity} carries the "
+            f"applied stamp pair {stamps!r} with an "
+            "unusable element; a half-stamped or "
+            "stamp-less pair never reads as a stamped "
+            "record (round-13 residual fix batch 5; the "
+            "code is SELF-CHOSEN)")
+    return origin_date, last_date
+
+
 def _section_applied_stamps(state, bodies):
     """The origin / last-change applied stamps of exactly the
     records a section carries, read from the reduction's
@@ -2794,6 +2836,12 @@ def _section_applied_stamps(state, bodies):
         identity = _record_applied_identity(
             body.get("record_kind"), body)
         if identity is not None and identity in applied:
+            # Batch 5: the copied pair is validated as a
+            # whole -- a None-element pair never silently
+            # feeds the SS2.4 rule-3 contains derivation
+            # as "not changed on the trade date".
+            _require_applied_stamp_tuple(
+                identity, applied[identity])
             out[identity] = applied[identity]
     return out
 
@@ -2965,19 +3013,17 @@ def _section_for_domain(state, domain, business_date,
                 origin = applied.get(_record_applied_identity(
                     "REGISTRY_RECORD", body))
                 if origin is not None:
-                    origin_date = _local_date8(origin[0])
-                    if origin[0] is not None and \
-                            origin_date is None:
-                        raise Slice2Blocked(
-                            "RECORD_APPLIED_STAMP_MALFORMED",
-                            "UB-12:a registry record carries "
-                            f"the malformed origin applied "
-                            f"stamp {origin[0]!r}; the applied "
-                            "gate fails closed, never open "
-                            "(round-13 residual fix batch 4, "
-                            "item 7; the code is SELF-CHOSEN)")
-                    if origin_date is not None and \
-                            origin_date >= business_date:
+                    # A PRESENT registry stamp tuple is
+                    # validated as a whole (batch 5): an
+                    # ABSENT tuple stays the baseline-legal
+                    # no-stamp case, but a tuple carrying a
+                    # None element is a malformed ledger
+                    # stamp, never a stamped record.
+                    origin_date, _registry_last_date = \
+                        _require_applied_stamp_tuple(
+                            _record_applied_identity(
+                                "REGISTRY_RECORD", body), origin)
+                    if origin_date >= business_date:
                         continue
                 slots |= {(body["mainline_id"],
                            body["identity_cycle_id"], role)
@@ -3006,39 +3052,24 @@ def _section_for_domain(state, domain, business_date,
                     unknown_reasons[key] = \
                         "BASELINE_CMD_TIME_UNAVAILABLE"
                     continue
-                origin_date = _local_date8(stamps[0])
-                if stamps[0] is not None and \
-                        origin_date is None:
-                    raise Slice2Blocked(
-                        "RECORD_APPLIED_STAMP_MALFORMED",
-                        "UB-12:tenure "
-                        f"{body['role_record_id']} carries "
-                        f"the malformed origin applied stamp "
-                        f"{stamps[0]!r}; the applied gate "
-                        "fails closed, never open (round-13 "
-                        "residual fix batch 4, item 7; the "
-                        "code is SELF-CHOSEN)")
-                if origin_date is not None and \
-                        origin_date >= business_date:
+                # A present stamp tuple is validated as a
+                # whole (batch 5): a None element refuses
+                # like a garbage stamp -- the batch-4
+                # per-element None exemption let (None,
+                # None) / (None, stamp) / (stamp, None)
+                # tenures enter as VERIFIED_PRESENT,
+                # bypassing the UB-13 UNKNOWN above.
+                origin_date, last_date = \
+                    _require_applied_stamp_tuple(
+                        ("ROLE_TENURE", body["role_record_id"]),
+                        stamps)
+                if origin_date >= business_date:
                     # Created on/after T (e.g. a backdated
                     # appointment applied today): not a T-1
                     # object at all.
                     continue
                 effective = body
-                last_date = _local_date8(stamps[1])
-                if stamps[1] is not None and \
-                        last_date is None:
-                    raise Slice2Blocked(
-                        "RECORD_APPLIED_STAMP_MALFORMED",
-                        "UB-12:tenure "
-                        f"{body['role_record_id']} carries "
-                        f"the malformed last-change applied "
-                        f"stamp {stamps[1]!r}; the applied "
-                        "gate fails closed, never open "
-                        "(round-13 residual fix batch 4, "
-                        "item 7; the code is SELF-CHOSEN)")
-                if last_date is not None and \
-                        last_date >= business_date:
+                if last_date >= business_date:
                     # UB-12 second leg: the current body
                     # reflects a change applied on/after T and
                     # must never enter the T-1 section raw --
