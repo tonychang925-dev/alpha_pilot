@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from core.contracts.cmd import (
     LOCK_DERIVED_FIELD_ALIASES,
@@ -2599,35 +2599,79 @@ def _tenure_ended_by(body, date_iso, *, prior):
         prior=prior)
 
 
+def _iso_date_or_none(value):
+    """The value itself when it is a strict ISO calendar date
+    (YYYY-MM-DD, round-trip equality), else None -- a
+    lexicographic comparison against a malformed date string
+    is never a date comparison (round-13 residual fix batch 3,
+    supplementary group 4)."""
+    if type(value) is not str or not value:
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value if parsed.isoformat() == value else None
+
+
 def _tenure_ended_by_at(body, *, stamp_date_iso, valid_date_iso,
                         prior):
-    """The conjunctive end test with the two anchors separated:
-    the applied stamp is read against ``stamp_date_iso`` (the
-    envelope's applied day -- was the ending command applied by
-    then?) and the business valid_to against
-    ``valid_date_iso`` (the producing command's business frame
-    -- has the business end date been reached there?).  A
-    SAME_DAY production anchors the stamp leg on its
-    trade_date (= applied date, ruling (a)) and the valid_to
-    leg on its business_effective_date: a backdated end applied
-    today (valid_to = a past business date, stamp = today) and
-    a future-dated end applied today (valid_to = the command's
-    own business date, stamp = today) both take effect in the
-    envelope their application produces, while an end whose
-    business date is still ahead of the command's business
-    frame has not taken effect anywhere."""
+    """The conjunctive end test.  Both legs anchor on the SAME
+    date -- the section's trade_date (the producing
+    transaction's applied local date): the applied stamp says
+    the ending command was applied by then, and the business
+    valid_to says the business end date has been reached by
+    then.  A backdated end applied today (valid_to = a past
+    business date, stamp = today) takes effect in the envelope
+    its application produces.  (Round-13 residual fix batch 3,
+    supplementary group 2: the split-anchor form -- the
+    valid_to leg read against the producing command's
+    business_effective_date -- is withdrawn; it admitted a
+    future-business-date end into the same-day envelope,
+    violating TM-03.  Callers pass the one anchor for both
+    legs; the two parameters remain so the anchor discipline
+    is explicit at every call site.)
+
+    Malformed shapes fail closed (supplementary group 4):
+    valid_to and the anchors must be strict ISO dates, and a
+    non-empty end stamp must be an aware ISO timestamp -- a
+    malformed stamp is never silently ignored in favour of
+    the valid_to leg, and a malformed revoked stamp never
+    masks the ended leg."""
     valid_to = body.get("valid_to")
     if valid_to is None:
         return False
+    if _iso_date_or_none(valid_to) is None or \
+            _iso_date_or_none(stamp_date_iso) is None or \
+            _iso_date_or_none(valid_date_iso) is None:
+        raise Slice2Blocked(
+            "ROLE_TENURE_END_DATE_MALFORMED",
+            "SS2.2.3:tenure "
+            f"{body.get('role_record_id')} carries valid_to "
+            f"{valid_to!r}, or the section anchors "
+            f"{stamp_date_iso!r} / {valid_date_iso!r} are not "
+            "strict ISO dates; the end test fails closed, "
+            "never by a lexicographic comparison")
+    stamp_dates = []
+    for field in ("revoked_cmd_applied_at",
+                  "ended_cmd_applied_at"):
+        stamp = body.get(field)
+        if stamp is None:
+            continue
+        stamp_date = _local_date8(stamp)
+        if stamp_date is None:
+            raise Slice2Blocked(
+                "ROLE_TENURE_END_STAMP_MALFORMED",
+                "SS2.2.3:tenure "
+                f"{body.get('role_record_id')} carries {field} "
+                f"{stamp!r}, which is not an aware ISO "
+                "timestamp; the end test fails closed, never "
+                "by ignoring the stamp")
+        stamp_dates.append(stamp_date)
     valid_ok = valid_to < valid_date_iso if prior \
         else valid_to <= valid_date_iso
-    stamp = body.get("revoked_cmd_applied_at")
-    if stamp is None:
-        stamp = body.get("ended_cmd_applied_at")
-    if stamp is not None:
-        stamp_date = _local_date8(stamp)
-        if stamp_date is not None:
-            return stamp_date <= stamp_date_iso and valid_ok
+    if stamp_dates:
+        return stamp_dates[0] <= stamp_date_iso and valid_ok
     return valid_ok
 
 
@@ -2666,13 +2710,17 @@ def _object_key_shape_error(okey, domain):
     components = okey.get("components")
     if not isinstance(components, (list, tuple)):
         return "ObjectKey components are not a list"
-    expected = _OBJECT_KEY_COMPONENT_COUNTS[domain]
+    expected = _OBJECT_KEY_COMPONENT_COUNTS.get(domain)
+    if expected is None:
+        return (f"snapshot domain {domain!r} is outside the "
+                "closed SS2.2.0 domain set")
     if len(components) != expected:
         return (f"ObjectKey components for {domain} must number "
                 f"exactly {expected} (SS2.2.0)")
     if any(type(c) is not str or not c.strip()
-           for c in components):
-        return "ObjectKey components must be non-blank strings"
+           or c != c.strip() for c in components):
+        return ("ObjectKey components must be non-blank, "
+                "whitespace-unpadded strings")
     return None
 
 
@@ -2729,6 +2777,38 @@ def _section_records_changed_on(section, trade_date):
         _local_date8(origin) == trade_date
         or _local_date8(last) == trade_date
         for origin, last in stamps.values())
+
+
+def _t_minus_1_tenure_body(state, body, business_date):
+    """The version of this tenure that was current at T-1
+    (UB-12 second leg, round-13 residual fix batch 3,
+    supplementary group 1): walk the reduction's
+    tenure_versions in ledger order and take the last version
+    whose own end write -- the revoked / ended applied stamp
+    the version body itself carries -- precedes
+    business_date; a version carrying no end stamp is a
+    creation-state body.  Returns None when no pre-T version
+    exists (the caller fails closed): once a tenure was
+    changed on/after T, its current body is never its own
+    T-1 version."""
+    chosen = None
+    for version in state.get("tenure_versions") or []:
+        if version.get("role_record_id") != \
+                body.get("role_record_id"):
+            continue
+        stamp = version.get("revoked_cmd_applied_at")
+        if stamp is None:
+            stamp = version.get("ended_cmd_applied_at")
+        if stamp is None:
+            chosen = version
+            continue
+        stamp_date = _local_date8(stamp)
+        if stamp_date is not None and \
+                stamp_date < business_date:
+            chosen = version
+    if chosen is body:
+        return None
+    return chosen
 
 
 def _section_for_domain(state, domain, business_date,
@@ -2821,49 +2901,111 @@ def _section_for_domain(state, domain, business_date,
             versions = state.get("registry_versions")
             if versions is None:
                 versions = list(state["registry"].values())
-            slots = {(body["mainline_id"],
-                      body["identity_cycle_id"], role)
-                     for body in versions
-                     if _registry_live_on(body, prev_trade_date)
-                     for role in _ROLE_DOMAIN_SLOTS}
             applied = state.get("record_applied") or {}
+            # UB-12 (round-13 residual fix batch 3,
+            # supplementary group 1): the applied gates read
+            # BOTH ends of a record's ledger life, anchored on
+            # T (business_date) -- a cycle whose ORIGIN was
+            # applied on/after T did not exist for the T-1
+            # reconstruction and never enters the universe; an
+            # origin applied before T (a weekend application
+            # included) does, whatever T-1's own date was.  The
+            # batch-2 form anchored the origin gate on
+            # prev_trade_date and never read last_change at
+            # all, so a weekend-applied origin was mis-killed
+            # and a tenure changed on T entered with its
+            # current body, impersonating its T-1 body.
+            slots = set()
+            for body in versions:
+                if not _registry_live_on(body, prev_trade_date):
+                    continue
+                origin = applied.get(_record_applied_identity(
+                    "REGISTRY_RECORD", body))
+                if origin is not None:
+                    origin_date = _local_date8(origin[0])
+                    if origin_date is not None and \
+                            origin_date >= business_date:
+                        continue
+                slots |= {(body["mainline_id"],
+                           body["identity_cycle_id"], role)
+                          for role in _ROLE_DOMAIN_SLOTS}
             records, historical = [], []
+            unknown_reasons = {}
             for body in state["tenures"].values():
                 key = _record_object_key(body)
                 if key not in slots or \
                         body["valid_from"] > prev_trade_date:
                     continue
-                # UB-12 applied gate (round-13 residual fix
-                # batch 2, R4): a tenure whose ORIGIN was
-                # applied after prev_trade_date (on T itself,
-                # e.g. a backdated appointment) did not exist at
-                # T-1 at all -- the business valid window alone
-                # files it as a T-1 record.  Baseline-seeded
-                # tenures carry no ledger stamps; the gate
-                # applies where the stamps exist.
                 stamps = applied.get(
                     ("ROLE_TENURE", body["role_record_id"]))
-                if stamps is not None:
-                    origin_date = _local_date8(stamps[0])
-                    if origin_date is not None and \
-                            origin_date > prev_trade_date:
+                if stamps is None:
+                    # UB-13: a baseline tenure carries no CMD
+                    # applied time; its T-1 presence cannot be
+                    # verified and is never legitimised as
+                    # VERIFIED_PRESENT, nor silently dropped
+                    # into VERIFIED_ABSENT -- the slot is
+                    # UNKNOWN.
+                    unknown_reasons[key] = \
+                        "ROLE_TENURE_CMD_TIME_MISSING"
+                    continue
+                origin_date = _local_date8(stamps[0])
+                if origin_date is not None and \
+                        origin_date >= business_date:
+                    # Created on/after T (e.g. a backdated
+                    # appointment applied today): not a T-1
+                    # object at all.
+                    continue
+                effective = body
+                last_date = _local_date8(stamps[1])
+                if last_date is not None and \
+                        last_date >= business_date:
+                    # UB-12 second leg: the current body
+                    # reflects a change applied on/after T and
+                    # must never enter the T-1 section raw --
+                    # carry the T-1 version body from the
+                    # reduction's version list, or fail
+                    # closed.  The historical classification
+                    # below reads the same rolled-back body
+                    # (historical obeys the same gate).
+                    effective = _t_minus_1_tenure_body(
+                        state, body, business_date)
+                    if effective is None:
+                        raise Slice2Blocked(
+                            "PRIOR_TENURE_VERSION_UNAVAILABLE",
+                            "UB-12:tenure "
+                            f"{body['role_record_id']} was last "
+                            f"changed on {last_date}, on/after "
+                            f"T {business_date}, and the "
+                            "reduction carries no pre-T version "
+                            "of it; the T-1 section fails "
+                            "closed, never with the current body")
+                    if _record_object_key(effective) != key or \
+                            effective["valid_from"] > \
+                            prev_trade_date:
                         continue
-                if body["valid_to"] is not None and \
-                        _tenure_ended_by(body, prev_trade_date,
+                if effective["valid_to"] is not None and \
+                        _tenure_ended_by(effective,
+                                         prev_trade_date,
                                          prior=True):
-                    historical.append(body)
+                    historical.append(effective)
                 else:
                     # The T-1 point-in-time body: at T-1 the
                     # segment was still open, so the envelope
-                    # carries it with valid_to and the end
-                    # stamps reset -- the only shape the
-                    # SS2.2.3 validator accepts in records (an
-                    # ending applied on T belongs to T's own
-                    # envelope, never retro-filed raw into
-                    # T-1's records).
+                    # carries it with EVERY end field reset --
+                    # valid_to, both business end dates and
+                    # both applied end stamps (round-13
+                    # residual fix batch 3, item 3: the
+                    # business end dates are part of the
+                    # reset; the batch-2 form left
+                    # revoked_or_replaced_trade_date /
+                    # ended_trade_date in place, so the T-1
+                    # body disagreed with the M11 active
+                    # shape, whose end dates are None).
                     records.append({
-                        **body, "valid_to": None,
+                        **effective, "valid_to": None,
+                        "revoked_or_replaced_trade_date": None,
                         "revoked_cmd_applied_at": None,
+                        "ended_trade_date": None,
                         "ended_cmd_applied_at": None})
             records.sort(key=lambda b: (_record_object_key(b),
                                         b["role_record_id"]))
@@ -2872,7 +3014,7 @@ def _section_for_domain(state, domain, business_date,
             return {"records": records,
                     "historical_records": historical,
                     "same_day_role_changes": [],
-                    "unknown_reasons": {},
+                    "unknown_reasons": unknown_reasons,
                     "section_date": prev_trade_date,
                     "universe_keys": sorted(slots)}
         slots = {(body["mainline_id"], body["identity_cycle_id"],
@@ -2899,6 +3041,16 @@ def _section_for_domain(state, domain, business_date,
         # reduction input, never a licence to guess by business
         # date.
         anchor = as_of_date or business_date
+        # Round-13 residual fix batch 3 (supplementary group
+        # 2, corrected ruling): the tenure split below anchors
+        # BOTH legs of the conjunctive end test on this anchor
+        # -- section_valid_date is abolished as a second
+        # anchor and is returned equal to the anchor.  The
+        # split-anchor form (valid leg on business_date)
+        # admitted a future-business-date end into today's
+        # envelope, violating TM-03; such a command is BLOCKED
+        # at the write-set entry, and its future-dated tenure
+        # is refused here as NOT_YET_EFFECTIVE.
         changes = []
         for body in state["change_events"]:
             stamp = applied_map.get(body["role_change_event_id"])
@@ -2921,9 +3073,7 @@ def _section_for_domain(state, domain, business_date,
                 continue
             if body["valid_to"] is None:
                 records.append(body)
-            elif _tenure_ended_by_at(
-                    body, stamp_date_iso=anchor,
-                    valid_date_iso=business_date, prior=False):
+            elif _tenure_ended_by(body, anchor, prior=False):
                 historical.append(body)
             else:
                 raise Slice2Blocked(
@@ -2942,7 +3092,7 @@ def _section_for_domain(state, domain, business_date,
                 "same_day_role_changes": changes,
                 "unknown_reasons": {},
                 "section_date": anchor,
-                "section_valid_date": business_date,
+                "section_valid_date": anchor,
                 "universe_keys": sorted(slots)}
     if domain == "ACTIVE_POOL_T_MINUS_1":
         universe = sorted({_record_object_key(b)
@@ -3122,11 +3272,38 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
 
     if not isinstance(enumeration, dict):
         refuse("coverage_enumeration is not a record")
+    # Round-13 residual fix batch 3 (7881341400 item 2 +
+    # supplementary group 4): the validator's own containers
+    # and anchors are shape-checked before any iteration or
+    # comparison -- a non-list container, an unknown domain
+    # or a malformed section date is a contract refusal,
+    # never a bare TypeError / KeyError or a lexicographic
+    # comparison downstream.
+    if domain not in _OBJECT_KEY_COMPONENT_COUNTS:
+        refuse(f"snapshot domain {domain!r} is outside the "
+               "closed SS2.2.0 domain set")
+    for _name, _container in (
+            ("items", items), ("records", records),
+            ("historical_records", historical_records),
+            ("same_day_role_changes", same_day_role_changes)):
+        if not isinstance(_container, (list, tuple)):
+            refuse(f"coverage {_name} is not a list of records")
+    if diagnostics is not None and \
+            not isinstance(diagnostics, (list, tuple)):
+        refuse("coverage diagnostics is not a list of records")
+    for _name, _anchor in (("section_date", section_date),
+                           ("section_valid_date",
+                            section_valid_date)):
+        if _anchor is not None and \
+                _iso_date_or_none(_anchor) is None:
+            refuse(f"the coverage {_name} {_anchor!r} is not "
+                   "a strict ISO date")
     for field in _COVERAGE_ENUMERATION_FIELDS:
         if field not in enumeration:
             refuse(f"coverage_enumeration missing field {field}")
     extra = sorted(set(enumeration)
-                   - set(_COVERAGE_ENUMERATION_FIELDS))
+                   - set(_COVERAGE_ENUMERATION_FIELDS),
+                   key=repr)
     if extra:
         refuse("coverage_enumeration carries fields outside the "
                f"frozen SS2.2.2 closed set: {extra}")
@@ -3140,6 +3317,10 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
     if enum_status not in ("VERIFIED", "UNKNOWN"):
         refuse(f"enumeration_status {enum_status!r} outside the "
                "closed set")
+    if not isinstance(enumeration["enumerated_object_keys"],
+                      (list, tuple)):
+        refuse("coverage_enumeration.enumerated_object_keys "
+               "is not a list")
     enum_keys = []
     for entry in enumeration["enumerated_object_keys"]:
         shape_error = _object_key_shape_error(entry, domain)
@@ -3162,6 +3343,11 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
                     "enumeration_source_ref"].strip():
             refuse("a VERIFIED enumeration without a fixed source "
                    "ref")
+        if enumeration["enumeration_source_ref"] != \
+                enumeration["enumeration_source_ref"].strip():
+            refuse("a VERIFIED enumeration source ref is "
+                   "whitespace-padded; a fixed reference "
+                   "carries no padding (SS2.2.2)")
         if _is_implicit_ref(enumeration["enumeration_source_ref"]):
             refuse("a VERIFIED enumeration source ref must be a "
                    "fixed version reference; implicit tokens such "
@@ -3182,7 +3368,8 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
         for field in _COVERAGE_ITEM_FIELDS:
             if field not in item:
                 refuse(f"a coverage item is missing field {field}")
-        extra = sorted(set(item) - set(_COVERAGE_ITEM_FIELDS))
+        extra = sorted(set(item) - set(_COVERAGE_ITEM_FIELDS),
+                       key=repr)
         if extra:
             refuse("a coverage item carries fields outside the "
                    f"frozen SS2.2.1 closed set: {extra}")
@@ -3203,6 +3390,11 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
                     not item["source_snapshot_ref"].strip():
                 refuse("a VERIFIED coverage item without a fixed "
                        "source_snapshot_ref")
+            if item["source_snapshot_ref"] != \
+                    item["source_snapshot_ref"].strip():
+                refuse("a VERIFIED coverage item source ref is "
+                       "whitespace-padded; a fixed reference "
+                       "carries no padding (SS2.2.1)")
             if _is_implicit_ref(item["source_snapshot_ref"]):
                 refuse("a VERIFIED coverage item source ref must "
                        "be a fixed version reference; implicit "
@@ -3218,9 +3410,13 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
             if not isinstance(evidence, (list, tuple)) or \
                     not evidence or any(
                         type(e) is not str or not e.strip()
+                        or e != e.strip()
+                        or _is_implicit_ref(e)
                         for e in evidence):
-                refuse("a VERIFIED coverage item without evidence "
-                       "refs")
+                refuse("a VERIFIED coverage item without "
+                       "evidence refs: every entry must be a "
+                       "fixed, whitespace-unpadded, non-implicit "
+                       "reference (SS2.2.1)")
             if list(evidence) != sorted(set(evidence)):
                 refuse("a VERIFIED coverage item evidence_refs "
                        "must be strictly ascending and unique "
@@ -3245,9 +3441,12 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
                        "source snapshot ref, digest or evidence "
                        "(SS2.2.1)")
             if type(item["reason_code"]) is not str or \
-                    not item["reason_code"].strip():
+                    not item["reason_code"].strip() or \
+                    item["reason_code"] != \
+                    item["reason_code"].strip():
                 refuse("an UNKNOWN coverage item without a "
-                       "reason_code")
+                       "reason_code (a whitespace-padded code "
+                       "is not a code)")
             if item["observed_at"] is not None:
                 observed = _parse_aware_iso(item["observed_at"])
                 if observed is None:
@@ -3285,47 +3484,75 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
     if coverage_status != derived_status:
         refuse("coverage_status contradicts its SS2.2.3 "
                "derivation")
+    def record_key(body, what):
+        if not isinstance(body, dict) or \
+                "record_kind" not in body:
+            refuse(f"{what} carry a body that is not a record")
+        try:
+            return _record_object_key(body)
+        except (KeyError, TypeError):
+            refuse(f"{what} carry a body whose object key "
+                   "fields are missing or malformed")
+
     by_key = {}
     for body in records:
-        by_key.setdefault(_record_object_key(body), []).append(body)
+        by_key.setdefault(record_key(body, "records"),
+                          []).append(body)
     hist_by_key = {}
     for body in historical_records:
         hist_by_key.setdefault(
-            _record_object_key(body), []).append(body)
+            record_key(body, "historical_records"),
+            []).append(body)
     if domain not in _ROLE_DOMAINS and historical_records:
         refuse("historical_records outside the two role domains")
     for body in historical_records:
+        if not isinstance(body, dict) or \
+                "record_kind" not in body or \
+                "valid_to" not in body:
+            refuse("historical_records carry a body that is "
+                   "not a record with the tenure end fields")
         if body["record_kind"] != "ROLE_TENURE" or \
                 body["valid_to"] is None:
             refuse("historical_records carry a record that is not "
                    "an ended FormalRoleTenure")
     if historical_records and domain in _ROLE_DOMAINS:
-        # Round-13 residual fix batch 2 (R3/R4): historical
-        # tenures must actually have ENDED at the section date
-        # under the conjunctive test -- an old applied stamp
-        # alone never files a tenure whose business valid_to is
-        # still in the future as history.  The date comes from
-        # the producing section; direct callers without one fall
-        # back to the cutoff's local date.
+        # Round-13 residual fix batch 3 (supplementary groups
+        # 2 + 4): historical tenures must actually have ENDED
+        # at the section date under the conjunctive test, with
+        # BOTH legs anchored on section_date -- the corrected
+        # ruling abolishes section_valid_date as a second
+        # anchor (it is shape-validated at the entry and
+        # otherwise carries no anchor weight), and a
+        # historical set without any guard date refuses
+        # instead of skipping the guard: an old applied stamp
+        # alone never files a tenure whose business valid_to
+        # is still in the future as history.  The date comes
+        # from the producing section; direct callers without
+        # one fall back to the cutoff's local date.
         guard_date = section_date
         if guard_date is None and cutoff_at is not None:
             guard_date = _local_date8(cutoff_at)
-        if guard_date is not None:
-            guard_valid_date = section_valid_date or guard_date
-            for body in historical_records:
-                if not _tenure_ended_by_at(
-                        body, stamp_date_iso=guard_date,
-                        valid_date_iso=guard_valid_date,
-                        prior=domain == "PRIOR_ROLE_T_MINUS_1"):
-                    refuse(
-                        "historical_records carry tenure "
-                        f"{body.get('role_record_id')} whose end "
-                        f"has not taken effect at the section "
-                        f"date {guard_date} (SS2.2.3)")
+        if guard_date is None:
+            refuse("historical_records cannot be verified "
+                   "without a section date (SS2.2.3)")
+        for body in historical_records:
+            if not _tenure_ended_by_at(
+                    body, stamp_date_iso=guard_date,
+                    valid_date_iso=guard_date,
+                    prior=domain == "PRIOR_ROLE_T_MINUS_1"):
+                refuse(
+                    "historical_records carry tenure "
+                    f"{body.get('role_record_id')} whose end "
+                    f"has not taken effect at the section "
+                    f"date {guard_date} (SS2.2.3)")
     if domain != "SAME_DAY_ROLE_AS_OF_T" and same_day_role_changes:
         refuse("same_day_role_changes outside "
                "SAME_DAY_ROLE_AS_OF_T")
     for body in same_day_role_changes:
+        if not isinstance(body, dict) or \
+                "record_kind" not in body:
+            refuse("same_day_role_changes carry a body that "
+                   "is not a record")
         if body["record_kind"] != "ROLE_CHANGE_EVENT":
             refuse("same_day_role_changes carry a record that is "
                    "not a CMD_ROLE_CHANGE event")
@@ -3529,7 +3756,9 @@ def _initialization_section(domain, records, *,
                 # stamps reset (SS2.2.3 records shape).
                 active.append({
                     **body, "valid_to": None,
+                    "revoked_or_replaced_trade_date": None,
                     "revoked_cmd_applied_at": None,
+                    "ended_trade_date": None,
                     "ended_cmd_applied_at": None})
         return {"records": active, "historical_records": ended,
                 "same_day_role_changes": [],
@@ -3692,6 +3921,51 @@ def _require_attested_coverage(domain, coverage):
             "enumeration_status must be an explicit caller "
             "attestation (VERIFIED or UNKNOWN); a missing "
             "coverage is refused, never defaulted to VERIFIED")
+    # Round-13 residual fix batch 3 (supplementary group 3):
+    # the attestation shape is closed on BOTH branches -- the
+    # enumeration field set is the frozen five fields, and an
+    # UNKNOWN attestation validates its enumerated keys and
+    # its enumeration_is_empty equality exactly like a
+    # VERIFIED one; returning after the ref / digest check
+    # let garbage key shapes and non-bool is_empty values
+    # through on the UNKNOWN branch, and a VERIFIED
+    # attestation without enumeration_is_empty passed.
+    extra = set(enumeration) - set(_COVERAGE_ENUMERATION_FIELDS)
+    if extra:
+        raise CmdContractError(
+            "SS2.2.2:baseline_coverage.coverage_enumeration "
+            "carries fields outside the closed five-field "
+            f"set: {sorted(extra, key=repr)}")
+
+    def attested_keys():
+        raw_keys = enumeration.get("enumerated_object_keys")
+        if not isinstance(raw_keys, (list, tuple)):
+            raise CmdContractError(
+                "SS2.2.2:a baseline attestation must bind its "
+                "enumerated_object_keys")
+        keys = []
+        for entry in raw_keys:
+            shape_error = _object_key_shape_error(entry, domain)
+            if shape_error is not None:
+                raise CmdContractError(
+                    f"SS2.2.2:attested enumerated_object_keys: "
+                    f"{shape_error}")
+            keys.append(tuple(entry["components"]))
+        if keys != sorted(set(keys), key=_canonical_key_order):
+            raise CmdContractError(
+                "SS2.2.2:attested enumerated_object_keys are "
+                "not strictly ascending and unique in "
+                "canonical order")
+        if type(enumeration.get("enumeration_is_empty")) \
+                is not bool or \
+                enumeration["enumeration_is_empty"] != \
+                (len(keys) == 0):
+            raise CmdContractError(
+                "SS2.2.2:attested enumeration_is_empty must "
+                "be present as an exact boolean equal to the "
+                "emptiness of the attested key set")
+        return keys
+
     if status == "UNKNOWN":
         if enumeration.get("enumeration_source_ref") is not None \
                 or enumeration.get(
@@ -3699,44 +3973,23 @@ def _require_attested_coverage(domain, coverage):
             raise CmdContractError(
                 "SS2.2.2:an UNKNOWN baseline attestation carrying "
                 "an enumeration source ref or digest is refused")
+        attested_keys()
         return enumeration
     ref = enumeration.get("enumeration_source_ref")
     if type(ref) is not str or not ref.strip() or \
-            _is_implicit_ref(ref):
+            ref != ref.strip() or _is_implicit_ref(ref):
         raise CmdContractError(
             "SS2.2.2:a VERIFIED baseline attestation must bind a "
-            "fixed, non-implicit enumeration_source_ref; a bare "
-            "status string certifies nothing")
+            "fixed, non-implicit, whitespace-unpadded "
+            "enumeration_source_ref; a bare status string "
+            "certifies nothing")
     digest = enumeration.get("enumeration_source_digest")
     if type(digest) is not str or not _SHA256_HEX_RE.match(digest):
         raise CmdContractError(
             "SS2.2.2:a VERIFIED baseline attestation must bind "
             "an enumeration_source_digest (64-character "
             "lowercase hex)")
-    raw_keys = enumeration.get("enumerated_object_keys")
-    if not isinstance(raw_keys, (list, tuple)):
-        raise CmdContractError(
-            "SS2.2.2:a VERIFIED baseline attestation must bind "
-            "its enumerated_object_keys")
-    keys = []
-    for entry in raw_keys:
-        shape_error = _object_key_shape_error(entry, domain)
-        if shape_error is not None:
-            raise CmdContractError(
-                f"SS2.2.2:attested enumerated_object_keys: "
-                f"{shape_error}")
-        keys.append(tuple(entry["components"]))
-    if keys != sorted(set(keys), key=_canonical_key_order):
-        raise CmdContractError(
-            "SS2.2.2:attested enumerated_object_keys are not "
-            "strictly ascending and unique in canonical order")
-    if "enumeration_is_empty" in enumeration:
-        if type(enumeration["enumeration_is_empty"]) is not bool \
-                or enumeration["enumeration_is_empty"] != \
-                (len(keys) == 0):
-            raise CmdContractError(
-                "SS2.2.2:attested enumeration_is_empty "
-                "contradicts the attested key set")
+    keys = attested_keys()
     if sha256_hex(canonical_encode(tuple(keys))) != digest:
         raise CmdContractError(
             "SS2.2.2:the attested enumeration_source_digest "
@@ -3828,16 +4081,37 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
     enumeration_source_ref = (
         f"snapshot-reduction:{domain}:{ledger_as_of.isoformat()}")
     attested_enumeration = None
-    if production_kind == "INITIALIZATION" and enumeration_verified:
-        # Round-13 residual fix batch 2, R1: an INITIALIZATION
-        # envelope's VERIFIED enumeration is the baseline's
-        # ATTESTED enumeration -- the attested source ref is
-        # carried into the envelope verbatim and the attested
-        # key set must equal the section universe exactly; the
-        # producer never mints its own ref / digest for an
-        # attestation it did not make.
+    if enumeration_verified:
+        # Round-13 residual fix batch 3 (7881341400 item 1):
+        # the attestation binding is validated on BOTH
+        # production legs -- a VERIFIED enumeration, command
+        # or initialization, rests on the baseline's bound
+        # attestation (fixed non-implicit source ref,
+        # well-formed key set, content digest over that set),
+        # never on the bare baseline_status string, and the
+        # attested source ref is carried into the envelope
+        # verbatim on both legs; the producer never mints its
+        # own ref for an attestation it did not make.  The
+        # batch-2 form validated the attestation only on the
+        # INITIALIZATION leg, so a command envelope's VERIFIED
+        # enumeration rested on the bare status string and a
+        # self-generated, self-referencing source ref.  The
+        # INITIALIZATION leg additionally requires the
+        # attested key set to equal the section universe
+        # exactly (next block and the digest check after
+        # construction); a COMMAND envelope enumerates its
+        # own production universe, which the attestation is
+        # not required to equal.
         attested_enumeration = _baseline_coverage_attestation(
             store, binding.binding_digest, domain)
+        enumeration_source_ref = attested_enumeration[
+            "enumeration_source_ref"]
+    if production_kind == "INITIALIZATION" and \
+            attested_enumeration is not None:
+        # Round-13 residual fix batch 2, R1: an INITIALIZATION
+        # envelope's VERIFIED enumeration is the baseline's
+        # ATTESTED enumeration -- the attested key set must
+        # equal the section universe exactly.
         attested_keys = {
             tuple(e["components"])
             for e in attested_enumeration[
@@ -3850,8 +4124,6 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
                 f"for {domain} do not equal the initialization "
                 "section universe; the attestation does not "
                 "cover this production and it fails closed")
-        enumeration_source_ref = attested_enumeration[
-            "enumeration_source_ref"]
     enumeration, coverage, coverage_status, \
         is_verified_legal_empty = _build_snapshot_coverage(
             domain, universe_keys=section["universe_keys"],
@@ -3861,7 +4133,8 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
             enumeration_verified=enumeration_verified,
             enumeration_source_ref=enumeration_source_ref,
             unknown_reasons=section.get("unknown_reasons"))
-    if attested_enumeration is not None and \
+    if production_kind == "INITIALIZATION" and \
+            attested_enumeration is not None and \
             enumeration["enumeration_source_digest"] != \
             attested_enumeration["enumeration_source_digest"]:
         raise Slice2Blocked(
@@ -4362,6 +4635,23 @@ def _apply_write_set_body(service, *, draft, approval,
     # envelope, and its produced companion refs bind the same
     # date).
     applied_date = _local_date8(cmd_applied_at)
+    # TM-03 (round-13 residual fix batch 3, supplementary
+    # group 2): a future-effective command -- its
+    # business_effective_date after the applied local date --
+    # is BLOCKED at the execution entry: it is never planned,
+    # never persisted and enters no snapshot section (frozen
+    # design SS3.11 TM-03; the in-lock verification
+    # business_effective_date <= local_date_utc8(cmd_applied_at)).
+    _business_iso = business_date if isinstance(
+        business_date, str) else business_date.isoformat()
+    if _business_iso > applied_date:
+        raise Slice2Blocked(
+            "FUTURE_BUSINESS_EFFECTIVE_DATE",
+            "TM-03:business_effective_date "
+            f"{_business_iso} is after the applied local "
+            f"date {applied_date}; a future-effective command "
+            "is BLOCKED, never persisted and enters no "
+            "snapshot section")
     state = _reduce(store, binding.binding_digest)
     ctx = {
         "store": store, "binding_digest": binding.binding_digest,

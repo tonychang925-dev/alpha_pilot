@@ -35,6 +35,15 @@ Item 5 / R4  _tenure_ended_by is conjunctive (the applied stamp
     and files records as T-1 point-in-time bodies (valid_to and
     end stamps reset), so the section and the validator agree.
 
+Batch 3 addendum (Mira #15 comment 7881476248): the
+future-business-date case in SameDayAnchorTest is now BLOCKED
+form (TM-03; both legs of the end test anchor on the applied
+day and section_valid_date is no longer a second anchor), and
+the PriorAppliedGateTest fixtures carry both UB-12 applied
+ends plus tenure_versions -- a stamp-less tenure is UB-13
+UNKNOWN, and a tenure changed on T enters the T-1 section
+only as its T-1 version body.
+
 Pure value inputs only (no doubles at any layer); the producer /
 envelope / savepoint legs live in runtime/cmd_slice2_probe.py.
 """
@@ -484,6 +493,24 @@ class PriorAppliedGateTest(unittest.TestCase):
             "2026-12-05", "2026-12-17",
             revoked_at="2026-12-18T02:00:00+00:00")
         state["tenures"] = {"rr-old": old}
+        # Batch 3 (supplementary group 1): the UB-12 gates
+        # read both applied ends -- the origin (the
+        # appointment, applied 2026-12-10) precedes T and the
+        # last change (the replacement) was applied on T
+        # itself, so the section carries the T-1 VERSION body
+        # from tenure_versions rather than the current body
+        # reset in place; a stamp-less tenure would be UB-13
+        # UNKNOWN and never reach records at all.
+        creation = _tenure(
+            "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
+            "2026-12-05", None)
+        state["tenure_versions"] = [creation, old]
+        state["record_applied"] = {
+            ("ROLE_TENURE", "rr-old"): (
+                datetime(2026, 12, 10, 2, 0,
+                         tzinfo=timezone.utc),
+                datetime(2026, 12, 18, 2, 0,
+                         tzinfo=timezone.utc))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
@@ -522,6 +549,16 @@ class PriorAppliedGateTest(unittest.TestCase):
             "2026-12-05", "2026-12-20",
             revoked_at="2026-12-16T02:00:00+00:00")
         state["tenures"] = {"rr-future": future}
+        # Batch 3 (supplementary group 1): both applied ends
+        # precede T, so the current body IS the T-1 body;
+        # without the stamps the slot would be UB-13 UNKNOWN.
+        state["tenure_versions"] = [future]
+        state["record_applied"] = {
+            ("ROLE_TENURE", "rr-future"): (
+                datetime(2026, 12, 10, 2, 0,
+                         tzinfo=timezone.utc),
+                datetime(2026, 12, 16, 2, 0,
+                         tzinfo=timezone.utc))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
@@ -560,15 +597,21 @@ class SameDayAnchorTest(unittest.TestCase):
             ["rr-ended"])
         self.assertEqual(section["records"], [])
 
-    def test_future_business_end_applied_today_is_historical(self):
-        # The two anchors are distinct legs: a revocation whose
-        # business end date is the producing command's own
-        # (future) business date but which was APPLIED today
-        # takes effect in today's envelope -- the stamp leg
-        # reads the applied day, the valid_to leg reads the
-        # command's business frame.  (Live regression shape:
-        # the probe's REVOKE_ROLE at business 2026-12-22 applied
-        # on 2026-12-20.)
+    def test_future_business_end_applied_today_is_blocked(self):
+        # Batch 3, corrected ruling (Mira #15 comment
+        # 7881476248): the split-anchor form this test used to
+        # pin is WITHDRAWN.  A revocation whose business end
+        # date is the producing command's own FUTURE business
+        # date (2026-12-22) applied today (2026-12-20)
+        # violates TM-03: the whole command is BLOCKED at the
+        # write-set entry, and the section itself refuses the
+        # future-dated tenure as NOT_YET_EFFECTIVE -- both
+        # legs of the conjunctive end test anchor on the
+        # applied day, so the tenure is neither an active
+        # tenure nor an ended historical tenure in today's
+        # envelope.  (The probe's REVOKE_ROLE business date
+        # was re-timed to 2026-12-18, not later than its
+        # applied day.)
         state = _base_state()
         state["registry"] = {"ml-1": _registry_body(
             "ml-1", "cyc-1", "2026-12-01", None, True)}
@@ -577,17 +620,10 @@ class SameDayAnchorTest(unittest.TestCase):
             "2026-12-05", "2026-12-22",
             revoked_at="2026-12-20T02:00:00+00:00")
         state["tenures"] = {"rr-future-end": ended}
-        section = _section_for_domain(
-            state, "SAME_DAY_ROLE_AS_OF_T", "2026-12-22",
-            as_of_date="2026-12-20")
-        self.assertEqual(
-            [b["role_record_id"]
-             for b in section["historical_records"]],
-            ["rr-future-end"])
-        self.assertEqual(section["records"], [])
-        self.assertEqual(section["section_date"], "2026-12-20")
-        self.assertEqual(section["section_valid_date"],
-                         "2026-12-22")
+        with self.assertRaises(Slice2Blocked):
+            _section_for_domain(
+                state, "SAME_DAY_ROLE_AS_OF_T", "2026-12-22",
+                as_of_date="2026-12-20")
 
     def test_change_event_without_applied_stamp_fails_closed(self):
         state = _base_state()

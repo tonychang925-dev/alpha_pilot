@@ -1032,7 +1032,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("role_type", "FORMAL_LEADER"),
             ("new_stock_id", "000002.SZ"),
             ("trading_calendar_ref", "trade_calendar:SSE"),
-            ("evidence_refs", ("ev-appoint2",))))
+            ("evidence_refs", ("ev-appoint2",))),
+        business_date=date(2026, 12, 17))
     assert out["state"] == "APPLIED", out
     tenure_rows = [r for r in store.fetch_rows("domain_event_ledger", {})
                    if r["event_kind"] == "ROLE_TENURE"
@@ -1057,10 +1058,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("role_type", "FORMAL_LEADER"),
             ("old_role_record_id", tenure_id_2),
             ("new_stock_id", "000001.SZ"),
-            ("prev_trading_day", "2026-12-18"),
+            ("prev_trading_day", "2026-12-17"),
             ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-replace",))),
-        business_date=date(2026, 12, 21))
+        business_date=date(2026, 12, 18))
     assert out["state"] == "APPLIED", out
     change_rows = [r for r in store.fetch_rows("domain_event_ledger", {})
                    if r["event_kind"] == "ROLE_CHANGE_EVENT"
@@ -1069,8 +1070,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
     results.append(("slice2-replace-applied", "OK",
                     "leader replaced; old tenure valid_to is the "
                     "M01-calendar-verified prev_trading_day "
-                    "2026-12-18 (payload self-report checked against "
-                    "trade_calendar:SSE, fix round item 4)"))
+                    "2026-12-17 (payload self-report checked against "
+                    "trade_calendar:SSE, fix round item 4); the "
+                    "command business date was re-timed from "
+                    "2026-12-21 to 2026-12-18 so it is not later "
+                    "than the applied day (TM-03, fix batch 3)"))
 
     out = chain(
         command_id="cmd-s2-revoke", command_kind="REVOKE_ROLE",
@@ -1089,10 +1093,13 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("old_role_record_id", new_tenure_id),
             ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-revoke",))),
-        business_date=date(2026, 12, 22))
+        business_date=date(2026, 12, 18))
     assert out["state"] == "APPLIED", out
     results.append(("slice2-revoke-applied", "OK",
-                    "leader tenure revoked"))
+                    "leader tenure revoked (business date "
+                    "re-timed from 2026-12-22 to 2026-12-18 so "
+                    "it is not later than the applied day -- "
+                    "TM-03, fix batch 3)"))
 
     # -- domain 2: NORMAL_END_ROLE positive (fix round item 15).
     # Same-cycle reappointment after REVOKE is UB-11 BLOCKED by
@@ -1138,7 +1145,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("new_stock_id", "000002.SZ"),
             ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-appoint4",))),
-        business_date=date(2026, 12, 22),
+        business_date=date(2026, 12, 18),
         target_identity_key="ml-d")
     assert out["state"] == "APPLIED", out
     appoint4_changes = [r for r in store.fetch_rows(
@@ -1167,7 +1174,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("old_role_record_id", tenure_id_3),
             ("trading_calendar_ref", "trade_calendar:SSE"),
             ("evidence_refs", ("ev-normalend",))),
-        business_date=date(2026, 12, 23),
+        business_date=date(2026, 12, 18),
         target_identity_key="ml-d")
     assert out["state"] == "APPLIED", out
     results.append(("slice2-normalend-applied", "OK",
@@ -2494,6 +2501,73 @@ def run_probe(schema: str, run_scope: str) -> dict:
     assert public_after["counts"] == public_before["counts"]
     results.append(("public-0/0/0", "OK",
                     "public schema untouched by the slice-2 probe"))
+
+    # -- round-13 residual fix batch 3 (7881341400 item 1),
+    # post-tally: this step runs BEFORE the group-5 NULL-guard
+    # plant below (a registry row v998-nnd with no envelope),
+    # after which the chain() expectations helper can no
+    # longer read the registry; a BLOCKED command writes no
+    # command_ledger / publication / readback rows, so the
+    # tallies above are unaffected:
+    # the COMMAND production leg validates the baseline
+    # coverage attestation exactly like the INITIALIZATION
+    # leg.  Tamper the REGISTRY baseline's stored attestation
+    # down to the bare status string (a raw UPDATE on this
+    # probe's own isolated schema, disclosed here): the
+    # baseline still REPORTS VERIFIED, so the pre-fix command
+    # leg -- which read only the bare status string and
+    # minted its own envelope source ref -- APPLIES the
+    # command, while the fixed leg refuses the unbound
+    # attestation and the command finalises BLOCKED.  Placed
+    # last: nothing after this step produces on the main
+    # environment.
+    from psycopg2.extras import Json as _Json16
+    _base16 = store.fetch_one(
+        "initialization_baseline",
+        {"environment_binding_digest": binding.binding_digest,
+         "snapshot_domain": "REGISTRY_LIVE_IDENTITY"})
+    assert _base16 is not None
+    _payload16 = dict(_base16["baseline_payload"])
+    _payload16["baseline_coverage"] = {
+        "coverage_enumeration": {"enumeration_status": "VERIFIED"}}
+    with store._connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE {store._table("initialization_baseline")} '
+                "SET baseline_payload = %s "
+                "WHERE baseline_id = %s",
+                (_Json16(_payload16), _base16["baseline_id"]))
+    out = chain(
+        command_id="cmd-s2-fix16-establish",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal(
+            "prop-s2-fix16", "PROPOSE_NEW_MAINLINE", "M08", "f",
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="ml-f16"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "f" * 64,
+            "root_identity_refs": ("root-f16",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-f16",)),
+            ("member_root_ids", ("root-f16",)),
+            ("member_stock_ids", stocks_a),
+            ("mainline_id", "ml-f16"),
+            ("evidence_refs", ("ev-fix16",))),
+        target_identity_key="ml-f16")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "BASELINE_COVERAGE_ATTESTATION_INVALID", out
+    results.append((
+        "slice2-fix16-command-attestation-bound", "OK",
+        "a baseline attestation stripped to the bare VERIFIED "
+        "status string (no bound ref / key set / digest) "
+        "finalises the next COMMAND production BLOCKED with "
+        "BASELINE_COVERAGE_ATTESTATION_INVALID: the command "
+        "leg validates the attestation binding exactly like "
+        "the initialization leg and carries the attested ref "
+        "into the envelope (7881341400 item 1)"))
+
 
     # -- fix round 2 catch-red steps (post-tally; raw writes on
     # this probe's own isolated schema, disclosed here) -----------

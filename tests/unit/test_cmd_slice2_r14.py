@@ -138,12 +138,20 @@ class EnumerationNotReverseDerivedTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["coverage_state"],
                          "VERIFIED_ABSENT")
+        # Batch 3 (Mira #15 comment 7881476248, supplementary
+        # group 4): historical_records without any guard date
+        # are now refused outright -- the guard may not be
+        # skipped -- so the call carries the section date of
+        # the T-1 frame the shape belongs to; the shape claim
+        # itself (records empty + historical non-empty is
+        # legal, UNKNOWN coverage) is unchanged.
         _validate_snapshot_coverage(
             "PRIOR_ROLE_T_MINUS_1", enumeration=enumeration,
             items=items, records=[],
             historical_records=[ended], same_day_role_changes=[],
             coverage_status=status,
-            is_verified_legal_empty=legal_empty)
+            is_verified_legal_empty=legal_empty,
+            section_date="2026-12-17")
 
 
 class ValidatorHardeningTest(unittest.TestCase):
@@ -396,6 +404,34 @@ class SectionCalibreTest(unittest.TestCase):
         for body in (replaced_old, replaced_new, ml3_active):
             state["tenures"][body["role_record_id"]] = body
             state["tenure_versions"].append(body)
+        # Batch 3 (Mira #15 comment 7881476248, supplementary
+        # group 1): the UB-12 gates read both applied ends and
+        # a stamp-less tenure is UB-13 UNKNOWN, so the fixture
+        # carries the ledger applied stamps -- rr-ml2-old was
+        # appointed before T and replaced on T (its T-1
+        # version body precedes it in tenure_versions),
+        # rr-ml2-new was appointed on T, rr-ml3 was last
+        # changed before T.
+        creation_old = _tenure(
+            "rr-ml2-old", "ml-2", "cyc-1", "FORMAL_LEADER",
+            "2026-12-05", None)
+        state["tenure_versions"].insert(0, creation_old)
+        state["record_applied"] = {
+            ("ROLE_TENURE", "rr-ml2-old"): (
+                datetime(2026, 12, 10, 2, 0,
+                         tzinfo=timezone.utc),
+                datetime(2026, 12, 18, 2, 0,
+                         tzinfo=timezone.utc)),
+            ("ROLE_TENURE", "rr-ml2-new"): (
+                datetime(2026, 12, 18, 2, 0,
+                         tzinfo=timezone.utc),
+                datetime(2026, 12, 18, 2, 0,
+                         tzinfo=timezone.utc)),
+            ("ROLE_TENURE", "rr-ml3"): (
+                datetime(2026, 12, 10, 2, 0,
+                         tzinfo=timezone.utc),
+                datetime(2026, 12, 16, 2, 0,
+                         tzinfo=timezone.utc))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
