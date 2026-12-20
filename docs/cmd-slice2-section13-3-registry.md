@@ -118,19 +118,28 @@
 | CMD-T36g1 | 真库事务 | `BLOCKED` | §2.14、§10.4 | 可达未覆盖 | 同门已由切片 1 探针 establish-gate 以无基线环境在批准入口固化（UNKNOWN_BLOCKED）；切片 2 执行入口形未固化 |
 | CMD-T36g2 | 真库事务 | `BLOCKED` | §2.14、§10.4 | 可达未覆盖 | 历史真源缺失的 RESTART fail-closed 形未固化 |
 
+## 硬门与登记观察（第十三轮残留第四批登记，Mira 7882421478 第 3 项 + 7882515475 登记观察）
+
+- **记录头硬门**：`FormalRoleTenure` 记录头字段 `origin_cmd_applied_at` / `last_change_cmd_applied_at` 的本体生成尚未落地；切片内以台账行 `cmd_applied_at` 经归约 `record_applied` 映射代行（代理戳），不以代理戳等价结案——正式首单与 A11 验收前，此项为硬门，必须落地记录头本体。
+- **is_cmd_effective 硬门**：UB-12 第 ⑤ 项守卫 `is_cmd_effective` 的生成尚未落地（任期体无此字段），现行以 origin / last_change 两头应用戳门代行；正式首单与 A11 验收前，此项为硬门，不得以代行口径结案。
+- **角色基线播种缺口（登记）**：归约函数 `_reduce` 只播种 REGISTRY / LIVE_SCOPE / ACTIVE_POOL 三域基线、不播种角色域基线；命令腿的任期一律来自台账事件且必带 `record_applied` 戳，故命令腿 PRIOR 的无戳 UNKNOWN 分支在现行归约下生产不可达——该分支保留为防御性 fail-closed 守卫；UB-13 在现行生产路径的实际落点为初始化腿两腿（第四批已改判，槽位 UNKNOWN + 冻结码 `BASELINE_CMD_TIME_UNAVAILABLE`）。影响面：无（不可达分支不改变任何现行产出）；若未来引入角色基线播种，须与初始化腿同一口径先行复核。
+- **观察 O3（登记）**：覆盖校验器对 `records` 正文只验 `record_kind` 与对象键字段、对 `same_day_role_changes` 只验 `record_kind`，不验正文全形。理由：校验器的冻结职责是 §2.2.3 覆盖结构（枚举对应、状态派生、逐域基数与组合）；正文全形由构造入口守卫承担——基线注册的形状/值校验、台账摄入守卫与规划器构造三处。影响面：键字段齐全但正文残缺的记录体可通过覆盖校验器，但无法由任一现行构造入口产出；正文全形校验是否扩展进校验器，待后续轮次裁定。
+- **观察 O4 余项（登记）**：任期 `valid_from` 的严格 ISO 形已于第四批在覆盖校验器与基线值校验两处收口；REGISTRY 正文的 `valid_from` 现行只有非空白守卫与类型守卫、未验严格 ISO 形，其字典序比较点在 `_registry_live_on`——登记待后续轮次处置，第四批不扩围。
+- **TM-03 入口守卫（第四批补钉）**：未来业务日守卫（`FUTURE_BUSINESS_EFFECTIVE_DATE`）自第四批起由探针步 `slice2-fix17-tm03-future-business-date-blocked` 端到端钉住（删守卫即红，变异验证见第四批回执）；此前批次文案中「探针已端到端钉住」类表述不实，已在 r16 测试 docstring 一并更正。
+
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: f15518740e8b0b2e4a902370926c6ee3e06471d3
-generated_at: 2026-12-20T14:49:28+08:00
-probe_steps: 168
+head: ac284710d853fc0b17430fb693ef2edc9660937b
+generated_at: 2026-12-20T16:02:10+08:00
+probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
-pytest_collected: 899
-pytest_passed: 781
+pytest_collected: 926
+pytest_passed: 808
 pytest_skipped: 118
-pytest_subtests: 551
-unittest_discover_tests: 872
+pytest_subtests: 567
+unittest_discover_tests: 899
 MACHINE-COUNTS-END -->
 
 - 历史口径（仅存档、非现行证据）：切片 2 首版回执（评论 7859996695）记 610 passed / 118 skipped / 551 subtests；其后一轮登记口径为 617 passed / 708 tests / 收集 735 项 / 探针 36 个步骤标签，该组数字已被 AP-CMD-S2-04 判为陈旧（36 标签与当时代码即已不符），不得再作现行数字引用。
