@@ -12,7 +12,9 @@ section_valid_date is abolished as a second anchor and is
 恒等于 the anchor.  A future business date
 (business_effective_date after the applied local date) is a
 TM-03 violation: the entry guard in the write set BLOCKS the
-whole command (pinned end-to-end in the probe), the section
+whole command (the end-to-end probe pin claimed here in
+batch 3 did not exist then -- batch 4 adds the probe step
+slice2-fix17-tm03-future-business-date-blocked), the section
 refuses the future-dated end as NOT_YET_EFFECTIVE, and the
 validator anchors its historical guard on section_date alone.
 An already-ended tenure still never mis-kills the later
@@ -76,8 +78,10 @@ Supplementary group 3  the baseline attestation shape is
     enumeration field set is the closed five fields.
 
 Pure value inputs only (no doubles at any layer); the
-store-level legs (7881341400 item 1, the TM-03 entry guard)
-live in runtime/cmd_slice2_probe.py.
+store-level legs (7881341400 item 1, and -- from batch 4 --
+the TM-03 entry guard, probe step
+slice2-fix17-tm03-future-business-date-blocked) live in
+runtime/cmd_slice2_probe.py.
 """
 
 from __future__ import annotations
@@ -655,7 +659,17 @@ class PriorBodyResetTest(unittest.TestCase):
         self.assertEqual(len(section["records"]), 1)
         self._assert_fully_reset(section["records"][0])
 
-    def test_initialization_path_replace_shape_dates_reset(self):
+    def test_initialization_path_replace_shape_is_ub13(self):
+        # RE-JUDGED by round-13 residual fix batch 4
+        # (7882421478 item 1): this test originally asserted
+        # the initialization leg files the REPLACE-shaped
+        # baseline tenure into records with the five end
+        # fields reset.  That was the narrowed reading Mira
+        # withdrew -- a baseline tenure carries no CMD
+        # applied stamps, so on the initialization leg its
+        # slot is UNKNOWN and it enters NEITHER records NOR
+        # historical_records; the reset shape remains a
+        # command-path-only pin (the two tests above).
         registry = [_registry_body("ml-2", "cyc-1", "2026-12-01",
                                    None, True)]
         old = _tenure(
@@ -668,9 +682,12 @@ class PriorBodyResetTest(unittest.TestCase):
             registry_records=registry, shared_role_records=[old],
             prev_trade_date="2026-12-17",
             business_date="2026-12-18")
+        self.assertEqual(section["records"], [])
         self.assertEqual(section["historical_records"], [])
-        self.assertEqual(len(section["records"]), 1)
-        self._assert_fully_reset(section["records"][0])
+        self.assertEqual(
+            section["unknown_reasons"],
+            {("ml-2", "cyc-1", "FORMAL_LEADER"):
+             "BASELINE_CMD_TIME_UNAVAILABLE"})
 
 
 class PriorAppliedGateBothEndsTest(unittest.TestCase):
@@ -798,7 +815,7 @@ class PriorAppliedGateBothEndsTest(unittest.TestCase):
         self.assertEqual(
             section["unknown_reasons"],
             {("ml-2", "cyc-1", "FORMAL_LEADER"):
-             "ROLE_TENURE_CMD_TIME_MISSING"})
+             "BASELINE_CMD_TIME_UNAVAILABLE"})
         enumeration, items, status, legal_empty = \
             _build_snapshot_coverage(
                 "PRIOR_ROLE_T_MINUS_1",

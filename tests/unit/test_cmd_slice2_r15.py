@@ -351,9 +351,17 @@ class InitializationUniverseTest(unittest.TestCase):
              ("ml-a", "cyc-a", "FORMAL_ZHONGJUN"),
              ("ml-b", "cyc-b", "FORMAL_LEADER"),
              ("ml-b", "cyc-b", "FORMAL_ZHONGJUN")})
+        # RE-JUDGED by round-13 residual fix batch 4
+        # (7882421478 item 1): the baseline tenure no longer
+        # enters records on the initialization leg -- it is
+        # a UB-13 object, its slot UNKNOWN with the frozen
+        # reason code.  The universe assertion above stands.
+        self.assertEqual(section["records"], [])
+        self.assertEqual(section["historical_records"], [])
         self.assertEqual(
-            [b["role_record_id"] for b in section["records"]],
-            ["rr-a"])
+            section["unknown_reasons"],
+            {("ml-a", "cyc-a", "FORMAL_LEADER"):
+             "BASELINE_CMD_TIME_UNAVAILABLE"})
 
     def test_prior_init_without_prev_date_fails_closed(self):
         tenure = _tenure("rr-a", "ml-a", "cyc-a", "FORMAL_LEADER",

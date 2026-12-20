@@ -2502,6 +2502,50 @@ def run_probe(schema: str, run_scope: str) -> dict:
     results.append(("public-0/0/0", "OK",
                     "public schema untouched by the slice-2 probe"))
 
+    # -- round-13 residual fix batch 4 (7882421478 item 5),
+    # post-tally, placed BEFORE the batch-3 attestation step
+    # below (that step tampers the stored baseline attestation
+    # and must stay last among producing steps): the TM-03
+    # entry guard, pinned end to end.  A command whose
+    # business_effective_date lies after the transaction's
+    # applied local date is a TM-03 violation and finalises
+    # BLOCKED at the write-set entry with
+    # FUTURE_BUSINESS_EFFECTIVE_DATE, before any derivation,
+    # reduction or planning runs.  The batch-3 registry text
+    # claimed this pin existed; it did not -- deleting the
+    # entry guard turns THIS step red (verified by mutation
+    # during batch 4).  A BLOCKED command writes no ledger /
+    # publication / readback rows, so the tallies above are
+    # unaffected.
+    out = chain(
+        command_id="cmd-s2-fix17-future-date",
+        command_kind="ESTABLISH_MAINLINE",
+        proposal_kwargs=system_proposal(
+            "prop-s2-fix17", "PROPOSE_NEW_MAINLINE", "M08", "f",
+            identity_classification="FIRST_TIME",
+            recommendation_action="PROPOSE_NEW_MAINLINE",
+            target_identity_key="ml-f17"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "f" * 64,
+            "root_identity_refs": ("root-f17",)},
+        typed_payload=(
+            ("root_identity_refs", ("root-f17",)),
+            ("member_root_ids", ("root-f17",)),
+            ("member_stock_ids", stocks_a),
+            ("mainline_id", "ml-f17"),
+            ("evidence_refs", ("ev-fix17",))),
+        business_date=date(2027, 6, 1),
+        target_identity_key="ml-f17")
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "FUTURE_BUSINESS_EFFECTIVE_DATE", out
+    results.append((
+        "slice2-fix17-tm03-future-business-date-blocked", "OK",
+        "an ESTABLISH command with business_effective_date "
+        "2027-06-01, after the applied local date, finalises "
+        "BLOCKED with FUTURE_BUSINESS_EFFECTIVE_DATE at the "
+        "TM-03 write-set entry guard (7882421478 item 5)"))
+
     # -- round-13 residual fix batch 3 (7881341400 item 1),
     # post-tally: this step runs BEFORE the group-5 NULL-guard
     # plant below (a registry row v998-nnd with no envelope),
