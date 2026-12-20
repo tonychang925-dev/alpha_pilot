@@ -214,6 +214,53 @@ def run_probe(schema: str, run_scope: str) -> dict:
                 "source_digests": (_asset_digest(ref),),
                 "baseline_coverage": _COVERAGE}
 
+    def _attest_specs(specs, trade_date):
+        # Round-13 residual fix batch 2, R1: a VERIFIED baseline
+        # attestation must bind its enumeration source ref, the
+        # enumerated ObjectKey set and a content digest over
+        # that set -- the bare _COVERAGE status string certifies
+        # nothing and the registrar now refuses it.  The probe,
+        # as the caller, attests per domain the SS2.2.4 universe
+        # it enumerates from its own baseline records, computed
+        # through the production section reduction over the same
+        # inputs the registrar will use.
+        from core.contracts.cmd import canonical_encode
+        from engines.cmd_engine.write_set import (
+            _canonical_key_order, _initialization_section)
+        prev_trade_date = calendar_port(trade_date)[1]
+        registry_records = list(
+            specs["REGISTRY_LIVE_IDENTITY"].get("records") or [])
+        shared_role_records = list(
+            specs["SAME_DAY_ROLE_AS_OF_T"].get("records") or [])
+        for domain, spec in specs.items():
+            coverage = spec.get("baseline_coverage") or {}
+            enumeration = coverage.get(
+                "coverage_enumeration") or {}
+            if enumeration.get("enumeration_status") != "VERIFIED":
+                continue
+            section = _initialization_section(
+                domain, list(spec.get("records") or []),
+                registry_records=registry_records,
+                shared_role_records=shared_role_records,
+                prev_trade_date=prev_trade_date,
+                business_date=trade_date)
+            keys = sorted(
+                {tuple(k) for k in section["universe_keys"]},
+                key=_canonical_key_order)
+            spec["baseline_coverage"] = {
+                "coverage_enumeration": {
+                    "enumeration_status": "VERIFIED",
+                    "enumeration_source_ref": (
+                        f"probe-init-enumeration:{domain}:"
+                        f"{trade_date}"),
+                    "enumeration_source_digest": sha256_hex(
+                        canonical_encode(tuple(keys))),
+                    "enumerated_object_keys": [
+                        {"domain": domain,
+                         "components": list(k)} for k in keys],
+                    "enumeration_is_empty": len(keys) == 0}}
+        return specs
+
     hist_digest = source_asset_content_digest(
         hist_ref, _HIST_IDENTITIES)
     # Fix round 5 item 1: baseline Registry records carry the
@@ -364,6 +411,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # check runs against the created id (see registrar: the spec
     # value is replaced by the created baseline_id when None is
     # declared as "bind-to-batch").
+    _attest_specs(domain_specs, "2026-12-17")
     baselines = svc.register_initialization_baselines(
         actor=builder, run_scope=run_scope,
         trade_date="2026-12-17",
@@ -629,6 +677,93 @@ def run_probe(schema: str, run_scope: str) -> dict:
     results.append(("slice2-appoint-applied", "OK",
                     "leader tenure + APPOINT change event applied; "
                     "same-day role snapshot produced"))
+
+    # -- round-13 residual fix batch 2, item 1: a Slice2Blocked
+    # raised AFTER the write set's writes (here the companion
+    # refs leg, via a carried version that does not exist) must
+    # leave NO trace of the write set in the committed state:
+    # the caller's BLOCKED terminal trio commits alone, with
+    # exactly one attempt row -- its own.
+    _pre15 = {
+        _t: len(store.fetch_rows(_t, {}))
+        for _t in ("domain_event_ledger",
+                   "formal_history_snapshot",
+                   "snapshot_version_registry",
+                   "snapshot_production_registration",
+                   "intermediate_state_registration",
+                   "publication_set", "command_ledger")}
+    _exp15, _row54_15 = _expectations("APPOINT_ROLE", False, False)
+    _bogus15 = tuple(
+        (_e[0], _e[1], _e[2], _e[3], _e[4], _e[5],
+         "REGISTRY_LIVE_IDENTITY:v999", _e[7], _e[8])
+        if _e[3] == "CARRIED_VERSION"
+        and _e[0] == "REGISTRY_LIVE_IDENTITY" else _e
+        for _e in _exp15)
+    assert _bogus15 != _exp15
+    _prop15 = svc.register_proposal(**system_proposal(
+        "prop-s15-bogus-carried", "FIRST_TIME_LEADER_CANDIDATE",
+        "M10", "7"))
+    _enq15 = svc.enqueue(
+        command_kind="APPOINT_ROLE",
+        proposal_ref=_prop15["registration_id"], actor=builder,
+        proposal_version=1, proposal_digest="7" * 64,
+        subject_key_parts={
+            "mainline_id": "ml-base-live",
+            "identity_cycle_id": "ml-base-live:cycle-1",
+            "role_type": "FORMAL_LEADER",
+            "previous_tenure_id": None})
+    _review15 = svc.submit_review(
+        proposal_ref=_prop15["registration_id"],
+        proposal_version=1, proposal_digest="7" * 64,
+        decision="CONFIRMED", reviewer=analyst,
+        evidence_refs=("ev-s15-bogus",))
+    _draft15 = _fields(
+        command_id="cmd-s15-bogus-carried",
+        command_kind="APPOINT_ROLE",
+        queue_version_id=_enq15["queue_version_id"],
+        proposal_ref=_prop15["registration_id"],
+        proposal_version=1, proposal_digest="7" * 64,
+        submitter=builder, binding=binding,
+        target_domain=_row54_15.target_domain,
+        affected_domains=_row54_15.affected_domains,
+        review_ref=_review15["review_id"],
+        typed_payload=(
+            ("mainline_id", "ml-base-live"),
+            ("role_type", "FORMAL_LEADER"),
+            ("new_stock_id", "600001.SH"),
+            ("trading_calendar_ref", "trade_calendar:SSE"),
+            ("evidence_refs", ("ev-s15-bogus",))),
+        companion_expectations=_bogus15,
+        business_date=date(2026, 12, 18))
+    svc.register_draft(
+        draft_fields=_signed_fields(_draft15), builder=builder)
+    svc.approve(command_id="cmd-s15-bogus-carried", owner=approver,
+                decision="APPROVED")
+    out = svc.execute(command_id="cmd-s15-bogus-carried",
+                      executor=executor, auditor=auditor,
+                      builder=builder)
+    assert out["state"] == "BLOCKED", out
+    assert out["failure_code"] == \
+        "COMPANION_CARRIED_VERSION_MISSING", out
+    for _t, _n in _pre15.items():
+        assert len(store.fetch_rows(_t, {})) == _n, (
+            _t, _n, len(store.fetch_rows(_t, {})))
+    assert not [
+        r for r in store.fetch_rows("command_ledger", {})
+        if r["command_id"] == "cmd-s15-bogus-carried"]
+    _attempts15 = [
+        r for r in store.fetch_rows("command_attempt", {})
+        if r["command_id"] == "cmd-s15-bogus-carried"]
+    assert len(_attempts15) == 1, _attempts15
+    results.append((
+        "slice2-fix15-blocked-write-set-rolled-back", "OK",
+        "APPOINT_ROLE with a nonexistent carried companion "
+        "version finalised BLOCKED and the half-finished write "
+        "set was rolled back to the savepoint: zero new domain "
+        "events, snapshots, registrations, intermediates, "
+        "publication sets or command-ledger rows, and exactly "
+        "one attempt row -- the caller's BLOCKED finalisation "
+        "trio commits alone (fix batch 2 item 1)"))
 
     # -- domain 3: ADMIT_POOL (MAINLINE, direct ruling) ----------------------
     registry_version = sorted(
@@ -2779,6 +2914,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                      r["qualification_segment_id"], r)
             for r in (_seg_aaa, _seg_zzz)],
     }
+    _attest_specs(specs3, "2026-12-17")
     baselines3 = svc3.register_initialization_baselines(
         actor=builder3, run_scope=f"{run_scope}-fix3",
         trade_date="2026-12-17",
@@ -3380,6 +3516,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-4"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-4"),
     }
+    _attest_specs(specs4, "2026-12-17")
     baselines4 = svc4.register_initialization_baselines(
         actor=builder4, run_scope=f"{run_scope}-fix4",
         trade_date="2026-12-17",
@@ -3722,6 +3859,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-6"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-6"),
     }
+    _attest_specs(specs6, "2026-12-17")
     baselines6 = svc6.register_initialization_baselines(
         actor=builder6, run_scope=f"{run_scope}-fix6",
         trade_date="2026-12-17",
@@ -4241,6 +4379,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "FORMAL_FADE_CMD": _empty_spec(ref="asset-fade-7"),
         "FORMAL_ANNOTATION": _empty_spec(ref="asset-annot-7"),
     }
+    _attest_specs(specs7, "2026-12-17")
     baselines7 = svc7.register_initialization_baselines(
         actor=builder7, run_scope=f"{run_scope}-fix7",
         trade_date="2026-12-17",
@@ -6035,8 +6174,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "instead of never appearing (round 13 item 2)"))
     _s201_fade_envs = [e for e in _s201_envelopes
                        if e["snapshot_domain"] == "FORMAL_FADE_CMD"]
-    _s201_fade = sorted(_s201_fade_envs,
-                        key=lambda e: e["revision"])[-1]
+    _s201_fade = sorted(
+        _s201_fade_envs,
+        key=lambda e: int(
+            e["snapshot_version"].rsplit(":v", 1)[1]))[-1]
     _s201_fade_items = _s201_fade["coverage_items"]
     _s201_present = [i for i in _s201_fade_items
                      if i["coverage_state"] == "VERIFIED_PRESENT"]
@@ -6067,8 +6208,10 @@ def run_probe(schema: str, run_scope: str) -> dict:
     _s201_role_changed = [e for e in _s201_role_envs
                           if e["same_day_role_changes"]]
     assert _s201_role_changed
-    _s201_role = sorted(_s201_role_changed,
-                        key=lambda e: e["revision"])[-1]
+    _s201_role = sorted(
+        _s201_role_changed,
+        key=lambda e: int(
+            e["snapshot_version"].rsplit(":v", 1)[1]))[-1]
     assert _s201_role["contains_same_day_t_cmd_changes"] is True
     assert _s201_role["same_day_role_cmd_change_refs"] == sorted(
         b["role_change_event_id"]
@@ -6089,9 +6232,20 @@ def run_probe(schema: str, run_scope: str) -> dict:
         _SNAPSHOT_DIGEST_KEYS, _envelope_digest)
     _r2_fields = set(_SNAPSHOT_DIGEST_KEYS) | {"content_digest"}
     for _env in _s201_envelopes:
-        assert _r2_fields <= set(_env), (
+        # Fix batch 2, R2: the persisted field set is EXACT --
+        # the SS2.3.1 29 keys and nothing else; the storage-side
+        # revision counter and the read projection's
+        # active_intermediate_state_refs never enter the
+        # persisted envelope, and environment_binding carries
+        # its five fields including binding_digest.
+        assert set(_env) == _r2_fields, (
             _env["snapshot_domain"],
-            sorted(_r2_fields - set(_env)))
+            sorted(set(_env) ^ _r2_fields))
+        assert set(_env["environment_binding"]) == {
+            "database_identity", "schema_identity",
+            "environment_kind", "run_scope", "binding_digest"}, (
+            _env["snapshot_domain"],
+            sorted(_env["environment_binding"]))
         assert _env["digest_schema_version"] == \
             "CMD-SNAPSHOT-DIGEST-v1"
         assert _env["environment_binding"]["database_identity"]
@@ -6100,12 +6254,29 @@ def run_probe(schema: str, run_scope: str) -> dict:
             _env["snapshot_domain"], _env["snapshot_version"])
     results.append((
         "slice2-fix14-r2-envelope-fields-digest", "OK",
-        "every persisted envelope carries the SS2.3.1 fields "
-        "(environment_binding, parent/command/authorization "
-        "refs, run_manifest_ref, seed_provenance, diagnostics, "
-        "digest_schema_version) and its content_digest "
-        "recomputes from exactly the SS7.4.1 28 fields "
-        "(round-13 residual R2)"))
+        "every persisted envelope carries EXACTLY the SS2.3.1 "
+        "29 fields (28 SS7.4.1 digest fields + content_digest; "
+        "no revision, no active_intermediate_state_refs), "
+        "environment_binding carries five fields including "
+        "binding_digest, and its content_digest recomputes from "
+        "exactly the SS7.4.1 28 fields (round-13 residual R2, "
+        "exactness completed by fix batch 2)"))
+    # Fix batch 2: INITIALIZATION envelopes never contain
+    # same-day CMD changes (their records are baseline-seeded;
+    # the SS2.4 rule-3 record-level derivation reads no CMD
+    # applied stamps for them).
+    _r15_init_envs = [e for e in _s201_envelopes
+                      if e["origin_kind"] == "INITIALIZATION"]
+    assert _r15_init_envs
+    for _env in _r15_init_envs:
+        assert _env["contains_same_day_t_cmd_changes"] is False, (
+            _env["snapshot_domain"], _env["snapshot_version"])
+    results.append((
+        "slice2-fix15-init-envelope-contains-false", "OK",
+        "every INITIALIZATION envelope derives "
+        "contains_same_day_t_cmd_changes False from its own "
+        "records (no CMD applied stamps), never from a "
+        "domain-wide ledger scan (fix batch 2, ruling (a))"))
     # -- round-13 item 3 (S2-02, this-slice small fix): the
     # persisted post-commit readback records are produced
     # output legs; every persisted payload must carry the

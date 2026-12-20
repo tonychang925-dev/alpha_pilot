@@ -23,7 +23,7 @@ from pathlib import Path
 # these same constants by tests/unit/test_cmd_slice2_doc_counts.py
 # -- a drift on either side turns a test red instead of silently
 # going stale in a delivery report (AP-CMD-S2-04).
-EXPECTED_PROBE_STEPS = 165
+EXPECTED_PROBE_STEPS = 167
 EXPECTED_APPLIED_COMMANDS = 17
 EXPECTED_READBACK_RECORDS = 25
 

@@ -252,6 +252,14 @@ class SectionReductionTest(unittest.TestCase):
                 "mainline_id": "ml-1", "identity_cycle_id": "cyc-1",
                 "role_type": "FORMAL_LEADER",
                 "business_effective_date": "2026-12-18"}],
+            # Fix batch 2: same-day selection is by the ledger
+            # APPLIED stamp only -- the fixture carries chg-1's
+            # applied stamp (local date 2026-12-18) exactly as
+            # the reduction records it; the business-date
+            # fallback is abolished.
+            "change_applied_at": {
+                "chg-1": datetime(2026, 12, 18, 2, 0,
+                                  tzinfo=timezone.utc)},
             "pool_segments": {}, "pool_exits": {}, "event_ids": [],
         }
 

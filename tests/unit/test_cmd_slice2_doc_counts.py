@@ -119,6 +119,22 @@ class RegistryDocCountsTest(unittest.TestCase):
             self.assertIn(key, counts)
             self.assertTrue(counts[key].isdigit(), (key, counts[key]))
 
+    def test_block_run_counts_account_for_every_collected(self):
+        # AP-CMD-S2-04 observation, taken up in round-13 residual
+        # fix batch 2: the stamped full-run counts must account
+        # for every collected test -- passed + skipped ==
+        # collected; a failed or errored test in the generation
+        # run would silently shrink the sum and leave the block
+        # internally inconsistent.
+        counts = _doc_counts()
+        self.assertEqual(
+            int(counts["pytest_passed"])
+            + int(counts["pytest_skipped"]),
+            int(counts["pytest_collected"]),
+            "registry document run counts do not account for "
+            "every collected test (passed + skipped != "
+            "collected)")
+
     def test_probe_counts_match_integration_constants(self):
         counts = _doc_counts()
         for key, expected in _integration_constants().items():
