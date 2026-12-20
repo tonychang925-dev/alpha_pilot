@@ -129,24 +129,33 @@
 
 ## 第十三轮残留第五批（Mira 7883564378）
 
-- **残留必修（已修）**：`record_applied` 戳元组元素为 None 时 fail-open——(None, None) / (None, 有戳) / (有戳, None) 三形任期曾全入 PRIOR records 成 VERIFIED_PRESENT、unknown 为空，绕过 UB-13（第四批的畸形戳守卫逐元素显式豁免 None）。收口按 Mira 二选一中的 BLOCKED 带码形：新增整元组校验 `_require_applied_stamp_tuple`，任一元素不可用（None、畸形串、naive 等）即以 `RECORD_APPLIED_STAMP_MALFORMED`（自选码，沿用第四批第 7 项）拒绝，元数不对或裸非元组值同拒、不再逃逸为裸 IndexError / TypeError。落点三处：PRIOR 任期腿、PRIOR registry origin 槽位门（元组缺席仍为基线合法无戳、只有在场元组受检）、section 戳复制（REGISTRY / LIVE_SCOPE / FADE / ANNOTATION 四域的 §2.4 规则 3 contains 派生入口）。反例见 `tests/unit/test_cmd_slice2_r18.py`：基线头 e221ccd2 上 10 红 / 5 对照绿，新头全绿。
+- **残留必修（已修）**：`record_applied` 戳元组元素为 None 时 fail-open——(None, None) / (None, 有戳) / (有戳, None) 三形任期曾全入 PRIOR records 成 VERIFIED_PRESENT、unknown 为空，绕过 UB-13（第四批的畸形戳守卫逐元素显式豁免 None）。收口按 Mira 二选一中的 BLOCKED 带码形：新增整元组校验 `_require_applied_stamp_tuple`，任一元素不可用（None、畸形串、naive 等）即以 `RECORD_APPLIED_STAMP_MALFORMED`（自选码，沿用第四批第 7 项）拒绝，元数不对或裸非元组值同拒、不再逃逸为裸 IndexError / TypeError。落点三处：PRIOR 任期腿、PRIOR registry origin 槽位门（元组缺席仍为基线合法无戳、只有在场元组受检）、section 戳复制（REGISTRY / LIVE_SCOPE / FADE / ANNOTATION 四域的 §2.4 规则 3 contains 派生入口）。反例见 `tests/unit/test_cmd_slice2_r18.py`：基线头 e221ccd2 上 11 红 / 5 对照绿，新头全绿。（计数更正，Mira 7884096217 细注：第五批回执曾记 10 红、漏计文档钉 `test_observations_registered_in_registry_doc` 一条——该钉在基线文档状态下同红，钉更强、仅计数表述更正；第六批亲跑复核 11 红逐条属实。）
+- **裁认记录**：回滚版本 (revoked, ended) 双 None 口径经 Mira 7884096217 裁认接受、不构成残留——两戳为任期体互斥结束字段、非 `record_applied` 元组，冻结设计字段表定死其余须 None，双 None / 半 None 为唯一合法形；第五批回执列明待裁定的处置正确，双 None 合法形不受整元组门影响。
 - **观察 1（登记）**：active 任期体带合形结束字段（aware 未来戳 + valid_to=None）现行被 section 与覆盖校验器放行——结束字段验形只验形状不验语义，未设「五字段全 None」守卫。理由：结束效力由 `_tenure_ended_by` 的合取判定在 valid_to 非空时把关，active 体的结束戳不参与任何现行判定；影响面：带未来结束戳的 active 体可入信封 records，其结束效力在 valid_to 仍为空时不被任何下游读取。是否增设五字段全 None 守卫，待后续轮次裁定。
 - **观察 2（登记）**：attestation 的 domain 守卫缺位（`_require_attested_coverage` 不验 domain 字段，生产调用点恒传内部常量、外部不可达）；覆盖校验器对 coverage 其余字段值与 diagnostics code 的码形不验。理由：三处均为现行构造入口不产出坏形的形状/值面，扩展校验面涉及校验器冻结职责边界；影响面：仅手建坏形输入可达，无现行产出差异。是否扩展，待后续轮次裁定。
-- **观察 3（登记）**：PRIOR 初始化腿 valid_from > prev 的任期以 `continue` 静默跳过、其槽位不在全集时由覆盖层派生 ABSENT；命令腿回滚版本 valid_from > prev 同形静默跳过（`effective["valid_from"] > prev_trade_date: continue`）。理由：T-1 全集按 §2.2.4 来源集定义，valid_from 晚于 T-1 的对象在 T-1 不存在，ABSENT 为定义内读法；影响面：无现行产出差异。是否改显式登记或 UNKNOWN，待后续轮次裁定。
+- **观察 3（登记）**：PRIOR 初始化腿 valid_from > prev 的任期以 `continue` 静默跳过、其槽位不在全集时由覆盖层派生 ABSENT；命令腿回滚版本 valid_from > prev 同形静默跳过（`effective["valid_from"] > prev_trade_date: continue`）。理由：T-1 全集按 §2.2.4 来源集定义，valid_from 晚于 T-1 的对象在 T-1 不存在，ABSENT 为定义内读法；影响面：无现行产出差异。是否改显式登记或 UNKNOWN，待后续轮次裁定。（第六批补记，Mira 7884096217 细注：同形 `continue` 实有三处——除本行已列的初始化腿与命令腿回滚后 `effective` 检查外，PRIOR 命令腿本体过滤 `body["valid_from"] > prev_trade_date: continue` 为第三处，第五批登记时未单列；三处同口径。）
+
+## 第十三轮残留第六批（Mira 7884096217）
+
+- **残留必修 1（已修）**：SAME_DAY `change_applied_at` 在场畸形静默排除——缺席 / None 已以 `SAME_DAY_CHANGE_APPLIED_STAMP_MISSING` BLOCKED，但垃圾串、无时区 ISO 串、无时区 datetime 对象、整数、date 对象、空串、字节串七形在场畸形经 `_local_date8` 返回 None 后与锚日不等、静默不入 `same_day_role_changes`、无码 fail-open，与缺席 BLOCKED 及畸形戳纪律不一致。收口：在场不可用即以 `SAME_DAY_CHANGE_APPLIED_STAMP_MALFORMED` BLOCKED（自选码——Mira 二选一中选定畸形码形，缺席码保持其无戳原义；测试中标明自选定并以码值钉死）。反例见 `tests/unit/test_cmd_slice2_r19.py`：基线头 40e2cdbf 上七形全红、新头全绿；缺席 / None 仍为缺席码、aware 当日戳仍入选、aware 他日戳仍静默排除（对照）。
+- **残留必修 2（已修）**：回滚版本只验第一个非 None 戳——`_t_minus_1_tenure_body` 旧形优先读 revoked 戳，revoked 合形掩盖 ended 垃圾 / naive 戳；双戳皆 None 的版本带垃圾结束日期入选后被调用方五字段重置抹除；同坏体 valid_to 在场时却被在场验形拦截，两边不对称。收口：walk 对每个候选版本先以 `_validate_tenure_end_shapes` 在场全验（两结束戳、两结束日期与 valid_to），拒绝码为第四批自选码 `ROLE_TENURE_END_STAMP_MALFORMED` / `ROLE_TENURE_END_DATE_MALFORMED`，旧的第一戳畸形分支由验形器同口径吸收。双 None 合法形不受影响（裁认见第五批小节裁认记录）。反例见 `tests/unit/test_cmd_slice2_r19.py`：基线头 40e2cdbf 上四形全红（revoked 合形 + ended 垃圾戳、revoked 合形 + ended naive 戳、双 None + `ended_trade_date` 垃圾、双 None + `revoked_or_replaced_trade_date` 垃圾），新头全绿；双 None 创建形与双戳合形仍正常回滚入 records（对照）。
+- **观察 4（登记）**：`_section_records_changed_on`（§2.4 规则 3 contains 派生）对 section 内 `record_applied_stamps` 不再验形，畸形戳经 `_local_date8` 返回 None 后读作「当日未变更」。理由：生产路径只接受 `_section_for_domain` 产出的 section，其戳复制已经整元组校验（第五批），现行不可达；影响面：仅手建 section 输入可达，无现行产出差异。是否给派生入口加验形，待后续轮次裁定。
+- **观察 5（登记）**：`record_applied` / `change_applied_at` 容器为非 dict、或身份字段含不可哈希分量时，归约读点可逃逸为裸 TypeError（合成态）。理由：两映射均由归约自身构造、身份分量恒为可哈希值，现行构造入口不产出坏形；影响面：仅手建坏形输入可达，无现行产出差异。是否在归约入口加容器守卫，待后续轮次裁定。
+- **观察 6（登记）**：双结束戳并存且双合形时，`_t_minus_1_tenure_body` 与合取结束判定均以 revoked 戳优先、不因双戳并存拒绝。理由：两戳同指同一结束写的应用时点时优先序不改变现行判定；Mira 注：并入第五批观察 1（结束字段语义）的待裁定范围。影响面：无现行产出差异。
 
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: e9a7f06a5cf17b6becf20a6182a145f7112117f5
-generated_at: 2026-12-20T17:00:13+08:00
+head: b080eac73d4d4d88afed1b1ab80869718b60259b
+generated_at: 2026-12-20T17:33:39+08:00
 probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
-pytest_collected: 942
-pytest_passed: 824
+pytest_collected: 961
+pytest_passed: 843
 pytest_skipped: 118
 pytest_subtests: 567
-unittest_discover_tests: 915
+unittest_discover_tests: 934
 MACHINE-COUNTS-END -->
 
 - 历史口径（仅存档、非现行证据）：切片 2 首版回执（评论 7859996695）记 610 passed / 118 skipped / 551 subtests；其后一轮登记口径为 617 passed / 708 tests / 收集 735 项 / 探针 36 个步骤标签，该组数字已被 AP-CMD-S2-04 判为陈旧（36 标签与当时代码即已不符），不得再作现行数字引用。
