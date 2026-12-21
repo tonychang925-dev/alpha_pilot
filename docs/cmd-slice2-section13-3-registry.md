@@ -176,16 +176,16 @@
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: 84e89547c25e4ebdc9c99f6a48366a22ad9a0b2a
-generated_at: 2026-12-20T21:26:37+08:00
+head: c93baaeb62bf3a758baa0e44f4653c9acfe6f879
+generated_at: 2026-12-21T08:59:52+08:00
 probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
-pytest_collected: 1037
-pytest_passed: 920
+pytest_collected: 1041
+pytest_passed: 924
 pytest_skipped: 117
 pytest_subtests: 567
-unittest_discover_tests: 1010
+unittest_discover_tests: 1014
 MACHINE-COUNTS-END -->
 
 - 历史口径（仅存档、非现行证据）：切片 2 首版回执（评论 7859996695）记 610 passed / 118 skipped / 551 subtests；其后一轮登记口径为 617 passed / 708 tests / 收集 735 项 / 探针 36 个步骤标签，该组数字已被 AP-CMD-S2-04 判为陈旧（36 标签与当时代码即已不符），不得再作现行数字引用。
