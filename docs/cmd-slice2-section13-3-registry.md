@@ -168,6 +168,11 @@
 - **两摘要口径明示（Minor）**：`scope_asset_content_digest` 与 `fade_candidate_content_digest` 均为本切片**隔离期自定口径**（canonical 编码摘要；冻结设计未给源资产摘要算法），登记在此明示，不冒充设计口径；摘要均绑定登记在案的字段集，字段漂移即摘要不符拒绝。
 - **记录头本体状态**：Owner 已批准延期（Tony 2026-12-20 20:18，#15 评论 7886633884）——正式首单 / A11 前硬门，不再阻断切片 2 放行；批次 7 小节「待 Owner 裁定候选 ①记录头本体延期」与「裁定前 Blocker 维持、切片 2 门不放行」表述自本批起失效。
 
+## 第十三轮批次 9（批次 8 预审 7897914853 必修 1 项）
+
+- **幽灵 ACTIVE_POOL 基线段配对（已修）**：批次 8 预审亲跑实证——`ACTIVE_POOL_T_MINUS_1` 基线段 `poolseg-b8a-ghost` 的 `qualification_key.domain_id`、`identity_cycle_id`、`registry_identity_ref` 全指向不存在身份时仍 REGISTERED 且 ACTIVE_POOL 信封 coverage=VERIFIED；根因是 `_validate_baseline_cross_domain_pairing` 只覆盖 SAME_DAY / FADE / ANNOTATION，未覆盖 ACTIVE_POOL。本批将配对守卫扩到 ACTIVE_POOL 基线段：MAINLINE 路径段的三腿必须配对——（domain_id，identity_cycle_id）须配 Registry 基线记录或历史条目（`BASELINE_POOL_IDENTITY_UNPAIRED`，自选码）、`registry_identity_ref` 须指向本次初始化注册的 REGISTRY_LIVE_IDENTITY 基线（`BASELINE_POOL_REGISTRY_REF_UNPAIRED`，自选码）、`scope_version_ref` 须配同周期 Scope 基线记录（`BASELINE_POOL_SCOPE_UNPAIRED`，自选码），违例注册整批拒绝、零落盘。非 MAINLINE 段（独立二连板路径不命名主线身份）与无结构化 MAINLINE 资格键的畸形记录仍归形状守卫，与此前一致。反例见 `tests/integration/test_cmd_slice2_r21_db.py` 的 `PoolPairingGuardDbTest`（幽灵段带码拒绝且零落盘、registry 引用未配对、scope 引用未配对、完整配对正例注册成功）；基线 `2371db4` 红对照：三幽灵例全红、正例绿。
+- **数字口径补注（随批 Minor 第 1 项）**：本登记与各批回执中的全量 pytest 数字（如批次 8 的 920 passed / 117 skipped）均为**门控口径**——须在环境变量 `ALPHAPILOT_CMD_SLICE2_PROBE=1` 下运行，探针集成测试才真跑；无门控运行同一树时探针集成测试整批 skip，数字相应位移（批次 8 树无门控推算 899 passed / 138 skipped）。对账时先对口径、再对数字；下方机器块同为门控口径生成。
+
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
