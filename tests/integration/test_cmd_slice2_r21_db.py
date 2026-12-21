@@ -1137,5 +1137,133 @@ class PoolPairingGuardDbTest(unittest.TestCase):
 
 
 
+
+class PoolBodyDateGuardDbTest(unittest.TestCase):
+    """Batch 11 (Codex round-3 B3-01) real-database leg:
+    each bad variant is refused at registration with its
+    SELF-CHOSEN code and zero rows in the ACTIVE_POOL
+    baseline registry / envelope / production-registration /
+    projection tables, public untouched.  The pure-function
+    leg lives in tests/unit/test_cmd_slice2_r21.py
+    (PoolBodyDateGuardTest).  On 8ccff1c every variant below
+    registers, so the class is red there."""
+
+    def _refused(self, tag, record, code):
+        env = _Env(tag)
+        specs = _specs_with_pool(env, record)
+        with self.assertRaises(CmdContractError) as caught:
+            env.register(specs=specs)
+        self.assertIn(code, str(caught.exception))
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_version_registry",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"}), [])
+        self.assertEqual(env.store.fetch_rows(
+            "formal_history_snapshot",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"}), [])
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_production_registration",
+            {"environment_binding_digest":
+             env.binding.binding_digest}), [])
+        self.assertEqual(env.store.fetch_rows(
+            "active_pool_segment_projection",
+            {"environment_binding_digest":
+             env.binding.binding_digest}), [])
+        self.assertEqual(
+            env.public_before, _public_snapshot(env.store))
+
+    def test_entry_equal_trade_date_refused(self):
+        self._refused(
+            "b11entryeq",
+            _pool_record(entry_trade_date="2026-12-17",
+                         admitted_trade_date="2026-12-17"),
+            "BASELINE_POOL_ENTRY_DATE_NOT_BEFORE_TRADE_DATE")
+
+    def test_entry_after_trade_date_refused(self):
+        self._refused(
+            "b11entrygt",
+            _pool_record(entry_trade_date="2026-12-18",
+                         admitted_trade_date="2026-12-18"),
+            "BASELINE_POOL_ENTRY_DATE_NOT_BEFORE_TRADE_DATE")
+
+    def test_entry_not_a_date_refused(self):
+        self._refused(
+            "b11entrybad",
+            _pool_record(entry_trade_date="not-a-date"),
+            "BASELINE_POOL_ENTRY_DATE_INVALID")
+
+    def test_entry_none_refused(self):
+        self._refused(
+            "b11entrynone",
+            _pool_record(entry_trade_date=None),
+            "BASELINE_POOL_ENTRY_DATE_INVALID")
+
+    def test_admitted_mismatch_refused(self):
+        self._refused(
+            "b11admmis",
+            _pool_record(admitted_trade_date="2026-12-15"),
+            "BASELINE_POOL_ADMITTED_DATE_MISMATCH")
+
+    def test_admitted_none_refused(self):
+        self._refused(
+            "b11admnone",
+            _pool_record(admitted_trade_date=None),
+            "BASELINE_POOL_ADMITTED_DATE_INVALID")
+
+    def test_origin_blank_refused(self):
+        self._refused(
+            "b11origin",
+            _pool_record(origin_attribution=" "),
+            "BASELINE_POOL_ORIGIN_ATTRIBUTION_BLANK")
+
+    def test_segment_id_blank_refused(self):
+        self._refused(
+            "b11segid",
+            _pool_record(qualification_segment_id=" "),
+            "BASELINE_POOL_SEGMENT_ID_BLANK")
+
+    def test_previous_int_refused(self):
+        self._refused(
+            "b11prevint",
+            _pool_record(
+                previous_qualification_segment_id=7),
+            "BASELINE_POOL_PREVIOUS_SEGMENT_ID_INVALID")
+
+    def test_mainline_related_non_none_refused(self):
+        self._refused(
+            "b11mlrel",
+            _pool_record(related_observation_ref="obs-1"),
+            "BASELINE_POOL_OBSERVATION_REF_FRACTAL")
+
+    def test_itb_registry_ref_non_none_refused(self):
+        itb_key = {
+            "stock_id": "600020.SH",
+            "domain_type": "INDEPENDENT_TWO_BOARD",
+            "domain_id": "INDEPENDENT_TWO_BOARD",
+            "path_id": "PATH_INDEPENDENT_TWO_BOARD"}
+        self._refused(
+            "b11itbreg",
+            _pool_record(
+                qualification_key=itb_key,
+                related_observation_ref="obs-rw-1",
+                scope_version_ref=None, identity_cycle_id=None,
+                registry_identity_ref=
+                "REGISTRY_LIVE_IDENTITY:v1"),
+            "BASELINE_POOL_COMPANION_REF_FRACTAL")
+
+    def test_itb_related_none_refused(self):
+        itb_key = {
+            "stock_id": "600020.SH",
+            "domain_type": "INDEPENDENT_TWO_BOARD",
+            "domain_id": "INDEPENDENT_TWO_BOARD",
+            "path_id": "PATH_INDEPENDENT_TWO_BOARD"}
+        self._refused(
+            "b11itbrel",
+            _pool_record(
+                qualification_key=itb_key,
+                related_observation_ref=None,
+                scope_version_ref=None, identity_cycle_id=None,
+                registry_identity_ref=None),
+            "BASELINE_POOL_OBSERVATION_REF_FRACTAL")
+
 if __name__ == "__main__":
     unittest.main()

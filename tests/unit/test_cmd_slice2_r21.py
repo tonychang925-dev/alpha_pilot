@@ -374,5 +374,210 @@ class MalformedKindEntranceTest(unittest.TestCase):
                 business_date="2026-12-17")
 
 
+class PoolBodyDateGuardTest(unittest.TestCase):
+    """Round-13 fix batch 11 (Codex audit round 3, the one
+    Blocker B3-01; Mira #15 comments 7901127969 +
+    7901158573): the ACTIVE_POOL baseline value guard reads
+    the segment's own SS2.10.2 date / required fields.
+
+    Pure-function leg: every bad variant from the round-3
+    report and Mira's own re-run against
+    _validate_baseline_body_values (business_date=
+    2026-12-18) is refused with its SELF-CHOSEN code; the
+    legal MAINLINE and INDEPENDENT_TWO_BOARD forms pass.
+    The real-database leg lives in
+    tests/integration/test_cmd_slice2_r21_db.py
+    (PoolBodyDateGuardDbTest).  On 8ccff1c none of these
+    guards exist, so every refusal case is red there."""
+
+    BUSINESS_DATE = "2026-12-18"
+
+    def _record(self, **overrides):
+        record = {
+            "record_kind": "POOL_QUALIFICATION_RECORD",
+            "qualification_segment_id": "qseg-b11",
+            "previous_qualification_segment_id": None,
+            "qualification_key": {
+                "stock_id": "000001.SZ",
+                "domain_type": "MAINLINE",
+                "domain_id": "ml-b11",
+                "path_id": "PATH_GENE"},
+            "entry_trade_date": "2026-12-17",
+            "admitted_trade_date": "2026-12-17",
+            "origin_attribution": "attr-b11",
+            "related_observation_ref": None,
+            "scope_version_ref":
+                "scope:ml-b11:ml-b11:cycle-1:v1",
+            "identity_cycle_id": "ml-b11:cycle-1",
+            "registry_identity_ref":
+                "REGISTRY_LIVE_IDENTITY:v1",
+            "is_effective": True}
+        record.update(overrides)
+        return record
+
+    def _itb_record(self, **overrides):
+        record = self._record(
+            qualification_key={
+                "stock_id": "600020.SH",
+                "domain_type": "INDEPENDENT_TWO_BOARD",
+                "domain_id": "INDEPENDENT_TWO_BOARD",
+                "path_id": "PATH_INDEPENDENT_TWO_BOARD"},
+            related_observation_ref="obs-rw-b11",
+            scope_version_ref=None, identity_cycle_id=None,
+            registry_identity_ref=None)
+        record.update(overrides)
+        return record
+
+    def _validate(self, record, business_date=BUSINESS_DATE):
+        from engines.cmd_engine.write_set import (
+            _validate_baseline_body_values)
+        _validate_baseline_body_values(
+            "ACTIVE_POOL_T_MINUS_1",
+            "POOL_QUALIFICATION_RECORD", record,
+            business_date=business_date)
+
+    def _refused(self, record, code,
+                 business_date=BUSINESS_DATE):
+        with self.assertRaises(CmdContractError) as caught:
+            self._validate(record, business_date=business_date)
+        self.assertIn(code, str(caught.exception))
+
+    # -- legal forms pass ------------------------------------
+
+    def test_legal_mainline_passes(self):
+        self._validate(self._record())
+
+    def test_legal_itb_passes(self):
+        self._validate(self._itb_record())
+
+    def test_previous_fixed_ref_passes(self):
+        self._validate(self._record(
+            previous_qualification_segment_id="qseg-prior-1"))
+
+    # -- entry / admitted dates ------------------------------
+
+    def test_entry_none_refused(self):
+        self._refused(self._record(entry_trade_date=None),
+                      "BASELINE_POOL_ENTRY_DATE_INVALID")
+
+    def test_entry_blank_refused(self):
+        self._refused(self._record(entry_trade_date=" "),
+                      "BASELINE_POOL_ENTRY_DATE_INVALID")
+
+    def test_entry_not_a_date_refused(self):
+        self._refused(
+            self._record(entry_trade_date="not-a-date"),
+            "BASELINE_POOL_ENTRY_DATE_INVALID")
+
+    def test_entry_int_refused(self):
+        self._refused(self._record(entry_trade_date=20261217),
+                      "BASELINE_POOL_ENTRY_DATE_INVALID")
+
+    def test_entry_equal_trade_date_refused(self):
+        self._refused(
+            self._record(entry_trade_date="2026-12-18",
+                         admitted_trade_date="2026-12-18"),
+            "BASELINE_POOL_ENTRY_DATE_NOT_BEFORE_TRADE_DATE")
+
+    def test_entry_after_trade_date_refused(self):
+        self._refused(
+            self._record(entry_trade_date="2026-12-19",
+                         admitted_trade_date="2026-12-19"),
+            "BASELINE_POOL_ENTRY_DATE_NOT_BEFORE_TRADE_DATE")
+
+    def test_business_date_absent_fails_closed(self):
+        self._refused(self._record(),
+                      "BASELINE_POOL_BUSINESS_DATE_MISSING",
+                      business_date=None)
+
+    def test_admitted_none_refused(self):
+        self._refused(self._record(admitted_trade_date=None),
+                      "BASELINE_POOL_ADMITTED_DATE_INVALID")
+
+    def test_admitted_not_a_date_refused(self):
+        self._refused(
+            self._record(admitted_trade_date="not-a-date"),
+            "BASELINE_POOL_ADMITTED_DATE_INVALID")
+
+    def test_admitted_mismatch_refused(self):
+        self._refused(
+            self._record(admitted_trade_date="2026-12-16"),
+            "BASELINE_POOL_ADMITTED_DATE_MISMATCH")
+
+    # -- origin / segment identity ---------------------------
+
+    def test_origin_blank_refused(self):
+        self._refused(self._record(origin_attribution=" "),
+                      "BASELINE_POOL_ORIGIN_ATTRIBUTION_BLANK")
+
+    def test_origin_none_refused(self):
+        self._refused(self._record(origin_attribution=None),
+                      "BASELINE_POOL_ORIGIN_ATTRIBUTION_BLANK")
+
+    def test_previous_blank_refused(self):
+        self._refused(
+            self._record(
+                previous_qualification_segment_id=" "),
+            "BASELINE_POOL_PREVIOUS_SEGMENT_ID_INVALID")
+
+    def test_previous_int_refused(self):
+        self._refused(
+            self._record(previous_qualification_segment_id=7),
+            "BASELINE_POOL_PREVIOUS_SEGMENT_ID_INVALID")
+
+    def test_segment_id_blank_refused(self):
+        self._refused(
+            self._record(qualification_segment_id=" "),
+            "BASELINE_POOL_SEGMENT_ID_BLANK")
+
+    def test_segment_id_int_refused(self):
+        self._refused(self._record(qualification_segment_id=7),
+                      "BASELINE_POOL_SEGMENT_ID_BLANK")
+
+    # -- domain fractal companion refs ------------------------
+
+    def test_mainline_related_non_none_refused(self):
+        self._refused(
+            self._record(related_observation_ref="obs-1"),
+            "BASELINE_POOL_OBSERVATION_REF_FRACTAL")
+
+    def test_mainline_scope_ref_blank_refused(self):
+        self._refused(self._record(scope_version_ref=" "),
+                      "BASELINE_POOL_COMPANION_REF_FRACTAL")
+
+    def test_mainline_registry_ref_none_refused(self):
+        self._refused(
+            self._record(registry_identity_ref=None),
+            "BASELINE_POOL_COMPANION_REF_FRACTAL")
+
+    def test_itb_related_none_refused(self):
+        self._refused(
+            self._itb_record(related_observation_ref=None),
+            "BASELINE_POOL_OBSERVATION_REF_FRACTAL")
+
+    def test_itb_related_blank_refused(self):
+        self._refused(
+            self._itb_record(related_observation_ref=" "),
+            "BASELINE_POOL_OBSERVATION_REF_FRACTAL")
+
+    def test_itb_scope_ref_non_none_refused(self):
+        self._refused(
+            self._itb_record(
+                scope_version_ref="scope:x:x:cycle-1:v1"),
+            "BASELINE_POOL_COMPANION_REF_FRACTAL")
+
+    def test_itb_identity_cycle_non_none_refused(self):
+        self._refused(
+            self._itb_record(identity_cycle_id="x:cycle-1"),
+            "BASELINE_POOL_COMPANION_REF_FRACTAL")
+
+    def test_itb_registry_ref_non_none_refused(self):
+        self._refused(
+            self._itb_record(
+                registry_identity_ref=
+                "REGISTRY_LIVE_IDENTITY:v1"),
+            "BASELINE_POOL_COMPANION_REF_FRACTAL")
+
+
 if __name__ == "__main__":
     unittest.main()

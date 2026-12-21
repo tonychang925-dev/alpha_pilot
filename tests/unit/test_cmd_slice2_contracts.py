@@ -672,7 +672,8 @@ class FixRound6ResidualTest(unittest.TestCase):
                             _pool_record("qseg-2")]}
         with self.assertRaises(CmdContractError) as caught:
             _validate_baseline_record_shapes(
-                "ACTIVE_POOL_T_MINUS_1", spec)
+                "ACTIVE_POOL_T_MINUS_1", spec,
+                business_date="2026-12-18")
         self.assertIn("same qualification_key",
                       str(caught.exception))
 
@@ -682,14 +683,16 @@ class FixRound6ResidualTest(unittest.TestCase):
             _pool_record("qseg-2", stock_id="000002.SZ")]}
         # Pure validator: returning without raising is the pass.
         _validate_baseline_record_shapes(
-            "ACTIVE_POOL_T_MINUS_1", spec)
+            "ACTIVE_POOL_T_MINUS_1", spec,
+            business_date="2026-12-18")
 
     def test_baseline_pool_not_effective_refused(self):
         spec = {"records": [
             _pool_record("qseg-1", is_effective=False)]}
         with self.assertRaises(CmdContractError) as caught:
             _validate_baseline_record_shapes(
-                "ACTIVE_POOL_T_MINUS_1", spec)
+                "ACTIVE_POOL_T_MINUS_1", spec,
+                business_date="2026-12-18")
         self.assertIn("is_effective", str(caught.exception))
 
     # -- item 1: canonical membership, five-point checks 1 / 3 ---

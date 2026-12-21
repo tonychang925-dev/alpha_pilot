@@ -6703,6 +6703,145 @@ def _validate_baseline_body_values(domain, kind, record, *,
             raise CmdContractError(
                 "SS2.10.1:qualification domain_type outside "
                 f"the closed set: {domain_type!r}")
+        # Round-13 fix batch 11 (Codex audit round 3, the one
+        # Blocker B3-01; Mira #15 comments 7901127969 +
+        # 7901158573): the segment's own date and required-field
+        # semantics (SS2.10.2).  Through batch 10 this branch
+        # read only the qualification_key and is_effective: a
+        # baseline segment whose entry_trade_date was not a
+        # date at all, equal to / after the initialization
+        # trade_date, whose admitted date differed from its
+        # entry date, whose origin was blank, or whose
+        # domain-fractal companion refs were inverted still
+        # registered and projected VERIFIED_PRESENT -- a
+        # forged present segment built from an unguarded
+        # baseline body.  The guards below close the record
+        # itself, field by field against SS2.10.2.  The codes
+        # are SELF-CHOSEN (the frozen text carries no literal
+        # for them) and are registered in
+        # docs/cmd-slice2-section13-3-registry.md.
+        segment_id = record.get("qualification_segment_id")
+        if type(segment_id) is not str or not segment_id.strip():
+            raise CmdContractError(
+                "BASELINE_POOL_SEGMENT_ID_BLANK:SS2.10.2:"
+                "a baseline POOL qualification_segment_id "
+                "must be a non-blank string (the segment's "
+                "global identity); the initialization fails "
+                "closed (Codex round-3 B3-01)")
+        previous_id = record.get(
+            "previous_qualification_segment_id")
+        if previous_id is not None and (
+                type(previous_id) is not str
+                or not previous_id.strip()):
+            raise CmdContractError(
+                "BASELINE_POOL_PREVIOUS_SEGMENT_ID_INVALID:"
+                "SS2.10.2:a baseline POOL "
+                "previous_qualification_segment_id must be "
+                "None (first admission) or a non-blank fixed "
+                "segment id; the initialization fails closed "
+                "(Codex round-3 B3-01)")
+        entry = _iso_date_or_none(record.get("entry_trade_date"))
+        if entry is None:
+            raise CmdContractError(
+                "BASELINE_POOL_ENTRY_DATE_INVALID:SS2.10.2:"
+                "a baseline POOL entry_trade_date must be a "
+                "strict ISO calendar date (non-blank string, "
+                "round-trip form); a non-date value must "
+                "never ride a lexicographic comparison into "
+                "a VERIFIED envelope (Codex round-3 B3-01)")
+        if _iso_date_or_none(business_date) is None:
+            raise CmdContractError(
+                "BASELINE_POOL_BUSINESS_DATE_MISSING:"
+                "SS2.10.2:the entry-date order check needs "
+                "the initialization trade_date; an absent or "
+                "non-ISO business_date fails closed rather "
+                "than skipping the T-1 order check (Codex "
+                "round-3 B3-01)")
+        if not entry < business_date:
+            raise CmdContractError(
+                "BASELINE_POOL_ENTRY_DATE_NOT_BEFORE_TRADE_DATE:"
+                "SS2.10.2:a baseline POOL entry_trade_date "
+                f"{entry!r} must be strictly before the "
+                f"initialization trade_date {business_date!r} "
+                "(the segment lives in the T-1 section); the "
+                "initialization fails closed (Codex round-3 "
+                "B3-01)")
+        admitted = _iso_date_or_none(
+            record.get("admitted_trade_date"))
+        if admitted is None:
+            raise CmdContractError(
+                "BASELINE_POOL_ADMITTED_DATE_INVALID:"
+                "SS2.10.2:a baseline POOL admitted_trade_date "
+                "must be a strict ISO calendar date "
+                "(non-blank string, round-trip form) "
+                "(Codex round-3 B3-01)")
+        if admitted != entry:
+            raise CmdContractError(
+                "BASELINE_POOL_ADMITTED_DATE_MISMATCH:"
+                "SS2.10.2:a baseline POOL admitted_trade_date "
+                f"{admitted!r} must equal its entry_trade_date "
+                f"{entry!r} exactly (Codex round-3 B3-01)")
+        origin = record.get("origin_attribution")
+        if type(origin) is not str or not origin.strip():
+            raise CmdContractError(
+                "BASELINE_POOL_ORIGIN_ATTRIBUTION_BLANK:"
+                "SS2.10.2:a baseline POOL origin_attribution "
+                "must be a non-blank string (the fixed "
+                "original attribution evidence ref); the "
+                "initialization fails closed (Codex round-3 "
+                "B3-01)")
+        # SS2.10.2 domain fractal for the four companion
+        # refs: MAINLINE carries the companion triple
+        # (scope / cycle / registry) and no observation ref;
+        # INDEPENDENT_TWO_BOARD carries the observation ref
+        # and none of the companion triple.  Presence and
+        # shape only -- the cross-domain pairing guard
+        # (_validate_baseline_cross_domain_pairing) keeps
+        # owning the pairing semantics; nothing here loosens
+        # it.
+        related = record.get("related_observation_ref")
+        if domain_type == "MAINLINE":
+            if related is not None:
+                raise CmdContractError(
+                    "BASELINE_POOL_OBSERVATION_REF_FRACTAL:"
+                    "SS2.10.2:a MAINLINE baseline POOL record "
+                    "must carry related_observation_ref None "
+                    "(the observation ref belongs to "
+                    "INDEPENDENT_TWO_BOARD); the "
+                    "initialization fails closed (Codex "
+                    "round-3 B3-01)")
+            for field in ("scope_version_ref",
+                          "identity_cycle_id",
+                          "registry_identity_ref"):
+                value = record.get(field)
+                if type(value) is not str or not value.strip():
+                    raise CmdContractError(
+                        "BASELINE_POOL_COMPANION_REF_FRACTAL:"
+                        "SS2.10.2:a MAINLINE baseline POOL "
+                        f"record must carry {field} as a "
+                        "non-blank string (companion ref); "
+                        "the initialization fails closed "
+                        "(Codex round-3 B3-01)")
+        else:  # INDEPENDENT_TWO_BOARD
+            if type(related) is not str or not related.strip():
+                raise CmdContractError(
+                    "BASELINE_POOL_OBSERVATION_REF_FRACTAL:"
+                    "SS2.10.2:an INDEPENDENT_TWO_BOARD "
+                    "baseline POOL record must carry "
+                    "related_observation_ref as a non-blank "
+                    "string (the fixed RW observation ref); "
+                    "the initialization fails closed (Codex "
+                    "round-3 B3-01)")
+            for field in ("scope_version_ref",
+                          "identity_cycle_id",
+                          "registry_identity_ref"):
+                if record.get(field) is not None:
+                    raise CmdContractError(
+                        "BASELINE_POOL_COMPANION_REF_FRACTAL:"
+                        "SS2.10.2:an INDEPENDENT_TWO_BOARD "
+                        f"baseline POOL record must carry "
+                        f"{field} None; the initialization "
+                        "fails closed (Codex round-3 B3-01)")
         # Fix round 6 item 8 (choice: registration-time True
         # requirement, stated here per the review's either/or):
         # a baseline ACTIVE_POOL record must be effective.  The

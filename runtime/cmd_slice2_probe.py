@@ -2181,8 +2181,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "qualification_key": {
             "stock_id": "000001.SZ", "domain_type": "MAINLINE",
             "domain_id": "ml-base-live", "path_id": "PATH_GENE"},
-        "entry_trade_date": "2026-12-17",
-        "admitted_trade_date": "2026-12-17",
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
         "origin_attribution": "attr",
         "related_observation_ref": None,
         "scope_version_ref":
@@ -2458,8 +2458,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "qualification_key": {
             "stock_id": "000001.SZ", "domain_type": "MAINLINE",
             "domain_id": "ml-base-live", "path_id": "PATH_GENE"},
-        "entry_trade_date": "2026-12-17",
-        "admitted_trade_date": "2026-12-17",
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
         "origin_attribution": "attr",
         "related_observation_ref": None,
         "scope_version_ref":
@@ -3170,8 +3170,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "qualification_key": {
             "stock_id": "600999.SH", "domain_type": "MAINLINE",
             "domain_id": "ml-z", "path_id": "PATH_GENE"},
-        "entry_trade_date": "2026-12-17",
-        "admitted_trade_date": "2026-12-17",
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
         "origin_attribution": "attr-fix3-aaa",
         "related_observation_ref": None,
         "scope_version_ref": "scope:ml-z:ml-z:cycle-2:v1",
@@ -3187,8 +3187,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "qualification_key": {
             "stock_id": "000111.SZ", "domain_type": "MAINLINE",
             "domain_id": "ml-z", "path_id": "PATH_GENE"},
-        "entry_trade_date": "2026-12-17",
-        "admitted_trade_date": "2026-12-17",
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
         "origin_attribution": "attr-fix3-zzz",
         "related_observation_ref": None,
         "scope_version_ref": "scope:ml-z:ml-z:cycle-2:v1",
@@ -4113,8 +4113,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "qualification_segment_id": "qseg6-base",
         "previous_qualification_segment_id": None,
         "qualification_key": dict(_qkey6),
-        "entry_trade_date": "2026-12-17",
-        "admitted_trade_date": "2026-12-17",
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
         "origin_attribution": "attr-fix6-base",
         "related_observation_ref": None,
         "scope_version_ref": _p_scope_version,
