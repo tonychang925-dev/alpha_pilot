@@ -2188,7 +2188,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "scope_version_ref":
             "scope:ml-base-live:ml-base-live:cycle-1:v1",
         "identity_cycle_id": "ml-base-live:cycle-1",
-        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     specs_n["ACTIVE_POOL_T_MINUS_1"] = {
@@ -2327,7 +2327,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "scope_version_ref":
             "scope:ml-base-live:ml-base-live:cycle-1:v1",
         "identity_cycle_id": "ml-base-live:cycle-1",
-        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     specs_u = _copy.deepcopy(domain_specs)
@@ -2465,7 +2465,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "scope_version_ref":
             "scope:ml-base-live:ml-base-live:cycle-1:v1",
         "identity_cycle_id": "ml-base-live:cycle-1",
-        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     _pool_q6b = dict(
@@ -3177,7 +3177,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "scope_version_ref": "scope:ml-z:ml-z:cycle-2:v1",
         "identity_cycle_id": "ml-z:cycle-2",
         "registry_identity_ref":
-            "REGISTRY_LIVE_IDENTITY:v0-baseline",
+            "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     _seg_zzz = {
@@ -3194,7 +3194,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "scope_version_ref": "scope:ml-z:ml-z:cycle-2:v1",
         "identity_cycle_id": "ml-z:cycle-2",
         "registry_identity_ref":
-            "REGISTRY_LIVE_IDENTITY:v0-baseline",
+            "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     specs3["ACTIVE_POOL_T_MINUS_1"] = {
@@ -4119,7 +4119,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "related_observation_ref": None,
         "scope_version_ref": _p_scope_version,
         "identity_cycle_id": "cmd-test-ml-p:cycle-1",
-        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     specs6 = {
@@ -4643,7 +4643,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "related_observation_ref": None,
         "scope_version_ref": _t_scope_version,
         "identity_cycle_id": "cmd-test-ml-t:cycle-1",
-        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "registry_identity_ref": "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     specs7 = {

@@ -56,6 +56,20 @@ Covered:
   fully paired segment registers.  On 2371db4 the ghost
   segment registered REGISTERED with a VERIFIED ACTIVE_POOL
   envelope, so the ghost cases are red there.
+* batch 10 (Mira re-review 7898563782, the one remaining
+  must-fix of batch 9) -- the registry leg of the pairing
+  guard was shape-only: prefix-legal ghost refs
+  (REGISTRY_LIVE_IDENTITY:cmd-test-ml-ghost and
+  REGISTRY_LIVE_IDENTITY:v9-nonexistent) registered, and
+  the paired fixture itself carried v0-baseline while the
+  Registry snapshot version this initialization produces
+  is v1.  Option 1 (true binding): the ref must equal the
+  produced Registry snapshot version exactly (SS2.10.2);
+  the fixture now carries the true paired value and both
+  ghost suffix shapes are refused with
+  BASELINE_POOL_REGISTRY_REF_UNPAIRED and zero rows.  On
+  1b50d8f both ghost shapes register, so they are red
+  there.
 * supplement 1 -- the derivation context seeds the baseline
   role tenures, so a REPLACE_ROLE against the baseline leader
   finalises APPLIED; and a persisted baseline tenure whose
@@ -1005,7 +1019,7 @@ def _pool_record(**overrides):
         "scope_version_ref": SCOPE_V,
         "identity_cycle_id": CYCLE,
         "registry_identity_ref":
-            "REGISTRY_LIVE_IDENTITY:v0-baseline",
+            "REGISTRY_LIVE_IDENTITY:v1",
         "is_effective": True,
     }
     record.update(overrides)
@@ -1074,6 +1088,42 @@ class PoolPairingGuardDbTest(unittest.TestCase):
             env.register(specs=specs)
         self.assertIn("BASELINE_POOL_REGISTRY_REF_UNPAIRED",
                       str(caught.exception))
+
+    def test_pool_registry_ref_ghost_suffix_refused(self):
+        env = _Env("poolrefghost2")
+        record = _pool_record(
+            registry_identity_ref=
+            "REGISTRY_LIVE_IDENTITY:cmd-test-ml-ghost")
+        specs = _specs_with_pool(env, record)
+        with self.assertRaises(CmdContractError) as caught:
+            env.register(specs=specs)
+        self.assertIn("BASELINE_POOL_REGISTRY_REF_UNPAIRED",
+                      str(caught.exception))
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_version_registry",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"}), [])
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_production_registration",
+            {"environment_binding_digest":
+             env.binding.binding_digest}), [])
+
+    def test_pool_registry_ref_unknown_version_refused(self):
+        env = _Env("poolrefghost3")
+        record = _pool_record(
+            registry_identity_ref=
+            "REGISTRY_LIVE_IDENTITY:v9-nonexistent")
+        specs = _specs_with_pool(env, record)
+        with self.assertRaises(CmdContractError) as caught:
+            env.register(specs=specs)
+        self.assertIn("BASELINE_POOL_REGISTRY_REF_UNPAIRED",
+                      str(caught.exception))
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_version_registry",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"}), [])
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_production_registration",
+            {"environment_binding_digest":
+             env.binding.binding_digest}), [])
 
     def test_pool_scope_ref_unpaired_refused(self):
         env = _Env("poolscopeghost")

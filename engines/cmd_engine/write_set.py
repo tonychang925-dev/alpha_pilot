@@ -7004,8 +7004,9 @@ def _normalize_domain_specs(domain_specs):
     return normalized
 
 
-def _validate_baseline_cross_domain_pairing(domain_specs,
-                                            entries):
+def _validate_baseline_cross_domain_pairing(
+        domain_specs, entries, *,
+        registry_snapshot_version):
     """Round-13 fix batch 8 (7886550728 item 2, same-batch
     close-out): the companion domains' baseline records must
     pair with the identity baseline they extend.  A FADE /
@@ -7039,7 +7040,27 @@ def _validate_baseline_cross_domain_pairing(domain_specs,
     Non-MAINLINE segments (the INDEPENDENT_TWO_BOARD path
     names no mainline identity) and records too malformed to
     carry a structured MAINLINE qualification_key are left to
-    the shape guards, exactly as before."""
+    the shape guards, exactly as before.
+
+    Round-13 fix batch 10 (Mira re-review 7898563782, the one
+    remaining must-fix of batch 9): the registry leg in batch
+    9 was shape-only -- any REGISTRY_LIVE_IDENTITY:<non-empty>
+    string passed, including suffixes naming no version this
+    initialization produces (cmd-test-ml-ghost,
+    v9-nonexistent both registered), and the paired positive
+    fixture itself carried v0-baseline while the Registry
+    snapshot version this initialization produces is v1.
+    Option 1 (true binding) is implemented: the ref must
+    EQUAL registry_snapshot_version, the version
+    _produce_snapshot will mint for REGISTRY_LIVE_IDENTITY
+    in this same transaction (revision = existing version
+    rows + 1), computed by the caller under the producer's
+    own rule.  SS2.10.2 fixes the ref as the admission-time
+    companion REGISTRY_LIVE_IDENTITY snapshot_version,
+    exactly equal to the companion_bindings version, and
+    the command leg already enforces the same equality
+    (REGISTRY_IDENTITY_REF_MISMATCH).  The code stays
+    BASELINE_POOL_REGISTRY_REF_UNPAIRED (SELF-CHOSEN)."""
     cycles = set()
     for record in domain_specs[
             "REGISTRY_LIVE_IDENTITY"].get("records") or []:
@@ -7125,19 +7146,19 @@ def _validate_baseline_cross_domain_pairing(domain_specs,
                 "record and no historical identity entry "
                 "carries; the initialization fails closed")
         registry_ref = record.get("registry_identity_ref")
-        if type(registry_ref) is not str or \
-                not registry_ref.startswith(
-                    "REGISTRY_LIVE_IDENTITY:") or \
-                not registry_ref.split(":", 1)[1].strip():
+        if registry_ref != registry_snapshot_version:
             raise CmdContractError(
                 "BASELINE_POOL_REGISTRY_REF_UNPAIRED:SS2.14:"
                 "an ACTIVE_POOL baseline record "
                 f"{record.get('qualification_segment_id')!r} "
                 "carries registry_identity_ref "
-                f"{registry_ref!r}, which does not name the "
-                "REGISTRY_LIVE_IDENTITY baseline registered "
-                "by this initialization; the initialization "
-                "fails closed")
+                f"{registry_ref!r}, which does not equal "
+                f"{registry_snapshot_version!r}, the "
+                "REGISTRY_LIVE_IDENTITY snapshot version "
+                "this initialization itself produces "
+                "(SS2.10.2: the ref is the admission-time "
+                "companion identity snapshot version, "
+                "exactly); the initialization fails closed")
         scope_key = (pair[0], pair[1],
                      record.get("scope_version_ref"))
         if scope_key not in scope_keys:
@@ -7641,8 +7662,21 @@ def register_initialization_baselines(service, *, actor, run_scope,
         # Round-13 fix batch 8 (7886550728 item 2): the
         # cross-domain pairing guard runs on the validated
         # specs before any baseline row is written.
+        # Round-13 fix batch 10 (7898563782): the Registry
+        # snapshot version this initialization will produce,
+        # computed under _produce_snapshot's own rule
+        # (revision = existing version rows + 1); the pairing
+        # guard binds pool registry refs to it exactly.
+        _registry_version_rows = store.fetch_rows(
+            "snapshot_version_registry",
+            {"environment_binding_digest":
+             binding.binding_digest,
+             "snapshot_domain": "REGISTRY_LIVE_IDENTITY"})
         _validate_baseline_cross_domain_pairing(
-            domain_specs, entries)
+            domain_specs, entries,
+            registry_snapshot_version=(
+                "REGISTRY_LIVE_IDENTITY:v"
+                f"{len(_registry_version_rows) + 1}"))
         # SAME_DAY first: its real baseline_id is the one and only
         # role_baseline_id the PRIOR domain may bind.
         ordered = ["SAME_DAY_ROLE_AS_OF_T"] + [
