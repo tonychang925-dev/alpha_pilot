@@ -41,6 +41,21 @@ Covered:
   CLOCK), and is carried by ALL SEVEN initialization
   envelopes; on b6f154fe the five non-T-1 envelopes carried
   the assembly clock instead.  Codes SELF-CHOSEN.
+* batch 9 (Mira pre-review 7897914853, the one remaining
+  must-fix of batch 8) -- the registration pairing guard now
+  covers ACTIVE_POOL_T_MINUS_1 baseline segments: a MAINLINE
+  pool segment naming a ghost identity (domain_id /
+  identity_cycle_id carried by no Registry baseline record
+  and no historical entry), a registry_identity_ref that
+  does not name the Registry baseline, or a scope_version_ref
+  no Scope baseline record of that cycle carries is refused
+  at registration with the SELF-CHOSEN codes
+  BASELINE_POOL_IDENTITY_UNPAIRED /
+  BASELINE_POOL_REGISTRY_REF_UNPAIRED /
+  BASELINE_POOL_SCOPE_UNPAIRED and zero rows written; a
+  fully paired segment registers.  On 2371db4 the ghost
+  segment registered REGISTERED with a VERIFIED ACTIVE_POOL
+  envelope, so the ghost cases are red there.
 * supplement 1 -- the derivation context seeds the baseline
   role tenures, so a REPLACE_ROLE against the baseline leader
   finalises APPLIED; and a persisted baseline tenure whose
@@ -973,6 +988,103 @@ class ScopeAssetMalformedDbTest(unittest.TestCase):
             env.register(specs=specs)
         self.assertIn("SCOPE_SOURCE_ASSET_UNREADABLE",
                       str(caught.exception))
+
+
+def _pool_record(**overrides):
+    record = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "poolseg-r21-base",
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": "000777.SZ", "domain_type": "MAINLINE",
+            "domain_id": ML, "path_id": "PATH_GENE"},
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
+        "origin_attribution": "attr-r21-pool",
+        "related_observation_ref": None,
+        "scope_version_ref": SCOPE_V,
+        "identity_cycle_id": CYCLE,
+        "registry_identity_ref":
+            "REGISTRY_LIVE_IDENTITY:v0-baseline",
+        "is_effective": True,
+    }
+    record.update(overrides)
+    return record
+
+
+def _specs_with_pool(env, record):
+    specs = env.specs()
+    qkey = record["qualification_key"]
+    specs["ACTIVE_POOL_T_MINUS_1"] = {
+        "kind": "CONSTRUCTED_RECORDS",
+        "records": [record],
+        "source_asset_refs": ("asset-pool-r21",),
+        "source_digests": (sha256_hex(b"asset-pool-r21"),),
+        "source_fact_bodies": [_mk_fact(
+            "ACTIVE_POOL_T_MINUS_1",
+            (qkey["stock_id"], qkey["domain_type"],
+             qkey["domain_id"], qkey["path_id"]),
+            record["qualification_segment_id"], record)],
+        "baseline_coverage": _COVERAGE,
+    }
+    env._attest_specs(specs)
+    return specs
+
+
+class PoolPairingGuardDbTest(unittest.TestCase):
+
+    def test_paired_pool_segment_registers(self):
+        env = _Env("poolpairok")
+        specs = _specs_with_pool(env, _pool_record())
+        env.register(specs=specs)
+        rows = env.store.fetch_rows(
+            "snapshot_version_registry",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"})
+        self.assertEqual(len(rows), 1, rows)
+
+    def test_ghost_pool_segment_refused_zero_rows(self):
+        env = _Env("poolghost")
+        ghost_key = {
+            "stock_id": "000777.SZ", "domain_type": "MAINLINE",
+            "domain_id": "cmd-test-ml-ghost",
+            "path_id": "PATH_GENE"}
+        record = _pool_record(
+            qualification_segment_id="poolseg-b8a-ghost",
+            qualification_key=ghost_key,
+            identity_cycle_id="cmd-test-ml-ghost:cycle-1")
+        specs = _specs_with_pool(env, record)
+        with self.assertRaises(CmdContractError) as caught:
+            env.register(specs=specs)
+        self.assertIn("BASELINE_POOL_IDENTITY_UNPAIRED",
+                      str(caught.exception))
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_version_registry",
+            {"snapshot_domain": "ACTIVE_POOL_T_MINUS_1"}), [])
+        self.assertEqual(env.store.fetch_rows(
+            "snapshot_production_registration",
+            {"environment_binding_digest":
+             env.binding.binding_digest}), [])
+
+    def test_pool_registry_ref_unpaired_refused(self):
+        env = _Env("poolrefghost")
+        record = _pool_record(
+            registry_identity_ref="cmd-test-ml-ghost")
+        specs = _specs_with_pool(env, record)
+        with self.assertRaises(CmdContractError) as caught:
+            env.register(specs=specs)
+        self.assertIn("BASELINE_POOL_REGISTRY_REF_UNPAIRED",
+                      str(caught.exception))
+
+    def test_pool_scope_ref_unpaired_refused(self):
+        env = _Env("poolscopeghost")
+        record = _pool_record(
+            scope_version_ref=f"scope:{ML}:{CYCLE}:v9")
+        specs = _specs_with_pool(env, record)
+        with self.assertRaises(CmdContractError) as caught:
+            env.register(specs=specs)
+        self.assertIn("BASELINE_POOL_SCOPE_UNPAIRED",
+                      str(caught.exception))
+
 
 
 if __name__ == "__main__":

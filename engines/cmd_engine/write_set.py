@@ -7019,7 +7019,27 @@ def _validate_baseline_cross_domain_pairing(domain_specs,
     role_type) slot make the active-tenure read arbitrary.
     Both shapes are refused at registration.  The codes are
     SELF-CHOSEN (the frozen text carries no literal for a
-    registration pairing guard)."""
+    registration pairing guard).
+
+    Round-13 fix batch 9 (Mira pre-review 7897914853, the one
+    remaining must-fix of batch 8): the pairing guard now also
+    covers ACTIVE_POOL_T_MINUS_1 baseline segments.  Batch 8
+    closed the ghost shapes for SAME_DAY / FADE / ANNOTATION,
+    but a MAINLINE pool segment whose qualification_key
+    domain_id and identity_cycle_id named an identity no
+    Registry baseline record and no historical entry carries
+    still registered REGISTERED with a VERIFIED ACTIVE_POOL
+    envelope -- the same ghost-seeding shape, one domain over.
+    A MAINLINE baseline pool segment must now pair on all
+    three legs: (domain_id, identity_cycle_id) against the
+    Registry cycle set above, registry_identity_ref against
+    the Registry baseline domain it names, and
+    scope_version_ref against a Scope baseline record of the
+    same (mainline, cycle).  The three codes are SELF-CHOSEN.
+    Non-MAINLINE segments (the INDEPENDENT_TWO_BOARD path
+    names no mainline identity) and records too malformed to
+    carry a structured MAINLINE qualification_key are left to
+    the shape guards, exactly as before."""
     cycles = set()
     for record in domain_specs[
             "REGISTRY_LIVE_IDENTITY"].get("records") or []:
@@ -7074,6 +7094,62 @@ def _validate_baseline_cross_domain_pairing(domain_specs,
                 "records") or []:
             if isinstance(record, dict):
                 _require_paired(domain, record)
+    scope_keys = set()
+    for record in domain_specs[
+            "LIVE_SCOPE"].get("records") or []:
+        if isinstance(record, dict) and \
+                type(record.get("mainline_id")) is str and \
+                type(record.get("identity_cycle_id")) is str and \
+                type(record.get("scope_version")) is str:
+            scope_keys.add((record["mainline_id"],
+                            record["identity_cycle_id"],
+                            record["scope_version"]))
+    for record in domain_specs[
+            "ACTIVE_POOL_T_MINUS_1"].get("records") or []:
+        if not isinstance(record, dict):
+            continue
+        qkey = record.get("qualification_key")
+        if not isinstance(qkey, dict) or \
+                qkey.get("domain_type") != "MAINLINE":
+            continue
+        pair = (qkey.get("domain_id"),
+                record.get("identity_cycle_id"))
+        if pair not in cycles:
+            raise CmdContractError(
+                "BASELINE_POOL_IDENTITY_UNPAIRED:SS2.14:"
+                "an ACTIVE_POOL baseline record "
+                f"{record.get('qualification_segment_id')!r} "
+                f"names identity cycle {pair} through its "
+                "MAINLINE qualification_key domain_id and its "
+                "identity_cycle_id, which no Registry baseline "
+                "record and no historical identity entry "
+                "carries; the initialization fails closed")
+        registry_ref = record.get("registry_identity_ref")
+        if type(registry_ref) is not str or \
+                not registry_ref.startswith(
+                    "REGISTRY_LIVE_IDENTITY:") or \
+                not registry_ref.split(":", 1)[1].strip():
+            raise CmdContractError(
+                "BASELINE_POOL_REGISTRY_REF_UNPAIRED:SS2.14:"
+                "an ACTIVE_POOL baseline record "
+                f"{record.get('qualification_segment_id')!r} "
+                "carries registry_identity_ref "
+                f"{registry_ref!r}, which does not name the "
+                "REGISTRY_LIVE_IDENTITY baseline registered "
+                "by this initialization; the initialization "
+                "fails closed")
+        scope_key = (pair[0], pair[1],
+                     record.get("scope_version_ref"))
+        if scope_key not in scope_keys:
+            raise CmdContractError(
+                "BASELINE_POOL_SCOPE_UNPAIRED:SS2.14:"
+                "an ACTIVE_POOL baseline record "
+                f"{record.get('qualification_segment_id')!r} "
+                f"names scope_version_ref {scope_key[2]!r} "
+                f"for identity cycle {pair}, which no Scope "
+                "baseline record of that cycle carries; the "
+                "initialization fails closed")
+
 
 
 def _validate_registry_baseline(*, environment_kind, spec, scope_spec,
