@@ -4527,14 +4527,19 @@ def run_probe(schema: str, run_scope: str) -> dict:
     # 7865403430): the four residual groups of the sixth
     # pre-review.
     #   cmd-test-ml-t: baseline pool segment qseg7-base whose
-    #     entry_trade_date EQUALS the ledger admission date, so
-    #     exiting it and churning the same QualificationKey
-    #     twice on one day produces an exact entry-date tie
-    #     between the baseline segment and the ledger segment;
-    #     the re-admission's previous segment must be the
-    #     LEDGER segment under the one tie rule both the
-    #     derivation context and the ADMIT planner read
-    #     (group 1).
+    #     entry_trade_date 2026-12-16 is strictly before the
+    #     initialization trade_date 2026-12-17 (SS2.10.2; the
+    #     round-7 original entry 2026-12-18, equal to the
+    #     admission date, was itself an illegal baseline once
+    #     the batch-11 B3-01 guard landed).  Exiting it and
+    #     churning the same QualificationKey twice on the
+    #     admission day produces TWO ledger segments with the
+    #     SAME entry date 2026-12-18; the re-admission's
+    #     previous segment must be the LATER-INSERTED ledger
+    #     segment under the one tie rule both the derivation
+    #     context and the ADMIT planner read (group 1; legal
+    #     construction ruled by Mira #15 comment 7901989902,
+    #     batch 12).
     #   Separator negatives: an ADMIT naming a stock_id with
     #     "|" and an ESTABLISH whose member set carries "|"
     #     both finalise BLOCKED at planning (group 4).
@@ -4637,8 +4642,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "qualification_segment_id": "qseg7-base",
         "previous_qualification_segment_id": None,
         "qualification_key": dict(_qkey7),
-        "entry_trade_date": "2026-12-18",
-        "admitted_trade_date": "2026-12-18",
+        "entry_trade_date": "2026-12-16",
+        "admitted_trade_date": "2026-12-16",
         "origin_attribution": "attr-fix7-base",
         "related_observation_ref": None,
         "scope_version_ref": _t_scope_version,
@@ -4702,7 +4707,8 @@ def run_probe(schema: str, run_scope: str) -> dict:
                     "dedicated fix7 environment initialized "
                     "(baseline Live identity cmd-test-ml-t with "
                     "one baseline pool segment qseg7-base whose "
-                    "entry date equals the admission date)"))
+                    "entry date 2026-12-16 is strictly before "
+                    "the initialization date 2026-12-17)"))
 
     def _latest_version7(domain):
         rows = store7.fetch_rows(
@@ -4998,11 +5004,11 @@ def run_probe(schema: str, run_scope: str) -> dict:
             ("exit_reason", "EXIT_RECOMMENDED_MA10_BREAK")),
         direct_ruling=True, target_identity_key="cmd-test-ml-t")
     assert out["state"] == "APPLIED", out
-    # Both exited segments now carry the key with the SAME
-    # entry_trade_date 2026-12-18: the baseline segment (seeded
-    # first) and the ledger segment (admitted and exited the
-    # same day).  The unified tie rule -- greatest entry date,
-    # last inserted wins -- must name the LEDGER segment in the
+    # The baseline segment (entry 2026-12-16) and the first
+    # ledger segment (admitted and exited on the command day,
+    # entry 2026-12-18) are both exited under the key.  The
+    # unified rule -- greatest entry date, last inserted wins
+    # -- must name the LEDGER segment (greatest entry) in the
     # derivation context AND in the planned body alike.
     out = chain7(
         command_id="cmd-f7-admit-2",
@@ -5035,13 +5041,76 @@ def run_probe(schema: str, run_scope: str) -> dict:
     assert _admit2_body7[
         "previous_qualification_segment_id"] == _seg7_ledger, \
         _admit2_body7
+    _seg7_ledger2 = _admit2_body7["qualification_segment_id"]
+    out = chain7(
+        command_id="cmd-f7-exit-ledger-2",
+        command_kind="EXIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-exit-ledger-2",
+            "EXIT_RECOMMENDED_MA10_BREAK", "M11", "8",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "8" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey7_str,
+                "target_qualification_segment_id": _seg7_ledger2}},
+        typed_payload=(
+            ("target_qualification_segment_id", _seg7_ledger2),
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("exit_reason", "EXIT_RECOMMENDED_MA10_BREAK")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    # Both ledger segments now carry the key with the SAME
+    # entry_trade_date 2026-12-18 (each admitted and exited on
+    # the same command day); the baseline segment's entry
+    # 2026-12-16 is strictly smaller.  The unified tie rule --
+    # greatest entry date, last inserted wins -- must name
+    # the SECOND ledger segment in the derivation context AND
+    # in the planned body alike.
+    out = chain7(
+        command_id="cmd-f7-admit-3",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        proposal_kwargs=system_proposal7(
+            "prop-f7-admit-3", "ADMISSION_PROPOSED", "M11", "9",
+            qualification_domain="MAINLINE"),
+        enqueue_kwargs={
+            "proposal_version": 1, "proposal_digest": "9" * 64,
+            "subject_key_parts": {
+                "qualification_key": _qkey7_str,
+                "previous_qualification_segment_id":
+                    _seg7_ledger2}},
+        typed_payload=(
+            ("stock_id", "000111.SZ"),
+            ("domain_type", "MAINLINE"),
+            ("domain_id", "cmd-test-ml-t"),
+            ("path_id", "PATH_GENE"),
+            ("identity_cycle_id", "cmd-test-ml-t:cycle-1"),
+            ("scope_version_ref", _t_scope_version),
+            ("registry_identity_ref", _registry_version7),
+            ("origin_attribution", "attr-fix7-admit-3")),
+        direct_ruling=True, target_identity_key="cmd-test-ml-t")
+    assert out["state"] == "APPLIED", out
+    _admit3_rows7 = [r for r in store7.fetch_rows(
+        "domain_event_ledger", {})
+        if r["command_id"] == "cmd-f7-admit-3"
+        and r["event_kind"] == "POOL_QUALIFICATION_RECORD"]
+    assert len(_admit3_rows7) == 1, _admit3_rows7
+    _admit3_body7 = _body_of(_admit3_rows7[0])
+    assert _admit3_body7[
+        "previous_qualification_segment_id"] == _seg7_ledger2, \
+        _admit3_body7
     results.append(("slice2-fix7-previous-tie-readmit", "OK",
-                    "same-day churn: baseline segment and ledger "
-                    "segment exited under one QualificationKey "
-                    "with equal entry dates; the re-admission "
-                    "applied and its previous segment is the "
-                    "LEDGER segment under the unified tie rule "
-                    "(group 1)"))
+                    "same-day churn: two ledger segments exited "
+                    "under one QualificationKey with equal entry "
+                    "dates 2026-12-18 (the baseline segment's "
+                    "entry 2026-12-16 is strictly smaller); the "
+                    "re-admission applied and its previous "
+                    "segment is the LATER-INSERTED ledger segment "
+                    "under the unified tie rule (group 1, legal "
+                    "construction per Mira 7901989902)"))
 
     # -- group 4: separator bans at planning --------------------
     out = chain7(
