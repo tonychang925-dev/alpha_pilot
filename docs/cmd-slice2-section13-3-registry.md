@@ -183,19 +183,24 @@
 - **夹具修正（如实登记）**：① `tests/unit/test_cmd_slice2_contracts.py` 三个批次 6 池形状测试补传 `business_date="2026-12-18"`——值守卫对 `business_date` 缺席 fail-closed 后，无日期上下文的旧调用形不再成立；夹具 entry 2026-12-17 严格小于 2026-12-18，三测试各自隔离缺陷（重复资格键／未生效／正例通过）不变。② 探针五处基线池夹具 entry／admitted 由 2026-12-17 改 2026-12-16（`_pool_dup`、`_pool_q6a`（含派生的 `_pool_q6b`／`_pool_q6c`）、`_seg_aaa`／`_seg_zzz`、`_seg6_base`；各自场景初始化 `trade_date` 均为 2026-12-17，隔离缺陷与排序陷阱不变，specs3 两段 entry 仍相等）。`_pool_flat`（闭集检查先于值守卫拒绝）未动。
 - **未决（待 Mira 裁定，本批未擅自处理）**：探针 fix7 环境基线段 `_seg7_base` 的 `entry_trade_date=2026-12-18` 按其场景设计（7865403430 组 1）等于该环境账本命令的 admission 日期——同日 churn 下与账本段形成 entry 日期平局、按统一平局规则取后插入的账本段为 previous；该日期与其初始化 `trade_date=2026-12-17` 结构性冲突（entry 须等于未来命令的 admission 日，恒大于初始化日，无日期平移可两全）。新守卫在该环境注册步以 `BASELINE_POOL_ENTRY_DATE_NOT_BEFORE_TRADE_DATE` 拒绝，探针自该步起未继续执行（fix7 后续步与读回本批未验，探针步数无新证据）。该场景的重构或守卫口径裁定超出本批定点范围，待 Mira 裁定；裁定前全量门控实测为 963 passed／117 skipped／567 subtests／2 failed（失败为探针该步与下方机器块陈旧两项），机器计数块因生成器对探针失败按其纪律拒绝盖章而未再生成，块内仍为批次 10 口径（head `da1a93777c7c…`、收集 1043；本批实测收集 1082）。
 
+## 第十三轮批次 12（批次 11 预审 7901989902 定点收尾）
+
+- **fix7 平局场景合法重构（已修，批次 11 未决项销账）**：Mira 裁定（7901989902）守卫不让步、场景重构——冻结 §2.10.2 明文 entry 须严格小于初始化 trade_date，fix7 基线段 `_seg7_base` 的 entry=2026-12-18 对初始化日 2026-12-17 本就是非法基线、正是 B3-01 缺口本身；且合法数据下基线段（entry 恒小于初始化日）与账本段（entry 恒为初始化后命令日）entry 平局不可达，该平局形无需保留。本批只改探针 `runtime/cmd_slice2_probe.py`：基线段 entry／admitted 改 2026-12-16（严格小于初始化日）；统一平局规则（entry 最大、后插入胜）改以同日账本双段平局合法构造覆盖——exit 基线段后 admit 第一账本段（entry 2026-12-18）→exit→admit 第二账本段（entry 同为 2026-12-18，其 previous 按最大 entry 胜出为第一账本段）→exit→再 admit，断言其 previous 为后插入的第二账本段（两账本段 entry 平局、后插入胜），派生上下文与规划体同读一规则。守卫生产代码未动、entry 序未放宽、平局断言未删；探针全程跑完（步数与 APPLIED／读回数见下方机器块与集成测试常量断言）。交付前逐场景自查：探针内其余基线池段 entry 均为 2026-12-16（严格小于各自初始化日 2026-12-17），`_pool_flat` 为闭集先行拒绝的蓄意负例（拒因不变）、非同类残留。
+- **机器计数块再生成（已办）**：探针转绿后按生成器自身流程（`runtime/cmd_slice2_doc_counts.py`，门控口径）重新生成下方机器块，`test_cmd_slice2_doc_counts` 转绿；全量门控亲跑零 failed（计数见机器块）。
+
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: da1a93777c7c8a799ed9778756bc7422cbcd4c3e
-generated_at: 2026-12-21T09:39:51+08:00
+head: 526e3054a219b6e8059e02761a416c1cd1484b84
+generated_at: 2026-12-21T13:12:43+08:00
 probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
-pytest_collected: 1043
-pytest_passed: 926
+pytest_collected: 1082
+pytest_passed: 965
 pytest_skipped: 117
 pytest_subtests: 567
-unittest_discover_tests: 1016
+unittest_discover_tests: 1055
 MACHINE-COUNTS-END -->
 
 - 历史口径（仅存档、非现行证据）：切片 2 首版回执（评论 7859996695）记 610 passed / 118 skipped / 551 subtests；其后一轮登记口径为 617 passed / 708 tests / 收集 735 项 / 探针 36 个步骤标签，该组数字已被 AP-CMD-S2-04 判为陈旧（36 标签与当时代码即已不符），不得再作现行数字引用。
