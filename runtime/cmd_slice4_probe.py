@@ -16,6 +16,16 @@ service layer (``cmd_controlled_entry_postgres``):
   (unauthenticated) caller is BLOCKED and lands with an all-NULL
   principal triple.
 
+  SS8.2 item 3 pairing (segment-1 fix, method A): the self report
+  lands the failure terminal in the same auditor transaction --
+  the paired result event bound by failure_audit_ref plus the
+  COMMAND_BLOCKED_TERMINAL queue event for the deterministic
+  rejection; a technical-failure report lands the FAILED terminal
+  with no queue event; a second report against an attempt already
+  terminal under another audit row rolls the whole package back
+  with zero residue; an authenticated report naming a nonexistent
+  attempt lands an ADMISSION_REJECTION instead of raising.
+
   ENV-18 landing (SS9.11 G03): the M12 consumer reader presenting
   a mechanically derived FORMAL environment binding against an
   ISOLATED-bound persisted section row is intercepted by the read
@@ -31,7 +41,7 @@ this probe is isolated live evidence only.
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -41,7 +51,7 @@ from source_adapters.market import cmd_domain_postgres as domain  # noqa: E402
 from source_adapters.market import cmd_identity_postgres as identity  # noqa: E402
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 9
+EXPECTED_PROBE_STEPS = 13
 
 DELIVERY_DB = "alphapilot_cmd_iso_slice4"
 DELIVERY_RUN_SCOPE = "cmd-slice4-delivery-20261222"
@@ -63,10 +73,54 @@ def _admin_faa(dbname: str, failed_audit_id: str):
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT failure_class, failure_code, principal_id, "
-                "principal_kind, attempt_id, attempt_kind FROM "
+                "principal_kind, attempt_id, attempt_kind, "
+                "failure_outcome, rollback_confirmed FROM "
                 "cmd_core.failed_attempt_audit_ledger "
                 "WHERE failed_audit_id = %s", (failed_audit_id,))
             return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def _admin_care_terminal(dbname: str, attempt_id: str):
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT attempt_result_event_id, result_status, "
+                "attempt_termination_kind, failure_audit_ref, "
+                "recorded_by_principal_id FROM "
+                "cmd_core.command_attempt_result_event_ledger "
+                "WHERE attempt_id = %s AND result_status IN "
+                "('SUCCEEDED', 'BLOCKED', 'FAILED')", (attempt_id,))
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def _admin_blocked_terminals(dbname: str, queue_version_id: str):
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT event_id, linked_record_ref FROM "
+                "cmd_core.queue_version_event_ledger "
+                "WHERE queue_version_id = %s AND event_kind = "
+                "'COMMAND_BLOCKED_TERMINAL'", (queue_version_id,))
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def _admin_faa_count_by_request(dbname: str, request_ref: str):
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM "
+                "cmd_core.failed_attempt_audit_ledger "
+                "WHERE request_ref = %s", (request_ref,))
+            return int(cur.fetchone()[0])
     finally:
         conn.close()
 
@@ -126,6 +180,32 @@ def run_probe(dbname: str = DELIVERY_DB,
                        fx.ids["draft_single_digest"])
     fx._insert_attempt("att-s4-0002", "cmd-iso-0001",
                        fx.ids["draft_single_digest"])
+    # att-s4-0003 carries a fixture-landed failure pair (audit row
+    # + blocked terminal) so the interface's whole-package rollback
+    # negative can run against an already-terminal attempt;
+    # att-s4-0004 is the technical-failure self-report target.
+    fx._insert_attempt("att-s4-0003", "cmd-iso-0001",
+                       fx.ids["draft_single_digest"])
+    fx._insert_failure_audit("faa-s4-0003", "att-s4-0003",
+                             "cmd-iso-0001")
+    fx._insert_blocked_result("care-s4-0003", "att-s4-0003",
+                              "cmd-iso-0001", "idem:att-s4-0003",
+                              "faa-s4-0003")
+    fx._insert_attempt("att-s4-0004", "cmd-iso-0001",
+                       fx.ids["draft_single_digest"])
+    # Queue approval chain for cmd-iso-0001's draft queue version,
+    # so the SS8.2 item-3 COMMAND_BLOCKED_TERMINAL release has a
+    # live OWNER_APPROVED head to terminate (same fixture chain
+    # shape as the slice-3 probe).
+    fx.insert_qve(fx.CDB, "qve-s4-chain-0001", "qv-iso-op-0001",
+                  "ENQUEUED_PENDING", now - timedelta(seconds=300))
+    fx.insert_qve(fx.AR, "qve-s4-chain-0002", "qv-iso-op-0001",
+                  "ANALYST_CONFIRMED",
+                  now - timedelta(seconds=240),
+                  "ANALYST_REVIEW", "ar-iso-0001")
+    fx.insert_qve(fx.OA, "qve-s4-chain-0003", "qv-iso-op-0001",
+                  "OWNER_APPROVED", now - timedelta(seconds=180),
+                  "OWNER_APPROVAL", "oa-iso-0001")
 
     # -- permission matrix + snapshot fixtures ---------------------------
     deployed_matrix = matrix.deploy_matrix(dbname)
@@ -154,6 +234,34 @@ def run_probe(dbname: str = DELIVERY_DB,
          f"own attempt att-s4-0001 landed EXECUTION_FAILURE row "
          f"{res_self.failed_audit_id} through the failure "
          f"auditor's session (readback {row})")
+
+    # -- PERM-38b: SS8.2 item 3 failure-terminal pairing -------------------
+    care_self = _admin_care_terminal(dbname, "att-s4-0001")
+    qve_self = _admin_blocked_terminals(dbname, "qv-iso-op-0001")
+    step("perm_38b_pair_terminal_landed",
+         res_self.attempt_result_event_id is not None
+         and care_self is not None
+         and care_self[0] == res_self.attempt_result_event_id
+         and care_self[1] == "BLOCKED"
+         and care_self[2] == "DETERMINISTIC_REJECTION"
+         and care_self[3] == res_self.failed_audit_id
+         and care_self[4] == entry.AUDITOR_PID
+         and row is not None and row[6] == "BLOCKED"
+         and row[7] is True
+         and len(qve_self) == 1
+         and qve_self[0][0] == res_self.queue_event_id
+         and qve_self[0][1] == res_self.attempt_result_event_id,
+         f"SS8.2 item 3 pairing (method A): the same auditor "
+         f"transaction landed the paired failure terminal "
+         f"{care_self} -- BLOCKED / DETERMINISTIC_REJECTION, "
+         f"failure_audit_ref bound to {res_self.failed_audit_id}, "
+         f"recorded_by the failure auditor; the audit row "
+         f"carries failure_outcome BLOCKED with "
+         f"rollback_confirmed from the report parameters; the "
+         f"queue topic was released by exactly one "
+         f"COMMAND_BLOCKED_TERMINAL {qve_self} linked to the "
+         f"paired terminal -- the attempt is terminal, not "
+         f"dangling")
 
     # -- PERM-38b: forged report blocked ----------------------------------
     res_forged = entry.report_execution_failure(
@@ -230,6 +338,94 @@ def run_probe(dbname: str = DELIVERY_DB,
          f"{res_unauth.failed_audit_id} with attempt_kind NONE "
          f"and an all-NULL principal triple (readback {row}) -- "
          f"no principal was forged")
+
+    # -- PERM-38b: technical failure lands the FAILED terminal -------------
+    res_tech = entry.report_execution_failure(
+        dbname, caller_pid=CE, attempt_id="att-s4-0004",
+        failure_code="TECHNICAL_FAILURE",
+        failure_detail_ref="detail:s4:technical-failure",
+        request_ref="req:s4:technical-failure-0001",
+        binding_digest=env, termination_kind="TECHNICAL_FAILURE",
+        rollback_confirmed=True)
+    row_tech = _admin_faa(dbname, res_tech.failed_audit_id)
+    care_tech = _admin_care_terminal(dbname, "att-s4-0004")
+    qve_after_tech = _admin_blocked_terminals(
+        dbname, "qv-iso-op-0001")
+    step("perm_38b_technical_failure_pair",
+         res_tech.status == "LANDED"
+         and res_tech.failure_outcome == "FAILED"
+         and res_tech.queue_event_id is None
+         and row_tech is not None
+         and row_tech[0] == "EXECUTION_FAILURE"
+         and row_tech[6] == "FAILED" and row_tech[7] is True
+         and care_tech is not None
+         and care_tech[0] == res_tech.attempt_result_event_id
+         and care_tech[1] == "FAILED"
+         and care_tech[2] == "TECHNICAL_FAILURE"
+         and care_tech[3] == res_tech.failed_audit_id
+         and care_tech[4] == entry.AUDITOR_PID
+         and len(qve_after_tech) == 1,
+         f"SS8.2 item 3 outcome derivation: a TECHNICAL_FAILURE "
+         f"report landed the FAILED terminal {care_tech} bound "
+         f"to audit row {res_tech.failed_audit_id} "
+         f"(failure_outcome FAILED, readback {row_tech}); no "
+         f"COMMAND_BLOCKED_TERMINAL was added for a technical "
+         f"fault (queue events still {qve_after_tech}) -- the "
+         f"outcome is no longer hardcoded BLOCKED")
+
+    # -- PERM-38b: conflicting terminal rolls the whole package back -------
+    rollback_sqlstate = None
+    try:
+        entry.report_execution_failure(
+            dbname, caller_pid=CE, attempt_id="att-s4-0003",
+            failure_code="TECHNICAL_FAILURE",
+            failure_detail_ref="detail:s4:rollback-negative",
+            request_ref="req:s4:rollback-negative-0001",
+            binding_digest=env, termination_kind="TECHNICAL_FAILURE",
+            rollback_confirmed=True)
+    except Exception as exc:  # noqa: BLE001 -- sqlstate asserted
+        rollback_sqlstate = getattr(exc, "pgcode", None)
+    residue = _admin_faa_count_by_request(
+        dbname, "req:s4:rollback-negative-0001")
+    care_fixture = _admin_care_terminal(dbname, "att-s4-0003")
+    step("perm_38b_pair_rollback_negative",
+         rollback_sqlstate == "23505" and residue == 0
+         and care_fixture is not None
+         and care_fixture[0] == "care-s4-0003"
+         and care_fixture[3] == "faa-s4-0003",
+         f"SS8.2 item 3 atomicity negative: reporting att-s4-0003, "
+         f"already terminal under fixture audit row faa-s4-0003, "
+         f"as a technical failure wrote the audit row first and "
+         f"then failed on the terminal uniqueness constraint "
+         f"(sqlstate {rollback_sqlstate}); the whole package "
+         f"rolled back -- zero audit rows carry the negative "
+         f"request ({residue}) and the fixture pair is intact "
+         f"({care_fixture}); no partial pair can dangle")
+
+    # -- PERM-38b: nonexistent attempt lands an admission rejection --------
+    res_missing = entry.report_execution_failure(
+        dbname, caller_pid=CE, attempt_id="att-s4-9999",
+        failure_code="DETERMINISTIC_REJECTION",
+        failure_detail_ref="detail:s4:attempt-not-found",
+        request_ref="req:s4:attempt-not-found-0001",
+        binding_digest=env)
+    row_missing = _admin_faa(dbname, res_missing.failed_audit_id)
+    step("perm_38b_attempt_not_found_rejection",
+         res_missing.status == "BLOCKED"
+         and res_missing.failure_code
+         == entry.ATTEMPT_NOT_FOUND_CODE
+         and row_missing is not None
+         and row_missing[0] == "ADMISSION_REJECTION"
+         and row_missing[1] == entry.ATTEMPT_NOT_FOUND_CODE
+         and row_missing[2] == CE and row_missing[4] is None
+         and row_missing[5] == "NONE",
+         f"S4-REG-04: an authenticated report naming the "
+         f"nonexistent attempt att-s4-9999 was BLOCKED and the "
+         f"rejection landed as ADMISSION_REJECTION "
+         f"{res_missing.failed_audit_id} with attempt_kind NONE "
+         f"and the measured caller as principal (readback "
+         f"{row_missing}) -- no silent exception, no binding to "
+         f"a nonexistent attempt")
 
     # -- ENV-18: read gate environment first criterion ---------------------
     conn = identity.role_connection(dbname, M12)
