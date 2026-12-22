@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.contracts.cmd import EnvironmentBinding, digest_of  # noqa: E402
 from source_adapters.market import cmd_identity_postgres as identity  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 32
+EXPECTED_PROBE_STEPS = 136
 
 REGISTRAR_PID = next(pid for kind, _, pid in identity.PRINCIPALS
                      if kind == identity.REGISTRAR_KIND)
@@ -971,7 +971,11 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
 
     care_bad1 = _expect_sqlstate(_care_executor_blocked, "executor BLOCKED care", "42501")
     care_bad2 = _expect_sqlstate(_care_cross_attempt, "cross-attempt care", "42501")
-    care_total = _admin_count("command_attempt_result_event_ledger")
+    # Scoped to the batch-2 fixture rows: merged delivery A adds
+    # its own auditor-terminal rows later in the run.
+    care_total = _admin_count(
+        "command_attempt_result_event_ledger",
+        "WHERE attempt_result_event_id LIKE 'care-iso-%%'")
     step("care_insert_guards",
          care_total == 4,
          f"care_insert_policy: executor writing BLOCKED refused "
@@ -1053,6 +1057,21 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             "owner_decision_event_ledger",
             "snapshot_production_attempt_ledger",
             "queue_version_event_ledger")}
+    # Merged delivery A adds its own attempt / decision-event
+    # fixture rows later in the run; the batch-2 chain counts stay
+    # scoped to the batch-2 fixture ids so probe reruns remain
+    # idempotent.
+    chain_counts["command_attempt_ledger"] = _admin_count(
+        "command_attempt_ledger", "WHERE attempt_id LIKE 'att-iso-%%'")
+    chain_counts["failed_attempt_audit_ledger"] = _admin_count(
+        "failed_attempt_audit_ledger",
+        "WHERE failed_audit_id LIKE 'faa-iso-%%'")
+    chain_counts["command_attempt_result_event_ledger"] =         _admin_count(
+            "command_attempt_result_event_ledger",
+            "WHERE attempt_result_event_id LIKE 'care-iso-%%'")
+    chain_counts["owner_decision_event_ledger"] = _admin_count(
+        "owner_decision_event_ledger",
+        "WHERE decision_event_id LIKE 'ode-iso-%%'")
     expected_chain = {
         "manual_proposal_ledger": 2, "proposal_registration": 5,
         "queue_version_registration": 5, "analyst_review_ledger": 1,
@@ -1074,6 +1093,1326 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"queue versions ({mp_qvr}/2); AUDIT_READER sees all "
          f"{car_qve}/10 queue events")
 
+
+    # -- merged delivery A (batches 3+4): SS8.6 matrix tables, the
+    # PERM-01a..48a / PERM-RLS-01..03 and ENV-01..18 live rows, and
+    # the SS8.1-8.5 audit chain, all against the real isolated DB.
+    from psycopg2.extras import Json as _Json
+
+    from source_adapters.market import cmd_matrix_postgres as matrix
+
+    deployed_matrix = matrix.deploy_matrix(dbname)
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM pg_policies "
+                "WHERE schemaname = 'cmd_core' "
+                "AND tablename = ANY(%s)",
+                (list(matrix.MATRIX_TABLES),))
+            matrix_core_policies = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM pg_policies "
+                "WHERE schemaname = 'cmd_iso'")
+            matrix_iso_policies = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+    step("matrix_deploy_counts",
+         deployed_matrix["tables"] == 33
+         and deployed_matrix["policies"] == 65
+         and matrix_core_policies == 63
+         and matrix_iso_policies == 2,
+         f"merged-A deploy: tables={deployed_matrix['tables']}/33 "
+         f"policies={deployed_matrix['policies']}/65 "
+         f"(cmd_core {matrix_core_policies}/63 on the 32 matrix "
+         f"tables, cmd_iso {matrix_iso_policies}/2); "
+         f"spre_insert_policy deliberately absent (delivery B, "
+         f"S3-REG-08) so spre INSERTs fail closed")
+
+    mfx = matrix.MatrixFixtures(dbname, binding)
+    mfx.build()
+    mfx.build_command_pair()
+    mfx.build_snapshots_and_events()
+    mfx.build_audit_chain()
+    CDB, AR, OA = mfx.CDB, mfx.AR, mfx.OA
+    CE, CFA, CSC = mfx.CE, mfx.CFA, mfx.CSC
+    CRA, CIA, CVR = mfx.CRA, mfx.CIA, mfx.CVR
+    CAR, M12, RWOP = mfx.CAR, mfx.M12, mfx.RWOP
+    SPP, MP, AI_OP, TEMP = mfx.SPP, mfx.MP, mfx.AI_OP, mfx.TEMP
+    REGISTRAR = seed.principal_id
+    env = binding.binding_digest
+    _now_dt = datetime.now(timezone.utc)
+
+    def _triple(pid, prefix):
+        return {
+            f"{prefix}_principal_id": pid,
+            f"{prefix}_principal_kind": matrix.KIND_OF_PID[pid],
+            f"{prefix}_verified_identity_ref":
+                identity.registration_id_for(pid),
+        }
+
+    def _faa_triple(pid):
+        return {
+            "principal_id": pid,
+            "principal_kind": matrix.KIND_OF_PID[pid],
+            "principal_verified_identity_ref":
+                identity.registration_id_for(pid),
+        }
+
+    def _count_where_as(pid, table, where, params):
+        conn = identity.role_connection(dbname, pid)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT count(*) FROM cmd_core.{table} "
+                    f"WHERE {where}", params)
+                return int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    def _neg(name, pid, table, row, key_col):
+        detail = _expect_sqlstate(
+            lambda: mfx.insert_row(pid, table, row), name, "42501")
+        landed = _admin_count(
+            table, f"WHERE {key_col} = %s", (row[key_col],))
+        step(name, landed == 0,
+             f"{detail}; zero rows landed in {table}")
+
+    def _mrow(table, **mutations):
+        row = mfx.row_for(table)
+        row.update(mutations)
+        return row
+
+    # FORMAL-environment binding digest over the same cluster /
+    # database / schema identity: the ENV rows present it and every
+    # verify function must refuse it for this ISOLATED chain.
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT system_identifier FROM pg_control_system()")
+            _sysid = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT oid FROM pg_database "
+                "WHERE datname = current_database()")
+            _dboid = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT oid FROM pg_namespace "
+                "WHERE nspname = 'cmd_core'")
+            _nsoid = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+    formal_env = EnvironmentBinding.derive(
+        _sysid, _dboid, _nsoid, "cmd_core", "FORMAL",
+        None).binding_digest
+
+    _Z = "0" * 64
+    TIR_ROW = {
+        "identity_registration_id": "perm-01a",
+        "principal_id": "perm_fake_01",
+        "principal_kind": "CMD_EXECUTOR",
+        "db_role_name": "u_cmd_iso_perm_fake_01",
+        "allowed_formal_history_domains": [],
+        "credential_binding_ref": "cred:iso:perm",
+        "identity_provider_ref": "idp:alphapilot-cmd-iso",
+        "verified_at": _now_dt,
+        "environment_scope": _Json({}),
+        "environment_binding_digest": env,
+        "registration_digest": _Z,
+    }
+    IRE_ROW = {
+        "revocation_event_id": "perm-02a",
+        "identity_registration_ref":
+            identity.registration_id_for(REGISTRAR),
+        "revoked_by_principal_id": "perm_fake_01",
+        "revoked_by_principal_kind": "CMD_IDENTITY_REGISTRAR",
+        "revoked_at": _now_dt,
+        "reason_ref": "reason:perm:02a",
+        "environment_binding_digest": env,
+        "revocation_digest": _Z,
+    }
+
+    def _prop_row(rid, source_kind, producer_pid):
+        return {
+            "registration_id": rid,
+            "environment_binding_digest": env,
+            "exact_proposal_key": _Json({
+                "producer_module_or_source":
+                    matrix.KIND_OF_PID[producer_pid],
+                "proposal_id": rid,
+                "pinned_version_ref": "v1"}),
+            "proposal_id": rid,
+            "proposal_kind": "MAINLINE_PROPOSAL",
+            "proposal_source_kind": source_kind,
+            "proposal_version": 1,
+            "proposal_digest": _Z,
+            "pinned_version_ref": "v1",
+            "producer_module": None,
+            **_triple(producer_pid, "producer"),
+            "original_trade_date": None,
+            "target_identity_key": None,
+            "resolved_command_kind": None,
+            "source_blocked_reason": None,
+            "registered_at": _now_dt,
+            "registration_digest": _Z,
+        }
+
+    MP_LEDGER_ROW = {
+        "manual_proposal_id": "perm-04a",
+        "environment_binding_digest": env,
+        "command_kind": "ESTABLISH_MAINLINE",
+        **_triple(CDB, "proposer"),
+        "physical_subject_ref": "subject:perm:04a",
+        "payload": _Json({}),
+        "payload_digest": _Z,
+        "evidence_refs": _Json([]),
+        "created_at": _now_dt,
+    }
+    QVR_ROW = {
+        "queue_version_id": "perm-06a",
+        "theme_id": None,
+        "environment_binding_digest": env,
+        "proposal_ref": "prop-iso-sys-0001",
+        "proposal_version": 1,
+        "proposal_digest": _Z,
+        "queue_generation": 1,
+        "registered_at": _now_dt,
+    }
+    REVIEW_ROW = {
+        "review_id": "perm-10",
+        "environment_binding_digest": env,
+        "proposal_ref": "prop-iso-sys-0001",
+        "proposal_version": 1,
+        "proposal_digest": _Z,
+        "review_decision": "CONFIRMED",
+        "review_evidence_refs": _Json([]),
+        **_triple(AR, "reviewer"),
+        "reviewed_at": _now_dt,
+        "review_digest": _Z,
+    }
+    DRAFT_ROW = {
+        "command_id": "perm-11a",
+        "command_group_id": None,
+        "command_kind": "ESTABLISH_MAINLINE",
+        "target_domain": "REGISTRY_LIVE_IDENTITY",
+        "target_identity_key": "mainline:perm",
+        "queue_version_id": "qv-iso-op-0001",
+        "proposal_ref": "prop-iso-sys-0001",
+        "proposal_version": 1,
+        "proposal_digest": _Z,
+        "group_proposal_ref": None,
+        "member_order": None,
+        "member_proposal_ref": None,
+        "environment_binding_digest": env,
+        "submission_idempotency_key": "submit:perm-11a",
+        **_triple(CE, "submitter"),
+        "payload": _Json({}),
+        "command_digest": _Z,
+        "draft_digest": _Z,
+        "created_at": _now_dt,
+    }
+    GROUP_ROW = {
+        "command_group_id": "perm-12",
+        "environment_binding_digest": env,
+        "group_proposal_ref": "gp-mx-0001",
+        "group_proposal_digest": _Z,
+        "member_command_ids": [],
+        "execution_order": [],
+        "member_item_digests": [],
+        **_triple(CE, "builder"),
+        "group_digest": _Z,
+        "created_at": _now_dt,
+    }
+    OA_ROW = {
+        "approval_id": "perm-13",
+        "command_id": "cmd-mx-audit-0001",
+        "command_group_id": None,
+        "approval_decision": "APPROVED",
+        "approval_purpose_kind": "INITIAL_APPROVAL",
+        "command_digest": _Z,
+        "approved_command_item_id": "item:perm:13",
+        "group_proposal_ref": None,
+        "group_digest": None,
+        "member_command_ids": None,
+        "companion_expectations": _Json([]),
+        "expected_parent_versions": _Json([]),
+        "readback_matrix": _Json([]),
+        "review_matrix": _Json([]),
+        "reviewer_principal_id": None,
+        "reviewer_principal_kind": None,
+        "review_ref": None,
+        "review_digest": None,
+        "review_mode": "ANALYST_REVIEWED",
+        "direct_ruling_basis_refs": _Json([]),
+        "direct_ruling_declaration": None,
+        "business_effective_date": _now_dt.date(),
+        **_triple(OA, "owner"),
+        "environment_binding_digest": env,
+        "approved_at": _now_dt,
+        "approval_digest": _Z,
+    }
+    ODE_ROW = {
+        "decision_event_id": "perm-14",
+        "approval_ref": "oa-iso-0001",
+        "command_id": "cmd-mx-audit-0001",
+        "command_digest": _Z,
+        "decision_kind": "WITHDRAW_BEFORE_EXECUTION",
+        **_triple(OA, "owner"),
+        "environment_binding_digest": env,
+        "reason_ref": "reason:perm:14",
+        "decided_at": _now_dt,
+        "decision_digest": _Z,
+    }
+    ATT_ROW = {
+        "attempt_id": "perm-21",
+        "group_attempt_id": None,
+        "command_group_id": None,
+        "command_id": "cmd-mx-audit-0001",
+        "execution_idempotency_key": "idem:perm-21",
+        "command_digest": _Z,
+        **_triple(CE, "executor"),
+        "environment_binding_digest": env,
+        "attempt_started_at": _now_dt,
+        "attempt_digest": _Z,
+    }
+
+    def _care_row(eid, attempt_id, command_id, idem, recorded_pid,
+                  result_status, termination, faa_ref, receipt_ref):
+        return {
+            "attempt_result_event_id": eid,
+            "attempt_id": attempt_id,
+            "group_attempt_id": None,
+            "command_group_id": None,
+            "command_id": command_id,
+            "execution_idempotency_key": idem,
+            "result_status": result_status,
+            "attempt_termination_kind": termination,
+            "failure_audit_ref": faa_ref,
+            "receipt_ref": receipt_ref,
+            **_triple(CE, "executor"),
+            **_triple(recorded_pid, "recorded_by"),
+            "environment_binding_digest": env,
+            "finished_at": _now_dt,
+            "result_digest": _Z,
+        }
+
+    def _spa_row(aid, kind, actor_pid):
+        return {
+            "production_attempt_id": aid,
+            "command_id": "cmd-iso-0001",
+            "command_group_id": None,
+            "command_digest": _Z,
+            "production_kind": kind,
+            "snapshot_domain": "REGISTRY_LIVE_IDENTITY",
+            "snapshot_version": "iso-v1",
+            "environment_binding_digest": env,
+            **_triple(actor_pid, "actor"),
+            "attempted_at": _now_dt,
+            "production_digest": _Z,
+        }
+
+    def _spre_row(eid, actor_pid, result_status):
+        return {
+            "production_result_event_id": eid,
+            "environment_binding_digest": env,
+            "production_attempt_id": "spa-iso-rw-0001",
+            "production_kind": "DERIVATION",
+            "manifest_digest": _Z,
+            "result_status": result_status,
+            "result_set_ref": None,
+            "failure_audit_ref": None,
+            **_triple(actor_pid, "actor"),
+            **_triple(actor_pid, "recorded_by"),
+            "finished_at": _now_dt,
+            "result_digest": _Z,
+        }
+
+    FAA_ROW_38A = {
+        "failed_audit_id": "perm-38a",
+        "attempt_id": "att-iso-0001",
+        "command_id": "cmd-iso-0001",
+        "attempt_kind": "COMMAND_ATTEMPT",
+        "failure_class": "EXECUTION_FAILURE",
+        "failure_code": "PERM_NEGATIVE",
+        "failure_outcome": "BLOCKED",
+        "failure_detail_ref": "detail:perm:38a",
+        "request_ref": None,
+        "production_manifest_ref": None,
+        "rollback_confirmed": True,
+        **_faa_triple(CE),
+        "environment_binding_digest": env,
+        "observed_at": _now_dt,
+        "audit_digest": _Z,
+    }
+    STOP_ROW = {
+        "stop_event_id": "perm-39",
+        "environment_binding_digest": env,
+        **_triple(CE, "controller"),
+        "stop_scope": "ENVIRONMENT_WRITE_PATH",
+        "target_domain": None,
+        "stop_reason": "PERM_NEGATIVE",
+        "failed_audit_ref": None,
+        "stopped_at": _now_dt,
+        "stop_digest": _Z,
+    }
+    SREL_ROW = {
+        "release_event_id": "perm-40",
+        "environment_binding_digest": env,
+        "stop_event_ref": "stop-mx-0001",
+        **_triple(CE, "controller"),
+        "release_reason_ref": "reason:perm:40",
+        "released_at": _now_dt,
+        "release_digest": _Z,
+    }
+    GREL_ROW = {
+        "reconciliation_event_id": "perm-48a",
+        "environment_binding_digest": env,
+        "command_group_id": "grp-iso-0001",
+        "group_digest": _Z,
+        "reconciliation_round_no": 9,
+        "round_step_seq": 1,
+        "reconciliation_event_kind": "RECONCILIATION_STARTED",
+        "checked_member_command_ids": _Json([]),
+        "applied_member_command_ids": _Json([]),
+        "non_applied_member_command_ids": _Json([]),
+        "stop_event_ref": None,
+        **_triple(CDB, "actor"),
+        "occurred_at": _now_dt,
+        "event_digest": _Z,
+    }
+
+    # PERM insert negatives (grant-level or RLS-level, all 42501
+    # with zero landed rows).  SELECT/UPDATE negatives and the two
+    # queue-event rows follow after this table.
+    _PERM_NEG = (
+        ("perm_01a", CE, "trusted_identity_registration", TIR_ROW,
+         "identity_registration_id"),
+        ("perm_02a", CE, "identity_revocation_event", IRE_ROW,
+         "revocation_event_id"),
+        ("perm_03a", AI_OP, "proposal_registration",
+         _prop_row("perm-03a", "SYSTEM", AI_OP), "registration_id"),
+        ("perm_03b", MP, "proposal_registration",
+         _prop_row("perm-03b", "MANUAL", SPP), "registration_id"),
+        ("perm_04a", CDB, "manual_proposal_ledger", MP_LEDGER_ROW,
+         "manual_proposal_id"),
+        ("perm_05", CE, "queue_theme_registration",
+         _mrow("queue_theme_registration", theme_id="perm-05"),
+         "theme_id"),
+        ("perm_06a", CE, "queue_version_registration", QVR_ROW,
+         "queue_version_id"),
+        ("perm_07", CDB, "queue_theme_assignment_event_ledger",
+         _mrow("queue_theme_assignment_event_ledger",
+               assignment_event_id="perm-07"), "assignment_event_id"),
+        ("perm_09", CDB, "queue_judgment_record",
+         _mrow("queue_judgment_record",
+               judgment_record_id="perm-09"), "judgment_record_id"),
+        ("perm_10", CE, "analyst_review_ledger", REVIEW_ROW,
+         "review_id"),
+        ("perm_11a", CE, "command_draft_ledger", DRAFT_ROW,
+         "command_id"),
+        ("perm_12", CE, "command_group_ledger", GROUP_ROW,
+         "command_group_id"),
+        ("perm_13", CDB, "owner_approval_ledger", OA_ROW,
+         "approval_id"),
+        ("perm_14", CE, "owner_decision_event_ledger", ODE_ROW,
+         "decision_event_id"),
+        ("perm_15", CE, "run_authorization_registration",
+         _mrow("run_authorization_registration",
+               authorization_id="perm-15"), "authorization_id"),
+        ("perm_16", CRA, "run_manifest_ledger",
+         _mrow("run_manifest_ledger", run_manifest_id="perm-16"),
+         "run_manifest_id"),
+        ("perm_17", CE, "initialization_authorization_registration",
+         _mrow("initialization_authorization_registration",
+               authorization_id="perm-17"), "authorization_id"),
+        ("perm_18", CIA, "initialization_manifest_ledger",
+         _mrow("initialization_manifest_ledger",
+               initialization_id="perm-18"), "initialization_id"),
+        ("perm_19", CE, "catchup_plan_ledger",
+         _mrow("catchup_plan_ledger", catchup_plan_id="perm-19"),
+         "catchup_plan_id"),
+        ("perm_20", AR, "catchup_registration_event_ledger",
+         _mrow("catchup_registration_event_ledger",
+               catchup_event_id="perm-20"), "catchup_event_id"),
+        ("perm_21", CDB, "command_attempt_ledger", ATT_ROW,
+         "attempt_id"),
+        ("perm_22a", CE, "command_attempt_result_event_ledger",
+         _care_row("perm-22a", "att-iso-0001", "cmd-iso-0001",
+                   "idem:att-iso-0001", CE, "BLOCKED",
+                   "DETERMINISTIC_REJECTION", "faa-iso-0001", None),
+         "attempt_result_event_id"),
+        ("perm_22b", CFA, "command_attempt_result_event_ledger",
+         _care_row("perm-22b", "att-iso-0001", "cmd-iso-0001",
+                   "idem:att-iso-0001", CFA, "SUCCEEDED",
+                   "NORMAL_COMPLETION", None, "receipt:perm:22b"),
+         "attempt_result_event_id"),
+        ("perm_23a", RWOP, "snapshot_production_attempt_ledger",
+         _spa_row("perm-23a", "DERIVATION", RWOP),
+         "production_attempt_id"),
+        ("perm_23b", CE, "snapshot_production_attempt_ledger",
+         _spa_row("perm-23b", "RW_OBSERVATION", CE),
+         "production_attempt_id"),
+        ("perm_24a", RWOP, "snapshot_production_result_event_ledger",
+         _spre_row("perm-24a", RWOP, "SUCCEEDED"),
+         "production_result_event_id"),
+        ("perm_24b", CFA, "snapshot_production_result_event_ledger",
+         _spre_row("perm-24b", CFA, "SUCCEEDED"),
+         "production_result_event_id"),
+        ("perm_25a", CDB, "snapshot_production_registration",
+         _mrow("snapshot_production_registration",
+               production_registration_id="perm-25a"),
+         "production_registration_id"),
+        ("perm_26", CDB, "snapshot_production_result_set_ledger",
+         _mrow("snapshot_production_result_set_ledger",
+               result_set_id="perm-26"), "result_set_id"),
+        ("perm_27", RWOP, "snapshot_production_audit_ledger",
+         _mrow("snapshot_production_audit_ledger",
+               production_audit_id="perm-27",
+               **_triple(RWOP, "actor")), "production_audit_id"),
+        ("perm_28a", CDB, "command_ledger",
+         _mrow("command_ledger", command_id="perm-28a",
+               execution_idempotency_key="f" * 64), "command_id"),
+        ("perm_29a", CDB, "domain_event_ledger",
+         _mrow("domain_event_ledger", domain_event_id="perm-29a"),
+         "domain_event_id"),
+        ("perm_30a", CDB, "active_pool_segment_projection",
+         _mrow("active_pool_segment_projection",
+               active_segment_id="perm-30a"), "active_segment_id"),
+        ("perm_31a", M12, "formal_history_snapshot",
+         _mrow("formal_history_snapshot",
+               snapshot_version="v-perm-31a"), "snapshot_version"),
+        ("perm_32a", CVR, "snapshot_version_registry",
+         _mrow("snapshot_version_registry",
+               registry_entry_id="perm-32a"), "registry_entry_id"),
+        ("perm_33", CDB, "publication_set_ledger",
+         _mrow("publication_set_ledger",
+               publication_set_id="perm-33"), "publication_set_id"),
+        ("perm_34", CDB, "cmd_manifest",
+         _mrow("cmd_manifest", manifest_id="perm-34"), "manifest_id"),
+        ("perm_35", CDB, "intermediate_state_registration",
+         _mrow("intermediate_state_registration",
+               intermediate_state_id="perm-35"),
+         "intermediate_state_id"),
+        ("perm_36", CDB, "intermediate_state_release_event",
+         _mrow("intermediate_state_release_event",
+               release_event_id="perm-36"), "release_event_id"),
+        ("perm_37", CDB, "command_audit_ledger",
+         _mrow("command_audit_ledger", audit_id="perm-37",
+               command_id="perm-37-cmd"), "audit_id"),
+        ("perm_38a", CE, "failed_attempt_audit_ledger", FAA_ROW_38A,
+         "failed_audit_id"),
+        ("perm_38b", CE, "command_attempt_result_event_ledger",
+         _care_row("perm-38b", "att-iso-0002", "cmd-iso-0002",
+                   "idem:att-iso-0002", CFA, "BLOCKED",
+                   "DETERMINISTIC_REJECTION", "faa-iso-0002", None),
+         "attempt_result_event_id"),
+        ("perm_39", CE, "stop_registry", STOP_ROW, "stop_event_id"),
+        ("perm_40", CE, "stop_release_event", SREL_ROW,
+         "release_event_id"),
+        ("perm_41", CDB, "applied_command_receipt",
+         _mrow("applied_command_receipt", receipt_id="perm-41"),
+         "receipt_id"),
+        ("perm_42", CE, "post_commit_readback_record",
+         _mrow("post_commit_readback_record", readback_id="perm-42",
+               production_result_set_ref="sprs-mx-perm42"),
+         "readback_id"),
+        ("perm_43", RWOP, "rw_observation_manifest_ledger",
+         _mrow("rw_observation_manifest_ledger",
+               rw_manifest_id="perm-43"), "rw_manifest_id"),
+        ("perm_44a", CE, "observation_snapshot",
+         _mrow("observation_snapshot",
+               snapshot_version="v-perm-44a"), "snapshot_version"),
+        ("perm_44b", RWOP, "formal_history_snapshot",
+         _mrow("formal_history_snapshot",
+               snapshot_version="v-perm-44b"), "snapshot_version"),
+        ("perm_45a", CE, "audit_access_record",
+         _mrow("audit_access_record", audit_id="perm-45a"),
+         "audit_id"),
+        ("perm_46b", TEMP, "queue_theme_registration",
+         _mrow("queue_theme_registration", theme_id="perm-46b"),
+         "theme_id"),
+        ("perm_47a", AR, "group_proposal_registration",
+         _mrow("group_proposal_registration",
+               group_proposal_id="perm-47a"), "group_proposal_id"),
+        ("perm_48a", CDB, "group_reconciliation_event_ledger",
+         GREL_ROW, "reconciliation_event_id"),
+        ("perm_rls_02", CE, "queue_theme_assignment_event_ledger",
+         _mrow("queue_theme_assignment_event_ledger",
+               assignment_event_id="perm-rls-02"),
+         "assignment_event_id"),
+        ("perm_rls_03", CDB, "catchup_registration_event_ledger",
+         _mrow("catchup_registration_event_ledger",
+               catchup_event_id="perm-rls-03",
+               event_kind="WITHDRAWN",
+               reason_code="CATCHUP_WITHDRAWN_BY_OWNER"),
+         "catchup_event_id"),
+    )
+    for _name, _pid, _table, _row, _key in _PERM_NEG:
+        _neg(_name, _pid, _table, _row, _key)
+
+    # PERM read/update negatives and the two queue-event rows.
+    def _neg_select(name, pid, table):
+        detail = _expect_sqlstate(
+            lambda: _count_as(dbname, pid, table), name, "42501")
+        step(name, True, f"{detail}; zero direct read on {table}")
+
+    _neg_select("perm_01b", AI_OP, "trusted_identity_registration")
+    _neg_select("perm_02b", AI_OP, "identity_revocation_event")
+    _neg_select("perm_04b", AI_OP, "manual_proposal_ledger")
+    _neg_select("perm_11b", AI_OP, "command_draft_ledger")
+    _neg_select("perm_25b", RWOP, "snapshot_production_registration")
+    _neg_select("perm_30b", RWOP, "active_pool_segment_projection")
+    _neg_select("perm_45b", CDB, "audit_access_record")
+
+    def _neg_update(name, pid, sql, params):
+        def _do():
+            conn = identity.role_connection(dbname, pid)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
+                conn.commit()
+            finally:
+                conn.close()
+        detail = _expect_sqlstate(_do, name, "42501")
+        step(name, True, f"{detail}; update refused")
+
+    _neg_update(
+        "perm_06b", CDB,
+        "UPDATE cmd_core.queue_version_registration "
+        "SET queue_generation = 99 WHERE queue_version_id = %s",
+        ("qv-iso-op-0001",))
+    _neg_update(
+        "perm_28b", CE,
+        "UPDATE cmd_core.command_ledger SET command_kind = %s "
+        "WHERE command_id = %s",
+        ("PERM_TAMPER", "cmd-mx-audit-0001"))
+    _neg_update(
+        "perm_45c", M12,
+        "UPDATE cmd_core.audit_access_record "
+        "SET auth_decision = %s WHERE audit_id = %s",
+        ("PERM_TAMPER", "aar-mx-0001"))
+
+    def _qve_neg(name, writer, event_id, event_kind, **kw):
+        detail = _expect_sqlstate(
+            lambda: fx.insert_qve(writer, event_id, "qv-iso-op-0001",
+                                  event_kind, _now_dt, **kw),
+            name, "42501")
+        landed = _admin_count(
+            "queue_version_event_ledger",
+            "WHERE event_id = %s", (event_id,))
+        step(name, landed == 0,
+             f"{detail}; zero rows landed in "
+             f"queue_version_event_ledger")
+
+    _qve_neg("perm_08", CFA, "perm-08", "COMMAND_APPLIED")
+    _qve_neg("perm_rls_01", CDB, "perm-rls-01", "OWNER_APPROVED",
+             linked_kind="OWNER_APPROVAL", linked_ref="oa-iso-0001")
+
+    # Domain-visibility rows (SS13.12.2 29b/31b/32b).  PERM-29b/31b
+    # carry a literal precondition that does not exist on this
+    # chain (M12_CONSUMER_READER holds the full eight-domain
+    # allocation, S3-REG-05), so the equivalent same-mechanism form
+    # runs against CMD_DRAFT_BUILDER (allocation exactly
+    # {OBSERVATION_POOL_T_MINUS_1}); PERM-32b is literal
+    # (CMD_VERSION_READER allocation is empty).  S3-REG-13.
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT allowed_formal_history_domains "
+                "FROM cmd_core.trusted_identity_registration "
+                "WHERE principal_id = %s", (M12,))
+            m12_domains = list(cur.fetchone()[0])
+    finally:
+        conn.close()
+    anno_admin = _admin_count(
+        "domain_event_ledger",
+        "WHERE snapshot_domain = 'FORMAL_ANNOTATION'")
+    anno_cdb = _count_where_as(
+        CDB, "domain_event_ledger",
+        "snapshot_domain = 'FORMAL_ANNOTATION'", ())
+    step("perm_29b",
+         anno_admin == 1 and anno_cdb == 0
+         and "FORMAL_ANNOTATION" in m12_domains
+         and "LIVE_SCOPE" in m12_domains,
+         f"PERM-29b equivalent form (S3-REG-13): the design's "
+         f"literal precondition is absent - M12's registered "
+         f"allocation contains FORMAL_ANNOTATION and LIVE_SCOPE "
+         f"({sorted(m12_domains)}); CMD_DRAFT_BUILDER (allocation "
+         f"exactly the observation domain) sees 0/{anno_admin} "
+         f"FORMAL_ANNOTATION domain events")
+    live_admin = _admin_count(
+        "formal_history_snapshot",
+        "WHERE snapshot_domain = 'LIVE_SCOPE'")
+    live_cdb = _count_where_as(
+        CDB, "formal_history_snapshot",
+        "snapshot_domain = 'LIVE_SCOPE'", ())
+    step("perm_31b",
+         live_admin >= 1 and live_cdb == 0,
+         f"PERM-31b equivalent form (S3-REG-13): CMD_DRAFT_BUILDER "
+         f"sees 0/{live_admin} LIVE_SCOPE formal-history snapshots "
+         f"through TPL-SEL-DOMAIN")
+    svr_admin = _admin_count(
+        "snapshot_version_registry",
+        "WHERE snapshot_domain = 'LIVE_SCOPE'")
+    svr_cvr = _count_where_as(
+        CVR, "snapshot_version_registry",
+        "snapshot_domain = 'LIVE_SCOPE'", ())
+    step("perm_32b",
+         svr_admin == 1 and svr_cvr == 0,
+         f"PERM-32b literal: CMD_VERSION_READER (empty allocation) "
+         f"sees 0/{svr_admin} LIVE_SCOPE version-registry rows")
+
+    def _neg_select_iso(name, pid):
+        def _do():
+            conn = identity.role_connection(dbname, pid)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT count(*) FROM "
+                        "cmd_iso.temp_asset_fixture")
+                    cur.fetchone()
+            finally:
+                conn.close()
+        detail = _expect_sqlstate(_do, name, "42501")
+        step(name, True,
+             f"{detail}; zero access to cmd_iso.temp_asset_fixture")
+
+    _neg_select_iso("perm_46a", CE)
+
+    # -- SS8.6 grant reconciliation over every matrix table --------
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT table_name, grantee, privilege_type "
+                "FROM information_schema.role_table_grants "
+                "WHERE table_schema = 'cmd_core' "
+                "AND grantee LIKE 'role\\_%'")
+            actual_grants = {
+                (r[0], r[1], r[2]) for r in cur.fetchall()}
+    finally:
+        conn.close()
+    expected_grants = set()
+    for _table, _readers, _writers in matrix._GRANTS:
+        for _kind in _readers:
+            expected_grants.add(
+                (_table, matrix.GROUP_OF_KIND[_kind], "SELECT"))
+        for _kind in _writers:
+            expected_grants.add(
+                (_table, matrix.GROUP_OF_KIND[_kind], "INSERT"))
+    expected_grants.add(
+        ("active_pool_segment_projection",
+         matrix.GROUP_OF_KIND["CMD_EXECUTOR"], "UPDATE"))
+    expected_grants.add(
+        ("active_pool_segment_projection",
+         matrix.GROUP_OF_KIND["CMD_EXECUTOR"], "DELETE"))
+    matrix_tables = set(matrix.MATRIX_TABLES)
+    actual_matrix = {
+        g for g in actual_grants if g[0] in matrix_tables}
+    step("matrix_grants_reconciled",
+         actual_matrix == expected_grants,
+         f"SS8.6 reconciliation over 32 matrix tables x 17 group "
+         f"roles: {len(actual_matrix)} grants present, "
+         f"{len(expected_grants)} expected, symmetric difference "
+         f"{sorted(actual_matrix ^ expected_grants)[:6]}; "
+         f"UPDATE/DELETE exist only on "
+         f"active_pool_segment_projection for CMD_EXECUTOR; "
+         f"TRUNCATE nowhere")
+
+    # SS8.6.2 hard isolation.
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            def _priv(role, obj, priv):
+                cur.execute(
+                    "SELECT has_table_privilege(%s, %s, %s)",
+                    (role, obj, priv))
+                return bool(cur.fetchone()[0])
+
+            ai_op = matrix.GROUP_OF_KIND["AI_OP"]
+            cfa_g = matrix.GROUP_OF_KIND["CMD_FAILURE_AUDITOR"]
+            temp_g = matrix.GROUP_OF_KIND["TEMP_ASSET_ASSEMBLER"]
+            iso_checks = {
+                "ai_op_no_tir": not _priv(
+                    ai_op, "cmd_core.trusted_identity_registration",
+                    "SELECT"),
+                "ai_op_no_ire": not _priv(
+                    ai_op, "cmd_core.identity_revocation_event",
+                    "SELECT"),
+                "ai_op_no_approval": not _priv(
+                    ai_op, "cmd_core.owner_approval_ledger", "SELECT"),
+                "ai_op_no_decision": not _priv(
+                    ai_op, "cmd_core.owner_decision_event_ledger",
+                    "SELECT"),
+                "ai_op_no_review": not _priv(
+                    ai_op, "cmd_core.analyst_review_ledger", "SELECT"),
+                "ai_op_no_formal_history": not _priv(
+                    ai_op, "cmd_core.formal_history_snapshot",
+                    "SELECT"),
+                "cfa_no_draft": not _priv(
+                    cfa_g, "cmd_core.command_draft_ledger", "SELECT"),
+                "cfa_no_group": not _priv(
+                    cfa_g, "cmd_core.command_group_ledger", "SELECT"),
+                "cfa_no_approval": not _priv(
+                    cfa_g, "cmd_core.owner_approval_ledger", "SELECT"),
+                "analyst_no_approval_insert": not _priv(
+                    matrix.GROUP_OF_KIND["ANALYST_REVIEWER"],
+                    "cmd_core.owner_approval_ledger", "INSERT"),
+                "builder_no_approval_insert": not _priv(
+                    matrix.GROUP_OF_KIND["CMD_DRAFT_BUILDER"],
+                    "cmd_core.owner_approval_ledger", "INSERT"),
+            }
+            cur.execute(
+                "SELECT has_schema_privilege(%s, 'cmd_core', "
+                "'USAGE')", (temp_g,))
+            iso_checks["temp_no_cmd_core_usage"] = not bool(
+                cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM "
+                "information_schema.role_table_grants "
+                "WHERE table_schema = 'cmd_core' AND grantee = %s",
+                (temp_g,))
+            iso_checks["temp_zero_cmd_core_grants"] = (
+                int(cur.fetchone()[0]) == 0)
+    finally:
+        conn.close()
+    step("section_862_hard_isolation",
+         all(iso_checks.values()),
+         f"SS8.6.2 hard isolation: {iso_checks}")
+
+    # -- ENV rows (SS13.12.3): every writer presents the FORMAL
+    # binding digest; each verify function refuses it and zero rows
+    # land.  Read forms call the verify functions directly.
+    def _env_neg(name, pid, table, row, key_col):
+        row = dict(row)
+        row["environment_binding_digest"] = formal_env
+        _neg(name, pid, table, row, key_col)
+
+    _env_neg("env_01", AI_OP, "proposal_registration",
+             _prop_row("env-01", "OP_OPINION", AI_OP),
+             "registration_id")
+    _env_neg("env_02", SPP, "proposal_registration",
+             _prop_row("env-02", "SYSTEM", SPP), "registration_id")
+    _env_neg("env_03", MP, "proposal_registration",
+             _prop_row("env-03", "MANUAL", MP), "registration_id")
+    _draft_env = dict(DRAFT_ROW)
+    _draft_env.update(command_id="env-04a",
+                      submission_idempotency_key="submit:env-04a",
+                      **_triple(CDB, "submitter"))
+    _env_neg("env_04a", CDB, "command_draft_ledger", _draft_env,
+             "command_id")
+    _env_neg("env_04b", CDB, "run_manifest_ledger",
+             _mrow("run_manifest_ledger", run_manifest_id="env-04b"),
+             "run_manifest_id")
+    _rev_env = dict(REVIEW_ROW)
+    _rev_env["review_id"] = "env-05"
+    _env_neg("env_05", AR, "analyst_review_ledger", _rev_env,
+             "review_id")
+    _oa_env = dict(OA_ROW)
+    _oa_env["approval_id"] = "env-06"
+    _env_neg("env_06", OA, "owner_approval_ledger", _oa_env,
+             "approval_id")
+    _att_env = dict(ATT_ROW)
+    _att_env.update(attempt_id="env-07",
+                    execution_idempotency_key="idem:env-07")
+    _env_neg("env_07", CE, "command_attempt_ledger", _att_env,
+             "attempt_id")
+    _tir_env = dict(TIR_ROW)
+    _tir_env.update(identity_registration_id="env-08",
+                    principal_id="env_fake_01",
+                    db_role_name="u_cmd_iso_env_fake_01")
+    _env_neg("env_08", REGISTRAR, "trusted_identity_registration",
+             _tir_env, "identity_registration_id")
+    _env_neg("env_11", CFA, "failed_attempt_audit_ledger",
+             dict(FAA_ROW_38A, failed_audit_id="env-11",
+                  **_faa_triple(CFA)), "failed_audit_id")
+    _stop_env = dict(STOP_ROW)
+    _stop_env.update(stop_event_id="env-12", **_triple(CSC,
+                                                       "controller"))
+    _env_neg("env_12", CSC, "stop_registry", _stop_env,
+             "stop_event_id")
+    _env_neg("env_13", CRA, "run_authorization_registration",
+             _mrow("run_authorization_registration",
+                   authorization_id="env-13"), "authorization_id")
+    _env_neg("env_14", CIA,
+             "initialization_authorization_registration",
+             _mrow("initialization_authorization_registration",
+                   authorization_id="env-14"), "authorization_id")
+    _env_neg("env_15b", M12, "post_commit_readback_record",
+             _mrow("post_commit_readback_record", readback_id="env-15b",
+                   production_result_set_ref="sprs-mx-env15b"),
+             "readback_id")
+    _env_neg("env_16", RWOP, "observation_snapshot",
+             _mrow("observation_snapshot",
+                   snapshot_version="v-mx-obs-env16"),
+             "snapshot_version")
+
+    car_formal = _verify_role_as(
+        dbname, CAR, formal_env, ["CMD_AUDIT_READER"])
+    car_iso = _verify_role_as(
+        dbname, CAR, env, ["CMD_AUDIT_READER"])
+    step("env_09", car_formal is False and car_iso is True,
+         f"ENV-09: CMD_AUDIT_READER verify under the FORMAL digest "
+         f"is {car_formal} (ISOLATED {car_iso}); zero formal reads "
+         f"are possible through the verify gate")
+    cvr_formal = _verify_role_as(
+        dbname, CVR, formal_env, ["CMD_VERSION_READER"])
+    cvr_iso = _verify_role_as(
+        dbname, CVR, env, ["CMD_VERSION_READER"])
+    step("env_10", cvr_formal is False and cvr_iso is True,
+         f"ENV-10: CMD_VERSION_READER verify under the FORMAL "
+         f"digest is {cvr_formal} (ISOLATED {cvr_iso})")
+
+    def _domain_read_as(pid, target_env, domain):
+        conn = identity.role_connection(dbname, pid)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT "
+                    "cmd_sec.verify_current_principal_domain_read"
+                    "(%s, %s, %s)",
+                    (target_env, domain,
+                     ["CMD_EXECUTOR", "CMD_AUDIT_READER"]))
+                return bool(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    step("env_15a",
+         _domain_read_as(M12, formal_env, "LIVE_SCOPE") is False
+         and _domain_read_as(M12, env, "LIVE_SCOPE") is True,
+         "ENV-15a: M12 domain read under the FORMAL digest is "
+         "refused at the environment conjunct before the domain "
+         "allocation is consulted; ISOLATED passes")
+
+    def _temp_core(name, sql):
+        def _do():
+            conn = identity.role_connection(dbname, TEMP)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                    cur.fetchall()
+            finally:
+                conn.close()
+        detail = _expect_sqlstate(_do, name, "42501")
+        step(name, True, f"{detail}; TEMP_ASSET_ASSEMBLER has no "
+                         f"path into cmd_core")
+
+    _temp_core("env_17a",
+               "INSERT INTO cmd_core.queue_theme_registration "
+               "(theme_id) VALUES ('env-17a')")
+    _temp_core("env_17b",
+               "SELECT count(*) FROM cmd_core.command_ledger")
+
+    formal_rows_seen = _count_where_as(
+        M12, "formal_history_snapshot",
+        "environment_binding_digest = %s", (formal_env,))
+    iso_live_seen = _count_where_as(
+        M12, "formal_history_snapshot",
+        "snapshot_domain = 'LIVE_SCOPE'", ())
+    step("env_18",
+         formal_rows_seen == 0 and iso_live_seen == 1
+         and _domain_read_as(M12, formal_env, "LIVE_SCOPE")
+         is False,
+         f"ENV-18 (DB-layer form, S3-REG-17): zero formal-"
+         f"environment rows are visible to M12 "
+         f"({formal_rows_seen}); its ISOLATED LIVE_SCOPE row is "
+         f"visible ({iso_live_seen}/1) and the domain-read verify "
+         f"refuses the FORMAL digest outright; the ST5/G03 read "
+         f"gate itself is engine-layer and lands in delivery B")
+
+    # -- audit chain (batch 4) --------------------------------------
+    import hashlib as _hashlib
+
+    def _fixture_hex(label):
+        return _hashlib.sha256(
+            ("cmd-slice3-fixture:" + label).encode("utf-8")
+        ).hexdigest()
+
+    pair_cmd = _admin_count(
+        "command_ledger", "WHERE command_id = %s",
+        ("cmd-mx-audit-0001",))
+    pair_audit = _admin_count(
+        "command_audit_ledger", "WHERE command_id = %s",
+        ("cmd-mx-audit-0001",))
+    step("audit_same_transaction_pair",
+         pair_cmd == 1 and pair_audit == 1,
+         f"SS8.1: CommandLedger row and its CommandAuditLedger row "
+         f"for cmd-mx-audit-0001 landed through one CMD_EXECUTOR "
+         f"transaction ({pair_cmd}/{pair_audit}); no commit "
+         f"receipt can exist without its audit row")
+
+    def _orphans_as(pid):
+        conn = identity.role_connection(dbname, pid)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT cl.command_id FROM "
+                    "cmd_core.command_ledger cl "
+                    "LEFT JOIN cmd_core.command_audit_ledger ca "
+                    "ON ca.command_id = cl.command_id "
+                    "WHERE ca.command_id IS NULL "
+                    "ORDER BY cl.command_id")
+                return [r[0] for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def _guard_blocked():
+        conn = _admin(dbname)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "cmd_core.stop_registry s WHERE "
+                    "s.environment_binding_digest = %s AND NOT "
+                    "EXISTS (SELECT 1 FROM "
+                    "cmd_core.stop_release_event r WHERE "
+                    "r.stop_event_ref = s.stop_event_id))",
+                    (env,))
+                return bool(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    orphans = _orphans_as(CAR)
+    stop_row = {
+        "stop_event_id": "stop-mx-0001",
+        "environment_binding_digest": env,
+        **_triple(CSC, "controller"),
+        "stop_scope": "ENVIRONMENT_WRITE_PATH",
+        "target_domain": None,
+        "stop_reason": "MISSING_COMMAND_AUDIT",
+        "failed_audit_ref": None,
+        "stopped_at": _now_dt,
+        "stop_digest": _fixture_hex("stop:mx:0001"),
+    }
+    if _admin_count("stop_registry",
+                    "WHERE stop_event_id = 'stop-mx-0001'") == 0:
+        mfx.insert_row(CSC, "stop_registry", stop_row)
+    guard_after_stop = _guard_blocked()
+    release_pre = _admin_count(
+        "stop_release_event",
+        "WHERE stop_event_ref = 'stop-mx-0001'") > 0
+    step("audit_missing_detected_stop_guard",
+         orphans == ["cmd-mx-orphan-0001"]
+         and guard_after_stop == (not release_pre),
+         f"SS8.3: the missing-audit sweep (run as CMD_AUDIT_READER "
+         f"through its read grants) finds exactly the orphan "
+         f"command {orphans}; CMD_STOP_CONTROLLER registered the "
+         f"ENVIRONMENT_WRITE_PATH stop and the admission guard "
+         f"predicate (SS4.5 step 5 / SS3.9.3, S3-REG-16) blocks "
+         f"while the stop is unreleased: blocked="
+         f"{guard_after_stop}, release already present from an "
+         f"earlier probe run={release_pre}")
+
+    release_row = {
+        "release_event_id": "srel-mx-0001",
+        "environment_binding_digest": env,
+        "stop_event_ref": "stop-mx-0001",
+        **_triple(CSC, "controller"),
+        "release_reason_ref": "reason:mx:orphan-reconciled",
+        "released_at": _now_dt,
+        "release_digest": _fixture_hex("srel:mx:0001"),
+    }
+    if _admin_count("stop_release_event",
+                    "WHERE release_event_id = 'srel-mx-0001'") == 0:
+        mfx.insert_row(CSC, "stop_release_event", release_row)
+    guard_after_release = _guard_blocked()
+
+    def _second_release():
+        row = dict(release_row)
+        row["release_event_id"] = "srel-mx-0002"
+        mfx.insert_row(CSC, "stop_release_event", row)
+
+    dup_detail = _expect_sqlstate(
+        _second_release, "second stop release", "23505")
+    step("audit_stop_release_clears_guard",
+         not guard_after_release,
+         f"SS8.3/SS8.4: the StopReleaseEvent cleared the guard "
+         f"({guard_after_release}); a second release for the same "
+         f"stop is refused ({dup_detail})")
+
+    def _stop_bad(name, scope, domain):
+        row = dict(stop_row)
+        row.update(stop_event_id=name, stop_scope=scope,
+                   target_domain=domain)
+        return _expect_sqlstate(
+            lambda: mfx.insert_row(CSC, "stop_registry", row),
+            name, "23514")
+
+    bad1 = _stop_bad("perm-stop-bad-1", "DOMAIN_WRITE_PATH", None)
+    bad2 = _stop_bad("perm-stop-bad-2", "ENVIRONMENT_WRITE_PATH",
+                     "LIVE_SCOPE")
+    step("audit_stop_scope_shape",
+         _admin_count("stop_registry",
+                      "WHERE stop_event_id LIKE 'perm-stop-bad-%%'")
+         == 0,
+         f"SS8.4 target-domain discipline is a DDL CHECK: "
+         f"DOMAIN_WRITE_PATH without a domain refused ({bad1}); "
+         f"ENVIRONMENT_WRITE_PATH carrying a domain refused "
+         f"({bad2}); zero rows landed")
+
+    faa_adm = {
+        "failed_audit_id": "faa-mx-adm-0001",
+        "attempt_id": None,
+        "command_id": None,
+        "attempt_kind": "NONE",
+        "failure_class": "ADMISSION_REJECTION",
+        "failure_code": "CALLER_NOT_AUTHORIZED",
+        "failure_outcome": "BLOCKED",
+        "failure_detail_ref": "detail:mx:admission",
+        "request_ref": "req:mx:admission-0001",
+        "production_manifest_ref": None,
+        "rollback_confirmed": True,
+        **_faa_triple(AI_OP),
+        "environment_binding_digest": env,
+        "observed_at": _now_dt,
+        "audit_digest": _fixture_hex("faa:mx:adm"),
+    }
+    if _admin_count("failed_attempt_audit_ledger",
+                    "WHERE failed_audit_id = 'faa-mx-adm-0001'") == 0:
+        mfx.insert_row(CFA, "failed_attempt_audit_ledger", faa_adm)
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT DISTINCT failure_class FROM "
+                "cmd_core.failed_attempt_audit_ledger")
+            faa_classes = {r[0] for r in cur.fetchall()}
+            cur.execute(
+                "SELECT count(*) FROM "
+                "cmd_core.failed_attempt_audit_ledger WHERE "
+                "failure_code IN ('OWNER_NOT_APPROVED', "
+                "'WITHDRAWN')")
+            owner_dressed = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM "
+                "cmd_core.owner_decision_event_ledger WHERE "
+                "decision_kind = 'WITHDRAW_BEFORE_EXECUTION' "
+                "AND command_id = 'cmd-mx-wd-0001'")
+            wd_in_ode = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+    step("audit_failure_entries_separated",
+         faa_classes == {"ADMISSION_REJECTION", "EXECUTION_FAILURE"}
+         and owner_dressed == 0 and wd_in_ode == 1,
+         f"SS8.2 entry separation: the auditor's independent "
+         f"transaction landed an ADMISSION_REJECTION row "
+         f"(classes now {sorted(faa_classes)}); owner outcomes "
+         f"never enter the failure ledger dressed as failures "
+         f"({owner_dressed}); the withdrawal lives in "
+         f"OwnerDecisionEventLedger ({wd_in_ode}/1)")
+
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM "
+                "cmd_core.failed_attempt_audit_ledger WHERE "
+                "failure_class NOT IN ('ADMISSION_REJECTION', "
+                "'EXECUTION_FAILURE') OR failure_outcome NOT IN "
+                "('BLOCKED', 'FAILED')")
+            bad_semantics = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM "
+                "cmd_core.command_attempt_result_event_ledger "
+                "WHERE result_status NOT IN ('SUCCEEDED', "
+                "'BLOCKED', 'FAILED', 'COMMIT_UNKNOWN')")
+            bad_care = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM "
+                "cmd_core.failed_attempt_audit_ledger WHERE "
+                "failure_code = 'NOT_EVALUABLE' OR "
+                "failure_outcome = 'NOT_EVALUABLE'")
+            not_eval = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+    step("audit_failure_semantics_closed_set",
+         bad_semantics == 0 and bad_care == 0 and not_eval == 0,
+         f"SS8.5: every failure-audit row sits inside the closed "
+         f"failure_class/failure_outcome sets (violations "
+         f"{bad_semantics}); every attempt-result row sits "
+         f"inside the closed result_status set (violations "
+         f"{bad_care}); NOT_EVALUABLE appears nowhere as a "
+         f"failure disposition ({not_eval}) - it stays a "
+         f"read-only judgment value")
+
+    def _faa_fractal(fid, attempt_id, command_id, code, request_ref):
+        fields = {
+            "attempt_id": attempt_id,
+            "attempt_kind": "COMMAND_ATTEMPT",
+            "command_id": command_id,
+            "environment_binding": env,
+            "failed_audit_id": fid,
+            "failure_class": "EXECUTION_FAILURE",
+            "failure_code": code,
+            "failure_detail_ref": f"fixture:fractal:{fid}",
+            "failure_outcome": "BLOCKED",
+            "observed_at": _now_dt,
+            "principal_id": CFA,
+            "principal_kind": "CMD_FAILURE_AUDITOR",
+            "principal_verified_identity_ref":
+                identity.registration_id_for(CFA),
+            "production_manifest_ref": None,
+            "request_ref": request_ref,
+            "rollback_confirmed": True,
+        }
+        row = {
+            "failed_audit_id": fid,
+            "attempt_id": attempt_id,
+            "command_id": command_id,
+            "attempt_kind": "COMMAND_ATTEMPT",
+            "failure_class": "EXECUTION_FAILURE",
+            "failure_code": code,
+            "failure_outcome": "BLOCKED",
+            "failure_detail_ref": f"fixture:fractal:{fid}",
+            "request_ref": request_ref,
+            "production_manifest_ref": None,
+            "rollback_confirmed": True,
+            **_faa_triple(CFA),
+            "environment_binding_digest": env,
+            "observed_at": _now_dt,
+            "audit_digest": digest_of("FailedAttemptAuditRecord",
+                                      fields),
+        }
+        if _admin_count(
+                "failed_attempt_audit_ledger",
+                "WHERE failed_audit_id = %s", (fid,)) == 0:
+            mfx.insert_row(CFA, "failed_attempt_audit_ledger", row)
+
+    def _care_terminal(eid, attempt_id, command_id, idem, faa_ref,
+                       termination):
+        row = _care_row(eid, attempt_id, command_id, idem, CFA,
+                        "BLOCKED", termination, faa_ref, None)
+        row["result_digest"] = _fixture_hex(f"care:{eid}")
+        if _admin_count(
+                "command_attempt_result_event_ledger",
+                "WHERE attempt_result_event_id = %s", (eid,)) == 0:
+            mfx.insert_row(
+                CFA, "command_attempt_result_event_ledger", row)
+
+    def _attempt_idem(attempt_id):
+        conn = _admin(dbname)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT execution_idempotency_key FROM "
+                    "cmd_core.command_attempt_ledger "
+                    "WHERE attempt_id = %s", (attempt_id,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    _faa_fractal("faa-mx-rev-0001", "att-mx-rev-0001",
+                 "cmd-mx-rev-0001", "IDENTITY_REVOKED_IN_LOCK", None)
+    _care_terminal("care-mx-rev-0001", "att-mx-rev-0001",
+                   "cmd-mx-rev-0001", _attempt_idem("att-mx-rev-0001"),
+                   "faa-mx-rev-0001", "DETERMINISTIC_REJECTION")
+    rev_rows = (
+        _admin_count("failed_attempt_audit_ledger",
+                     "WHERE failed_audit_id = 'faa-mx-rev-0001'"),
+        _admin_count("command_attempt_result_event_ledger",
+                     "WHERE attempt_result_event_id = "
+                     "'care-mx-rev-0001'"),
+        _admin_count("identity_revocation_event"))
+    step("audit_exception_revoked_in_lock",
+         rev_rows == (1, 1, rev_rows[2]) and rev_rows[2] >= 1,
+         f"SS8.2 controlled exception 1 (DB-layer form, "
+         f"S3-REG-19): the attempt whose executor identity was "
+         f"revoked inside the lock (revocation events present: "
+         f"{rev_rows[2]}) closes with the auditor-measured "
+         f"principal triple on both rows - failure audit "
+         f"{rev_rows[0]}/1 (IDENTITY_REVOKED_IN_LOCK) and the "
+         f"BLOCKED / DETERMINISTIC_REJECTION terminal "
+         f"{rev_rows[1]}/1 written by CMD_FAILURE_AUDITOR alone")
+
+    _faa_fractal("faa-mx-wd-0001", "att-mx-wd-0001",
+                 "cmd-mx-wd-0001",
+                 "WITHDRAWN_BEFORE_COMMIT_RECONCILED", None)
+    _care_terminal("care-mx-wd-0001", "att-mx-wd-0001",
+                   "cmd-mx-wd-0001", _attempt_idem("att-mx-wd-0001"),
+                   "faa-mx-wd-0001", "WITHDRAWN_BEFORE_COMMIT")
+    cbt_total = _admin_count(
+        "queue_version_event_ledger",
+        "WHERE event_kind = 'COMMAND_BLOCKED_TERMINAL'")
+    wd_rows = (
+        _admin_count("failed_attempt_audit_ledger",
+                     "WHERE failed_audit_id = 'faa-mx-wd-0001'"),
+        _admin_count("command_attempt_result_event_ledger",
+                     "WHERE attempt_result_event_id = "
+                     "'care-mx-wd-0001'"))
+    step("audit_exception_withdrawn_reconciled",
+         wd_rows == (1, 1) and cbt_total == 1,
+         f"SS8.2 controlled exception 2: the withdrawn-before-"
+         f"commit attempt reconciles through the auditor "
+         f"({wd_rows[0]}/1 failure audit "
+         f"WITHDRAWN_BEFORE_COMMIT_RECONCILED, {wd_rows[1]}/1 "
+         f"BLOCKED / WITHDRAWN_BEFORE_COMMIT terminal) and no "
+         f"COMMAND_BLOCKED_TERMINAL queue event is written for "
+         f"it (chain total stays {cbt_total}/1 from the batch-2 "
+         f"command-blocked chain)")
+
+    _none_fields = {
+        "attempt_id": None,
+        "attempt_kind": "NONE",
+        "command_id": "cmd-mx-noatt-0001",
+        "environment_binding": env,
+        "failed_audit_id": "faa-mx-none-0001",
+        "failure_class": "EXECUTION_FAILURE",
+        "failure_code": "GROUP_PARTIAL_RECONCILE_NO_ATTEMPT",
+        "failure_detail_ref": "fixture:fractal:faa-mx-none-0001",
+        "failure_outcome": "BLOCKED",
+        "observed_at": _now_dt,
+        "principal_id": CFA,
+        "principal_kind": "CMD_FAILURE_AUDITOR",
+        "principal_verified_identity_ref":
+            identity.registration_id_for(CFA),
+        "production_manifest_ref": None,
+        "request_ref": "req:mx:noatt-0001",
+        "rollback_confirmed": True,
+    }
+    _none_row = {
+        "failed_audit_id": "faa-mx-none-0001",
+        "attempt_id": None,
+        "command_id": "cmd-mx-noatt-0001",
+        "attempt_kind": "NONE",
+        "failure_class": "EXECUTION_FAILURE",
+        "failure_code": "GROUP_PARTIAL_RECONCILE_NO_ATTEMPT",
+        "failure_outcome": "BLOCKED",
+        "failure_detail_ref": "fixture:fractal:faa-mx-none-0001",
+        "request_ref": "req:mx:noatt-0001",
+        "production_manifest_ref": None,
+        "rollback_confirmed": True,
+        **_faa_triple(CFA),
+        "environment_binding_digest": env,
+        "observed_at": _now_dt,
+        "audit_digest": digest_of("FailedAttemptAuditRecord",
+                                  _none_fields),
+    }
+    if _admin_count("failed_attempt_audit_ledger",
+                    "WHERE failed_audit_id = 'faa-mx-none-0001'") == 0:
+        mfx.insert_row(CFA, "failed_attempt_audit_ledger", _none_row)
+
+    def _none_dup():
+        row = dict(_none_row)
+        row["failed_audit_id"] = "faa-mx-none-0002"
+        mfx.insert_row(CFA, "failed_attempt_audit_ledger", row)
+
+    none_dup_detail = _expect_sqlstate(
+        _none_dup, "duplicate no-attempt fractal", "23505")
+    none_landed = _admin_count(
+        "failed_attempt_audit_ledger",
+        "WHERE command_id = 'cmd-mx-noatt-0001'")
+    step("audit_exception_no_attempt_fractal",
+         none_landed == 1,
+         f"SS8.2 controlled exception 3 plus the SS8.2 no-attempt "
+         f"binding: the NONE fractal (attempt_id NULL, group "
+         f"member command with provably no attempt) landed "
+         f"exactly once ({none_landed}/1); the same "
+         f"(environment, command, failure_code, request_ref) "
+         f"four-tuple is refused on the partial unique index "
+         f"uq_faa_no_attempt_fractal ({none_dup_detail}, "
+         f"S3-REG-15)")
+
     # The function owner reads exactly the design's 14 tables.
     conn = _admin(dbname)
     try:
@@ -1093,19 +2432,26 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                 "('owner_approval_ledger'), "
                 "('analyst_review_ledger'), "
                 "('owner_decision_event_ledger'), "
-                "('snapshot_production_attempt_ledger')) "
+                "('snapshot_production_attempt_ledger'), "
+                "('formal_history_snapshot'), "
+                "('snapshot_version_registry'), "
+                "('domain_event_ledger'), "
+                "('observation_snapshot'), "
+                "('audit_access_record'), "
+                "('run_authorization_registration')) "
                 "AS v(table_name) WHERE has_table_privilege("
                 "'cmd_rls_func_owner', 'cmd_core.' || table_name, "
                 "'SELECT')")
             owner_tables = sorted(r[0] for r in cur.fetchall())
     finally:
         conn.close()
-    step("owner_reads_exactly_14",
-         len(owner_tables) == 14
+    step("owner_reads_exactly_20",
+         len(owner_tables) == 20
          and "snapshot_production_attempt_ledger" not in owner_tables,
          f"cmd_rls_func_owner holds SELECT on exactly "
-         f"{len(owner_tables)}/14 design tables (spa excluded: its "
-         f"item-1.12 policy has no owner branch)")
+         f"{len(owner_tables)}/20 design tables after merged "
+         f"delivery A (spa excluded: its item-1.12 policy has "
+         f"no owner branch)")
 
 
     step("public_counts_zero",
