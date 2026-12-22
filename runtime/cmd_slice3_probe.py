@@ -18,6 +18,17 @@ then runs the batch-1 live evidence steps:
   readback, revoked-principal rejection, duplicate revocation
   denial, and the alphapilot_m12 public 0/0/0 recheck.
 
+Merged delivery B (batches 5+6) closes the probe: the SS4.4.2
+item-6 spre_insert_policy live branches (producer SUCCEEDED /
+COMMIT_UNKNOWN, RW-producer SUCCEEDED, failure-auditor BLOCKED,
+five pinned negatives), the G14 behaviour leg (CMD-R11 ALLOWED /
+DENIED audit rows landing through the consumer's own session,
+CMD-R12b executor direct-write refusal, CMD-R12a's deterministic
+REVOKE INSERT fail-closed fixture), the CMD-A10 database-layer
+negative (unallocated version reader sees zero registry rows),
+and the A13 assembly (all 17 isolated principals logging in as
+themselves, SET ROLE refusal, session impersonation refusal).
+
 Every step runs against the real database with real login roles --
 no doubles anywhere in the chain.  Formal verdicts stay NOT_RUN;
 this probe is isolated live evidence only.
@@ -34,7 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.contracts.cmd import EnvironmentBinding, digest_of  # noqa: E402
 from source_adapters.market import cmd_identity_postgres as identity  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 136
+EXPECTED_PROBE_STEPS = 146
 
 REGISTRAR_PID = next(pid for kind, _, pid in identity.PRINCIPALS
                      if kind == identity.REGISTRAR_KIND)
@@ -1028,7 +1039,11 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         """,
         ("spa-iso-rw-0001", fx.ids["draft_single_digest"],
          binding.binding_digest, pid, kind, ref, "0" * 64))
-    spa_total = _admin_count("snapshot_production_attempt_ledger")
+    # Scoped to the batch-2 fixture rows: merged delivery B adds
+    # its own spa-b-* attempts later in the run.
+    spa_total = _admin_count(
+        "snapshot_production_attempt_ledger",
+        "WHERE production_attempt_id LIKE 'spa-iso-%%'")
     step("spa_prod_kind_fractals",
          spa_total == 2,
          f"TPL-INS-PROD-KIND: RW_OBSERVATION_PRODUCER writing a "
@@ -1057,10 +1072,10 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             "owner_decision_event_ledger",
             "snapshot_production_attempt_ledger",
             "queue_version_event_ledger")}
-    # Merged delivery A adds its own attempt / decision-event
-    # fixture rows later in the run; the batch-2 chain counts stay
-    # scoped to the batch-2 fixture ids so probe reruns remain
-    # idempotent.
+    # Merged deliveries A and B add their own attempt /
+    # decision-event / production-attempt fixture rows later in
+    # the run; the batch-2 chain counts stay scoped to the
+    # batch-2 fixture ids so probe reruns remain idempotent.
     chain_counts["command_attempt_ledger"] = _admin_count(
         "command_attempt_ledger", "WHERE attempt_id LIKE 'att-iso-%%'")
     chain_counts["failed_attempt_audit_ledger"] = _admin_count(
@@ -1072,6 +1087,10 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
     chain_counts["owner_decision_event_ledger"] = _admin_count(
         "owner_decision_event_ledger",
         "WHERE decision_event_id LIKE 'ode-iso-%%'")
+    chain_counts["snapshot_production_attempt_ledger"] = \
+        _admin_count(
+            "snapshot_production_attempt_ledger",
+            "WHERE production_attempt_id LIKE 'spa-iso-%%'")
     expected_chain = {
         "manual_proposal_ledger": 2, "proposal_registration": 5,
         "queue_version_registration": 5, "analyst_review_ledger": 1,
@@ -1119,15 +1138,15 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         conn.close()
     step("matrix_deploy_counts",
          deployed_matrix["tables"] == 33
-         and deployed_matrix["policies"] == 65
-         and matrix_core_policies == 63
+         and deployed_matrix["policies"] == 66
+         and matrix_core_policies == 64
          and matrix_iso_policies == 2,
-         f"merged-A deploy: tables={deployed_matrix['tables']}/33 "
-         f"policies={deployed_matrix['policies']}/65 "
-         f"(cmd_core {matrix_core_policies}/63 on the 32 matrix "
+         f"merged-A+B deploy: tables={deployed_matrix['tables']}/33 "
+         f"policies={deployed_matrix['policies']}/66 "
+         f"(cmd_core {matrix_core_policies}/64 on the 32 matrix "
          f"tables, cmd_iso {matrix_iso_policies}/2); "
-         f"spre_insert_policy deliberately absent (delivery B, "
-         f"S3-REG-08) so spre INSERTs fail closed")
+         f"spre_insert_policy (SS4.4.2 item 6) joined with merged "
+         f"delivery B (S3-REG-08)")
 
     mfx = matrix.MatrixFixtures(dbname, binding)
     mfx.build()
@@ -2412,6 +2431,410 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"four-tuple is refused on the partial unique index "
          f"uq_faa_no_attempt_fractal ({none_dup_detail}, "
          f"S3-REG-15)")
+
+    # -- merged delivery B (batches 5+6): SS4.4.2 item 6
+    # spre_insert_policy live branches, the G14 behaviour leg
+    # (CMD-R11 / R12a / R12b), the CMD-A10 database-layer
+    # negative, and the A13 full-chain assembly.  Every row is
+    # written through its design writer's own login session;
+    # negatives pin SQLSTATE 42501 and assert zero landing.
+    def _admin_value(sql, params=()):
+        conn = _admin(dbname)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+                return row[0] if row else None
+        finally:
+            conn.close()
+
+    # spre_insert_policy is deployed, with its three branches.
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT with_check FROM pg_policies "
+                "WHERE schemaname = 'cmd_core' "
+                "AND tablename = "
+                "'snapshot_production_result_event_ledger' "
+                "AND policyname = 'spre_insert_policy'")
+            spre_policy_rows = cur.fetchall()
+            cur.execute(
+                "SELECT count(*) FROM pg_policies "
+                "WHERE schemaname = 'cmd_core' "
+                "AND tablename = "
+                "'snapshot_production_result_event_ledger'")
+            spre_policy_total = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+    spre_check = spre_policy_rows[0][0] if spre_policy_rows else ""
+    step("spre_insert_policy_deployed",
+         len(spre_policy_rows) == 1 and spre_policy_total == 2
+         and "CMD_EXECUTOR" in spre_check
+         and "RW_OBSERVATION_PRODUCER" in spre_check
+         and "CMD_FAILURE_AUDITOR" in spre_check
+         and "COMMIT_UNKNOWN" in spre_check
+         and "PRODUCTION_ATTEMPT" in spre_check,
+         f"SS4.4.2 item 6 spre_insert_policy deployed verbatim "
+         f"next to the TPL-SEL-SELF-OR-ROLE select policy "
+         f"({spre_policy_total}/2 policies on the spre table); "
+         f"the WITH CHECK carries the executor and RW-producer "
+         f"branches (SUCCEEDED / COMMIT_UNKNOWN) and the "
+         f"failure-auditor branch over spa + faa "
+         f"(PRODUCTION_ATTEMPT)")
+
+    # Production attempts the spre branches bind (writer sessions).
+    _M1 = matrix._fixture_digest("b:spa-ce-0001")
+    _M2 = matrix._fixture_digest("b:spa-ce-0002")
+
+    def _spa_b_sql(aid, manifest):
+        pid, kind, ref = (CE, matrix.KIND_OF_PID[CE],
+                          identity.registration_id_for(CE))
+        return (
+            "INSERT INTO cmd_core."
+            "snapshot_production_attempt_ledger ("
+            "production_attempt_id, command_id, command_group_id, "
+            "command_digest, manifest_digest, production_kind, "
+            "snapshot_domain, snapshot_version, "
+            "environment_binding_digest, actor_principal_id, "
+            "actor_principal_kind, actor_verified_identity_ref, "
+            "attempted_at, production_digest) VALUES (%s, "
+            "'cmd-iso-0001', NULL, %s, %s, 'DERIVATION', "
+            "'REGISTRY_LIVE_IDENTITY', 'iso-v1', %s, %s, %s, %s, "
+            "now(), %s)",
+            (aid, _Z, manifest, env, pid, kind, ref, _Z))
+
+    for _aid, _manifest in (("spa-b-ce-0001", _M1),
+                            ("spa-b-ce-0002", _M2)):
+        _sql, _params = _spa_b_sql(_aid, _manifest)
+        fx._insert_if_absent(
+            CE, "snapshot_production_attempt_ledger",
+            "production_attempt_id", _aid, _sql, _params)
+
+    def _spre_b_row(eid, attempt_id, kind, manifest, status,
+                    result_set_ref, failure_ref, actor_pid,
+                    recorded_pid):
+        return {
+            "production_result_event_id": eid,
+            "environment_binding_digest": env,
+            "production_attempt_id": attempt_id,
+            "production_kind": kind,
+            "manifest_digest": manifest,
+            "result_status": status,
+            "result_set_ref": result_set_ref,
+            "failure_audit_ref": failure_ref,
+            **_triple(actor_pid, "actor"),
+            **_triple(recorded_pid, "recorded_by"),
+            "finished_at": _now_dt,
+            "result_digest": _Z,
+        }
+
+    rw_manifest = _admin_value(
+        "SELECT manifest_digest FROM cmd_core."
+        "snapshot_production_attempt_ledger "
+        "WHERE production_attempt_id = 'spa-iso-rw-0001'")
+    mfx._put(CE, "snapshot_production_result_event_ledger",
+             "production_result_event_id",
+             _spre_b_row("spre-b-0001", "spa-b-ce-0001",
+                         "DERIVATION", _M1, "SUCCEEDED",
+                         "sprs-b-0001", None, CE, CE))
+    mfx._put(CE, "snapshot_production_result_event_ledger",
+             "production_result_event_id",
+             _spre_b_row("spre-b-0003", "spa-b-ce-0001",
+                         "DERIVATION", _M1, "COMMIT_UNKNOWN",
+                         None, None, CE, CE))
+    mfx._put(RWOP, "snapshot_production_result_event_ledger",
+             "production_result_event_id",
+             _spre_b_row("spre-b-0002", "spa-iso-rw-0001",
+                         "RW_OBSERVATION", rw_manifest,
+                         "SUCCEEDED", "sprs-b-0002", None,
+                         RWOP, RWOP))
+    spre_producer_landed = _admin_count(
+        "snapshot_production_result_event_ledger",
+        "WHERE production_result_event_id IN "
+        "('spre-b-0001', 'spre-b-0002', 'spre-b-0003')")
+    step("spre_producer_branches_land",
+         spre_producer_landed == 3,
+         f"spre producer branches live: CMD_EXECUTOR SUCCEEDED "
+         f"and COMMIT_UNKNOWN over its DERIVATION attempt and "
+         f"RW_OBSERVATION_PRODUCER SUCCEEDED over its "
+         f"RW_OBSERVATION attempt landed through their own "
+         f"sessions ({spre_producer_landed}/3)")
+
+    # The auditor branch: a PRODUCTION_ATTEMPT failure audit by
+    # CMD_FAILURE_AUDITOR, then its BLOCKED result event binding
+    # the executor's attempt (actor = executor, recorded_by =
+    # auditor).
+    mfx._put(CFA, "failed_attempt_audit_ledger", "failed_audit_id", {
+        "failed_audit_id": "faa-b-0001",
+        "attempt_id": "spa-b-ce-0002",
+        "command_id": "cmd-iso-0001",
+        "attempt_kind": "PRODUCTION_ATTEMPT",
+        "failure_class": "EXECUTION_FAILURE",
+        "failure_code": "PRODUCTION_RESULT_REJECTED",
+        "failure_outcome": "BLOCKED",
+        "failure_detail_ref": "detail:b:spre-auditor",
+        "request_ref": None,
+        "production_manifest_ref": None,
+        "rollback_confirmed": True,
+        **_faa_triple(CFA),
+        "environment_binding_digest": env,
+        "observed_at": _now_dt,
+        "audit_digest": _Z,
+    })
+    mfx._put(CFA, "snapshot_production_result_event_ledger",
+             "production_result_event_id",
+             _spre_b_row("spre-b-0004", "spa-b-ce-0002",
+                         "DERIVATION", _M2, "BLOCKED",
+                         None, "faa-b-0001", CE, CFA))
+    spre_auditor_landed = _admin_count(
+        "snapshot_production_result_event_ledger",
+        "WHERE production_result_event_id = 'spre-b-0004'")
+    step("spre_auditor_branch_lands",
+         spre_auditor_landed == 1,
+         f"spre auditor branch live: CMD_FAILURE_AUDITOR landed "
+         f"the BLOCKED result event for the executor's "
+         f"DERIVATION attempt, bound to its PRODUCTION_ATTEMPT "
+         f"failure audit faa-b-0001 (rollback confirmed, "
+         f"manifest and actor triples matching the attempt)")
+
+    def _spre_neg(eid, writer, row):
+        detail = _expect_sqlstate(
+            lambda: mfx.insert_row(
+                writer,
+                "snapshot_production_result_event_ledger", row),
+            eid, "42501")
+        landed = _admin_count(
+            "snapshot_production_result_event_ledger",
+            "WHERE production_result_event_id = %s", (eid,))
+        return detail, landed
+
+    spre_neg_results = [
+        _spre_neg("spre-b-neg-1", CE, _spre_b_row(
+            "spre-b-neg-1", "spa-b-ce-0002", "DERIVATION", _M2,
+            "BLOCKED", None, "faa-b-0001", CE, CE)),
+        _spre_neg("spre-b-neg-2", CFA, _spre_b_row(
+            "spre-b-neg-2", "spa-b-ce-0001", "DERIVATION", _M1,
+            "SUCCEEDED", "sprs-b-neg-2", None, CFA, CFA)),
+        _spre_neg("spre-b-neg-3", RWOP, _spre_b_row(
+            "spre-b-neg-3", "spa-b-ce-0001", "DERIVATION", _M1,
+            "SUCCEEDED", "sprs-b-neg-3", None, RWOP, RWOP)),
+        _spre_neg("spre-b-neg-4", CE, _spre_b_row(
+            "spre-b-neg-4", "spa-b-ce-0001", "DERIVATION", _M1,
+            "SUCCEEDED", "sprs-b-neg-4", "faa-b-0001", CE, CE)),
+        _spre_neg("spre-b-neg-5", CFA, _spre_b_row(
+            "spre-b-neg-5", "spa-b-ce-0001", "DERIVATION", _M1,
+            "BLOCKED", None, "faa-b-0001", CE, CFA)),
+    ]
+    step("spre_negative_branches_blocked",
+         all(landed == 0 for _, landed in spre_neg_results),
+         f"spre negative branches all refused at 42501 with "
+         f"zero landing: executor writing BLOCKED "
+         f"({spre_neg_results[0][0]}); auditor writing "
+         f"SUCCEEDED ({spre_neg_results[1][0]}); RW producer "
+         f"writing a DERIVATION result "
+         f"({spre_neg_results[2][0]}); SUCCEEDED carrying a "
+         f"failure-audit ref ({spre_neg_results[3][0]}); "
+         f"auditor BLOCKED bound to another attempt's failure "
+         f"audit ({spre_neg_results[4][0]})")
+
+    # G14 behaviour leg (SS8.1.1 / SS9.11 G14): the consumer
+    # reader's own session writes the read-gate audit rows.
+    def _aar_b_row(aid, verified, declared, decision, deny, run):
+        return {
+            "audit_id": aid,
+            "environment_binding_digest": env,
+            "occurred_at": _now_dt,
+            "run_id": run,
+            "correlation_id": f"corr-{run}",
+            "verified_caller_principal_id": verified,
+            "declared_caller_id": declared,
+            "declared_producer_module": None,
+            "execution_mode": "READ_ONLY",
+            "operation_channel": "M12_READ_GATE",
+            "target_asset_key": "LIVE_SCOPE/v-mx-live-0001",
+            "auth_decision": decision,
+            "deny_reason_code": deny,
+        }
+
+    mfx._put(M12, "audit_access_record", "audit_id",
+             _aar_b_row("aar-b-0001", M12, M12, "ALLOWED", None,
+                        "run-b-0001"))
+    mfx._put(M12, "audit_access_record", "audit_id",
+             _aar_b_row("aar-b-0002", None, "unregistered-caller-b",
+                        "DENIED", "CALLER_NOT_REGISTERED",
+                        "run-b-0002"))
+    aar_landed = _admin_count(
+        "audit_access_record",
+        "WHERE audit_id IN ('aar-b-0001', 'aar-b-0002')")
+    aar_seen_by_auditor = _count_where_as(
+        CAR, "audit_access_record", "audit_id LIKE %s",
+        ("aar-b-%",))
+    step("g14_r11_allowed_denied_land",
+         aar_landed == 2 and aar_seen_by_auditor >= 2,
+         f"CMD-R11 / G14 live: M12_CONSUMER_READER wrote the "
+         f"ALLOWED audit row for its own verified session and "
+         f"the DENIED row for an unauthenticated caller "
+         f"(verified caller NULL, declared caller kept "
+         f"verbatim) through audit_access_record_insert_policy "
+         f"({aar_landed}/2 landed); CMD_AUDIT_READER reads "
+         f"them back ({aar_seen_by_auditor} visible)")
+
+    r12b_detail = _expect_sqlstate(
+        lambda: mfx.insert_row(
+            CE, "audit_access_record",
+            _aar_b_row("aar-b-neg-1", CE, CE, "ALLOWED", None,
+                       "run-b-neg-1")),
+        "CMD_EXECUTOR direct AuditAccessRecord write", "42501")
+    r12b_landed = _admin_count(
+        "audit_access_record", "WHERE audit_id = %s",
+        ("aar-b-neg-1",))
+    step("g14_r12b_executor_direct_write_blocked",
+         r12b_landed == 0,
+         f"CMD-R12b live: a non-consumer principal "
+         f"(CMD_EXECUTOR) writing AuditAccessRecord directly "
+         f"is refused by the SS8.6 privilege matrix "
+         f"({r12b_detail}); zero rows landed -- bypass writes "
+         f"are refused by the database and, per the SS8.1.1 "
+         f"scope note, do not enter this table")
+
+    # CMD-R12a: the design's own deterministic fixture -- the
+    # consumer group's INSERT privilege on audit_access_record
+    # is revoked, the G14 write then fails with a real
+    # insufficient_privilege, and the read is fail-closed (no
+    # audit row, no success).  The grant is restored inside
+    # the step and the restore is proven by a landing write.
+    m12_group = matrix.GROUP_OF_KIND["M12_CONSUMER_READER"]
+    r12a_before = _admin_count(
+        "audit_access_record", "WHERE audit_id = %s",
+        ("aar-b-0003",))
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"REVOKE INSERT ON cmd_core.audit_access_record "
+                f"FROM {m12_group}")
+        conn.commit()
+        try:
+            r12a_detail = _expect_sqlstate(
+                lambda: mfx.insert_row(
+                    M12, "audit_access_record",
+                    _aar_b_row("aar-b-0003", M12, M12, "ALLOWED",
+                               None, "run-b-0003")),
+                "G14 write with INSERT revoked", "42501")
+        finally:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"GRANT INSERT ON cmd_core.audit_access_record "
+                    f"TO {m12_group}")
+            conn.commit()
+    finally:
+        conn.close()
+    r12a_during = _admin_count(
+        "audit_access_record", "WHERE audit_id = %s",
+        ("aar-b-0003",))
+    mfx._put(M12, "audit_access_record", "audit_id",
+             _aar_b_row("aar-b-0003", M12, M12, "ALLOWED", None,
+                        "run-b-0003"))
+    r12a_after = _admin_count(
+        "audit_access_record", "WHERE audit_id = %s",
+        ("aar-b-0003",))
+    step("g14_r12a_revoke_insert_fail_closed",
+         r12a_during == r12a_before and r12a_after == 1,
+         f"CMD-R12a live: with INSERT on audit_access_record "
+         f"revoked from the consumer group (the SS13 "
+         f"deterministic fixture), the G14 write fails with a "
+         f"real database refusal ({r12a_detail}) and the "
+         f"revoked attempt lands nothing (row count unchanged "
+         f"at {r12a_during}) -- the read is fail-closed, never "
+         f"returned unaudited; the grant is restored inside "
+         f"the step and the same write then lands "
+         f"({r12a_after}/1)")
+
+    # CMD-A10, database layer: the version reader holds no
+    # domain allocation, so its version-list query over a
+    # populated registry returns zero rows (BLOCKED shape).
+    # The state-machine / controlled-entry body of CMD-A10
+    # belongs to slice 4 (registered as S3-REG-23); the DB
+    # mechanism coincides with PERM-32b, the acceptance row is
+    # assembled here on its own evidence.
+    a10_admin = _admin_count(
+        "snapshot_version_registry",
+        "WHERE snapshot_domain = %s", ("LIVE_SCOPE",))
+    a10_reader = _count_where_as(
+        CVR, "snapshot_version_registry",
+        "snapshot_domain = %s", ("LIVE_SCOPE",))
+    step("cmd_a10_version_reader_blocked",
+         a10_admin >= 1 and a10_reader == 0,
+         f"CMD-A10 database-layer negative: "
+         f"CMD_VERSION_READER, holding no allocation for the "
+         f"target domain, queries the version registry and "
+         f"sees {a10_reader}/{a10_admin} LIVE_SCOPE rows "
+         f"(TPL-SEL-DOMAIN via verify function (C)); the "
+         f"state-machine body of the row stays with slice 4 "
+         f"(S3-REG-23)")
+
+    # A13 assembly: every isolated principal logs in as itself
+    # and verifies against its own registration.
+    login_failures = []
+    for _kind, _group, _pid in identity.PRINCIPALS:
+        conn = identity.role_connection(dbname, _pid)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT session_user")
+                _session_user = cur.fetchone()[0]
+        finally:
+            conn.close()
+        if _session_user != identity.login_role_for(_pid):
+            login_failures.append(
+                f"{_pid}: session_user {_session_user}")
+        if not _verify_role_as(dbname, _pid, env, [_kind]):
+            login_failures.append(f"{_pid}: role verify false")
+    step("a13_full_chain_login_verify",
+         not login_failures
+         and len(identity.PRINCIPALS) == 17,
+         f"A13 assembly: all {len(identity.PRINCIPALS)} "
+         f"isolated principals connect through their own "
+         f"login roles (session_user = u_cmd_iso_<principal>) "
+         f"and verify against their own registrations via "
+         f"function (B); failures: {login_failures}")
+
+    def _set_role(pid, target_group):
+        conn = identity.role_connection(dbname, pid)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SET ROLE {target_group}")
+            conn.commit()
+        finally:
+            conn.close()
+
+    sr_detail_1 = _expect_sqlstate(
+        lambda: _set_role(CE, "role_cmd_failure_auditor"),
+        "executor SET ROLE auditor group", "42501")
+    sr_detail_2 = _expect_sqlstate(
+        lambda: _set_role(CDB, "role_cmd_executor"),
+        "draft builder SET ROLE executor group", "42501")
+    imp_detail = _expect_sqlstate(
+        lambda: mfx.insert_row(
+            M12, "audit_access_record",
+            _aar_b_row("aar-b-neg-2", CE, CE, "ALLOWED", None,
+                       "run-b-neg-2")),
+        "consumer session naming the executor as its verified "
+        "caller", "42501")
+    imp_landed = _admin_count(
+        "audit_access_record", "WHERE audit_id = %s",
+        ("aar-b-neg-2",))
+    step("a13_set_role_impersonation_blocked",
+         imp_landed == 0,
+         f"A13 assembly negatives: SET ROLE into a foreign "
+         f"group is refused for the executor ({sr_detail_1}) "
+         f"and for the draft builder ({sr_detail_2}); a "
+         f"consumer session naming another principal as its "
+         f"verified caller is refused by the G14 insert "
+         f"policy, whose verified-caller binding is derived "
+         f"from session_user ({imp_detail}); zero rows "
+         f"landed.  Proposal-side impersonation is covered "
+         f"by DB26b above")
 
     # The function owner reads exactly the design's 14 tables.
     conn = _admin(dbname)

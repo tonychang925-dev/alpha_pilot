@@ -372,6 +372,7 @@ _DDL = (
         command_id text NOT NULL,
         command_group_id text,
         command_digest text NOT NULL,
+        manifest_digest text,
         production_kind text NOT NULL,
         snapshot_domain text NOT NULL,
         snapshot_version text NOT NULL,

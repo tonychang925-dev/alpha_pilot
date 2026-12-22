@@ -20,11 +20,13 @@ Scope (frozen design v0.1.8, frozen contract v0.1; merged delivery A
   (environment_binding_digest, command_id, failure_code,
   request_ref) WHERE attempt_id IS NULL -- absent from the batch-2
   faa indexes, added here (registered as S3-REG-15);
-* spre_insert_policy is NOT created: SS4.4.2 item 6's
-  SnapshotProductionResultEventLedger INSERT policy stays with
-  merged delivery B per S3-REG-08; the table itself, its
-  TPL-SEL-SELF-OR-ROLE SELECT policy and its SS8.6 grants land
-  here, so every INSERT currently fails closed at RLS.
+* merged delivery B (original batch 5+6) adds SS4.4.2 item 6's
+  spre_insert_policy verbatim to this module's explicit-policy
+  list (in merged delivery A the table itself, its
+  TPL-SEL-SELF-OR-ROLE SELECT policy and its SS8.6 grants landed
+  here and every INSERT failed closed at RLS, per S3-REG-08);
+  delivery B also adds the spa manifest_digest physical column
+  the policy's auditor branch references (S3-REG-21).
 
 Physical-form notes (same precedents as batches 1-2): DTO
 ``environment_binding`` objects land as the
@@ -779,6 +781,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_faa_no_attempt_fractal
   WHERE attempt_id IS NULL AND command_id IS NOT NULL
 """
 
+# SS4.4.2 item 6's spre_insert_policy auditor branch reads
+# snapshot_production_attempt_ledger.manifest_digest, a column the
+# batch-2 physical DDL (built from the slice-1/2 audited shape)
+# does not carry.  Merged delivery B completes the physical
+# column (S3-REG-21, S3-REG-10/20 precedent): the column is added
+# here for databases deployed before delivery B, and pre-existing
+# fixture rows are backfilled from their command_digest -- the
+# digest of the manifest-bearing command each attempt carries.
+# The batch-2 DDL in cmd_domain_postgres.py grows the column as
+# well, so fresh databases are born complete and this backfill
+# only ever touches pre-delivery-B rows.
+_SPA_MANIFEST_SQL = (
+    """
+ALTER TABLE cmd_core.snapshot_production_attempt_ledger
+  ADD COLUMN IF NOT EXISTS manifest_digest text
+    """,
+    """
+UPDATE cmd_core.snapshot_production_attempt_ledger
+   SET manifest_digest = command_digest
+ WHERE manifest_digest IS NULL
+    """,
+)
+
 
 # ---------------------------------------------------------------------------
 # Policies.  Explicit SS4.4.2 SQL is embedded verbatim (item 4
@@ -1072,6 +1097,77 @@ CREATE POLICY run_authorization_registration_select_policy
               ARRAY['M12_CONSUMER_READER']
             ))
   )""",
+    # SS4.4.2 item 6: spre_insert_policy (verbatim; merged
+    # delivery B, S3-REG-08).  The auditor branch's EXISTS over
+    # snapshot_production_attempt_ledger references its
+    # manifest_digest column -- see _SPA_MANIFEST_SQL below
+    # (S3-REG-21).
+    """
+CREATE POLICY spre_insert_policy
+  ON cmd_core.snapshot_production_result_event_ledger
+  FOR INSERT
+  WITH CHECK (
+    (((snapshot_production_result_event_ledger.production_kind IN ('DERIVATION', 'INITIALIZATION')
+       AND cmd_sec.verify_current_principal(
+             snapshot_production_result_event_ledger.environment_binding_digest,
+             snapshot_production_result_event_ledger.recorded_by_principal_id,
+             snapshot_production_result_event_ledger.recorded_by_principal_kind,
+             snapshot_production_result_event_ledger.recorded_by_verified_identity_ref,
+             ARRAY['CMD_EXECUTOR']
+           ))
+      OR
+      (snapshot_production_result_event_ledger.production_kind = 'RW_OBSERVATION'
+       AND cmd_sec.verify_current_principal(
+             snapshot_production_result_event_ledger.environment_binding_digest,
+             snapshot_production_result_event_ledger.recorded_by_principal_id,
+             snapshot_production_result_event_ledger.recorded_by_principal_kind,
+             snapshot_production_result_event_ledger.recorded_by_verified_identity_ref,
+             ARRAY['RW_OBSERVATION_PRODUCER']
+           )))
+     AND snapshot_production_result_event_ledger.result_status IN ('SUCCEEDED', 'COMMIT_UNKNOWN')
+     AND snapshot_production_result_event_ledger.recorded_by_principal_id = snapshot_production_result_event_ledger.actor_principal_id
+     AND snapshot_production_result_event_ledger.recorded_by_principal_kind = snapshot_production_result_event_ledger.actor_principal_kind
+     AND snapshot_production_result_event_ledger.recorded_by_verified_identity_ref = snapshot_production_result_event_ledger.actor_verified_identity_ref
+     AND (
+       (snapshot_production_result_event_ledger.result_status = 'SUCCEEDED'
+         AND snapshot_production_result_event_ledger.result_set_ref IS NOT NULL
+         AND snapshot_production_result_event_ledger.failure_audit_ref IS NULL)
+       OR
+       (snapshot_production_result_event_ledger.result_status = 'COMMIT_UNKNOWN'
+         AND snapshot_production_result_event_ledger.result_set_ref IS NULL
+         AND snapshot_production_result_event_ledger.failure_audit_ref IS NULL)
+     ))
+    OR
+    (cmd_sec.verify_current_principal(
+       snapshot_production_result_event_ledger.environment_binding_digest,
+       snapshot_production_result_event_ledger.recorded_by_principal_id,
+       snapshot_production_result_event_ledger.recorded_by_principal_kind,
+       snapshot_production_result_event_ledger.recorded_by_verified_identity_ref,
+       ARRAY['CMD_FAILURE_AUDITOR']
+     )
+     AND snapshot_production_result_event_ledger.result_status IN ('BLOCKED', 'FAILED')
+     AND snapshot_production_result_event_ledger.result_set_ref IS NULL
+     AND snapshot_production_result_event_ledger.failure_audit_ref IS NOT NULL
+     AND EXISTS (
+       SELECT 1 FROM cmd_core.snapshot_production_attempt_ledger satt
+       WHERE satt.production_attempt_id = snapshot_production_result_event_ledger.production_attempt_id
+         AND satt.production_kind = snapshot_production_result_event_ledger.production_kind
+         AND satt.manifest_digest = snapshot_production_result_event_ledger.manifest_digest
+         AND satt.environment_binding_digest = snapshot_production_result_event_ledger.environment_binding_digest
+         AND satt.actor_principal_id = snapshot_production_result_event_ledger.actor_principal_id
+         AND satt.actor_principal_kind = snapshot_production_result_event_ledger.actor_principal_kind
+         AND satt.actor_verified_identity_ref = snapshot_production_result_event_ledger.actor_verified_identity_ref
+     )
+     AND EXISTS (
+       SELECT 1 FROM cmd_core.failed_attempt_audit_ledger faa
+       WHERE faa.failed_audit_id = snapshot_production_result_event_ledger.failure_audit_ref
+         AND faa.attempt_id = snapshot_production_result_event_ledger.production_attempt_id
+         AND faa.attempt_kind = 'PRODUCTION_ATTEMPT'
+         AND faa.environment_binding_digest = snapshot_production_result_event_ledger.environment_binding_digest
+         AND faa.rollback_confirmed IS TRUE
+         AND faa.failure_outcome = snapshot_production_result_event_ledger.result_status
+     ))
+  )""",
 )
 
 _TEMPLATE_POLICIES_SQL = (
@@ -1117,9 +1213,10 @@ _TEMPLATE_POLICIES_SQL = (
                   ("CMD_DRAFT_BUILDER", "CMD_INITIALIZATION_AUTHORIZER",
                    "CMD_EXECUTOR", "M12_CONSUMER_READER",
                    "CMD_AUDIT_READER")),
-    # snapshot_production_result_event_ledger: SELECT only in this
-    # delivery; spre_insert_policy stays with delivery B
-    # (S3-REG-08), so all INSERTs fail closed at RLS.
+    # snapshot_production_result_event_ledger: the SELECT policy
+    # lands here; spre_insert_policy (SS4.4.2 item 6 verbatim)
+    # joins _EXPLICIT_POLICIES_SQL with merged delivery B
+    # (S3-REG-08).
     _tpl_sel_self_or_role(
         "snapshot_production_result_event_ledger",
         ("CMD_EXECUTOR", "CMD_RUN_AUTHORIZER",
@@ -1395,6 +1492,8 @@ def deploy_matrix(dbname: str) -> dict:
             for statement in _DDL:
                 cur.execute(statement)
             cur.execute(_FAA_FRACTAL_INDEX_SQL)
+            for statement in _SPA_MANIFEST_SQL:
+                cur.execute(statement)
             for table in MATRIX_TABLES:
                 cur.execute(
                     f"ALTER TABLE cmd_core.{table} "
