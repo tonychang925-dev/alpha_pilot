@@ -40,11 +40,29 @@ REGISTRAR_PID = next(pid for kind, _, pid in identity.PRINCIPALS
                      if kind == identity.REGISTRAR_KIND)
 
 
-def _expect_error(fn, label: str) -> str:
+def _expect_sqlstate(fn, label: str, sqlstate: str) -> str:
+    """Run fn, requiring failure with exactly the given SQLSTATE.
+
+    Batch-2 fix round (Mira review comment 7938994408): the
+    predecessor helper accepted ANY exception, so a negative step
+    could report green without the mechanism under test ever
+    being reached -- the DB26b forge died in JSON parsing
+    (SQLSTATE 22P02) before the RLS policy judged it.  Every
+    negative step now pins the SQLSTATE of the mechanism it
+    verifies; a failure with the wrong code raises AssertionError
+    and fails the whole probe run instead of passing silently.
+    """
     try:
         fn()
     except Exception as exc:  # noqa: BLE001 - evidence step
-        return f"{label}: {type(exc).__name__}: {exc}".strip()
+        code = getattr(exc, "pgcode", None) or getattr(
+            exc, "sqlstate", None)
+        if code != sqlstate:
+            raise AssertionError(
+                f"{label}: expected SQLSTATE {sqlstate}, got "
+                f"{type(exc).__name__} (SQLSTATE {code}): {exc}")
+        return (f"{label}: {type(exc).__name__} "
+                f"(SQLSTATE {code}): {exc}").strip()
     raise AssertionError(f"{label}: expected an error, none raised")
 
 
@@ -343,7 +361,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    insert_detail = _expect_error(_bad_insert, "executor insert")
+    insert_detail = _expect_sqlstate(_bad_insert, "executor insert", "42501")
     after = _count_as(dbname, "cmd_audit_reader_01",
                       "trusted_identity_registration")
     step("non_registrar_insert_denied", after == before,
@@ -371,8 +389,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    update_detail = _expect_error(_bad_update, "registrar update")
-    delete_detail = _expect_error(_bad_delete, "registrar delete")
+    update_detail = _expect_sqlstate(_bad_update, "registrar update", "42501")
+    delete_detail = _expect_sqlstate(_bad_delete, "registrar delete", "42501")
     step("update_delete_denied", True,
          f"SS4.2 zero-mutable-fields enforced: {update_detail}; "
          f"{delete_detail}")
@@ -386,7 +404,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    set_role_detail = _expect_error(_bad_set_role, "set role")
+    set_role_detail = _expect_sqlstate(_bad_set_role, "set role", "42501")
     step("set_role_denied", True,
          f"SS4.4.2 ban on SET ROLE holds mechanically: "
          f"{set_role_detail}")
@@ -434,8 +452,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                     binding, fixture,
                     fixture.verified_at - timedelta(seconds=60),
                     "revocation-fixture:backdated-negative")
-            backdated_detail = _expect_error(_backdated,
-                                             "backdated revocation")
+            backdated_detail = _expect_sqlstate(_backdated, "backdated revocation", "42501")
             session.conn.rollback()
             revocation = session.revoke(
                 binding, fixture, datetime.now(timezone.utc),
@@ -480,8 +497,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                 binding, fixture, datetime.now(timezone.utc),
                 "revocation-fixture:duplicate-negative",
                 revocation_id="ire-iso-ai-op-revoked-fixture-01-dup")
-        duplicate_detail = _expect_error(_duplicate,
-                                         "duplicate revocation")
+        duplicate_detail = _expect_sqlstate(_duplicate, "duplicate revocation", "23505")
         session.conn.rollback()
         with session.conn.cursor() as cur:
             cur.execute(
@@ -665,7 +681,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                     "registration_digest) VALUES ("
                     "'pr-iso-forged-0001', %s, "
                     "'{\"producer_module_or_source\": \"MANUAL_PROPOSER\""
-                    "\", \"proposal_id\": \"mp-iso-0001\", "
+                    ", \"proposal_id\": \"mp-iso-0001\", "
                     "\"pinned_version_ref\": \"pin:mp-iso-0001\"}'"
                     "::jsonb, 'mp-iso-0001', 'ANNOTATE_MAINLINE', "
                     "'MANUAL', 1, %s, 'manual_proposer_01', "
@@ -686,8 +702,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    forge_detail = _expect_error(_db26b_forge, "db26b forge")
-    set_role_detail2 = _expect_error(_db26b_set_role, "db26b set role")
+    forge_detail = _expect_sqlstate(_db26b_forge, "db26b forge", "42501")
+    set_role_detail2 = _expect_sqlstate(_db26b_set_role, "db26b set role", "42501")
     pr_total = _count_as(dbname, "cmd_audit_reader_01",
                          "proposal_registration")
     step("db26b_impersonation_blocked",
@@ -739,7 +755,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             "SELECT cmd_sec.verify_group_exists(%s, 'grp-iso-0001', "
             "%s)", (binding.binding_digest, fx.ids["group_digest"]))
 
-    d_denied_detail = _expect_error(_d_denied, "function (D) grant")
+    d_denied_detail = _expect_sqlstate(_d_denied, "function (D) grant", "42501")
     step("function_d_group_exists",
          bool(d_ok) and not d_bad,
          f"function (D): executor verifies the group digest binding "
@@ -798,7 +814,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    cbt2_detail = _expect_error(_second_cbt, "second CBT")
+    cbt2_detail = _expect_sqlstate(_second_cbt, "second CBT", "42501")
     cbt_count = _admin_count(
         "queue_version_event_ledger",
         "WHERE queue_version_id = 'qv-iso-cbt-0001' "
@@ -855,7 +871,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    r2_forge_detail = _expect_error(_r2_forged, "forged R2 event")
+    r2_forge_detail = _expect_sqlstate(_r2_forged, "forged R2 event", "42501")
     step("function_f_r2_carrier",
          True,
          "function (F): OWNER_CONFIRMED_R2_FADE_CANDIDATE landed "
@@ -888,7 +904,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    wd_detail = _expect_error(_wd_foreign, "foreign withdrawal")
+    wd_detail = _expect_sqlstate(_wd_foreign, "foreign withdrawal", "42501")
     step("function_f_withdrawn_manual",
          True,
          "function (F): MANUAL_PROPOSER withdrew its own queue "
@@ -953,10 +969,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    care_bad1 = _expect_error(_care_executor_blocked,
-                              "executor BLOCKED care")
-    care_bad2 = _expect_error(_care_cross_attempt,
-                              "cross-attempt care")
+    care_bad1 = _expect_sqlstate(_care_executor_blocked, "executor BLOCKED care", "42501")
+    care_bad2 = _expect_sqlstate(_care_cross_attempt, "cross-attempt care", "42501")
     care_total = _admin_count("command_attempt_result_event_ledger")
     step("care_insert_guards",
          care_total == 4,
@@ -991,8 +1005,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         finally:
             conn.close()
 
-    spa_bad_detail = _expect_error(_spa_rwop_derivation,
-                                   "RWOP DERIVATION spa")
+    spa_bad_detail = _expect_sqlstate(_spa_rwop_derivation, "RWOP DERIVATION spa", "42501")
     pid, kind, ref = fx._triple(fx.RWOP)
     fx._insert_if_absent(
         fx.RWOP, "snapshot_production_attempt_ledger",
@@ -1023,8 +1036,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         _count_as(dbname, "cmd_failure_auditor_01",
                   "command_draft_ledger")
 
-    cfa_draft_detail = _expect_error(_cfa_read_drafts,
-                                     "auditor draft read")
+    cfa_draft_detail = _expect_sqlstate(_cfa_read_drafts, "auditor draft read", "42501")
     mp_qvr = _count_as(dbname, "manual_proposer_01",
                        "queue_version_registration")
     car_qve = _count_as(dbname, "cmd_audit_reader_01",

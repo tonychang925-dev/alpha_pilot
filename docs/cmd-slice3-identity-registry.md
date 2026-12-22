@@ -79,6 +79,14 @@
 - **S3-REG-11（ExactProposalKey 规范编码补登）**：`core/contracts/cmd.py` 的 `ExactProposalKey`（§10.2）原本未带 `_canonical_keys` / `as_fields`，`canonical_encode` 对其抛 `CmdContractError`，`digest_of("ProposalRegistration", ...)` 根本无法编码。本批按同文件 `ObjectKey` 的既有模式为其补登两成员（键序＝其三字段声明序：`producer_module_or_source`、`proposal_id`、`pinned_version_ref`），编码形为闭合 O-tag 对象。此为合同层补登、非语义变更，请 Mira/设计侧裁认。
 - **接线注记（非自选口径，备查）**：qve 诊断列沿切片 1 物理名 `held_diagnostics`（设计 §10.6 名为 `diagnostics`）；组批准行 `oa-iso-grp-0001` 的 `command_id` 取组 id 以避 `owner_approval_ledger` 的 `UNIQUE(env, command_id)` 与成员批准行冲突；`proposal_registration` 的 exact-key 形状 CHECK 出处为切片 1 已审计 DDL 与 §10.5 字段表；`uq_qve_command_blocked_terminal` 以 `IF NOT EXISTS` 幂等适配；设计 §4.4.2 内唯一索引经全文核对只有 `uq_qve_command_blocked_terminal` 一条，先前以为存在的两条 `proposal_registration` 唯一索引在设计原文中不存在，未自造。
 
+## 批次 2 修复轮（2026-12-22，Mira 预审评论 7938994408 定点打回一项）
+
+- **打回项**：DB26b 活体负例证据无效。探针伪填插入的 `exact_proposal_key` 字面量在 `MANUAL_PROPOSER` 后多一个引号（求值形为 `""`），插入在 JSON 解析期即以 `InvalidTextRepresentation`（SQLSTATE 22P02）失败、未到达 RLS 策略判定；`_expect_error` 接受任意异常，该步在未真正验证伪填被 RLS 拒绝时报绿，批次 2 回执「伪填被拒」与亲跑明细不符。认下属实。
+- **修复一（字面量）**：去掉多余引号；修复后字面量求值经 `json.loads` 验证合法，键集三字段与 §10.2 `ExactProposalKey` 一致（`producer_module_or_source`、`proposal_id`、`pinned_version_ref`）。
+- **修复二（断言收紧）**：`_expect_error` 废止，代以 `_expect_sqlstate(fn, label, sqlstate)`——异常 SQLSTATE 与所验机制不符即抛 `AssertionError`、整轮探针红，不再有任意异常充数。
+- **负例自查清单（16 处调用点，修复前先在 scratch 库逐项实测真实异常类型、再逐项钉码）**：钉 42501（`InsufficientPrivilege`，表权/RLS/函数 EXECUTE/SET ROLE 拒绝）共 15 处——executor insert、registrar update、registrar delete、set role（批次 1 步）、backdated revocation（RLS）、db26b forge（RLS）、db26b set role、function (D) grant（EXECUTE 权）、second CBT（RLS）、forged R2 event（RLS）、foreign withdrawal（RLS）、care executor BLOCKED（RLS）、care cross-attempt（RLS）、spa RWOP DERIVATION（RLS）、auditor draft read（表权）；钉 23505（`UniqueViolation`）1 处——duplicate revocation（`identity_revocation_event_identity_registration_ref_key`）。JSON 解析类错误（22P02）自此不得出现在任何机制验证负例中。
+- **修复后活体**：全新 scratch 库（`alphapilot_cmd_iso_b2fix2`）首跑与交付库双跑均 32/32 全绿；DB26b 伪填实测 `InsufficientPrivilege`（42501，`new row violates row-level security policy for table "proposal_registration"`），提案登记行 5/5 不变（零落盘）；生产代码零改动（本轮仅探针文件、登记文档与机器计数块）。
+
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
