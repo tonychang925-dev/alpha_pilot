@@ -523,9 +523,8 @@ def report_execution_failure(dbname: str, *, caller_pid: str,
                              attempt_id: str, failure_code: str,
                              failure_detail_ref: str,
                              request_ref: str, binding_digest: str,
-                             termination_kind: str =
-                             "DETERMINISTIC_REJECTION",
-                             rollback_confirmed: bool = True,
+                             termination_kind: str,
+                             rollback_confirmed: bool,
                              observed_at: datetime = None,
                              ) -> FailureReportResult:
     """The SS8.2 controlled failure-audit interface (PERM-38b body).
@@ -545,7 +544,10 @@ def report_execution_failure(dbname: str, *, caller_pid: str,
     pair: the EXECUTION_FAILURE audit row and the paired failure
     terminal, in one auditor transaction (see _land_failure_pair).
     Parameter contract (registered as S4-REG-05): termination_kind
-    is closed to DETERMINISTIC_REJECTION / TECHNICAL_FAILURE and
+    and rollback_confirmed are both required parameters with no
+    defaults -- omitting either is a call error, never a silent
+    assumption.  termination_kind is closed to
+    DETERMINISTIC_REJECTION / TECHNICAL_FAILURE and
     the failure outcome is derived from it mechanically;
     rollback_confirmed must be exactly True -- the caller reports
     a main transaction it measured as rolled back.  An unconfirmed

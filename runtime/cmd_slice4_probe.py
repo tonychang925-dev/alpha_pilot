@@ -223,7 +223,9 @@ def run_probe(dbname: str = DELIVERY_DB,
         dbname, caller_pid=CE, attempt_id="att-s4-0001",
         failure_code="DETERMINISTIC_REJECTION",
         failure_detail_ref="detail:s4:self-report",
-        request_ref="req:s4:self-report-0001", binding_digest=env)
+        request_ref="req:s4:self-report-0001", binding_digest=env,
+        termination_kind="DETERMINISTIC_REJECTION",
+        rollback_confirmed=True)
     row = _admin_faa(dbname, res_self.failed_audit_id)
     step("perm_38b_self_report_lands",
          res_self.status == "LANDED" and row is not None
@@ -257,7 +259,8 @@ def run_probe(dbname: str = DELIVERY_DB,
          f"failure_audit_ref bound to {res_self.failed_audit_id}, "
          f"recorded_by the failure auditor; the audit row "
          f"carries failure_outcome BLOCKED with "
-         f"rollback_confirmed from the report parameters; the "
+         f"rollback_confirmed=True explicitly passed in the "
+         f"report parameters; the "
          f"queue topic was released by exactly one "
          f"COMMAND_BLOCKED_TERMINAL {qve_self} linked to the "
          f"paired terminal -- the attempt is terminal, not "
@@ -268,7 +271,9 @@ def run_probe(dbname: str = DELIVERY_DB,
         dbname, caller_pid=CDB, attempt_id="att-s4-0002",
         failure_code="DETERMINISTIC_REJECTION",
         failure_detail_ref="detail:s4:forged-report",
-        request_ref="req:s4:forged-report-0001", binding_digest=env)
+        request_ref="req:s4:forged-report-0001", binding_digest=env,
+        termination_kind="DETERMINISTIC_REJECTION",
+        rollback_confirmed=True)
     row = _admin_faa(dbname, res_forged.failed_audit_id)
     conn = _admin(dbname)
     try:
@@ -324,7 +329,9 @@ def run_probe(dbname: str = DELIVERY_DB,
         failure_code="DETERMINISTIC_REJECTION",
         failure_detail_ref="detail:s4:unauthenticated-report",
         request_ref="req:s4:unauthenticated-0001",
-        binding_digest=env)
+        binding_digest=env,
+        termination_kind="DETERMINISTIC_REJECTION",
+        rollback_confirmed=True)
     row = _admin_faa(dbname, res_unauth.failed_audit_id)
     step("perm_38b_unauthenticated_blocked",
          res_unauth.status == "BLOCKED"
@@ -432,7 +439,9 @@ def run_probe(dbname: str = DELIVERY_DB,
         failure_code="DETERMINISTIC_REJECTION",
         failure_detail_ref="detail:s4:attempt-not-found",
         request_ref="req:s4:attempt-not-found-0001",
-        binding_digest=env)
+        binding_digest=env,
+        termination_kind="DETERMINISTIC_REJECTION",
+        rollback_confirmed=True)
     row_missing = _admin_faa(dbname, res_missing.failed_audit_id)
     step("perm_38b_attempt_not_found_rejection",
          res_missing.status == "BLOCKED"
