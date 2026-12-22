@@ -34,12 +34,16 @@ a HEAD-bound sibling database through the same code path).  The
 formal database alphapilot_m12 is never written; its public counts
 stay 0/0/0 and are re-verified after every run.
 
-Known design-text discrepancy, registered rather than silently
-resolved: SS4.3's prose says the principal_kind closed set has 17
-values, but the enumerated closed set in SS4.3 itself (and the group
-role list in SS4.4.2 item 2, and the SS4.6 isolated chain list)
-enumerates 18 values -- OP_OPINION and TEMP_ASSET_ASSEMBLER included.
-This module follows the enumerated lists verbatim.
+Principal-kind count, corrected in the batch-1 fix round (Mira
+pre-review of receipt 7936063366, comment 7936421405): the SS4.3
+enumeration itself lists exactly 17 values (design lines
+2484-2500), the SS4.4.2 item 2 group-role list has exactly 17
+groups, and neither the SS4.6 nor the SS13.2 isolated chain
+carries an OP_OPINION principal -- OP_OPINION is a
+proposal_source_kind (SS4.4.1) submitted by AI_OP, not a
+principal_kind.  The first batch-1 delivery mistakenly registered
+an 18th OP_OPINION principal; it has been deleted, and this
+module now follows the 17-value enumeration verbatim.
 
 One template instantiation gap, also registered: the closure matrix
 (SS4.4.2 item 8) labels the IdentityRevocationEvent insert policy
@@ -63,11 +67,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from core.contracts.cmd import (
+    DOMAIN_ORDER,
     CmdContractError,
     EnvironmentBinding,
     digest_of,
 )
-from core.contracts.m12 import SnapshotDomain
 
 # ---------------------------------------------------------------------------
 # Pinned connection facts (5434 drill cluster only; never the formal DB
@@ -89,9 +93,10 @@ PUBLIC_PREEXISTING = ("m12_assets", "m12_audit_records",
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
 # ---------------------------------------------------------------------------
-# SS4.3 principal_kind closed set (enumerated list verbatim; see the
-# module docstring for the 17-vs-18 prose discrepancy) and SS4.4.2
-# item 2 group roles.  principal_id values are the slice-3 isolated
+# SS4.3 principal_kind closed set (17 values, enumerated list
+# verbatim; see the module docstring for the fix-round correction)
+# and SS4.4.2 item 2 group roles (17 groups).  principal_id values
+# are the slice-3 isolated
 # chain's own registrations: one login role per principal_id, named
 # u_cmd_iso_<principal_id> per the SS4.4.2 u_cmd_<env>_<principal_id>
 # form with env tag "iso".
@@ -103,7 +108,6 @@ PRINCIPALS: tuple[tuple[str, str, str], ...] = (
     ("SYSTEM_PROPOSAL_PRODUCER", "role_system_proposal_producer",
      "system_proposal_producer_01"),
     ("MANUAL_PROPOSER", "role_manual_proposer", "manual_proposer_01"),
-    ("OP_OPINION", "role_op_opinion", "op_opinion_01"),
     ("TEMP_ASSET_ASSEMBLER", "role_temp_asset_assembler",
      "temp_asset_assembler_01"),
     ("CMD_DRAFT_BUILDER", "role_cmd_draft_builder", "cmd_draft_builder_01"),
@@ -133,15 +137,23 @@ REGISTRAR_KIND = "CMD_IDENTITY_REGISTRAR"
 
 # Revocation fixture (CMD-DB26d shape): a second AI_OP instance whose
 # registration exists only to be revoked as live evidence; the main
-# 18-principal chain is never sacrificed.
+# 17-principal chain is never sacrificed.
 FIXTURE_KIND = "AI_OP"
 FIXTURE_GROUP_ROLE = "role_ai_op"
 FIXTURE_PRINCIPAL_ID = "ai_op_revoked_fixture_01"
 
 OWNER_ROLES = ("cmd_table_owner", "cmd_rls_func_owner")
 
-_ALL_SNAPSHOT_DOMAINS = tuple(sorted(
-    (d for d in SnapshotDomain), key=lambda d: d.value))
+# SS1.4.1 SnapshotDomain: the design closes eight literal values
+# (DOMAIN_ORDER in core.contracts.cmd, in design order).  The frozen
+# M12 code enum (core/contracts/m12.py) still carries only the
+# first six; FORMAL_ANNOTATION and SAME_DAY_ROLE_AS_OF_T are the
+# Tony-approved (2026-12-17) CMD engineering domains with no M12
+# enum member yet -- the eight-vs-six difference is registered in
+# S3-REG-05.  Domain allocations below are therefore plain literal
+# strings, the same form the CMD ledgers store.
+DESIGN_DOMAINS = tuple(DOMAIN_ORDER)
+OBSERVATION_DOMAIN = "OBSERVATION_POOL_T_MINUS_1"
 
 
 def login_role_for(principal_id: str) -> str:
@@ -153,12 +165,28 @@ def registration_id_for(principal_id: str) -> str:
 
 
 def _allowed_domains_for(kind: str) -> tuple:
-    """SS4.3 formal-history read domains per kind, fail-closed: only
-    CMD_AUDIT_READER carries the full formal-history domain set (its
-    SS4.3 row grants all formal history through the G14 read gate);
-    every other kind registers an empty tuple."""
-    if kind == "CMD_AUDIT_READER":
-        return _ALL_SNAPSHOT_DOMAINS
+    """Formal-history domain allocations per kind, fixed dead for
+    this chain in the batch-1 fix round (registrations are
+    zero-mutable: a later allocation change goes through revocation
+    plus a fresh registration, never an update):
+
+    - M12_CONSUMER_READER: the full design set -- the seven formal
+      domains plus the observation pool (SS13.2: the test M12
+      reader carries the OBSERVATION allocation and covers the
+      formal seven domains and the observation pool; SS4.6 item 9);
+    - CMD_DRAFT_BUILDER: the observation domain only (SS8.6
+      ObservationSnapshot row: a reader holding the observation
+      domain allocation);
+    - CMD_AUDIT_READER: the full design set (batch-1 registered
+      choice: its SS4.3 row reads all formal history through the
+      G14 gate; the value set is now the design eight -- see
+      S3-REG-05 for the eight-vs-six registration);
+    - every other kind: the empty tuple, fail-closed (SS4.3:
+      per-domain allocations default to the empty set)."""
+    if kind in ("M12_CONSUMER_READER", "CMD_AUDIT_READER"):
+        return DESIGN_DOMAINS
+    if kind == "CMD_DRAFT_BUILDER":
+        return (OBSERVATION_DOMAIN,)
     return ()
 
 
@@ -216,7 +244,7 @@ CREATE TABLE IF NOT EXISTS cmd_core.trusted_identity_registration (
     principal_id text NOT NULL,
     principal_kind text NOT NULL,
     db_role_name text NOT NULL,
-    allowed_formal_history_domains jsonb NOT NULL,
+    allowed_formal_history_domains text[] NOT NULL,
     credential_binding_ref text NOT NULL,
     identity_provider_ref text NOT NULL,
     verified_at timestamptz NOT NULL,
@@ -226,8 +254,7 @@ CREATE TABLE IF NOT EXISTS cmd_core.trusted_identity_registration (
     UNIQUE (environment_binding_digest, principal_id),
     UNIQUE (environment_binding_digest, db_role_name),
     CHECK (registration_digest ~ '^[0-9a-f]{64}$'),
-    CHECK (environment_binding_digest ~ '^[0-9a-f]{64}$'),
-    CHECK (jsonb_typeof(allowed_formal_history_domains) = 'array')
+    CHECK (environment_binding_digest ~ '^[0-9a-f]{64}$')
 );
 ALTER TABLE cmd_core.trusted_identity_registration OWNER TO cmd_table_owner;
 
@@ -416,19 +443,62 @@ CREATE POLICY identity_revocation_event_insert_policy
 """
 
 
+# SS8.6 identity-table rows (design lines 5350-5351): the writer of
+# both identity tables is CMD_IDENTITY_REGISTRAR only, and the
+# reader set is exactly the 15 kinds below; AI_OP holds zero
+# privilege on both tables.  Schema USAGE follows the SS4.4.2
+# item 0 list: cmd_core + cmd_sec to the 16 formal group roles,
+# cmd_sec only to role_temp_asset_assembler (isolated form; zero
+# cmd_core).  The REVOKE lines make a re-deploy converge: the
+# first batch-1 delivery granted SELECT, INSERT on both tables to
+# every group role, and a bare GRANT would leave that excess in
+# place on an existing database.
+READER_GROUP_ROLES = (
+    "role_cmd_identity_registrar",
+    "role_system_proposal_producer",
+    "role_manual_proposer",
+    "role_cmd_draft_builder",
+    "role_analyst_reviewer",
+    "role_owner_approver",
+    "role_cmd_executor",
+    "role_cmd_run_authorizer",
+    "role_cmd_init_authorizer",
+    "role_cmd_version_reader",
+    "role_cmd_audit_reader",
+    "role_cmd_failure_auditor",
+    "role_cmd_stop_controller",
+    "role_m12_consumer_reader",
+    "role_rw_observation_producer",
+)
+FORMAL_GROUP_ROLES = tuple(
+    g for _, g, _ in PRINCIPALS if g != "role_temp_asset_assembler")
+
+
 def _grants_sql() -> str:
-    groups = ", ".join(sorted({g for _, g, _ in PRINCIPALS}))
+    all_groups = ", ".join(sorted({g for _, g, _ in PRINCIPALS}))
+    formal = ", ".join(sorted(FORMAL_GROUP_ROLES))
+    readers = ", ".join(sorted(READER_GROUP_ROLES))
     return f"""
+REVOKE ALL ON SCHEMA cmd_core, cmd_sec FROM PUBLIC;
+REVOKE SELECT, INSERT, UPDATE, DELETE
+  ON cmd_core.trusted_identity_registration FROM {all_groups};
+REVOKE SELECT, INSERT, UPDATE, DELETE
+  ON cmd_core.identity_revocation_event FROM {all_groups};
+REVOKE USAGE ON SCHEMA cmd_core FROM role_temp_asset_assembler;
 GRANT SELECT ON cmd_core.trusted_identity_registration
   TO cmd_rls_func_owner;
 GRANT SELECT ON cmd_core.identity_revocation_event
   TO cmd_rls_func_owner;
-GRANT USAGE ON SCHEMA cmd_core TO {groups};
-GRANT USAGE ON SCHEMA cmd_sec TO {groups};
-GRANT SELECT, INSERT ON cmd_core.trusted_identity_registration
-  TO {groups};
-GRANT SELECT, INSERT ON cmd_core.identity_revocation_event
-  TO {groups};
+GRANT USAGE ON SCHEMA cmd_core, cmd_sec TO {formal};
+GRANT USAGE ON SCHEMA cmd_sec TO role_temp_asset_assembler;
+GRANT SELECT ON cmd_core.trusted_identity_registration
+  TO {readers};
+GRANT SELECT ON cmd_core.identity_revocation_event
+  TO {readers};
+GRANT INSERT ON cmd_core.trusted_identity_registration
+  TO role_cmd_identity_registrar;
+GRANT INSERT ON cmd_core.identity_revocation_event
+  TO role_cmd_identity_registrar;
 """
 
 
@@ -678,8 +748,7 @@ def _insert_registration(cur, registration: Registration) -> None:
          registration.principal_id,
          registration.principal_kind,
          registration.db_role_name,
-         json.dumps([d.value for d in
-                     registration.allowed_formal_history_domains]),
+         list(registration.allowed_formal_history_domains),
          registration.credential_binding_ref,
          registration.identity_provider_ref,
          registration.verified_at,
@@ -700,15 +769,12 @@ def _row_to_registration(row) -> Registration:
         environment_kind=scope_fields["environment_kind"],
         run_scope=scope_fields["run_scope"],
         binding_digest=env_digest)
-    domains_raw = domains_json if isinstance(domains_json, list) \
-        else json.loads(domains_json)
     return Registration(
         identity_registration_id=registration_id,
         principal_id=principal_id,
         principal_kind=principal_kind,
         db_role_name=db_role_name,
-        allowed_formal_history_domains=tuple(
-            SnapshotDomain(value) for value in domains_raw),
+        allowed_formal_history_domains=tuple(domains_json),
         credential_binding_ref=credential_ref,
         identity_provider_ref=provider_ref,
         verified_at=verified_at.astimezone(timezone.utc),
