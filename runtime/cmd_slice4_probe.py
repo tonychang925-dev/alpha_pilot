@@ -51,7 +51,7 @@ from source_adapters.market import cmd_domain_postgres as domain  # noqa: E402
 from source_adapters.market import cmd_identity_postgres as identity  # noqa: E402
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 13
+EXPECTED_PROBE_STEPS = 14
 
 DELIVERY_DB = "alphapilot_cmd_iso_slice4"
 DELIVERY_RUN_SCOPE = "cmd-slice4-delivery-20261222"
@@ -401,6 +401,30 @@ def run_probe(dbname: str = DELIVERY_DB,
          f"rolled back -- zero audit rows carry the negative "
          f"request ({residue}) and the fixture pair is intact "
          f"({care_fixture}); no partial pair can dangle")
+
+    # -- PERM-38b: unconfirmed rollback refused, nothing lands -------------
+    refused_error = None
+    try:
+        entry.report_execution_failure(
+            dbname, caller_pid=CE, attempt_id="att-s4-0004",
+            failure_code="TECHNICAL_FAILURE",
+            failure_detail_ref="detail:s4:unconfirmed-rollback",
+            request_ref="req:s4:unconfirmed-rollback-0001",
+            binding_digest=env, termination_kind="TECHNICAL_FAILURE",
+            rollback_confirmed=False)
+    except ValueError as exc:
+        refused_error = str(exc)
+    refused_residue = _admin_faa_count_by_request(
+        dbname, "req:s4:unconfirmed-rollback-0001")
+    step("perm_38b_unconfirmed_rollback_refused",
+         refused_error is not None and refused_residue == 0,
+         f"S4-REG-05 parameter contract: a self report with "
+         f"rollback_confirmed=False was refused with an explicit "
+         f"error ({refused_error}) and landed nothing "
+         f"({refused_residue} audit rows) -- rollback evidence "
+         f"is a real parameter now, not a hardcoded True; an "
+         f"unconfirmed rollback is no failure terminal (SS8.2 "
+         f"item 3)")
 
     # -- PERM-38b: nonexistent attempt lands an admission rejection --------
     res_missing = entry.report_execution_failure(
