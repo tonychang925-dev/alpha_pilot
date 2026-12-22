@@ -123,13 +123,37 @@
 - 批次 2 探针步 `domain_chain_counts` 与 `care_insert_guards` 的全表计数在合并甲夹具行（`att-mx-*` / `faa-mx-*` / `care-mx-*` / `ode-mx-*`）落盘后于复跑时漂移；两步计数已收窄至批次 2 自有夹具行（`att-iso-%` / `faa-iso-%` / `care-iso-%` / `ode-iso-%`），断言对象与原步完全一致、仅计数域收窄，复跑幂等恢复。§8.3 停机/释放两行与三类例外分形行改存在性守卫插入，同为复跑幂等机械前提。
 
 
+## 合并交付乙落点（2026-12-22，原批次 5＋6 合并交付）
+
+- `snapshot_production_result_event_ledger` 的 `spre_insert_policy`（§4.4.2 第 6 项显式 SQL 逐字）落位，与既有 TPL-SEL-SELF-OR-ROLE SELECT 策略并存（该表策略 2 条）；G14 落盘行为腿随之活体：生产者分支（CMD_EXECUTOR 的 DERIVATION SUCCEEDED／COMMIT_UNKNOWN、RW_OBSERVATION_PRODUCER 的 RW_OBSERVATION SUCCEEDED）与审计者分支（CMD_FAILURE_AUDITOR 对他人 Attempt 的 BLOCKED、绑定 PRODUCTION_ATTEMPT 失败审计）均经各自登录会话落盘，五条负例（执行者写 BLOCKED、审计者写 SUCCEEDED、RW 生产者写 DERIVATION 结果、SUCCEEDED 携带失败审计引用、审计者 BLOCKED 绑定他人失败审计）全数 42501 零落盘。S3-REG-08 归批次 5 延期项至此全部落入乙、结清。
+- `snapshot_production_attempt_ledger` 物理列 `manifest_digest` 补齐（S3-REG-21）：矩阵部署层 `ADD COLUMN IF NOT EXISTS` + 既有夹具行以各自 `command_digest` 回填，域模块 DDL 同步带列、新库出生即完整；spre 审计者分支 EXISTS 的 manifest 绑定由此可达。
+- G14 行为腿（CMD-R11／R12a／R12b）在隔离真库以真实角色活体：R11＝M12_CONSUMER_READER 经自身会话写 ALLOWED 审计行（已核验调用者＝自身）与 DENIED 审计行（未认证调用者 verified 为 NULL、declared 原样保留），CMD_AUDIT_READER 读回；R12b＝CMD_EXECUTOR 直写 `audit_access_record` 被 §8.6 特权矩阵拒绝（42501、零落盘）；R12a＝按设计 §13 确定性夹具 REVOKE 消费组对 `audit_access_record` 的 INSERT 后 G14 写以真实 42501 失败关闭（撤销尝试前后行数不变、无审计行落盘），步内恢复授权后同一写落盘成功。PERM-29b／31b 沿 S3-REG-13 以**等价形**执行（非字面行），PERM-32b 为字面形，均在本片活体证据内。
+- CMD-A10 的 DB 层负例前置落位：未获目标域配给的 CMD_VERSION_READER 查询 LIVE_SCOPE 版本清单得零行（管理员侧行存在），机制与 PERM-32b 同；受控入口／状态机本体归切片 4（S3-REG-23）。
+- A13 活体总装：17 类隔离主体逐一以自身登录角色连接（session_user＝`u_cmd_iso_<principal>`）并经核验函数 (B) 对自身登记核验全过；SET ROLE 切入外组对执行者与草案构建者均 42501；消费会话冒充他人为已核验调用者写 G14 审计行被插入策略拒绝（已核验调用者绑定由 session_user 派生）；提案侧冒充由批次 2 的 DB26b 覆盖。CMD-A13 验收行本体（命令 APPLIED 后执行前撤回→BLOCKED）属受控入口状态机层、DB 层无对应约束，本片只登记层形（S3-REG-24），不冒充。
+- 探针步数 136→146（新增十步：`spre_insert_policy_deployed`、`spre_producer_branches_land`、`spre_auditor_branch_lands`、`spre_negative_branches_blocked`、`g14_r11_allowed_denied_land`、`g14_r12b_executor_direct_write_blocked`、`g14_r12a_revoke_insert_fail_closed`、`cmd_a10_version_reader_blocked`、`a13_full_chain_login_verify`、`a13_set_role_impersonation_blocked`），隔离库双跑（分进程）均 146/146 全绿、public 三项＋身份表终核 0/0/0/0；正式判定恒 NOT_RUN、UB 恒 BLOCKED 不变。
+
+## 合并交付乙设计出处（行号为冻结设计文件行号）
+
+- §4.4.2 第 6 项（行 3789–3855）：`spre_insert_policy` 显式 SQL 全文逐字落位（生产者两分支 + 审计者分支，EXISTS 绑定 spa 的 manifest_digest 与 faa 的 PRODUCTION_ATTEMPT 审计行）。
+- §8.1.1／§9.11 G14 与 CMD-R11／R12a／R12b（行 6923–6925）：消费者经读门读合法截面、G14 写 AuditAccessRecord 成功返回（R11）；REVOKE INSERT 致 G14 写失败、读失败关闭不返回（R12a，§13 确定性夹具）；非消费者直写被拒、绕行写不入本表（R12b）。
+- CMD-A10（行 6756，引 §5.6、§4.4.2）：未获配给的版本读者查版本清单 BLOCKED——本片落 DB 层负例形。
+- CMD-A13（行 6759，引 §3.10 行 2279 起）与 §13.2 隔离主体链：本片落隔离角色活体总装（登录核验、禁 SET ROLE、冒充负例）；验收行状态机本体归切片 4。
+
+## 合并交付乙自选口径登记（续编号，逐项待 Mira 预审裁认）
+
+- **S3-REG-21（spa 的 manifest_digest 物理列补齐）**：§4.4.2 第 6 项 spre 审计者分支 EXISTS 引用 `snapshot_production_attempt_ledger.manifest_digest`，而批次 2 物理 DDL（按切片 1/2 审计形建）无此列——按 S3-REG-10／20 物理列补齐通则补列：部署层幂等补列 + 既有行以 `command_digest` 回填（每条 Attempt 携带的正是含 manifest 的命令摘要），域 DDL 同步；非改 spre 策略一字。
+- **S3-REG-22（G14 行为腿的 DB 层形）**：R11 的 DB 层形 = 消费者自身会话经 `audit_access_record_insert_policy` 落 ALLOWED／DENIED 两行 + 审计读者读回；R12b 的 DB 层形 = §8.6 特权矩阵无 INSERT 授权的真实拒绝；R12a 按设计自带确定性夹具（REVOKE INSERT）落形、三者均为活体证据、与正式验收分开报告，正式判定恒 NOT_RUN。
+- **S3-REG-23（CMD-A10 的 DB 层形）**：本片只落 DB 层负例（未配给读者零可见），与 PERM-32b 机制同一但按验收行独立取证；受控入口对 BLOCKED 的状态机呈现归切片 4，不在本片冒充。
+- **S3-REG-24（CMD-A13 的层形登记）**：本片 A13 证据 = §13.2 隔离主体链活体总装（17 主体登录核验 + SET ROLE 拒绝 + 会话冒充拒绝）；验收行「APPLIED 后写执行前撤回事件→BLOCKED」的阻断属受控入口状态机层（§3.10）、DB 层无对应约束，只登记层形、归切片 4 本体。
+- **S3-REG-25（探针计数口径注记，合并甲收口注记的结清）**：探针幂等口径定为**分进程复跑**——每进程完整运行一次、步步 insert-if-absent／存在性守卫，跨进程双跑实测均 146/146；同进程内二次调用 `run_probe` 不在支持口径内（夹具计数按进程一次设计），计数块与回执数字一律以分进程单跑为准。另两处批次 2 步计数随乙夹具行落盘作同类收窄（断言对象不变、仅计数域收窄至批次 2 自有夹具行）：`spa_prod_kind_fractals` 全表计数收窄至 `spa-iso-%`；`domain_chain_counts` 的 spa 项同收窄。R12a 步断言由「撤销中零行」改为「撤销尝试前后行数不变 + 恢复后落盘 1 行」，以容复跑时既有行在位。
+
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: 6afe5cece714cd22c3b4d639d25070f7820a429b
-generated_at: 2026-12-22T07:15:24Z
+head: f85fe2b1c4e9dfd914e64f039d75beb0b6aa3a94
+generated_at: 2026-12-22T08:29:29Z
 pytest_collected: 1084
-probe_steps: 136
+probe_steps: 146
 probe_registrations: 18
 cmd_tests_passed: 1
 cmd_tests_skipped: 0
