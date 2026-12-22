@@ -82,10 +82,10 @@
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: 62de70aead03891455ba2f982df7b9359c18266e
-generated_at: 2026-12-22T04:14:41Z
+head: 478357a20d2788b89580b57a694d8a68ec64d033
+generated_at: 2026-12-22T05:42:19Z
 pytest_collected: 1084
-probe_steps: 17
+probe_steps: 32
 probe_registrations: 18
 cmd_tests_passed: 1
 cmd_tests_skipped: 0
