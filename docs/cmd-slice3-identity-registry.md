@@ -1,8 +1,8 @@
-# CMD 切片 3 登记文档（批次 1：隔离身份信任根；批次 2：核验函数 (C)–(F) 与身份/提案域 RLS）
+# CMD 切片 3 登记文档（批次 1：隔离身份信任根；批次 2：核验函数 (C)–(F) 与身份/提案域 RLS；合并交付甲：PERM/ENV 环境矩阵与审计链；合并交付乙：spre/G14/CMD-A10/A13 总装；独立审计定点修复轮）
 
 真源：冻结设计 v0.1.8《AP-PHASE1A-CMD-DETAILED-DESIGN-v0.1.md》（主干提交 `5ef924b0`，SHA-256 `fb0f44044152594a1061dea15452a81f6b70110bcc371737da2b4e09d70b3e0d`）与冻结合同 v0.1《AP-PHASE1A-CMD-CONTRACT-v0.1.md》（主干提交 `906332aa`，SHA-256 `9292d75c61fdd6cbd7ae9cb8cb6d87d6a7ee9ff73cf6a7e42bb33ed2e968a005`）。引用前已实测哈希比对，两文件均与冻结登记一致。
 
-本文件只登记批次 1–2 的落点、自选口径与机器计数；正式判定恒 `NOT_RUN`，活体证据与正式验收分开。UB-09、UB-18、UB-15 入口恒 `BLOCKED` 不变；记录头本体延期硬门不变。
+本文件登记切片 3 全片（批次 1、批次 2、合并交付甲、合并交付乙）及独立审计定点修复轮的落点、自选口径与机器计数；正式判定恒 `NOT_RUN`，活体证据与正式验收分开。UB-09、UB-18、UB-15 入口恒 `BLOCKED` 不变；记录头本体延期硬门不变。
 
 ## 批次 1 落点
 
@@ -74,7 +74,7 @@
 ## 批次 2 自选口径登记（续编号，逐项待 Mira 预审裁认）
 
 - **S3-REG-08（范围切分）**：§4.4.2 第 4 节中 `qtae_insert_policy`、`crel_insert_policy`、`grel_insert_policy` 三策略分别依赖 `queue_judgment_record`、`catchup_plan_ledger` 等表，不在本批函数 (C)–(F) 与身份/提案域策略的依赖集内，本批未建、未落地，拟续编号登记延期至批次 3；同理逐域四表与 `AuditAccessRecord` / `RunAuthorizationRegistration` 归批次 3/5、`spre_insert_policy` 归批次 5。`GroupProposalRegistration`、`QueueThemeRegistration` 两表不在本批函数/策略依赖内、未建。以上切分已在批次 2 接单帖（#15 评论 7937532023）明示，请 Mira 裁认。
-- **S3-REG-09（无 §7.4.1 键集对象的夹具摘要自选值）**：`ManualProposalLedger`、`QueueVersionRegistration`、`QueueVersionEventLedger` 三对象在 §7.4.1 无登记键集，其夹具摘要（`payload_digest`、`proposal_digest`、`event_digest`）与 `snapshot_production_attempt_ledger.production_digest` 取固定标签字符串的 sha256（`_fixture_digest`）；草稿摘要走有键集的 `CMD-COMMAND-DIGEST-v1`、`typed_payload` 在规范编码下取空元组（规范编码禁 dict/list，只收元组与带 `_canonical_keys` 的闭合对象）。夹具时间戳取确定性递增时钟（固定纪元 + 每调用 +1 秒）：登记摘要内嵌时间戳，重跑须复算同值，此为探针幂等的机械前提，非设计字面值。
+- **S3-REG-09（夹具摘要自选值，前提更正——审计修复轮 m-02）**：原登记称 `ManualProposalLedger`、`QueueVersionRegistration`、`QueueVersionEventLedger` 三对象在 §7.4.1 无登记键集，前提失准，现更正：§7.4.1（行 4990–5012）对 `MANUAL_PROPOSAL`（10 键）、`QueueVersionRegistration`（11 键）、`QueueVersionEvent`（17 键）与 `SnapshotProductionAttempt`（9 键）均有正式登记，仅 `core/contracts/cmd.py` 的 `DIGEST_KEY_SETS` 尚未补齐这四组。本片夹具摘要（`payload_digest`、`proposal_digest`、`event_digest`）与 `snapshot_production_attempt_ledger.production_digest` 仍取固定标签字符串的 sha256（`_fixture_digest`）作为隔离夹具值，不冒充按 §7.4.1 键集重算的正式摘要；合同层键集补齐后夹具摘要应改按登记键集重算，归后续切片处理。草稿摘要走有键集的 `CMD-COMMAND-DIGEST-v1`、`typed_payload` 在规范编码下取空元组（规范编码禁 dict/list，只收元组与带 `_canonical_keys` 的闭合对象）。夹具时间戳取确定性递增时钟（固定纪元 + 每调用 +1 秒）：登记摘要内嵌时间戳，重跑须复算同值，此为探针幂等的机械前提，非设计字面值。
 - **S3-REG-10（care 表物理列补齐）**：`command_attempt_result_event_ledger` 的 §4.4.2 物理形须含 `environment_binding_digest` 列——函数 (E) 与 `care_insert_policy` 均引用该列（SQL 语言函数创建期即校验列存在）；切片 1/2 的隔离 schema 存储表无此列，本批 DDL 按 §4.4.2 函数/策略引用补列，夹具插入同步补值。
 - **S3-REG-11（ExactProposalKey 规范编码补登）**：`core/contracts/cmd.py` 的 `ExactProposalKey`（§10.2）原本未带 `_canonical_keys` / `as_fields`，`canonical_encode` 对其抛 `CmdContractError`，`digest_of("ProposalRegistration", ...)` 根本无法编码。本批按同文件 `ObjectKey` 的既有模式为其补登两成员（键序＝其三字段声明序：`producer_module_or_source`、`proposal_id`、`pinned_version_ref`），编码形为闭合 O-tag 对象。此为合同层补登、非语义变更，请 Mira/设计侧裁认。
 - **接线注记（非自选口径，备查）**：qve 诊断列沿切片 1 物理名 `held_diagnostics`（设计 §10.6 名为 `diagnostics`）；组批准行 `oa-iso-grp-0001` 的 `command_id` 取组 id 以避 `owner_approval_ledger` 的 `UNIQUE(env, command_id)` 与成员批准行冲突；`proposal_registration` 的 exact-key 形状 CHECK 出处为切片 1 已审计 DDL 与 §10.5 字段表；`uq_qve_command_blocked_terminal` 以 `IF NOT EXISTS` 幂等适配；设计 §4.4.2 内唯一索引经全文核对只有 `uq_qve_command_blocked_terminal` 一条，先前以为存在的两条 `proposal_registration` 唯一索引在设计原文中不存在，未自造。
@@ -141,11 +141,30 @@
 
 ## 合并交付乙自选口径登记（续编号，逐项待 Mira 预审裁认）
 
-- **S3-REG-21（spa 的 manifest_digest 物理列补齐）**：§4.4.2 第 6 项 spre 审计者分支 EXISTS 引用 `snapshot_production_attempt_ledger.manifest_digest`，而批次 2 物理 DDL（按切片 1/2 审计形建）无此列——按 S3-REG-10／20 物理列补齐通则补列：部署层幂等补列 + 既有行以 `command_digest` 回填（每条 Attempt 携带的正是含 manifest 的命令摘要），域 DDL 同步；非改 spre 策略一字。
+- **S3-REG-21（已废止——独立审计 B-01 裁定）**：原口径「spa 的 manifest_digest 物理列补齐 + 既有行以 command_digest 回填」经 Antigravity 整片独立审计（2026-12-22）裁定违反 §6.8「全表零 command_id、零 UPDATE」与 Mira 专项裁定，**回填口径废止，严禁带入切片 4 与正式部署**。修复轮已按 §6.8.1 对齐物理表形：`snapshot_production_attempt_ledger` 移除 `command_id`/`command_group_id`/`command_digest`，补 `manifest_ref text NOT NULL` 与 `manifest_digest text NOT NULL`；`snapshot_production_result_event_ledger.manifest_digest` 改 NOT NULL；全部 spa 夹具（`build_spa`、`spa-iso-rw-0001`、`spa-b-ce-0001/0002`、perm 的 `_spa_row`）在插入时直接写入各自的 `manifest_ref` 与独立 `manifest_digest`，不再借用任何命令摘要；部署层回填 UPDATE 已删除。另经审计实查更正历史口径：该表并非切片 1/2 遗留，而是切片 3 批次 2 首次新建。
 - **S3-REG-22（G14 行为腿的 DB 层形）**：R11 的 DB 层形 = 消费者自身会话经 `audit_access_record_insert_policy` 落 ALLOWED／DENIED 两行 + 审计读者读回；R12b 的 DB 层形 = §8.6 特权矩阵无 INSERT 授权的真实拒绝；R12a 按设计自带确定性夹具（REVOKE INSERT）落形、三者均为活体证据、与正式验收分开报告，正式判定恒 NOT_RUN。
 - **S3-REG-23（CMD-A10 的 DB 层形）**：本片只落 DB 层负例（未配给读者零可见），与 PERM-32b 机制同一但按验收行独立取证；受控入口对 BLOCKED 的状态机呈现归切片 4，不在本片冒充。
 - **S3-REG-24（CMD-A13 的层形登记）**：本片 A13 证据 = §13.2 隔离主体链活体总装（17 主体登录核验 + SET ROLE 拒绝 + 会话冒充拒绝）；验收行「APPLIED 后写执行前撤回事件→BLOCKED」的阻断属受控入口状态机层（§3.10）、DB 层无对应约束，只登记层形、归切片 4 本体。
 - **S3-REG-25（探针计数口径注记，合并甲收口注记的结清）**：探针幂等口径定为**分进程复跑**——每进程完整运行一次、步步 insert-if-absent／存在性守卫，跨进程双跑实测均 146/146；同进程内二次调用 `run_probe` 不在支持口径内（夹具计数按进程一次设计），计数块与回执数字一律以分进程单跑为准。另两处批次 2 步计数随乙夹具行落盘作同类收窄（断言对象不变、仅计数域收窄至批次 2 自有夹具行）：`spa_prod_kind_fractals` 全表计数收窄至 `spa-iso-%`；`domain_chain_counts` 的 spa 项同收窄。R12a 步断言由「撤销中零行」改为「撤销尝试前后行数不变 + 恢复后落盘 1 行」，以容复跑时既有行在位。
+
+## 独立审计定点修复轮（2026-12-22，Antigravity 整片审计 REVISION_REQUIRED：阻断 2／重大 4／次要 3）
+
+审计报告：PR #21 评论 7948275070（SHA-256 648ed009…89ec，审计时头 c0f93756）；Mira 逐条核验认下并派定点修复（知识库议题 #15 评论 7948279669）。九项逐项落点：
+
+| 审计项 | 修复落点 |
+|---|---|
+| B-01 回填与 §6.8 表形 | 见 S3-REG-21 改写：删回填 UPDATE、spa 表按 §6.8.1 对齐（零 command_id/command_digest、manifest_ref/manifest_digest NOT NULL）、spre 表 manifest_digest 改 NOT NULL、夹具直写各自清单值；spre 终态部分唯一索引（§5.2）一并补齐 |
+| B-02 属主越权 6 表 | `OWNER_READ_TABLES_A` 授权删除，部署收敛阶段显式 `REVOKE SELECT` 六表（formal_history_snapshot、snapshot_version_registry、domain_event_ledger、observation_snapshot、audit_access_record、run_authorization_registration）；探针恢复 `owner_reads_exactly_14`，按授权目录与权限核验双路精确比对 §4.4.2 的 14 表名单 |
+| M-01 物理不可变触发器 | 共享函数 `cmd_sec.raise_immutable_violation()`（42501）；46 张 cmd_core 不可变表（身份 2＋域 13＋矩阵 31）各挂 BEFORE UPDATE OR DELETE OR TRUNCATE 触发器，三个 deploy 幂等部署；探针步 `immutable_triggers_deployed` 核存在性 46/46 并实测管理员连接 UPDATE/DELETE/TRUNCATE 三路均被触发器以 42501 拒绝 |
+| M-02 终核陈旧快照 | `public_counts()` 调用移至探针末尾步内实时执行；第四项收紧为 public 表集全核（既有 3 表之外为 0）＋正式库无 cmd_core/cmd_sec/cmd_iso schema |
+| M-03 faa 主体三列 | principal 三列放开可空并加同空同非空 CHECK（`faa_principal_all_or_none`）；`request_ref` 按 §8.2 改 NOT NULL、`environment_binding_digest` 按 §8.2 改可空（见 S3-REG-27）；探针新增步 `faa_unauthenticated_admission_lands`：未认证 ADMISSION_REJECTION 经审计者会话落盘、三列全 NULL 活体 |
+| M-04 证据真判定四项 | `ai_op_zero_visibility` 改双表 `_expect_sqlstate(..., "42501")`；perm_38b 换表撤销并诚实登记（S3-REG-26）；新增步 `audit_pair_rollback_negative`（CMD-DB04 形：确定性 REVOKE INSERT 夹具→同事务命令+审计写 42501 整包回滚、command_ledger 零残留、夹具内恢复授权）；`revocation_backdated_denied` 与 `audit_missing_detected_stop_guard` 两步区分首跑阻断证据与复跑幂等确认，不再自适配报绿 |
+| m-01 §5.2 约束补齐 | proposal_registration 唯一 (env, exact_proposal_key)；queue_version_event_ledger 有效审核部分唯一索引；spre 终态部分唯一索引；group_reconciliation_event_ledger 机械序唯一约束＋round_step_seq 耦合 CHECK；rw_observation_manifest_ledger 唯一 (env, authorization_ref)；active_pool_segment_projection 唯一 (env, qualification_key) |
+| m-02 局部失准 | S3-REG-09 前提更正（见上）；env_18 残留句改为「引擎读门归切片 4（不在合并交付乙）」；夹具枚举改回封闭集（catchup_plan_ledger.case_domain = HISTORICAL_CASE、post_commit_readback_record.readback_kind = SNAPSHOT_READBACK）；`_prop_row` 按 source_kind 传入合法 source-shape（SYSTEM→pinned v1＋M08、MANUAL/OP_OPINION→双 NULL），负例单变量化 |
+| m-03 登记导语 | 本文件标题与导语已同步为全片覆盖（见文件头） |
+
+- **S3-REG-26（PERM-38b 层形诚实登记）**：§13.12.2 的 PERM-38b 目标是 `FailedAttemptAuditLedger` 受控接口（执行者伪报他人尝试失败），属服务层、本体归切片 4。此前探针以 `command_attempt_result_event_ledger` 的 BLOCKED 行充当该步证据（与 perm_22a 实质重复），现撤销该替代行，探针步 `perm_38b` 只断言替代行不存在并明示层形边界，不再计作 PERM-38b 证据。
+- **S3-REG-27（faa 两列按 §8.2 可空性对齐）**：§8.2 定 `request_ref` 不可空、`environment_binding` 未确认环境时可空；原 DDL 恰相反（request_ref 可空、environment_binding_digest NOT NULL）。修复轮对齐为 request_ref NOT NULL、environment_binding_digest 可空；全部既有夹具行均填真实 request_ref（原三处 None 已改具体值）。影响面：spre/faa 策略中以 environment_binding_digest 等值绑定的分支对 env 为 NULL 的行 fail-closed（不放行），与 §8.2「未确认环境不信任载荷自报」一致。
 
 ## 机器计数块
 

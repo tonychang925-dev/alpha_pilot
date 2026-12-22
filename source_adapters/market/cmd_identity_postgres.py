@@ -238,6 +238,51 @@ CREATE SCHEMA IF NOT EXISTS cmd_sec AUTHORIZATION cmd_rls_func_owner;
 GRANT USAGE ON SCHEMA cmd_core TO cmd_rls_func_owner;
 """
 
+# SS8.6 / SS8.1.1 physical immutability: one shared trigger function
+# (audit fix M-01).  Every cmd_core truth-source / ledger table except
+# active_pool_segment_projection carries a BEFORE UPDATE OR DELETE OR
+# TRUNCATE trigger raising insufficient_privilege (42501), so the
+# append-only shape holds against the table owner and deployment /
+# admin connections too, not only against business roles.
+IMMUTABLE_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION cmd_sec.raise_immutable_violation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION 'immutable cmd_core table: % on %',
+    TG_OP, TG_TABLE_NAME
+    USING ERRCODE = '42501';
+END;
+$$;
+ALTER FUNCTION cmd_sec.raise_immutable_violation()
+  OWNER TO cmd_rls_func_owner;
+REVOKE ALL ON FUNCTION cmd_sec.raise_immutable_violation()
+  FROM PUBLIC;
+"""
+
+IDENTITY_TABLES = (
+    "trusted_identity_registration",
+    "identity_revocation_event",
+)
+
+
+def immutable_trigger_statements(tables) -> list:
+    """DROP + CREATE the shared immutability trigger per table."""
+    statements = []
+    for table in tables:
+        statements.append(
+            f"DROP TRIGGER IF EXISTS {table}_immutable_guard "
+            f"ON cmd_core.{table}")
+        statements.append(
+            f"CREATE TRIGGER {table}_immutable_guard "
+            f"BEFORE UPDATE OR DELETE OR TRUNCATE "
+            f"ON cmd_core.{table} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION "
+            f"cmd_sec.raise_immutable_violation()")
+    return statements
+
+
 _DDL_TABLES = """
 CREATE TABLE IF NOT EXISTS cmd_core.trusted_identity_registration (
     identity_registration_id text PRIMARY KEY,
@@ -646,6 +691,10 @@ def deploy(dbname: str) -> DeployResult:
             cur.execute(_DDL_FUNCTIONS)
             cur.execute(_DDL_POLICIES)
             cur.execute(_grants_sql())
+            cur.execute(IMMUTABLE_FUNCTION_SQL)
+            for statement in immutable_trigger_statements(
+                    IDENTITY_TABLES):
+                cur.execute(statement)
         conn.commit()
         binding = derive_binding(conn)
     finally:
@@ -916,7 +965,12 @@ class RegistrarSession:
 
 
 def public_counts() -> dict:
-    """The alphapilot_m12 public 0/0/0 evidence (read-only)."""
+    """The alphapilot_m12 public 0/0/0 evidence (read-only).
+
+    Audit fix M-02: the fourth item is no longer scoped to the two
+    identity tables only -- it now verifies the whole public table
+    set (no table beyond the three pre-existing ones) and that no
+    cmd_* schema exists in the formal database at all."""
     conn = admin_connection(ADMIN_DB)
     try:
         with conn.cursor() as cur:
@@ -929,6 +983,15 @@ def public_counts() -> dict:
                 "'public' AND tablename IN ('trusted_identity_"
                 "registration', 'identity_revocation_event')")
             counts["identity_tables_in_public"] = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = "
+                "'public' AND tablename <> ALL(%s)",
+                (list(PUBLIC_PREEXISTING),))
+            counts["extra_tables_in_public"] = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM pg_namespace WHERE nspname "
+                "IN ('cmd_core', 'cmd_sec', 'cmd_iso')")
+            counts["cmd_schemas_in_formal"] = int(cur.fetchone()[0])
         return counts
     finally:
         conn.close()

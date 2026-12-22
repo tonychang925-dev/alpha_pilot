@@ -53,7 +53,6 @@ from source_adapters.market import cmd_identity_postgres as identity
 __all__ = [
     "MATRIX_TABLES",
     "ISO_FIXTURE_TABLE",
-    "OWNER_READ_TABLES_A",
     "deploy_matrix",
     "MatrixFixtures",
 ]
@@ -100,11 +99,13 @@ MATRIX_TABLES = (
 
 ISO_FIXTURE_TABLE = "temp_asset_fixture"
 
-# Tables whose landed SELECT policy carries the
-# current_user = 'cmd_rls_func_owner' first branch (SS4.4.2 item 3
-# TPL-SEL-DOMAIN instances and item 5 explicit policies): the func
-# owner then holds SELECT on 14 + 6 = 20 design tables in total.
-OWNER_READ_TABLES_A = (
+# Audit fix B-02: cmd_rls_func_owner reads exactly the SS4.4.2
+# 14 tables and nothing else.  An earlier delivery additionally
+# granted it SELECT on the six tables below (whose landed SELECT
+# policies carry the current_user = 'cmd_rls_func_owner' template
+# first branch); no cmd_sec function reads them and SS4.4.2 forbids
+# SELECT beyond the 14, so deploy now explicitly revokes them.
+OWNER_READ_REVOKE_TABLES = (
     "formal_history_snapshot",
     "snapshot_version_registry",
     "domain_event_ledger",
@@ -242,7 +243,14 @@ _DDL = (
         actor_principal_kind text NOT NULL,
         actor_verified_identity_ref text NOT NULL,
         occurred_at timestamptz NOT NULL,
-        event_digest text NOT NULL
+        event_digest text NOT NULL,
+        UNIQUE (environment_binding_digest, command_group_id,
+                reconciliation_round_no, round_step_seq),
+        CONSTRAINT grel_round_step_shape CHECK (
+            (reconciliation_event_kind = 'RECONCILIATION_STARTED'
+             AND round_step_seq = 1)
+            OR (reconciliation_event_kind <> 'RECONCILIATION_STARTED'
+                AND round_step_seq = 2))
     )
     """,
     """
@@ -318,7 +326,7 @@ _DDL = (
         environment_binding_digest text NOT NULL,
         production_attempt_id text NOT NULL,
         production_kind text NOT NULL,
-        manifest_digest text,
+        manifest_digest text NOT NULL,
         result_status text NOT NULL,
         result_set_ref text,
         failure_audit_ref text,
@@ -452,7 +460,8 @@ _DDL = (
         last_maintenance_ref text,
         maintenance_kind text,
         updated_at timestamptz NOT NULL,
-        PRIMARY KEY (environment_binding_digest, active_segment_id)
+        PRIMARY KEY (environment_binding_digest, active_segment_id),
+        UNIQUE (environment_binding_digest, qualification_key)
     )
     """,
     """
@@ -701,7 +710,8 @@ _DDL = (
         builder_principal_kind text NOT NULL,
         builder_verified_identity_ref text NOT NULL,
         created_at timestamptz NOT NULL,
-        manifest_digest text NOT NULL
+        manifest_digest text NOT NULL,
+        UNIQUE (environment_binding_digest, authorization_ref)
     )
     """,
     """
@@ -781,28 +791,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_faa_no_attempt_fractal
   WHERE attempt_id IS NULL AND command_id IS NOT NULL
 """
 
-# SS4.4.2 item 6's spre_insert_policy auditor branch reads
-# snapshot_production_attempt_ledger.manifest_digest, a column the
-# batch-2 physical DDL (built from the slice-1/2 audited shape)
-# does not carry.  Merged delivery B completes the physical
-# column (S3-REG-21, S3-REG-10/20 precedent): the column is added
-# here for databases deployed before delivery B, and pre-existing
-# fixture rows are backfilled from their command_digest -- the
-# digest of the manifest-bearing command each attempt carries.
-# The batch-2 DDL in cmd_domain_postgres.py grows the column as
-# well, so fresh databases are born complete and this backfill
-# only ever touches pre-delivery-B rows.
-_SPA_MANIFEST_SQL = (
-    """
-ALTER TABLE cmd_core.snapshot_production_attempt_ledger
-  ADD COLUMN IF NOT EXISTS manifest_digest text
-    """,
-    """
-UPDATE cmd_core.snapshot_production_attempt_ledger
-   SET manifest_digest = command_digest
- WHERE manifest_digest IS NULL
-    """,
-)
+# Audit fix B-01: the former _SPA_MANIFEST_SQL backfill (UPDATE spa
+# SET manifest_digest = command_digest) is removed and the
+# S3-REG-21 backfill doctrine is abolished.  SS6.8 gives
+# snapshot_production_attempt_ledger zero command_id / zero UPDATE:
+# the batch-2 DDL now carries manifest_ref / manifest_digest as
+# NOT NULL physical columns and every fixture writes its own
+# manifest values at insert time.  The spre terminal partial unique
+# index (SS5.2 / SS6.8.2) is created here, after the table exists.
+_SPRE_TERMINAL_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS uq_spre_terminal_attempt
+  ON cmd_core.snapshot_production_result_event_ledger
+      (production_attempt_id)
+  WHERE result_status IN ('SUCCEEDED', 'BLOCKED', 'FAILED')
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -1100,8 +1102,8 @@ CREATE POLICY run_authorization_registration_select_policy
     # SS4.4.2 item 6: spre_insert_policy (verbatim; merged
     # delivery B, S3-REG-08).  The auditor branch's EXISTS over
     # snapshot_production_attempt_ledger references its
-    # manifest_digest column -- see _SPA_MANIFEST_SQL below
-    # (S3-REG-21).
+    # manifest_digest column, a NOT NULL physical column of the
+    # SS6.8.1 table shape (audit fix B-01).
     """
 CREATE POLICY spre_insert_policy
   ON cmd_core.snapshot_production_result_event_ledger
@@ -1460,10 +1462,11 @@ def _grants_sql() -> list:
         "GRANT UPDATE, DELETE ON TABLE "
         "cmd_core.active_pool_segment_projection "
         f"TO {GROUP_OF_KIND[_CE]}")
-    owner_tables = ", ".join(
-        f"cmd_core.{t}" for t in OWNER_READ_TABLES_A)
+    revoke_tables = ", ".join(
+        f"cmd_core.{t}" for t in OWNER_READ_REVOKE_TABLES)
     statements.append(
-        f"GRANT SELECT ON TABLE {owner_tables} TO cmd_rls_func_owner")
+        f"REVOKE SELECT ON TABLE {revoke_tables} "
+        f"FROM cmd_rls_func_owner")
     # TPL-ISOLATED-ONLY schema and table grants (isolated DB only).
     iso_groups = ", ".join(GROUP_OF_KIND[k] for k in _ISO_GRANTS_READERS)
     statements.append("REVOKE ALL ON SCHEMA cmd_iso FROM PUBLIC")
@@ -1492,8 +1495,7 @@ def deploy_matrix(dbname: str) -> dict:
             for statement in _DDL:
                 cur.execute(statement)
             cur.execute(_FAA_FRACTAL_INDEX_SQL)
-            for statement in _SPA_MANIFEST_SQL:
-                cur.execute(statement)
+            cur.execute(_SPRE_TERMINAL_INDEX_SQL)
             for table in MATRIX_TABLES:
                 cur.execute(
                     f"ALTER TABLE cmd_core.{table} "
@@ -1526,6 +1528,11 @@ def deploy_matrix(dbname: str) -> dict:
             for statement in _ISO_POLICIES_SQL:
                 cur.execute(statement)
             for statement in _grants_sql():
+                cur.execute(statement)
+            cur.execute(identity.IMMUTABLE_FUNCTION_SQL)
+            for statement in identity.immutable_trigger_statements(
+                    [t for t in MATRIX_TABLES
+                     if t != "active_pool_segment_projection"]):
                 cur.execute(statement)
         conn.commit()
     finally:
@@ -1673,7 +1680,7 @@ class MatrixFixtures:
         self._put(self.CDB, "catchup_plan_ledger", "catchup_plan_id", {
             "catchup_plan_id": "cup-mx-0001",
             "environment_binding_digest": env,
-            "case_domain": "REGISTRY_IDENTITY",
+            "case_domain": "HISTORICAL_CASE",
             "case_kind": "REGISTRY_IDENTITY",
             "target_domains": Json(["REGISTRY_LIVE_IDENTITY"]),
             "target_object_keys": Json([]),
@@ -1864,6 +1871,80 @@ class MatrixFixtures:
         return self.rows
 
     # -- snapshots, events, receipts --------------------------------------
+
+    def build_audit_pair_rollback_negative(self) -> dict:
+        """CMD-DB04 negative (audit fix M-04): with the executor's
+        INSERT privilege on command_audit_ledger temporarily revoked
+        (deterministic fixture, restored in the same call), the
+        same-transaction command + audit write must roll back as a
+        whole and leave zero command_ledger residue.  The revoke and
+        the restore run on the admin connection; the write attempt
+        runs on the executor's own login session."""
+        import psycopg2
+
+        neg = self._command_row("cmd-mx-audit-neg-0001",
+                                "mx:idem:audit-neg")
+        audit = dict(self.rows["command_audit_ledger"])
+        audit["audit_id"] = "ca-mx-neg-0001"
+        audit["command_id"] = "cmd-mx-audit-neg-0001"
+        admin = identity.admin_connection(self.dbname)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(
+                    "REVOKE INSERT ON TABLE "
+                    "cmd_core.command_audit_ledger "
+                    "FROM role_cmd_executor")
+            admin.commit()
+        finally:
+            admin.close()
+        error_code = None
+        try:
+            conn = identity.role_connection(self.dbname, self.CE)
+            try:
+                with conn.cursor() as cur:
+                    for table, row in (
+                            ("command_ledger", neg),
+                            ("command_audit_ledger", audit)):
+                        key_col = ("command_id" if table
+                                   == "command_ledger" else "audit_id")
+                        cur.execute(
+                            f"SELECT count(*) FROM cmd_core.{table} "
+                            f"WHERE {key_col} = %s", (row[key_col],))
+                        if int(cur.fetchone()[0]) == 0:
+                            cols = ", ".join(row)
+                            marks = ", ".join(["%s"] * len(row))
+                            cur.execute(
+                                f"INSERT INTO cmd_core.{table} "
+                                f"({cols}) VALUES ({marks})",
+                                tuple(row.values()))
+                conn.commit()
+            except psycopg2.Error as exc:
+                error_code = exc.pgcode
+                conn.rollback()
+            finally:
+                conn.close()
+        finally:
+            admin = identity.admin_connection(self.dbname)
+            try:
+                with admin.cursor() as cur:
+                    cur.execute(
+                        "GRANT INSERT ON TABLE "
+                        "cmd_core.command_audit_ledger "
+                        "TO role_cmd_executor")
+                admin.commit()
+            finally:
+                admin.close()
+        residue = 0
+        admin = identity.admin_connection(self.dbname)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM cmd_core.command_ledger "
+                    "WHERE command_id = 'cmd-mx-audit-neg-0001'")
+                residue = int(cur.fetchone()[0])
+        finally:
+            admin.close()
+        return {"error_code": error_code, "residue": residue}
 
     def build_snapshots_and_events(self) -> dict:
         env = self.env
@@ -2160,7 +2241,7 @@ class MatrixFixtures:
         self._put(self.M12, "post_commit_readback_record", "readback_id", {
             "readback_id": "pcr-mx-0001",
             "environment_binding_digest": env,
-            "readback_kind": "POST_COMMIT_READBACK",
+            "readback_kind": "SNAPSHOT_READBACK",
             "target_domain": "LIVE_SCOPE",
             "receipt_ref": "acr-mx-0001",
             "publication_set_ref": "ps-mx-0001",

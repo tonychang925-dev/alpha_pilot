@@ -287,15 +287,19 @@ _DDL = (
         failure_code text NOT NULL,
         failure_outcome text NOT NULL,
         failure_detail_ref text NOT NULL,
-        request_ref text,
+        request_ref text NOT NULL,
         production_manifest_ref text,
         rollback_confirmed boolean NOT NULL,
-        principal_id text NOT NULL,
-        principal_kind text NOT NULL,
-        principal_verified_identity_ref text NOT NULL,
-        environment_binding_digest text NOT NULL,
+        principal_id text,
+        principal_kind text,
+        principal_verified_identity_ref text,
+        environment_binding_digest text,
         observed_at timestamptz NOT NULL,
-        audit_digest text NOT NULL
+        audit_digest text NOT NULL,
+        CONSTRAINT faa_principal_all_or_none CHECK (
+            (principal_id IS NULL) = (principal_kind IS NULL)
+            AND (principal_id IS NULL)
+                = (principal_verified_identity_ref IS NULL))
     )
     """,
     """
@@ -369,10 +373,8 @@ _DDL = (
     """
     CREATE TABLE IF NOT EXISTS cmd_core.snapshot_production_attempt_ledger (
         production_attempt_id text PRIMARY KEY,
-        command_id text NOT NULL,
-        command_group_id text,
-        command_digest text NOT NULL,
-        manifest_digest text,
+        manifest_ref text NOT NULL,
+        manifest_digest text NOT NULL,
         production_kind text NOT NULL,
         snapshot_domain text NOT NULL,
         snapshot_version text NOT NULL,
@@ -410,6 +412,11 @@ _DDL = (
 _QVE_INDEX_SQL = """CREATE UNIQUE INDEX IF NOT EXISTS uq_qve_command_blocked_terminal
   ON cmd_core.queue_version_event_ledger (environment_binding_digest, queue_version_id)
   WHERE event_kind = 'COMMAND_BLOCKED_TERMINAL';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_qve_valid_review
+  ON cmd_core.queue_version_event_ledger (environment_binding_digest, queue_version_id)
+  WHERE event_kind IN ('ANALYST_CONFIRMED', 'ANALYST_REJECTED');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_proposal_env_exact_key
+  ON cmd_core.proposal_registration (environment_binding_digest, exact_proposal_key);
 
 -- QueueVersionEventLedger 唯一 FOR INSERT 策略：全部 13 类 event_kind 显式互斥分形，零 <> 旁路，且全部跨表核验已隔离入窄权限 SECURITY DEFINER 函数（零直接 EXISTS 跨表子查询，B1 / 定点17 / 定点23）"""
 
@@ -1466,6 +1473,10 @@ def deploy_domain(dbname: str) -> dict:
                 cur.execute(statement)
             for statement in _grants_sql():
                 cur.execute(statement)
+            cur.execute(identity.IMMUTABLE_FUNCTION_SQL)
+            for statement in identity.immutable_trigger_statements(
+                    DOMAIN_TABLES):
+                cur.execute(statement)
         conn.commit()
     finally:
         conn.close()
@@ -2099,7 +2110,7 @@ class DomainFixtures:
             "principal_kind": kind,
             "principal_verified_identity_ref": ref,
             "production_manifest_ref": None,
-            "request_ref": None,
+            "request_ref": f"req:rejection:{failed_audit_id}",
             "rollback_confirmed": True,
         }
         audit_digest = digest_of("FailedAttemptAuditRecord", fields)
@@ -2117,11 +2128,12 @@ class DomainFixtures:
                 environment_binding_digest, observed_at, audit_digest)
             VALUES (%s, %s, %s, 'COMMAND_ATTEMPT',
                     'EXECUTION_FAILURE', 'DETERMINISTIC_REJECTION',
-                    'BLOCKED', %s, NULL, NULL, TRUE, %s, %s, %s, %s,
+                    'BLOCKED', %s, %s, NULL, TRUE, %s, %s, %s, %s,
                     %s, %s)
             """,
             (failed_audit_id, attempt_id, command_id,
-             f"fixture:rejection:{failed_audit_id}", pid, kind, ref,
+             f"fixture:rejection:{failed_audit_id}",
+             f"req:rejection:{failed_audit_id}", pid, kind, ref,
              self.env, observed_at, audit_digest))
         return audit_digest
 
@@ -2280,23 +2292,27 @@ class DomainFixtures:
 
     def build_spa(self) -> dict:
         pid, kind, ref = self._triple(self.CE)
+        manifest_ref = "run-manifest:spa-iso-0001"
+        manifest_digest = _fixture_digest("spa-manifest:spa-iso-0001")
         self._insert_if_absent(
             self.CE, "snapshot_production_attempt_ledger",
             "production_attempt_id", "spa-iso-0001",
             """
             INSERT INTO cmd_core.snapshot_production_attempt_ledger (
-                production_attempt_id, command_id, command_group_id,
-                command_digest, production_kind, snapshot_domain,
+                production_attempt_id, manifest_ref, manifest_digest,
+                production_kind, snapshot_domain,
                 snapshot_version, environment_binding_digest,
                 actor_principal_id, actor_principal_kind,
                 actor_verified_identity_ref, attempted_at,
                 production_digest)
-            VALUES (%s, 'cmd-iso-0001', NULL, %s, 'DERIVATION',
+            VALUES (%s, %s, %s, 'DERIVATION',
                     'REGISTRY_LIVE_IDENTITY', 'iso-v1', %s, %s, %s, %s, %s,
                     %s)
             """,
-            ("spa-iso-0001", self.ids["draft_single_digest"], self.env,
+            ("spa-iso-0001", manifest_ref, manifest_digest, self.env,
              pid, kind, ref, _now(),
              _fixture_digest("spa:spa-iso-0001")))
         self.ids["spa_single"] = "spa-iso-0001"
+        self.ids["spa_single_manifest_ref"] = manifest_ref
+        self.ids["spa_single_manifest_digest"] = manifest_digest
         return self.ids

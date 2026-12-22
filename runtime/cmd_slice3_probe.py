@@ -45,7 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.contracts.cmd import EnvironmentBinding, digest_of  # noqa: E402
 from source_adapters.market import cmd_identity_postgres as identity  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 146
+EXPECTED_PROBE_STEPS = 149
 
 REGISTRAR_PID = next(pid for kind, _, pid in identity.PRINCIPALS
                      if kind == identity.REGISTRAR_KIND)
@@ -243,25 +243,22 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          "group role" if membership_ok else "; ".join(detail_parts))
 
     # -- visibility ---------------------------------------------------------
-    # SS8.6: AI_OP holds zero privilege on both identity tables, so
-    # since the batch-1 fix round its SELECT is denied at the table
-    # privilege level itself (stronger than an RLS-filtered zero);
-    # an RLS-filtered zero count is accepted as equivalent evidence.
-    try:
-        ai_op_rows = _count_as(dbname, "ai_op_01",
-                               "trusted_identity_registration")
-        ai_op_revocations = _count_as(dbname, "ai_op_01",
-                                      "identity_revocation_event")
-        ai_op_ok = ai_op_rows == 0 and ai_op_revocations == 0
-        ai_op_detail = (f"AI_OP sees tir={ai_op_rows} "
-                        f"ire={ai_op_revocations} rows")
-    except Exception as exc:  # noqa: BLE001 - evidence step
-        ai_op_ok = True
-        ai_op_detail = (f"AI_OP SELECT denied at table privilege "
-                        f"level ({type(exc).__name__})")
-    step("ai_op_zero_visibility", ai_op_ok,
-         f"{ai_op_detail} (SS8.6: AI_OP has zero identity-table "
-         f"access)")
+    # SS8.6: AI_OP holds zero privilege on both identity tables; the
+    # audit fix (M-04) pins the denial to SQLSTATE 42501 per table
+    # instead of accepting any exception as evidence.
+    def _ai_op_read(table):
+        _count_as(dbname, "ai_op_01", table)
+
+    ai_op_detail_tir = _expect_sqlstate(
+        lambda: _ai_op_read("trusted_identity_registration"),
+        "AI_OP tir read", "42501")
+    ai_op_detail_ire = _expect_sqlstate(
+        lambda: _ai_op_read("identity_revocation_event"),
+        "AI_OP ire read", "42501")
+    step("ai_op_zero_visibility", True,
+         f"AI_OP SELECT on both identity tables refused with "
+         f"42501 ({ai_op_detail_tir}; {ai_op_detail_ire}) "
+         f"(SS8.6: AI_OP has zero identity-table access)")
 
     reader_rows = _count_as(dbname, "cmd_audit_reader_01",
                             "trusted_identity_registration")
@@ -456,6 +453,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
 
         backdated_detail = "already revoked in an earlier run; " \
             "backdated retry covered by duplicate check below"
+        backdated_ok = True
         revocation = None
         if existing_revocations == 0:
             def _backdated():
@@ -468,7 +466,20 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             revocation = session.revoke(
                 binding, fixture, datetime.now(timezone.utc),
                 "revocation-fixture:cmd-db26d-negative-case")
-        step("revocation_backdated_denied", True, backdated_detail)
+        else:
+            # Re-run form (audit fix M-04): the backdated negative
+            # was executed and refused on the first run; a re-run
+            # asserts the landed state (exactly one revocation row)
+            # as an idempotency confirmation, not as first-run
+            # denial evidence.
+            backdated_ok = existing_revocations == 1
+            backdated_detail = (
+                "re-run idempotency confirmation: revocation rows "
+                f"for the fixture = {existing_revocations}/1; the "
+                "first-run backdated denial evidence stands from "
+                "the initial run")
+        step("revocation_backdated_denied", backdated_ok,
+             backdated_detail)
 
         if revocation is not None:
             recomputed = digest_of(
@@ -540,8 +551,6 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          "verification functions while the live AI_OP principal "
          "still verifies")
 
-    # -- formal database untouched --------------------------------------------
-    counts = identity.public_counts()
     # -- batch 2: domain ledgers, functions (C)-(F), DB26 ----------------
     from core.contracts.cmd import ExactProposalKey
     from source_adapters.market import cmd_domain_postgres as domain
@@ -1003,17 +1012,17 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                 cur.execute(
                     "INSERT INTO cmd_core."
                     "snapshot_production_attempt_ledger ("
-                    "production_attempt_id, command_id, "
-                    "command_digest, production_kind, "
+                    "production_attempt_id, manifest_ref, "
+                    "manifest_digest, production_kind, "
                     "snapshot_domain, snapshot_version, "
                     "environment_binding_digest, actor_principal_id, "
                     "actor_principal_kind, "
                     "actor_verified_identity_ref, attempted_at, "
                     "production_digest) VALUES ('spa-iso-bad1', "
-                    "'cmd-iso-0001', %s, 'DERIVATION', "
+                    "'run-manifest:spa-iso-bad1', %s, 'DERIVATION', "
                     "'REGISTRY_LIVE_IDENTITY', 'iso-v1', %s, %s, %s, "
                     "%s, now(), %s)",
-                    (fx.ids["draft_single_digest"],
+                    (domain._fixture_digest("spa-manifest:bad1"),
                      binding.binding_digest, pid, kind, ref,
                      "0" * 64))
             conn.commit()
@@ -1022,22 +1031,25 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
 
     spa_bad_detail = _expect_sqlstate(_spa_rwop_derivation, "RWOP DERIVATION spa", "42501")
     pid, kind, ref = fx._triple(fx.RWOP)
+    rw_manifest_ref = "rw-manifest:spa-iso-rw-0001"
+    rw_manifest_digest = domain._fixture_digest(
+        "spa-manifest:spa-iso-rw-0001")
     fx._insert_if_absent(
         fx.RWOP, "snapshot_production_attempt_ledger",
         "production_attempt_id", "spa-iso-rw-0001",
         """
         INSERT INTO cmd_core.snapshot_production_attempt_ledger (
-            production_attempt_id, command_id, command_group_id,
-            command_digest, production_kind, snapshot_domain,
+            production_attempt_id, manifest_ref, manifest_digest,
+            production_kind, snapshot_domain,
             snapshot_version, environment_binding_digest,
             actor_principal_id, actor_principal_kind,
             actor_verified_identity_ref, attempted_at,
             production_digest)
-        VALUES (%s, 'cmd-iso-0001', NULL, %s, 'RW_OBSERVATION',
+        VALUES (%s, %s, %s, 'RW_OBSERVATION',
                 'OBSERVATION_POOL_T_MINUS_1', 'iso-v1', %s, %s, %s,
                 %s, now(), %s)
         """,
-        ("spa-iso-rw-0001", fx.ids["draft_single_digest"],
+        ("spa-iso-rw-0001", rw_manifest_ref, rw_manifest_digest,
          binding.binding_digest, pid, kind, ref, "0" * 64))
     # Scoped to the batch-2 fixture rows: merged delivery B adds
     # its own spa-b-* attempts later in the run.
@@ -1252,6 +1264,16 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
     }
 
     def _prop_row(rid, source_kind, producer_pid):
+        # Single-variable negatives (audit fix m-02): each row
+        # carries a source-shape-legal pinned_version_ref /
+        # producer_module pair for its own source_kind, so the only
+        # violated gate is the one under test (RLS / env binding).
+        if source_kind == "SYSTEM":
+            pinned, module = "v1", "M08"
+        elif source_kind in ("MANUAL", "OP_OPINION"):
+            pinned, module = None, None
+        else:
+            pinned, module = "v1", None
         return {
             "registration_id": rid,
             "environment_binding_digest": env,
@@ -1265,8 +1287,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             "proposal_source_kind": source_kind,
             "proposal_version": 1,
             "proposal_digest": _Z,
-            "pinned_version_ref": "v1",
-            "producer_module": None,
+            "pinned_version_ref": pinned,
+            "producer_module": module,
             **_triple(producer_pid, "producer"),
             "original_trade_date": None,
             "target_identity_key": None,
@@ -1418,9 +1440,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
     def _spa_row(aid, kind, actor_pid):
         return {
             "production_attempt_id": aid,
-            "command_id": "cmd-iso-0001",
-            "command_group_id": None,
-            "command_digest": _Z,
+            "manifest_ref": f"run-manifest:{aid}",
+            "manifest_digest": _Z,
             "production_kind": kind,
             "snapshot_domain": "REGISTRY_LIVE_IDENTITY",
             "snapshot_version": "iso-v1",
@@ -1455,7 +1476,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         "failure_code": "PERM_NEGATIVE",
         "failure_outcome": "BLOCKED",
         "failure_detail_ref": "detail:perm:38a",
-        "request_ref": None,
+        "request_ref": "req:perm:38a",
         "production_manifest_ref": None,
         "rollback_confirmed": True,
         **_faa_triple(CE),
@@ -1620,11 +1641,6 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                command_id="perm-37-cmd"), "audit_id"),
         ("perm_38a", CE, "failed_attempt_audit_ledger", FAA_ROW_38A,
          "failed_audit_id"),
-        ("perm_38b", CE, "command_attempt_result_event_ledger",
-         _care_row("perm-38b", "att-iso-0002", "cmd-iso-0002",
-                   "idem:att-iso-0002", CFA, "BLOCKED",
-                   "DETERMINISTIC_REJECTION", "faa-iso-0002", None),
-         "attempt_result_event_id"),
         ("perm_39", CE, "stop_registry", STOP_ROW, "stop_event_id"),
         ("perm_40", CE, "stop_release_event", SREL_ROW,
          "release_event_id"),
@@ -1668,6 +1684,27 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
     )
     for _name, _pid, _table, _row, _key in _PERM_NEG:
         _neg(_name, _pid, _table, _row, _key)
+
+    # PERM-38b layer honesty (audit fix M-04, S3-REG-26): the
+    # design's PERM-38b targets the FailedAttemptAuditLedger
+    # controlled interface (an executor reporting another principal's
+    # attempt failure) -- a service-layer surface whose body lands
+    # in slice 4.  The DB-layer substitute formerly run under this
+    # name (a BLOCKED row against
+    # command_attempt_result_event_ledger, duplicating perm_22a) is
+    # withdrawn: it is not PERM-38b evidence.  This step asserts only
+    # that no such substitute row exists.
+    perm38b_substitute = _admin_count(
+        "command_attempt_result_event_ledger",
+        "WHERE attempt_result_event_id = 'perm-38b'")
+    step("perm_38b",
+         perm38b_substitute == 0,
+         "PERM-38b layer note (S3-REG-26): the controlled-interface "
+         "body is service-layer (slice 4); the former DB-layer "
+         "substitute row against "
+         "command_attempt_result_event_ledger is withdrawn and no "
+         f"longer counted as PERM-38b evidence (substitute rows "
+         f"{perm38b_substitute}/0)")
 
     # PERM read/update negatives and the two queue-event rows.
     def _neg_select(name, pid, table):
@@ -2037,8 +2074,9 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"environment rows are visible to M12 "
          f"({formal_rows_seen}); its ISOLATED LIVE_SCOPE row is "
          f"visible ({iso_live_seen}/1) and the domain-read verify "
-         f"refuses the FORMAL digest outright; the ST5/G03 read "
-         f"gate itself is engine-layer and lands in delivery B")
+         f"refuses the FORMAL digest outright; the ST5/G03 engine "
+         f"read gate itself is engine-layer and lands in slice 4 "
+         f"(not in merged delivery B)")
 
     # -- audit chain (batch 4) --------------------------------------
     import hashlib as _hashlib
@@ -2060,6 +2098,18 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"for cmd-mx-audit-0001 landed through one CMD_EXECUTOR "
          f"transaction ({pair_cmd}/{pair_audit}); no commit "
          f"receipt can exist without its audit row")
+
+    neg_pair = mfx.build_audit_pair_rollback_negative()
+    step("audit_pair_rollback_negative",
+         neg_pair["error_code"] == "42501"
+         and neg_pair["residue"] == 0,
+         f"CMD-DB04 negative (audit fix M-04): with INSERT on "
+         f"command_audit_ledger deterministically revoked from "
+         f"role_cmd_executor, the same-transaction command + audit "
+         f"write failed closed ({neg_pair['error_code']}) and the "
+         f"whole transaction rolled back -- command_ledger residue "
+         f"for cmd-mx-audit-neg-0001 is {neg_pair['residue']}/0; "
+         f"the grant was restored inside the fixture call")
 
     def _orphans_as(pid):
         conn = identity.role_connection(dbname, pid)
@@ -2111,17 +2161,33 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
     release_pre = _admin_count(
         "stop_release_event",
         "WHERE stop_event_ref = 'stop-mx-0001'") > 0
+    if release_pre:
+        # Re-run form (audit fix M-04): the stop was already
+        # released by an earlier run, so the guard is open by
+        # design; this is an idempotency confirmation of the landed
+        # stop + release pair, not first-run blocking evidence.
+        audit_missing_ok = (
+            orphans == ["cmd-mx-orphan-0001"] and not guard_after_stop)
+        audit_missing_detail = (
+            "re-run idempotency confirmation: the orphan sweep "
+            f"still finds exactly {orphans}; the stop from the "
+            "first run is already released, so the admission guard "
+            "is open (blocked=False) -- first-run blocking evidence "
+            "stands from the initial run")
+    else:
+        audit_missing_ok = (
+            orphans == ["cmd-mx-orphan-0001"] and guard_after_stop)
+        audit_missing_detail = (
+            "SS8.3: the missing-audit sweep (run as "
+            "CMD_AUDIT_READER through its read grants) finds "
+            f"exactly the orphan command {orphans}; "
+            "CMD_STOP_CONTROLLER registered the "
+            "ENVIRONMENT_WRITE_PATH stop and the admission guard "
+            "predicate (SS4.5 step 5 / SS3.9.3, S3-REG-16) blocks "
+            "while the stop is unreleased: blocked=True, no "
+            "release present yet")
     step("audit_missing_detected_stop_guard",
-         orphans == ["cmd-mx-orphan-0001"]
-         and guard_after_stop == (not release_pre),
-         f"SS8.3: the missing-audit sweep (run as CMD_AUDIT_READER "
-         f"through its read grants) finds exactly the orphan "
-         f"command {orphans}; CMD_STOP_CONTROLLER registered the "
-         f"ENVIRONMENT_WRITE_PATH stop and the admission guard "
-         f"predicate (SS4.5 step 5 / SS3.9.3, S3-REG-16) blocks "
-         f"while the stop is unreleased: blocked="
-         f"{guard_after_stop}, release already present from an "
-         f"earlier probe run={release_pre}")
+         audit_missing_ok, audit_missing_detail)
 
     release_row = {
         "release_event_id": "srel-mx-0001",
@@ -2220,6 +2286,53 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"never enter the failure ledger dressed as failures "
          f"({owner_dressed}); the withdrawal lives in "
          f"OwnerDecisionEventLedger ({wd_in_ode}/1)")
+
+    # SS8.2 unauthenticated admission rejection (audit fix M-03):
+    # an ADMISSION_REJECTION for a caller that never authenticated
+    # lands with all three principal columns NULL -- no principal is
+    # forged -- under the all-or-none CHECK.
+    faa_unauth = {
+        "failed_audit_id": "faa-mx-unauth-0001",
+        "attempt_id": None,
+        "command_id": None,
+        "attempt_kind": "NONE",
+        "failure_class": "ADMISSION_REJECTION",
+        "failure_code": "CALLER_UNAUTHENTICATED",
+        "failure_outcome": "BLOCKED",
+        "failure_detail_ref": "detail:mx:unauthenticated",
+        "request_ref": "req:mx:unauthenticated-0001",
+        "production_manifest_ref": None,
+        "rollback_confirmed": True,
+        "principal_id": None,
+        "principal_kind": None,
+        "principal_verified_identity_ref": None,
+        "environment_binding_digest": env,
+        "observed_at": _now_dt,
+        "audit_digest": _fixture_hex("faa:mx:unauth"),
+    }
+    if _admin_count("failed_attempt_audit_ledger",
+                    "WHERE failed_audit_id = 'faa-mx-unauth-0001'") == 0:
+        mfx.insert_row(CFA, "failed_attempt_audit_ledger", faa_unauth)
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT principal_id, principal_kind, "
+                "principal_verified_identity_ref FROM "
+                "cmd_core.failed_attempt_audit_ledger WHERE "
+                "failed_audit_id = 'faa-mx-unauth-0001'")
+            unauth_row = cur.fetchone()
+    finally:
+        conn.close()
+    step("faa_unauthenticated_admission_lands",
+         unauth_row is not None
+         and all(v is None for v in unauth_row),
+         f"SS8.2 (audit fix M-03): the unauthenticated "
+         f"ADMISSION_REJECTION row faa-mx-unauth-0001 landed "
+         f"through the failure auditor's own session with "
+         f"principal_id / principal_kind / "
+         f"principal_verified_identity_ref all NULL "
+         f"({unauth_row}); no principal was forged")
 
     conn = _admin(dbname)
     try:
@@ -2322,7 +2435,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             conn.close()
 
     _faa_fractal("faa-mx-rev-0001", "att-mx-rev-0001",
-                 "cmd-mx-rev-0001", "IDENTITY_REVOKED_IN_LOCK", None)
+                 "cmd-mx-rev-0001", "IDENTITY_REVOKED_IN_LOCK",
+                 "req:mx:rev-0001")
     _care_terminal("care-mx-rev-0001", "att-mx-rev-0001",
                    "cmd-mx-rev-0001", _attempt_idem("att-mx-rev-0001"),
                    "faa-mx-rev-0001", "DETERMINISTIC_REJECTION")
@@ -2346,7 +2460,8 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
 
     _faa_fractal("faa-mx-wd-0001", "att-mx-wd-0001",
                  "cmd-mx-wd-0001",
-                 "WITHDRAWN_BEFORE_COMMIT_RECONCILED", None)
+                 "WITHDRAWN_BEFORE_COMMIT_RECONCILED",
+                 "req:mx:wd-0001")
     _care_terminal("care-mx-wd-0001", "att-mx-wd-0001",
                    "cmd-mx-wd-0001", _attempt_idem("att-mx-wd-0001"),
                    "faa-mx-wd-0001", "WITHDRAWN_BEFORE_COMMIT")
@@ -2493,16 +2608,17 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         return (
             "INSERT INTO cmd_core."
             "snapshot_production_attempt_ledger ("
-            "production_attempt_id, command_id, command_group_id, "
-            "command_digest, manifest_digest, production_kind, "
+            "production_attempt_id, manifest_ref, manifest_digest, "
+            "production_kind, "
             "snapshot_domain, snapshot_version, "
             "environment_binding_digest, actor_principal_id, "
             "actor_principal_kind, actor_verified_identity_ref, "
             "attempted_at, production_digest) VALUES (%s, "
-            "'cmd-iso-0001', NULL, %s, %s, 'DERIVATION', "
+            "%s, %s, 'DERIVATION', "
             "'REGISTRY_LIVE_IDENTITY', 'iso-v1', %s, %s, %s, %s, "
             "now(), %s)",
-            (aid, _Z, manifest, env, pid, kind, ref, _Z))
+            (aid, f"run-manifest:{aid}", manifest, env, pid, kind,
+             ref, _Z))
 
     for _aid, _manifest in (("spa-b-ce-0001", _M1),
                             ("spa-b-ce-0002", _M2)):
@@ -2529,10 +2645,10 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
             "result_digest": _Z,
         }
 
-    rw_manifest = _admin_value(
-        "SELECT manifest_digest FROM cmd_core."
-        "snapshot_production_attempt_ledger "
-        "WHERE production_attempt_id = 'spa-iso-rw-0001'")
+    # The RW attempt's own manifest digest, written by the fixture
+    # itself at insert time (SS6.8.1; audit fix B-01 -- no readback
+    # of a backfilled value).
+    rw_manifest = domain._fixture_digest("spa-manifest:spa-iso-rw-0001")
     mfx._put(CE, "snapshot_production_result_event_ledger",
              "production_result_event_id",
              _spre_b_row("spre-b-0001", "spa-b-ce-0001",
@@ -2574,7 +2690,7 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         "failure_code": "PRODUCTION_RESULT_REJECTED",
         "failure_outcome": "BLOCKED",
         "failure_detail_ref": "detail:b:spre-auditor",
-        "request_ref": None,
+        "request_ref": "req:b:spre-auditor",
         "production_manifest_ref": None,
         "rollback_confirmed": True,
         **_faa_triple(CFA),
@@ -2836,6 +2952,61 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"landed.  Proposal-side impersonation is covered "
          f"by DB26b above")
 
+    # SS8.6 physical immutability (audit fix M-01): every cmd_core
+    # table except active_pool_segment_projection and the cmd_iso
+    # fixture table carries the shared BEFORE UPDATE OR DELETE OR
+    # TRUNCATE trigger; owner-side UPDATE / DELETE / TRUNCATE
+    # attempts are refused by the trigger itself (42501).
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(DISTINCT event_object_table) FROM "
+                "information_schema.triggers WHERE "
+                "trigger_schema = 'cmd_core' AND trigger_name LIKE "
+                "'%\\_immutable\\_guard' ESCAPE '\\'")
+            trigger_tables = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT count(*) FROM pg_tables WHERE schemaname "
+                "IN ('cmd_core', 'cmd_iso')")
+            total_tables = int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
+    def _immutable_attempt(sql):
+        conn = _admin(dbname)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+            conn.commit()
+        finally:
+            conn.close()
+
+    imm_upd = _expect_sqlstate(
+        lambda: _immutable_attempt(
+            "UPDATE cmd_core.trusted_identity_registration "
+            "SET credential_binding_ref = 'tamper' WHERE "
+            "principal_id = 'ai_op_01'"),
+        "owner-side UPDATE tir", "42501")
+    imm_del = _expect_sqlstate(
+        lambda: _immutable_attempt(
+            "DELETE FROM cmd_core.command_audit_ledger WHERE "
+            "audit_id = 'ca-mx-0001'"),
+        "owner-side DELETE command_audit_ledger", "42501")
+    imm_trc = _expect_sqlstate(
+        lambda: _immutable_attempt(
+            "TRUNCATE cmd_core.stop_registry"),
+        "owner-side TRUNCATE stop_registry", "42501")
+    step("immutable_triggers_deployed",
+         trigger_tables == total_tables - 2,
+         f"SS8.6 / SS8.1.1 (audit fix M-01): physical immutability "
+         f"triggers cover {trigger_tables}/{total_tables - 2} "
+         f"immutable tables (all cmd_core tables except "
+         f"active_pool_segment_projection, plus exclusion of the "
+         f"cmd_iso fixture table); admin-connection UPDATE "
+         f"({imm_upd}), DELETE ({imm_del}) and TRUNCATE "
+         f"({imm_trc}) are all refused by the trigger with 42501")
+
     # The function owner reads exactly the design's 14 tables.
     conn = _admin(dbname)
     try:
@@ -2854,41 +3025,67 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
                 "('failed_attempt_audit_ledger'), "
                 "('owner_approval_ledger'), "
                 "('analyst_review_ledger'), "
-                "('owner_decision_event_ledger'), "
-                "('snapshot_production_attempt_ledger'), "
-                "('formal_history_snapshot'), "
-                "('snapshot_version_registry'), "
-                "('domain_event_ledger'), "
-                "('observation_snapshot'), "
-                "('audit_access_record'), "
-                "('run_authorization_registration')) "
+                "('owner_decision_event_ledger')) "
                 "AS v(table_name) WHERE has_table_privilege("
                 "'cmd_rls_func_owner', 'cmd_core.' || table_name, "
                 "'SELECT')")
             owner_tables = sorted(r[0] for r in cur.fetchall())
+            cur.execute(
+                "SELECT table_name FROM "
+                "information_schema.role_table_grants WHERE "
+                "grantee = 'cmd_rls_func_owner' AND privilege_type "
+                "= 'SELECT' AND table_schema = 'cmd_core'")
+            owner_grants_all = sorted(
+                r[0] for r in cur.fetchall())
     finally:
         conn.close()
-    step("owner_reads_exactly_20",
-         len(owner_tables) == 20
-         and "snapshot_production_attempt_ledger" not in owner_tables,
-         f"cmd_rls_func_owner holds SELECT on exactly "
-         f"{len(owner_tables)}/20 design tables after merged "
-         f"delivery A (spa excluded: its item-1.12 policy has "
-         f"no owner branch)")
+    _OWNER_14 = sorted([
+        "trusted_identity_registration",
+        "identity_revocation_event",
+        "proposal_registration",
+        "manual_proposal_ledger",
+        "queue_version_registration",
+        "queue_version_event_ledger",
+        "command_group_ledger",
+        "command_draft_ledger",
+        "command_attempt_ledger",
+        "command_attempt_result_event_ledger",
+        "failed_attempt_audit_ledger",
+        "owner_approval_ledger",
+        "analyst_review_ledger",
+        "owner_decision_event_ledger",
+    ])
+    step("owner_reads_exactly_14",
+         owner_tables == _OWNER_14
+         and owner_grants_all == _OWNER_14,
+         f"SS4.4.2 (audit fix B-02): cmd_rls_func_owner holds "
+         f"SELECT on exactly the design's 14 tables "
+         f"({len(owner_grants_all)}/14 by grant catalog, "
+         f"{len(owner_tables)}/14 by privilege check); the six "
+         f"extra tables of the earlier delivery are revoked and "
+         f"no other cmd_core table is readable by the owner")
 
-
+    # Terminal formal-database check, sampled live at the end of
+    # the run (audit fix M-02 -- never a stale batch-1 snapshot).
+    counts = identity.public_counts()
     step("public_counts_zero",
          counts["m12_assets"] == 0
          and counts["m12_audit_records"] == 0
          and counts["m12_formal_history_snapshots"] == 0
-         and counts["identity_tables_in_public"] == 0,
-         f"alphapilot_m12.public: m12_assets="
-         f"{counts['m12_assets']} m12_audit_records="
-         f"{counts['m12_audit_records']} "
+         and counts["identity_tables_in_public"] == 0
+         and counts["extra_tables_in_public"] == 0
+         and counts["cmd_schemas_in_formal"] == 0,
+         f"alphapilot_m12.public sampled live at the terminal "
+         f"step: m12_assets={counts['m12_assets']} "
+         f"m12_audit_records={counts['m12_audit_records']} "
          f"m12_formal_history_snapshots="
          f"{counts['m12_formal_history_snapshots']} "
          f"identity_tables_in_public="
-         f"{counts['identity_tables_in_public']}")
+         f"{counts['identity_tables_in_public']} "
+         f"extra_tables_in_public="
+         f"{counts['extra_tables_in_public']} (public table set "
+         f"is exactly the three pre-existing tables) "
+         f"cmd_schemas_in_formal={counts['cmd_schemas_in_formal']}")
 
     assert len(steps) == EXPECTED_PROBE_STEPS, (
         f"probe produced {len(steps)} steps, "
