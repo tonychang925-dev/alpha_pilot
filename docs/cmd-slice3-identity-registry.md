@@ -90,8 +90,8 @@
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: 478357a20d2788b89580b57a694d8a68ec64d033
-generated_at: 2026-12-22T05:42:19Z
+head: 0d1849b150ea550e1622d847573a56bd286ab8f8
+generated_at: 2026-12-22T06:10:29Z
 pytest_collected: 1084
 probe_steps: 32
 probe_registrations: 18
