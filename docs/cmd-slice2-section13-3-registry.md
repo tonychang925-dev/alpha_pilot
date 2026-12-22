@@ -191,14 +191,14 @@
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: a56d942bb4ae862d980729bca41f56c51140afbf
-generated_at: 2026-12-22T14:10:53+08:00
+head: 6afe5cece714cd22c3b4d639d25070f7820a429b
+generated_at: 2026-12-22T15:15:38+08:00
 probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
 pytest_collected: 1084
-pytest_passed: 956
-pytest_skipped: 128
+pytest_passed: 966
+pytest_skipped: 118
 pytest_subtests: 567
 unittest_discover_tests: 1057
 MACHINE-COUNTS-END -->

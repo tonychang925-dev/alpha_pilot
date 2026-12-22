@@ -87,13 +87,49 @@
 - **负例自查清单（16 处调用点，修复前先在 scratch 库逐项实测真实异常类型、再逐项钉码）**：钉 42501（`InsufficientPrivilege`，表权/RLS/函数 EXECUTE/SET ROLE 拒绝）共 15 处——executor insert、registrar update、registrar delete、set role（批次 1 步）、backdated revocation（RLS）、db26b forge（RLS）、db26b set role、function (D) grant（EXECUTE 权）、second CBT（RLS）、forged R2 event（RLS）、foreign withdrawal（RLS）、care executor BLOCKED（RLS）、care cross-attempt（RLS）、spa RWOP DERIVATION（RLS）、auditor draft read（表权）；钉 23505（`UniqueViolation`）1 处——duplicate revocation（`identity_revocation_event_identity_registration_ref_key`）。JSON 解析类错误（22P02）自此不得出现在任何机制验证负例中。
 - **修复后活体**：全新 scratch 库（`alphapilot_cmd_iso_b2fix2`）首跑与交付库双跑均 32/32 全绿；DB26b 伪填实测 `InsufficientPrivilege`（42501，`new row violates row-level security policy for table "proposal_registration"`），提案登记行 5/5 不变（零落盘）；生产代码零改动（本轮仅探针文件、登记文档与机器计数块）。
 
+
+## 合并交付甲落点（2026-12-22，原批次 3＋4 合并交付）
+
+| 项 | 落点 |
+|---|---|
+| 矩阵存储实现 | `source_adapters/market/cmd_matrix_postgres.py`（其余 32 张 `cmd_core` 表 + `cmd_iso.temp_asset_fixture` DDL、65 条 RLS 策略、§8.6 表级授权、§8.2 无 Attempt 分形唯一索引、`deploy_matrix()` 幂等部署、经各写主体本人 RLS 会话落盘的夹具链 `MatrixFixtures`） |
+| 活体探针 | `runtime/cmd_slice3_probe.py` 扩至 136 步（批次 1–2 的 32 步 + 合并甲 104 步：部署对账 1、PERM 71、§8.6 对账与 §8.6.2 隔离 2、ENV 21、审计链 9） |
+| 隔离库（交付链） | 同前批：5434 独立隔离库 `alphapilot_cmd_iso_slice3`，`run_scope = cmd-slice3-20261222`；`alphapilot_m12` 零写入、public 三项计数为 0 |
+
+32 张矩阵表：`group_proposal_registration`、`queue_theme_registration`、`queue_judgment_record`、`queue_theme_assignment_event_ledger`、`catchup_plan_ledger`、`catchup_registration_event_ledger`、`group_reconciliation_event_ledger`、`run_authorization_registration`、`run_manifest_ledger`、`initialization_authorization_registration`、`initialization_manifest_ledger`、`snapshot_production_result_event_ledger`、`snapshot_production_registration`、`snapshot_production_result_set_ledger`、`snapshot_production_audit_ledger`、`command_ledger`、`domain_event_ledger`、`active_pool_segment_projection`、`formal_history_snapshot`、`snapshot_version_registry`、`publication_set_ledger`、`cmd_manifest`、`intermediate_state_registration`、`intermediate_state_release_event`、`command_audit_ledger`、`stop_registry`、`stop_release_event`、`applied_command_receipt`、`post_commit_readback_record`、`rw_observation_manifest_ledger`、`observation_snapshot`、`audit_access_record`。属主 `cmd_rls_func_owner` 新增 6 表 `SELECT`（`formal_history_snapshot`、`snapshot_version_registry`、`domain_event_ledger`、`observation_snapshot`、`audit_access_record`、`run_authorization_registration`——均 §4.4.2 模板/显式策略的属主首分支表），对全域恰读 20 表，探针 `owner_reads_exactly_20` 步断言。
+
+## 合并交付甲设计出处（行号为冻结设计文件行号）
+
+- §8.6 权限矩阵（行 5344–5422，48 行）：逐表读者/写者集落 `_GRANTS` 并逐行对账（探针 `matrix_grants_reconciled` 以 `information_schema.role_table_grants` 全量比对）；全表 UPDATE/DELETE/TRUNCATE 禁止、唯一例外 `active_pool_segment_projection` 仅 CMD_EXECUTOR 锁内同步三权。
+- §13.12.2 PERM-01a–48a 与 PERM-RLS-01–03（71 行）、§13.12.3 ENV-01–18（21 行）：逐行活体，负例一律 `_expect_sqlstate` 钉 42501 并逐项断言零落盘；域可见性行（29b/31b/32b）按 S3-REG-13 落形。
+- §4.4.2 闭环矩阵与模板区（行 3855–4009）：显式 SQL（qtae/crel/grel 双策略/audit_access 双策略/run_authorization select/spre 仅 SELECT）逐字落地；TPL-INS-SINGLE / TPL-INS-ROLE / TPL-INS-PROD-KIND / TPL-ALL-ROLE / TPL-SEL-ROLE / TPL-SEL-SELF-OR-ROLE / TPL-SEL-DOMAIN / TPL-ISOLATED-ONLY 按矩阵逐表实例化，新策略 65 条（cmd_core 63 + cmd_iso 2）。
+- §8.1–§8.5 审计链（行 5190–5343）：审计同事务对（`command_ledger` + `command_audit_ledger` 同一执行者事务落盘）；§8.2 三类入口分离与三类受控例外分形（S3-REG-19 落形）；§8.3 缺审计检出与停写守卫（S3-REG-16 落形）；§8.4 停止登记 scope 形 DDL CHECK（DOMAIN_WRITE_PATH 必带域、ENVIRONMENT_WRITE_PATH 恒空，混填 23514）；§8.5 失败语义封闭集逐行核验。
+- S3-REG-08 落位：qtae/crel/grel 三策略及依赖表、逐域四表全部落入本交付；`AuditAccessRecord` 与 `RunAuthorizationRegistration` 两表按合并甲指令在本交付完整落位（含 `audit_access_record_insert_policy` 显式 SQL），原 3/5 切分就此收口（S3-REG-14）；仅 `spre_insert_policy` 与 G14 落盘行为腿、CMD-R11/R12a/R12b 与 A13 总装归合并交付乙。
+
+## 合并交付甲自选口径登记（续编号，逐项待 Mira 预审裁认）
+
+- **S3-REG-12（catchup_plan_ledger 写入模板代入）**：`CatchupPlan` DTO（§2.12.1）无行为人三元组，闭环矩阵标 TPL-INS-SINGLE 无列可绑（同 S3-REG-02 的 IRE 代入缺口类）→ 按 TPL-INS-ROLE 形（`ARRAY['CMD_DRAFT_BUILDER']`）失败关闭落地。
+- **S3-REG-13（PERM-29b/31b 等价形）**：两行字面前置「无 FORMAL_ANNOTATION／LIVE_SCOPE 配给之 M12_CONSUMER_READER」在本链不存在——M12 登记为八值全集（S3-REG-05 定死，探针步内实测断言其登记确含该两域）。改以同机制等价形执行：配给仅观察域的 CMD_DRAFT_BUILDER 对 FORMAL_ANNOTATION 域事件行／LIVE_SCOPE 截面行 SELECT 得零行（管理员侧行存在）；PERM-32b 为字面形（CMD_VERSION_READER 配给空集）。
+- **S3-REG-14（spre 与两表落位收口）**：`snapshot_production_result_event_ledger` 本交付落表本体 + TPL-SEL-SELF-OR-ROLE SELECT 策略 + §8.6 授权，INSERT 无策略失败关闭（PERM-24a/24b 以 42501 验证）；`spre_insert_policy` 与 G14 落盘行为腿归交付乙。`audit_access_record`、`run_authorization_registration` 两表在甲完整落位，乙保留 CMD-R11/R12a/R12b 活体与 G14 读门行为活体。
+- **S3-REG-15（faa 无 Attempt 分形唯一索引补建）**：§8.2 的 (env, command_id, failure_code, request_ref) 唯一绑定在批次 2 落盘形中缺失，本交付补建部分唯一索引 `uq_faa_no_attempt_fractal`（`attempt_id IS NULL AND command_id IS NOT NULL`），NONE 分形同四元组二次落盘实测 23505；非改批次 2 既有口径。
+- **S3-REG-16（§8.3 停写守卫活体层形）**：守卫是受控入口准入判据（§4.5 第 5 步停机检查 + §3.9.3）、非 RLS 策略；探针以设计准入判据谓词（同环境未解除 StopRegistration 存在性）在 SQL 层演示「检出孤儿命令 → 停机登记 → 守卫阻断 → 解除释放 → 守卫清除」全序，层形如实标注为受控入口准入层。
+- **S3-REG-17（ENV-18 的 DB 层形）**：ENV-18 的 DB 层形 = 核验函数 (C) 的环境第一判据——M12 以 FORMAL 摘要调用恒 false、ISOLATED 摘要 + 已配给域为 true，且 FORMAL 环境行对其零可见；ST5 命名属 §9.11 G03 读门层，读门本体活体归交付乙。
+- **S3-REG-18（cmd_iso 夹具表物理名）**：设计仅给逻辑对象 `IsolatedTempAssetTables`，物理名自选 `cmd_iso.temp_asset_fixture`。
+- **S3-REG-19（§8.2 三类受控例外的 DB 层形）**：三类例外的 DB 层形 = 审计者专属写路径 + 分形落盘形 + 终态唯一活体；三项客观证据前置（锁内撤销事件、Owner 撤回事件、无 Attempt 证明）属受控接口职责、非 DB 约束，层形如实标注。
+- **S3-REG-20（物理列补齐通则）**：DTO 以 EnvironmentBinding 对象承载者一律落 `environment_binding_digest` 物理列（S3-REG-10 先例通则化）；`post_commit_readback_record` 逐域唯一以 (env, production_result_set_ref, target_domain) 落地。
+
+## 合并交付甲探针维护注记（非口径变更，备查）
+
+- 批次 2 探针步 `domain_chain_counts` 与 `care_insert_guards` 的全表计数在合并甲夹具行（`att-mx-*` / `faa-mx-*` / `care-mx-*` / `ode-mx-*`）落盘后于复跑时漂移；两步计数已收窄至批次 2 自有夹具行（`att-iso-%` / `faa-iso-%` / `care-iso-%` / `ode-iso-%`），断言对象与原步完全一致、仅计数域收窄，复跑幂等恢复。§8.3 停机/释放两行与三类例外分形行改存在性守卫插入，同为复跑幂等机械前提。
+
+
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: 0d1849b150ea550e1622d847573a56bd286ab8f8
-generated_at: 2026-12-22T06:10:29Z
+head: 6afe5cece714cd22c3b4d639d25070f7820a429b
+generated_at: 2026-12-22T07:15:24Z
 pytest_collected: 1084
-probe_steps: 32
+probe_steps: 136
 probe_registrations: 18
 cmd_tests_passed: 1
 cmd_tests_skipped: 0
