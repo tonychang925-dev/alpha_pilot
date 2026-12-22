@@ -169,10 +169,10 @@
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: f85fe2b1c4e9dfd914e64f039d75beb0b6aa3a94
-generated_at: 2026-12-22T08:29:29Z
+head: e4478ac51035f70f271889ac0c7e5c75db293935
+generated_at: 2026-12-22T11:20:56Z
 pytest_collected: 1084
-probe_steps: 146
+probe_steps: 149
 probe_registrations: 18
 cmd_tests_passed: 1
 cmd_tests_skipped: 0
