@@ -1,8 +1,8 @@
-# CMD 切片 3 登记文档（批次 1：隔离身份信任根）
+# CMD 切片 3 登记文档（批次 1：隔离身份信任根；批次 2：核验函数 (C)–(F) 与身份/提案域 RLS）
 
 真源：冻结设计 v0.1.8《AP-PHASE1A-CMD-DETAILED-DESIGN-v0.1.md》（主干提交 `5ef924b0`，SHA-256 `fb0f44044152594a1061dea15452a81f6b70110bcc371737da2b4e09d70b3e0d`）与冻结合同 v0.1《AP-PHASE1A-CMD-CONTRACT-v0.1.md》（主干提交 `906332aa`，SHA-256 `9292d75c61fdd6cbd7ae9cb8cb6d87d6a7ee9ff73cf6a7e42bb33ed2e968a005`）。引用前已实测哈希比对，两文件均与冻结登记一致。
 
-本文件只登记批次 1 的落点、自选口径与机器计数；正式判定恒 `NOT_RUN`，活体证据与正式验收分开。UB-09、UB-18、UB-15 入口恒 `BLOCKED` 不变；记录头本体延期硬门不变。
+本文件只登记批次 1–2 的落点、自选口径与机器计数；正式判定恒 `NOT_RUN`，活体证据与正式验收分开。UB-09、UB-18、UB-15 入口恒 `BLOCKED` 不变；记录头本体延期硬门不变。
 
 ## 批次 1 落点
 
@@ -47,6 +47,37 @@
 4. **列类型**：`allowed_formal_history_domains` 由 `jsonb` 改 `text[]`。
 
 交付链已在隔离库 `alphapilot_cmd_iso_slice3` 整库重建（旧库删除后按新代码重部署），`role_op_opinion` 与 `u_cmd_iso_op_opinion_01` 两角色已自集群删除（其余隔离测试库内仅撤销其授权、不动数据）。
+
+## 批次 2 落点（2026-12-22）
+
+| 项 | 落点 |
+|---|---|
+| 域存储实现 | `source_adapters/market/cmd_domain_postgres.py`（13 张 `cmd_core` 表 DDL、核验函数 (C)–(F)、26 条 RLS 策略、§8.6 表级授权、`deploy_domain()` 幂等部署、经各写主体本人 RLS 会话落盘的夹具链 `DomainFixtures`） |
+| 活体探针 | `runtime/cmd_slice3_probe.py` 扩至 32 步（批次 1 的 17 步 + 批次 2 的 15 步） |
+| 规范编码补登 | `core/contracts/cmd.py` 的 `ExactProposalKey` 补 `_canonical_keys` / `as_fields`（见 S3-REG-11） |
+| 隔离库（交付链） | 同批次 1：5434 独立隔离库 `alphapilot_cmd_iso_slice3`，`run_scope = cmd-slice3-20261222`；`alphapilot_m12` 零写入、public 三项计数为 0 |
+
+13 张表：`proposal_registration`、`manual_proposal_ledger`、`queue_version_registration`、`queue_version_event_ledger`、`command_group_ledger`、`command_draft_ledger`、`command_attempt_ledger`、`command_attempt_result_event_ledger`、`failed_attempt_audit_ledger`、`owner_approval_ledger`、`analyst_review_ledger`、`owner_decision_event_ledger`、`snapshot_production_attempt_ledger`。属主 `cmd_rls_func_owner` 对其中 12 张获 `SELECT`（`snapshot_production_attempt_ledger` 不在 §4.4.2 的 14 张属主需读表内——其 SELECT 策略无属主首分支——属主对全域恰读 14 表＝身份两表 + 本批 12 表，探针 `owner_reads_exactly_14` 步断言）。
+
+## 批次 2 设计出处（行号为冻结设计文件行号）
+
+- 核验函数 (C) `verify_current_principal_domain_read`、(D) `verify_group_exists`、(E) `verify_command_blocked_terminal_release`、(F) `verify_qve_event_link` 全文及授权名单：§4.4.2（行 2661–3010），逐字落地（落仓前已与设计原文逐块机械比对一致）；四函数均为 `LANGUAGE sql`、`STABLE`、`SECURITY DEFINER`、`SET search_path = pg_catalog`、属主 `cmd_rls_func_owner`、`REVOKE EXECUTE FROM PUBLIC` 后按名单授 `EXECUTE`。
+- SELECT 策略 1.3–1.14（care/faa/cd/qve/qvr/mp/oa/cg/ca/spa/ar/ode）：§4.4.2 第 1 节，逐字落地。
+- `proposal_registration` 的 source-shape CHECK 与 INSERT/SELECT 策略：§4.4.2 第 2 节，逐字落地（四分形与 producer/pinned 约束照原文）。
+- `qve_insert_policy` 全文与部分唯一索引 `uq_qve_command_blocked_terminal`：§4.4.2 第 4 节，逐字落地（13 类 event_kind 显式互斥分形）。
+- `care_insert_policy` 全文：§4.4.2 第 6 节，逐字落地。
+- INSERT 模板 TPL-INS-SINGLE / TPL-INS-ROLE / TPL-INS-PROD-KIND 与策略闭环矩阵：§4.4.2 第 7、8 节；本批 10 条模板实例化策略（mp/qvr/cd/cg/oa/ar/ode/ca/faa/spa 的 `*_insert_policy`）的策略名与写主体逐行按闭环矩阵（qvr 与 faa 为 TPL-INS-ROLE，其余为 TPL-INS-SINGLE，spa 为 TPL-INS-PROD-KIND）。
+- 表级授权（先对 17 组 + PUBLIC 全量 REVOKE 收敛、再按矩阵 GRANT）：§8.6。
+- 唯一性约束：ode `UNIQUE(env, command_id, decision_kind)`、care 终态部分唯一索引、faa 部分唯一 `(attempt_id, failure_class)`、ca 部分唯一 `(group_attempt_id, command_id)` 与耦合 CHECK、spa 唯一键 `(production_attempt_id)`：§4.x（行 4164–4177）；qvr/oa/ar/ca 唯一键沿切片 1 已审计 DDL。
+- DB26a/b 活体：§13.6（行 6864–6865）——AI_OP 独立隔离登录角色（隶属 `role_ai_op`、禁 SET ROLE、对身份两表零 SELECT）经函数 (A) 核验写入 `ProposalRegistration(OP_OPINION)` 预期 SUCCEEDED 且保持身份表零直读（DB26a）；同角色伪填他人 `producer_principal_id` 或 SET ROLE 后写入预期 BLOCKED（DB26b）。探针步 `db26a_op_opinion_registered` / `db26b_impersonation_blocked` 覆盖，含登记摘要按存储行复算与零落盘断言。
+
+## 批次 2 自选口径登记（续编号，逐项待 Mira 预审裁认）
+
+- **S3-REG-08（范围切分）**：§4.4.2 第 4 节中 `qtae_insert_policy`、`crel_insert_policy`、`grel_insert_policy` 三策略分别依赖 `queue_judgment_record`、`catchup_plan_ledger` 等表，不在本批函数 (C)–(F) 与身份/提案域策略的依赖集内，本批未建、未落地，拟续编号登记延期至批次 3；同理逐域四表与 `AuditAccessRecord` / `RunAuthorizationRegistration` 归批次 3/5、`spre_insert_policy` 归批次 5。`GroupProposalRegistration`、`QueueThemeRegistration` 两表不在本批函数/策略依赖内、未建。以上切分已在批次 2 接单帖（#15 评论 7937532023）明示，请 Mira 裁认。
+- **S3-REG-09（无 §7.4.1 键集对象的夹具摘要自选值）**：`ManualProposalLedger`、`QueueVersionRegistration`、`QueueVersionEventLedger` 三对象在 §7.4.1 无登记键集，其夹具摘要（`payload_digest`、`proposal_digest`、`event_digest`）与 `snapshot_production_attempt_ledger.production_digest` 取固定标签字符串的 sha256（`_fixture_digest`）；草稿摘要走有键集的 `CMD-COMMAND-DIGEST-v1`、`typed_payload` 在规范编码下取空元组（规范编码禁 dict/list，只收元组与带 `_canonical_keys` 的闭合对象）。夹具时间戳取确定性递增时钟（固定纪元 + 每调用 +1 秒）：登记摘要内嵌时间戳，重跑须复算同值，此为探针幂等的机械前提，非设计字面值。
+- **S3-REG-10（care 表物理列补齐）**：`command_attempt_result_event_ledger` 的 §4.4.2 物理形须含 `environment_binding_digest` 列——函数 (E) 与 `care_insert_policy` 均引用该列（SQL 语言函数创建期即校验列存在）；切片 1/2 的隔离 schema 存储表无此列，本批 DDL 按 §4.4.2 函数/策略引用补列，夹具插入同步补值。
+- **S3-REG-11（ExactProposalKey 规范编码补登）**：`core/contracts/cmd.py` 的 `ExactProposalKey`（§10.2）原本未带 `_canonical_keys` / `as_fields`，`canonical_encode` 对其抛 `CmdContractError`，`digest_of("ProposalRegistration", ...)` 根本无法编码。本批按同文件 `ObjectKey` 的既有模式为其补登两成员（键序＝其三字段声明序：`producer_module_or_source`、`proposal_id`、`pinned_version_ref`），编码形为闭合 O-tag 对象。此为合同层补登、非语义变更，请 Mira/设计侧裁认。
+- **接线注记（非自选口径，备查）**：qve 诊断列沿切片 1 物理名 `held_diagnostics`（设计 §10.6 名为 `diagnostics`）；组批准行 `oa-iso-grp-0001` 的 `command_id` 取组 id 以避 `owner_approval_ledger` 的 `UNIQUE(env, command_id)` 与成员批准行冲突；`proposal_registration` 的 exact-key 形状 CHECK 出处为切片 1 已审计 DDL 与 §10.5 字段表；`uq_qve_command_blocked_terminal` 以 `IF NOT EXISTS` 幂等适配；设计 §4.4.2 内唯一索引经全文核对只有 `uq_qve_command_blocked_terminal` 一条，先前以为存在的两条 `proposal_registration` 唯一索引在设计原文中不存在，未自造。
 
 ## 机器计数块
 

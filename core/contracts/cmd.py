@@ -731,6 +731,21 @@ class ExactProposalKey:
     proposal_id: str
     pinned_version_ref: str
 
+    # SS7.4.1 canonical encoding (slice-3 batch 2): the key is a
+    # closed O-tag object over its three SS10.2 components, mirroring
+    # ObjectKey's registered pattern above; without these members
+    # digest_of("ProposalRegistration", ...) cannot encode the key
+    # at all.
+    _canonical_keys = ("producer_module_or_source", "proposal_id",
+                       "pinned_version_ref")
+
+    def as_fields(self) -> dict:
+        return {
+            "producer_module_or_source": self.producer_module_or_source,
+            "proposal_id": self.proposal_id,
+            "pinned_version_ref": self.pinned_version_ref,
+        }
+
     def __post_init__(self):
         # Round-4 group 9 (PM ruling, issue #15 comment 7837133347):
         # AI_OP joins the producer component closed set.  The frozen
