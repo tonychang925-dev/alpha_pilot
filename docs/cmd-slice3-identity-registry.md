@@ -51,11 +51,11 @@
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: f53d15fa0240485d90079141685cbf4558f1d321
-generated_at: 2026-12-22T03:37:47Z
+head: 62de70aead03891455ba2f982df7b9359c18266e
+generated_at: 2026-12-22T04:14:41Z
 pytest_collected: 1084
-probe_steps: 16
-probe_registrations: 19
+probe_steps: 17
+probe_registrations: 18
 cmd_tests_passed: 1
 cmd_tests_skipped: 0
 cmd_tests_failed: 0
