@@ -316,6 +316,24 @@ DIGEST_KEY_SETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ),
         ("registration_digest",),
     ),
+    # SS7.4.1 true list (slice-3 batch 1): the revocation event and
+    # the environment binding carry their own registered digests;
+    # slice 1 registered only TrustedIdentityRegistration above.
+    "IdentityRevocationEvent": (
+        (
+            "identity_registration_ref", "reason_ref",
+            "revocation_event_id", "revoked_at",
+            "revoked_by_principal_id", "revoked_by_principal_kind",
+        ),
+        ("revocation_digest",),
+    ),
+    "EnvironmentBinding": (
+        (
+            "database_identity", "environment_kind", "run_scope",
+            "schema_identity",
+        ),
+        ("binding_digest",),
+    ),
     "CommandLedger": (
         (
             "affected_domains", "approval_ref", "approved_effect_snapshot",
