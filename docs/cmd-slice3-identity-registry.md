@@ -42,12 +42,12 @@
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: PLACEHOLDER
-generated_at: PLACEHOLDER
-pytest_collected: 0
-probe_steps: 0
-probe_registrations: 0
-cmd_tests_passed: 0
+head: f53d15fa0240485d90079141685cbf4558f1d321
+generated_at: 2026-12-22T03:37:47Z
+pytest_collected: 1084
+probe_steps: 16
+probe_registrations: 19
+cmd_tests_passed: 1
 cmd_tests_skipped: 0
 cmd_tests_failed: 0
 MACHINE-COUNTS-END -->
