@@ -42,6 +42,40 @@ Segment 1 bodies (acceptance binding slice):
   digest the gate returns ST5 and withholds the payload; on
   equality the row is returned through the reader's own session.
 
+Segment 2 bodies (CMD-A10 + CMD-A13 acceptance rows):
+
+* CMD-A10 (frozen design SS5.6, SS4.4.2, SS13.5; S3-REG-23): the
+  controlled version-registry query interface
+  ``list_snapshot_versions``.  Lists explicit versions by
+  ``(snapshot_domain, trade_date, snapshot_as_of_basis)`` with zero
+  ``latest`` / default / max-revision auto-selection.  Before
+  touching ``snapshot_version_registry`` the caller is authenticated
+  from its own login session and checked against the SS8.6 reader
+  set plus ``cmd_sec.verify_current_principal_domain_read`` on its
+  own session; an unallocated or unauthorized reader is rejected
+  BLOCKED (entries=None, ADMISSION_REJECTION landed by
+  CMD_FAILURE_AUDITOR) without leaking whether any rows exist in
+  that domain.
+
+* CMD-A13 (frozen design SS3.10, SS3.3.1, SS3.9.1, SS3.9.3, SS5.5,
+  SS13.5; S3-REG-24): the controlled pre-execution withdrawal
+  interface ``withdraw_before_execution``.  Only an authenticated
+  OWNER_APPROVER may withdraw, and only after acquiring the SS5.5
+  environment-level advisory transaction lock
+  ``pg_advisory_xact_lock(environment_lock_key(binding_digest))``
+  and mechanically proving inside the lock that (1) the command is
+  in persistent state OWNER_APPROVED, (2) no unclosed COMMIT_UNKNOWN
+  attempt exists, and (3) zero committed AppliedCommandReceipt,
+  CommandLedger, or DomainEventLedger objects exist.  Attempting to
+  withdraw an APPLIED command (CMD-A13) or any other out-of-table
+  state is refused BLOCKED with zero decision/queue writes and an
+  ADMISSION_REJECTION row landed by CMD_FAILURE_AUDITOR; partial
+  committed objects are flagged as a consistency violation.  A
+  legitimate withdrawal commits OwnerDecisionEventLedger
+  (WITHDRAW_BEFORE_EXECUTION) + QueueVersionEventLedger (WITHDRAWN)
+  atomically in the OWNER_APPROVER lock transaction and writes zero
+  FailedAttemptAuditLedger rows (SS8.2 item 1).
+
 Every operation runs through real login-role sessions; no doubles
 anywhere in the chain.  Formal verdicts stay NOT_RUN; this module
 is isolated live evidence only.
@@ -50,12 +84,17 @@ is isolated live evidence only.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 
 import psycopg2
 
-from core.contracts.cmd import EnvironmentBinding, digest_of
+from core.contracts.cmd import (
+    EnvironmentBinding,
+    digest_of,
+    environment_lock_key,
+    require_sha256_hex,
+)
 from source_adapters.market import cmd_identity_postgres as identity
 
 KIND_OF_PID = {pid: kind for kind, _group, pid in identity.PRINCIPALS}
@@ -63,6 +102,9 @@ KIND_OF_PID[identity.FIXTURE_PRINCIPAL_ID] = identity.FIXTURE_KIND
 AUDITOR_PID = next(
     pid for kind, _group, pid in identity.PRINCIPALS
     if kind == "CMD_FAILURE_AUDITOR")
+AUDIT_READER_PID = next(
+    pid for kind, _group, pid in identity.PRINCIPALS
+    if kind == "CMD_AUDIT_READER")
 
 # SS8.2 closes failure_code only as "non-empty canonical code"; the
 # caller-mismatch rejection has no literal code in the frozen
@@ -713,3 +755,697 @@ def read_section_via_gate(dbname: str, *, reader_pid: str,
         {"snapshot_domain": row[1], "snapshot_version": row[2],
          "trade_date": row[3], "coverage_status": row[4]},
         presented, row_digest)
+
+
+# ---------------------------------------------------------------------------
+# Segment 2: CMD-A10 controlled version-registry entry (SS5.6, SS4.4.2)
+# ---------------------------------------------------------------------------
+
+# SS1.4.1 / SS5.6: SnapshotVersionRegistry covers the seven formal CMD
+# domains; OBSERVATION_POOL_T_MINUS_1 is strictly separated from the
+# formal version registry.  Each formal domain has one fixed basis.
+FORMAL_DOMAIN_BASIS = {
+    "REGISTRY_LIVE_IDENTITY": "REGISTRY_LEDGER_AS_OF",
+    "LIVE_SCOPE": "LIVE_SCOPE_LEDGER_AS_OF",
+    "PRIOR_ROLE_T_MINUS_1": "T_MINUS_1_PRIOR_ANCHOR",
+    "ACTIVE_POOL_T_MINUS_1": "T_MINUS_1_POOL_BASELINE",
+    "FORMAL_FADE_CMD": "FORMAL_FADE_LEDGER_AS_OF",
+    "FORMAL_ANNOTATION": "FORMAL_ANNOTATION_LEDGER_AS_OF",
+    "SAME_DAY_ROLE_AS_OF_T": "LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T",
+}
+
+# SS8.6 snapshot_version_registry SELECT reader set (matches
+# cmd_matrix_postgres._GRANTS).
+VERSION_REGISTRY_READER_KINDS = frozenset({
+    "CMD_DRAFT_BUILDER",
+    "ANALYST_REVIEWER",
+    "OWNER_APPROVER",
+    "CMD_RUN_AUTHORIZER",
+    "CMD_INITIALIZATION_AUTHORIZER",
+    "CMD_EXECUTOR",
+    "CMD_VERSION_READER",
+    "M12_CONSUMER_READER",
+    "CMD_AUDIT_READER",
+})
+
+# SS4.4.2 TPL-SEL-DOMAIN bypass list on snapshot_version_registry.
+VERSION_REGISTRY_BYPASS_KINDS = ["CMD_EXECUTOR", "CMD_AUDIT_READER"]
+
+# SS5.6 / U07: forbidden implicit version selection tokens.
+FORBIDDEN_IMPLICIT_TOKENS = frozenset({
+    "latest", "current", "newest", "head", "default", "*",
+})
+
+# Self-chosen admission-rejection code for unallocated/unauthorized
+# version-registry domain queries (registered as S4-REG-07).
+DOMAIN_READ_NOT_ALLOCATED_CODE = "VERSION_REGISTRY_DOMAIN_NOT_ALLOCATED"
+
+
+@dataclass(frozen=True)
+class VersionListResult:
+    status: str  # "OK" or "BLOCKED"
+    entries: tuple | None  # None when BLOCKED; tuple of dicts when OK
+    failure_code: str | None = None
+    failed_audit_id: str | None = None
+
+
+def _require_non_blank(value, field_name: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError(
+            f"{field_name} must be a non-empty, non-whitespace str")
+    return value
+
+
+def _require_aware_dt(value, field_name: str) -> datetime:
+    if value is None:
+        return _now()
+    if (type(value) is not datetime
+            or value.tzinfo is None
+            or value.utcoffset() is None):
+        raise ValueError(
+            f"{field_name} must be a timezone-aware datetime")
+    return value
+
+
+def list_snapshot_versions(dbname: str, *, caller_pid: str,
+                           snapshot_domain: str,
+                           trade_date: date,
+                           snapshot_as_of_basis: str,
+                           binding_digest: str,
+                           request_ref: str,
+                           observed_at: datetime = None,
+                           ) -> VersionListResult:
+    """SS5.6 / SS4.4.2 controlled version-registry query (CMD-A10 body).
+
+    Lists explicit ``SnapshotVersionRegistryEntry`` rows matching
+    ``(snapshot_domain, trade_date, snapshot_as_of_basis)`` without
+    providing ``latest``, default selection, or max-revision
+    auto-selection (SS5.6 / U07).
+
+    Authentication and per-domain read authorization run BEFORE any
+    query against ``snapshot_version_registry`` so an unauthorized or
+    unallocated caller receives an identical ``BLOCKED`` response
+    (``entries=None``, ``ADMISSION_REJECTION`` landed by
+    ``CMD_FAILURE_AUDITOR``) regardless of whether zero or many rows
+    exist in the target domain (zero existence leakage, SS5.6).
+    """
+    _require_non_blank(caller_pid, "caller_pid")
+    _require_non_blank(request_ref, "request_ref")
+    require_sha256_hex(binding_digest, "binding_digest")
+    if (type(snapshot_domain) is not str
+            or snapshot_domain not in FORMAL_DOMAIN_BASIS):
+        raise ValueError(
+            "version registry query: snapshot_domain "
+            f"{snapshot_domain!r} is outside the seven formal CMD "
+            f"domains {sorted(FORMAL_DOMAIN_BASIS)}")
+    if type(trade_date) is not date:
+        raise ValueError(
+            "version registry query: trade_date must be an exact "
+            f"datetime.date, got {type(trade_date).__name__}")
+    expected_basis = FORMAL_DOMAIN_BASIS[snapshot_domain]
+    if (type(snapshot_as_of_basis) is not str
+            or snapshot_as_of_basis.strip().lower()
+            in FORBIDDEN_IMPLICIT_TOKENS
+            or snapshot_as_of_basis != expected_basis):
+        raise ValueError(
+            "version registry query: snapshot_as_of_basis "
+            f"{snapshot_as_of_basis!r} does not match the SS1.4.1 "
+            f"fixed basis {expected_basis!r} for {snapshot_domain!r}")
+
+    observed_at = _require_aware_dt(observed_at, "observed_at")
+    caller = authenticate_caller(dbname, caller_pid, binding_digest)
+    if caller is None:
+        fid = _land_faa(
+            dbname,
+            failed_audit_id=_failed_audit_id(
+                request_ref, UNAUTHENTICATED_CODE),
+            attempt_id=None, attempt_kind="NONE", command_id=None,
+            failure_class="ADMISSION_REJECTION",
+            failure_code=UNAUTHENTICATED_CODE,
+            failure_detail_ref=f"detail:a10:unauth:{request_ref}",
+            request_ref=request_ref, principal=None,
+            binding_digest=binding_digest, observed_at=observed_at)
+        return VersionListResult(
+            "BLOCKED", None, UNAUTHENTICATED_CODE, fid)
+
+    if caller["principal_kind"] not in VERSION_REGISTRY_READER_KINDS:
+        fid = _land_faa(
+            dbname,
+            failed_audit_id=_failed_audit_id(
+                request_ref, DOMAIN_READ_NOT_ALLOCATED_CODE),
+            attempt_id=None, attempt_kind="NONE", command_id=None,
+            failure_class="ADMISSION_REJECTION",
+            failure_code=DOMAIN_READ_NOT_ALLOCATED_CODE,
+            failure_detail_ref=f"detail:a10:role:{request_ref}",
+            request_ref=request_ref, principal=caller,
+            binding_digest=binding_digest, observed_at=observed_at)
+        return VersionListResult(
+            "BLOCKED", None, DOMAIN_READ_NOT_ALLOCATED_CODE, fid)
+
+    conn = identity.role_connection(dbname, caller_pid)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT cmd_sec.verify_current_principal_domain_read("
+                "%s, %s, %s)",
+                (binding_digest, snapshot_domain,
+                 VERSION_REGISTRY_BYPASS_KINDS))
+            permitted = bool(cur.fetchone()[0])
+            if not permitted:
+                rows = None
+            else:
+                cur.execute(
+                    "SELECT registry_entry_id, "
+                    "environment_binding_digest, snapshot_domain, "
+                    "trade_date, snapshot_as_of_basis, revision, "
+                    "snapshot_version, ledger_as_of, assembled_at, "
+                    "coverage_status, is_verified_legal_empty, "
+                    "content_digest, companion_refs, origin_kind, "
+                    "authorization_ref "
+                    "FROM cmd_core.snapshot_version_registry "
+                    "WHERE environment_binding_digest = %s "
+                    "AND snapshot_domain = %s "
+                    "AND trade_date = %s "
+                    "AND snapshot_as_of_basis = %s "
+                    "ORDER BY revision ASC, snapshot_version ASC",
+                    (binding_digest, snapshot_domain, trade_date,
+                     snapshot_as_of_basis))
+                rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    if rows is None:
+        fid = _land_faa(
+            dbname,
+            failed_audit_id=_failed_audit_id(
+                request_ref, DOMAIN_READ_NOT_ALLOCATED_CODE),
+            attempt_id=None, attempt_kind="NONE", command_id=None,
+            failure_class="ADMISSION_REJECTION",
+            failure_code=DOMAIN_READ_NOT_ALLOCATED_CODE,
+            failure_detail_ref=f"detail:a10:domain:{request_ref}",
+            request_ref=request_ref, principal=caller,
+            binding_digest=binding_digest, observed_at=observed_at)
+        return VersionListResult(
+            "BLOCKED", None, DOMAIN_READ_NOT_ALLOCATED_CODE, fid)
+
+    entries = tuple(
+        {
+            "registry_entry_id": r[0],
+            "environment_binding_digest": r[1],
+            "snapshot_domain": r[2],
+            "trade_date": r[3],
+            "snapshot_as_of_basis": r[4],
+            "revision": r[5],
+            "snapshot_version": r[6],
+            "ledger_as_of": r[7],
+            "assembled_at": r[8],
+            "coverage_status": r[9],
+            "is_verified_legal_empty": r[10],
+            "content_digest": r[11],
+            "companion_refs": r[12],
+            "origin_kind": r[13],
+            "authorization_ref": r[14],
+        }
+        for r in rows
+    )
+    return VersionListResult("OK", entries, None, None)
+
+
+# ---------------------------------------------------------------------------
+# Segment 2: CMD-A13 controlled pre-execution withdrawal entry
+# (SS3.10, SS3.3.1, SS3.9.1, SS3.9.3, SS5.5, SS8.2)
+# ---------------------------------------------------------------------------
+
+# Self-chosen admission-rejection codes for out-of-table withdrawal
+# attempts (registered as S4-REG-08).
+WITHDRAW_CALLER_NOT_OWNER_CODE = "WITHDRAW_CALLER_NOT_OWNER"
+WITHDRAW_COMMAND_NOT_FOUND_CODE = "WITHDRAW_COMMAND_NOT_FOUND"
+WITHDRAW_ALREADY_APPLIED_CODE = "WITHDRAW_BLOCKED_COMMAND_APPLIED"
+WITHDRAW_PARTIAL_COMMIT_CODE = "WITHDRAW_PARTIAL_COMMIT_CONSISTENCY_VIOLATION"
+WITHDRAW_COMMIT_UNKNOWN_CODE = "WITHDRAW_BLOCKED_COMMIT_UNKNOWN"
+WITHDRAW_APPROVAL_DIGEST_MISMATCH_CODE = "WITHDRAW_APPROVAL_DIGEST_MISMATCH"
+WITHDRAW_STATE_NOT_APPROVED_CODE = "WITHDRAW_STATE_NOT_OWNER_APPROVED"
+
+_QUEUE_EVENT_TO_STATE = {
+    "ENQUEUED_PENDING": "PENDING_REVIEW",
+    "ENQUEUED_HELD": "HELD_FOR_REVIEW",
+    "HELD_RELEASED_TO_PRIOR_STATE": "PENDING_REVIEW",
+    "ANALYST_CONFIRMED": "REVIEW_CONFIRMED",
+    "ANALYST_REJECTED": "ANALYST_REJECTED",
+    "OWNER_APPROVED": "OWNER_APPROVED",
+    "OWNER_APPROVED_DIRECT": "OWNER_APPROVED",
+    "OWNER_NOT_APPROVED": "OWNER_NOT_APPROVED",
+    "WITHDRAWN": "WITHDRAWN",
+    "COMMAND_APPLIED": "APPLIED",
+    "COMMAND_BLOCKED_TERMINAL": "COMMAND_BLOCKED",
+    "MARKED_NOT_SELECTED": "NOT_SELECTED",
+    "OWNER_CONFIRMED_R2_FADE_CANDIDATE":
+        "R2_CANDIDATE_CONFIRMED_AWAITING_R1",
+}
+
+_TERMINAL_QUEUE_EVENT_KINDS = frozenset({
+    "ANALYST_REJECTED",
+    "OWNER_NOT_APPROVED",
+    "WITHDRAWN",
+    "COMMAND_APPLIED",
+    "COMMAND_BLOCKED_TERMINAL",
+    "MARKED_NOT_SELECTED",
+    "OWNER_CONFIRMED_R2_FADE_CANDIDATE",
+})
+
+
+@dataclass(frozen=True)
+class WithdrawalResult:
+    status: str  # "WITHDRAWN" or "BLOCKED"
+    decision_event_id: str | None
+    queue_event_id: str | None
+    failure_code: str | None = None
+    failed_audit_id: str | None = None
+    derived_command_state: str | None = None
+    consistency_violation: bool = False
+
+
+def _decision_event_id(command_id: str, request_ref: str) -> str:
+    raw = f"{command_id}|{request_ref}".encode("utf-8")
+    return "ode-s4-" + hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _withdraw_qve_id(queue_version_id: str,
+                     decision_event_id: str) -> str:
+    raw = f"{queue_version_id}|{decision_event_id}".encode("utf-8")
+    return "qve-s4-wd-" + hashlib.sha256(raw).hexdigest()[:22]
+
+
+def _derive_queue_state_from_events(events: list) -> str | None:
+    """Derive a queue version's state from its ordered event sequence
+    (occurred_at ASC, event_id ASC).  Terminal events dominate; multiple
+    distinct terminal events fail closed as INCONSISTENT_TERMINALS."""
+    if not events:
+        return None
+    terminals = [e for e in events if e[1] in _TERMINAL_QUEUE_EVENT_KINDS]
+    if terminals:
+        distinct = {e[1] for e in terminals}
+        if len(distinct) > 1:
+            return "INCONSISTENT_TERMINALS"
+        return _QUEUE_EVENT_TO_STATE.get(terminals[-1][1])
+    return _QUEUE_EVENT_TO_STATE.get(events[-1][1])
+
+
+def _read_lock_protected_audit_facts(dbname: str, *,
+                                     binding_digest: str,
+                                     command_id: str) -> dict:
+    """Read domain_event_ledger + command_attempt_ledger +
+    command_attempt_result_event_ledger through CMD_AUDIT_READER's
+    own read-only session while OWNER_APPROVER holds the SS5.5
+    environment-level advisory lock (S4-REG-09).
+
+    OWNER_APPROVER holds no SELECT grant on attempt ledgers and zero
+    formal-domain allocation on domain_event_ledger (SS8.6 / S3-REG-05);
+    delegating this read-only inspection to CMD_AUDIT_READER strictly
+    inside OWNER_APPROVER's held advisory lock preserves narrow SS8.6
+    grants while closing the RLS blind spot on committed domain events
+    and COMMIT_UNKNOWN / terminal attempts.
+    """
+    conn = identity.role_connection(dbname, AUDIT_READER_PID)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM cmd_core.domain_event_ledger "
+                "WHERE environment_binding_digest = %s "
+                "AND command_id = %s",
+                (binding_digest, command_id))
+            domain_event_count = int(cur.fetchone()[0])
+
+            cur.execute(
+                "SELECT attempt_id FROM cmd_core.command_attempt_ledger "
+                "WHERE environment_binding_digest = %s "
+                "AND command_id = %s "
+                "ORDER BY attempt_started_at ASC, attempt_id ASC",
+                (binding_digest, command_id))
+            attempt_ids = [r[0] for r in cur.fetchall()]
+
+            has_succeeded = False
+            has_unclosed_commit_unknown = False
+            has_blocked_terminal = False
+            for aid in attempt_ids:
+                cur.execute(
+                    "SELECT attempt_result_event_id, result_status, "
+                    "attempt_termination_kind "
+                    "FROM cmd_core.command_attempt_result_event_ledger "
+                    "WHERE environment_binding_digest = %s "
+                    "AND attempt_id = %s "
+                    "ORDER BY finished_at ASC, "
+                    "attempt_result_event_id ASC",
+                    (binding_digest, aid))
+                res_rows = cur.fetchall()
+                terminals = [
+                    r for r in res_rows
+                    if r[1] in ("SUCCEEDED", "BLOCKED", "FAILED")
+                ]
+                if terminals:
+                    for _eid, status, term_kind in terminals:
+                        if status == "SUCCEEDED":
+                            has_succeeded = True
+                        elif (status == "BLOCKED"
+                              and term_kind in (
+                                  "DETERMINISTIC_REJECTION",
+                                  "CONSISTENCY_VIOLATION")):
+                            has_blocked_terminal = True
+                elif any(r[1] == "COMMIT_UNKNOWN" for r in res_rows):
+                    has_unclosed_commit_unknown = True
+    finally:
+        conn.close()
+    return {
+        "domain_event_count": domain_event_count,
+        "attempt_ids": tuple(attempt_ids),
+        "has_succeeded": has_succeeded,
+        "has_unclosed_commit_unknown": has_unclosed_commit_unknown,
+        "has_blocked_terminal": has_blocked_terminal,
+    }
+
+
+def withdraw_before_execution(dbname: str, *, caller_pid: str,
+                              command_id: str,
+                              reason_ref: str,
+                              request_ref: str,
+                              binding_digest: str,
+                              observed_at: datetime = None,
+                              ) -> WithdrawalResult:
+    """SS3.10 controlled pre-execution withdrawal entry (CMD-A13 body).
+
+    Acquires the SS5.5 environment-level advisory transaction lock
+    ``pg_advisory_xact_lock(environment_lock_key(binding_digest))`` on
+    the authenticated OWNER_APPROVER session and verifies inside the
+    lock:
+      1. Command persistent state is OWNER_APPROVED (not APPLIED,
+         DRAFT, NOT_APPROVED, WITHDRAWN, or terminal BLOCKED);
+      2. No unclosed COMMIT_UNKNOWN attempt exists (SS3.10 timing 3);
+      3. Zero committed AppliedCommandReceipt, CommandLedger, or
+         DomainEventLedger objects exist for ``command_id`` (a bare
+         APPLYING attempt with zero committed objects is allowed per
+         SS3.10 timing 1; partial committed objects are refused as a
+         consistency violation).
+
+    When all mechanical guards pass, OwnerDecisionEventLedger
+    (WITHDRAW_BEFORE_EXECUTION) and QueueVersionEventLedger (WITHDRAWN)
+    commit atomically in the same OWNER_APPROVER transaction, writing
+    zero FailedAttemptAuditLedger rows (SS8.2 item 1).  Out-of-table
+    or refused withdrawal attempts (including CMD-A13: withdrawing an
+    APPLIED command) roll back the lock transaction with zero
+    decision/queue writes, land an ADMISSION_REJECTION row via
+    CMD_FAILURE_AUDITOR (SS3.9.3 / SS8.2 item 2), and return BLOCKED.
+    """
+    _require_non_blank(caller_pid, "caller_pid")
+    _require_non_blank(command_id, "command_id")
+    _require_non_blank(reason_ref, "reason_ref")
+    _require_non_blank(request_ref, "request_ref")
+    require_sha256_hex(binding_digest, "binding_digest")
+
+    observed_at = _require_aware_dt(observed_at, "observed_at")
+    caller = authenticate_caller(dbname, caller_pid, binding_digest)
+    if caller is None:
+        fid = _land_faa(
+            dbname,
+            failed_audit_id=_failed_audit_id(
+                request_ref, UNAUTHENTICATED_CODE),
+            attempt_id=None, attempt_kind="NONE", command_id=None,
+            failure_class="ADMISSION_REJECTION",
+            failure_code=UNAUTHENTICATED_CODE,
+            failure_detail_ref=f"detail:a13:unauth:{request_ref}",
+            request_ref=request_ref, principal=None,
+            binding_digest=binding_digest, observed_at=observed_at)
+        return WithdrawalResult(
+            "BLOCKED", None, None, UNAUTHENTICATED_CODE, fid, None)
+
+    if caller["principal_kind"] != "OWNER_APPROVER":
+        fid = _land_faa(
+            dbname,
+            failed_audit_id=_failed_audit_id(
+                request_ref, WITHDRAW_CALLER_NOT_OWNER_CODE),
+            attempt_id=None, attempt_kind="NONE", command_id=None,
+            failure_class="ADMISSION_REJECTION",
+            failure_code=WITHDRAW_CALLER_NOT_OWNER_CODE,
+            failure_detail_ref=f"detail:a13:role:{request_ref}",
+            request_ref=request_ref, principal=caller,
+            binding_digest=binding_digest, observed_at=observed_at)
+        return WithdrawalResult(
+            "BLOCKED", None, None, WITHDRAW_CALLER_NOT_OWNER_CODE,
+            fid, None)
+
+    expected_ode_id = _decision_event_id(command_id, request_ref)
+    lock_key = environment_lock_key(binding_digest)
+
+    refusal = None  # (failure_code, derived_state, audit_cmd_id, violation)
+    landed = None   # (decision_event_id, queue_event_id)
+
+    conn = identity.role_connection(dbname, caller_pid)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+
+            cur.execute(
+                "SELECT command_id, draft_digest, queue_version_id, "
+                "command_group_id FROM cmd_core.command_draft_ledger "
+                "WHERE environment_binding_digest = %s "
+                "AND command_id = %s",
+                (binding_digest, command_id))
+            draft = cur.fetchone()
+            if draft is None:
+                refusal = (WITHDRAW_COMMAND_NOT_FOUND_CODE, None, None,
+                           False)
+            else:
+                draft_digest = draft[1]
+                queue_version_id = draft[2]
+                command_group_id = draft[3]
+                member_ids = (command_id,)
+                if command_group_id is not None:
+                    cur.execute(
+                        "SELECT member_command_ids "
+                        "FROM cmd_core.command_group_ledger "
+                        "WHERE environment_binding_digest = %s "
+                        "AND command_group_id = %s",
+                        (binding_digest, command_group_id))
+                    grp_row = cur.fetchone()
+                    if grp_row and grp_row[0]:
+                        member_ids = tuple(grp_row[0])
+
+                cur.execute(
+                    "SELECT approval_id, approval_decision, "
+                    "command_digest "
+                    "FROM cmd_core.owner_approval_ledger "
+                    "WHERE environment_binding_digest = %s "
+                    "AND command_id = %s",
+                    (binding_digest, command_id))
+                approval = cur.fetchone()
+
+                cur.execute(
+                    "SELECT decision_event_id, approval_ref, "
+                    "owner_principal_id "
+                    "FROM cmd_core.owner_decision_event_ledger "
+                    "WHERE environment_binding_digest = %s "
+                    "AND command_id = %s "
+                    "AND decision_kind = 'WITHDRAW_BEFORE_EXECUTION'",
+                    (binding_digest, command_id))
+                existing_ode = cur.fetchone()
+
+                cur.execute(
+                    "SELECT theme_id "
+                    "FROM cmd_core.queue_version_registration "
+                    "WHERE environment_binding_digest = %s "
+                    "AND queue_version_id = %s",
+                    (binding_digest, queue_version_id))
+                qvr = cur.fetchone()
+                theme_id = qvr[0] if qvr else None
+
+                cur.execute(
+                    "SELECT event_id, event_kind, linked_record_ref "
+                    "FROM cmd_core.queue_version_event_ledger "
+                    "WHERE environment_binding_digest = %s "
+                    "AND queue_version_id = %s "
+                    "ORDER BY occurred_at ASC, event_id ASC",
+                    (binding_digest, queue_version_id))
+                qve_rows = cur.fetchall()
+                queue_state = _derive_queue_state_from_events(qve_rows)
+                existing_qve_wd = next(
+                    (r for r in qve_rows if r[1] == "WITHDRAWN"), None)
+
+                cur.execute(
+                    "SELECT count(*) "
+                    "FROM cmd_core.applied_command_receipt "
+                    "WHERE environment_binding_digest = %s "
+                    "AND command_id = ANY(%s)",
+                    (binding_digest, list(member_ids)))
+                has_receipt = int(cur.fetchone()[0]) > 0
+
+                cur.execute(
+                    "SELECT count(*) FROM cmd_core.command_ledger "
+                    "WHERE environment_binding_digest = %s "
+                    "AND command_id = ANY(%s)",
+                    (binding_digest, list(member_ids)))
+                has_command_ledger = int(cur.fetchone()[0]) > 0
+
+                has_domain_events = False
+                has_succeeded = False
+                has_commit_unknown = False
+                has_blocked_terminal = False
+                for mid in member_ids:
+                    af = _read_lock_protected_audit_facts(
+                        dbname, binding_digest=binding_digest,
+                        command_id=mid)
+                    has_domain_events = (
+                        has_domain_events or af["domain_event_count"] > 0)
+                    has_succeeded = has_succeeded or af["has_succeeded"]
+                    has_commit_unknown = (
+                        has_commit_unknown
+                        or af["has_unclosed_commit_unknown"])
+                    has_blocked_terminal = (
+                        has_blocked_terminal or af["has_blocked_terminal"])
+
+                full_applied_objects = has_receipt and has_command_ledger
+                any_committed_object = (
+                    has_receipt or has_command_ledger
+                    or has_domain_events)
+
+                # 1. Partial-commit or APPLIED+WITHDRAWN consistency check
+                if ((has_receipt != has_command_ledger)
+                        or (has_domain_events
+                            and not full_applied_objects)
+                        or (has_succeeded and not full_applied_objects)
+                        or (queue_state == "APPLIED"
+                            and not full_applied_objects)
+                        or (queue_state == "INCONSISTENT_TERMINALS")
+                        or ((any_committed_object
+                             or queue_state == "APPLIED")
+                            and existing_ode is not None)):
+                    refusal = (WITHDRAW_PARTIAL_COMMIT_CODE,
+                               "APPLIED" if full_applied_objects
+                               else queue_state,
+                               command_id, True)
+                # 2. CMD-A13: APPLIED command cannot be withdrawn
+                elif full_applied_objects or has_succeeded:
+                    refusal = (WITHDRAW_ALREADY_APPLIED_CODE, "APPLIED",
+                               command_id, False)
+                # 3. Existing withdrawal: idempotent replay vs new attempt
+                elif existing_ode is not None:
+                    if (existing_ode[0] == expected_ode_id
+                            and approval is not None
+                            and existing_ode[1] == approval[0]
+                            and existing_ode[2] == caller["principal_id"]
+                            and existing_qve_wd is not None
+                            and existing_qve_wd[2] == existing_ode[0]):
+                        landed = (existing_ode[0], existing_qve_wd[0])
+                    else:
+                        refusal = (WITHDRAW_STATE_NOT_APPROVED_CODE,
+                                   "WITHDRAWN", command_id, False)
+                # 4. SS3.10 timing 3 / CMD-A31e: COMMIT_UNKNOWN forbids
+                # withdrawal until SS7.11 reconciliation closes it
+                elif has_commit_unknown:
+                    refusal = (WITHDRAW_COMMIT_UNKNOWN_CODE,
+                               "OWNER_APPROVED", command_id, False)
+                # 5. Persistent state must be OWNER_APPROVED
+                elif approval is None:
+                    refusal = (WITHDRAW_STATE_NOT_APPROVED_CODE, "DRAFT",
+                               command_id, False)
+                elif approval[1] != "APPROVED":
+                    refusal = (WITHDRAW_STATE_NOT_APPROVED_CODE,
+                               approval[1], command_id, False)
+                elif approval[2] != draft_digest:
+                    refusal = (WITHDRAW_APPROVAL_DIGEST_MISMATCH_CODE,
+                               "DRAFT", command_id, False)
+                elif has_blocked_terminal:
+                    refusal = (WITHDRAW_STATE_NOT_APPROVED_CODE,
+                               "BLOCKED", command_id, False)
+                elif queue_state != "OWNER_APPROVED":
+                    refusal = (WITHDRAW_STATE_NOT_APPROVED_CODE,
+                               queue_state, command_id, False)
+                else:
+                    # All SS3.10 mechanical proofs hold inside the lock:
+                    # commit OwnerDecisionEvent + QueueVersionEvent
+                    # atomically on OWNER_APPROVER's own session.
+                    ode_fields = {
+                        "approval_ref": approval[0],
+                        "command_digest": draft_digest,
+                        "command_id": command_id,
+                        "decided_at": observed_at,
+                        "decision_event_id": expected_ode_id,
+                        "decision_kind": "WITHDRAW_BEFORE_EXECUTION",
+                        "environment_binding": binding_digest,
+                        "owner_principal_id": caller["principal_id"],
+                        "owner_principal_kind": caller["principal_kind"],
+                        "owner_verified_identity_ref":
+                            caller["principal_verified_identity_ref"],
+                        "reason_ref": reason_ref,
+                    }
+                    decision_digest = digest_of(
+                        "OwnerDecisionEvent", ode_fields)
+                    cur.execute(
+                        """
+                        INSERT INTO cmd_core.owner_decision_event_ledger (
+                            decision_event_id, approval_ref, command_id,
+                            command_digest, decision_kind,
+                            owner_principal_id, owner_principal_kind,
+                            owner_verified_identity_ref,
+                            environment_binding_digest, reason_ref,
+                            decided_at, decision_digest)
+                        VALUES (%s, %s, %s, %s,
+                                'WITHDRAW_BEFORE_EXECUTION',
+                                %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (expected_ode_id, approval[0], command_id,
+                         draft_digest, caller["principal_id"],
+                         caller["principal_kind"],
+                         caller["principal_verified_identity_ref"],
+                         binding_digest, reason_ref, observed_at,
+                         decision_digest))
+                    qve_id = _withdraw_qve_id(
+                        queue_version_id, expected_ode_id)
+                    cur.execute(
+                        """
+                        INSERT INTO cmd_core.queue_version_event_ledger (
+                            event_id, queue_version_id,
+                            environment_binding_digest, theme_id,
+                            event_kind, actor_principal_id,
+                            actor_principal_kind,
+                            actor_verified_identity_ref, held_reason,
+                            held_from_state, linked_record_kind,
+                            linked_record_ref, occurred_at, event_digest)
+                        VALUES (%s, %s, %s, %s, 'WITHDRAWN',
+                                %s, %s, %s, NULL, NULL,
+                                'OWNER_DECISION_EVENT', %s, %s, %s)
+                        """,
+                        (qve_id, queue_version_id, binding_digest,
+                         theme_id, caller["principal_id"],
+                         caller["principal_kind"],
+                         caller["principal_verified_identity_ref"],
+                         expected_ode_id, observed_at,
+                         hashlib.sha256(
+                             f"qve:{qve_id}".encode("utf-8")
+                         ).hexdigest()))
+                    landed = (expected_ode_id, qve_id)
+        if refusal is not None:
+            conn.rollback()
+        else:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    if refusal is not None:
+        code, derived_state, audit_cmd_id, violation = refusal
+        fid = _land_faa(
+            dbname,
+            failed_audit_id=_failed_audit_id(request_ref, code),
+            attempt_id=None, attempt_kind="NONE",
+            command_id=audit_cmd_id,
+            failure_class="ADMISSION_REJECTION",
+            failure_code=code,
+            failure_detail_ref=f"detail:a13:{code}:{request_ref}",
+            request_ref=request_ref, principal=caller,
+            binding_digest=binding_digest, observed_at=observed_at)
+        return WithdrawalResult(
+            "BLOCKED", None, None, code, fid, derived_state, violation)
+
+    return WithdrawalResult(
+        "WITHDRAWN", landed[0], landed[1], None, None, "WITHDRAWN", False)

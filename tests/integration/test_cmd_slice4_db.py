@@ -1,6 +1,6 @@
 """CMD slice-4 live integration test: acceptance binding
-(segment 1: controlled-entry service layer) against the real
-5434 drill cluster.
+(segments 1-2: controlled-entry service layer -- PERM-38b, ENV-18,
+CMD-A10, CMD-A13) against the real 5434 drill cluster.
 
 Gated by ALPHAPILOT_CMD_SLICE4_PROBE=1 (mirrors the slice-3 probe
 gate): without the gate the test skips, because it deploys real
