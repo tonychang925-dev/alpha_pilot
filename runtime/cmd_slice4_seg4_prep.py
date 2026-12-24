@@ -1488,14 +1488,25 @@ def run_a11_sample_integrity_checks() -> dict[str, Any]:
     """Verify A11 preparation anchors, M09 BLOCKED asymmetry, and CMD record-header hard gate.
 
     Does NOT claim A11 readiness or PASS; formal A11 verdict remains NOT_RUN
-    until the UnifiedFormalRecordHeader hard gate (Tony 2026-12-20) is closed.
+    even after Hard Gate 1 (UnifiedFormalRecordHeader) lands, pending
+    independent audit, IF-01..IF-11 / DEV-REG closure, and formal acceptance
+    approval.
     """
     from core.contracts import cmd as cmd_contract
     from engines.support_engine import m12_collaboration
 
-    # 1. Verify record-header hard gate is STILL honestly open (not bypassed/faked)
-    cmd_src = (REPO_ROOT / "core" / "contracts" / "cmd.py").read_text(encoding="utf-8")
-    record_header_implemented = "class UnifiedFormalRecordHeader" in cmd_src
+    # 1. Verify UnifiedFormalRecordHeader hard gate is landed with full
+    #    14-field closed key set, 8-value record_source whitelist, 16-value
+    #    forbidden set, and TypedFormalObject discriminated union.
+    record_header_implemented = (
+        hasattr(cmd_contract, "UnifiedFormalRecordHeader")
+        and hasattr(cmd_contract, "TypedFormalObject")
+        and hasattr(cmd_contract, "validate_record_source")
+        and hasattr(cmd_contract, "assert_payload_forbids_record_header")
+        and len(getattr(cmd_contract, "RECORD_HEADER_FIELDS", ())) == 14
+        and len(getattr(cmd_contract, "FORMAL_RECORD_SOURCES", ())) == 8
+        and len(getattr(cmd_contract, "FORBIDDEN_CMD_RECORD_SOURCES", ())) == 16
+    )
 
     # 2. Verify M09 BLOCKED save-not-readback asymmetry guard exists in live M12 code
     m12_src = (
@@ -1542,7 +1553,7 @@ def run_a11_sample_integrity_checks() -> dict[str, Any]:
     )
 
     ok = (
-        record_header_implemented is False
+        record_header_implemented is True
         and m09_asymmetry_guard_present is True
         and a11_doc.is_file()
         and len(missing_markers) == 0
@@ -1550,8 +1561,11 @@ def run_a11_sample_integrity_checks() -> dict[str, Any]:
     )
     return {
         "ok": ok,
-        "prep_conclusion": "SAMPLES_AND_GAPS_REGISTERED_HARD_GATE_OPEN" if ok else "FAILED",
-        "a11_readiness": "BLOCKED_BY_RECORD_HEADER_HARD_GATE",
+        "prep_conclusion": (
+            "SAMPLES_AND_GAPS_REGISTERED_RECORD_HEADER_LANDED_FORMAL_A11_NOT_RUN"
+            if ok else "FAILED"
+        ),
+        "a11_readiness": "RECORD_HEADER_LANDED_AWAITING_FORMAL_ACCEPTANCE_GATES",
         "formal_a11_verdict": "NOT_RUN",
         "record_header_hard_gate_implemented": record_header_implemented,
         "m09_blocked_save_not_readback_guard_present": m09_asymmetry_guard_present,

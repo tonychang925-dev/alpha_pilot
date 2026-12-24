@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 from core.contracts.cmd import (
     CmdContractError,
+    UnifiedFormalRecordHeader,
     build_readback_record,
 )
 from engines.cmd_engine.write_set import (
@@ -36,14 +37,26 @@ VERSION = "FORMAL_FADE_CMD:v3"
 AS_OF = "2026-12-18T01:25:00+00:00"
 ENUM_REF = "snapshot-reduction:FORMAL_FADE_CMD:2026-12-18T01:25:00+00:00"
 
+_CMD_TS = datetime(2026, 12, 18, 1, 20, tzinfo=timezone.utc)
+
+
+def _cmd_hdr(record_source: str, ts: datetime = _CMD_TS) -> dict:
+    return UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id="cmd-s201-1",
+        origin_approval_ref="app-s201-1",
+        origin_cmd_applied_at=ts,
+        last_change_command_id="cmd-s201-1",
+        last_change_approval_ref="app-s201-1",
+        last_change_cmd_applied_at=ts,
+        record_source=record_source,
+    ).to_json_dict()
+
+
 FADE = {
     "record_kind": "FADE_CONFIRMATION_EVENT",
     "fade_event_id": "fade-1",
     "mainline_id": "ml-1",
     "identity_cycle_id": "cyc-1",
-    # Round-13 fix batch 7 (R2-01 item 2): completed to the
-    # SS2.7.1 full body form -- the write-side closed key set
-    # now refuses partial bodies at _validate_snapshot_coverage.
     "business_effective_date": "2026-12-18",
     "candidate_asset_ref": "fade-r1-asset-1",
     "candidate_version_ref": "r1-v1",
@@ -52,18 +65,18 @@ FADE = {
         "REGISTRY_LIVE_IDENTITY:v1",
     "candidate_scope_version": "scope:ml-1:cyc-1:v1",
     "evidence_refs": ["ev-fade"],
+    **_cmd_hdr("CMD_FADE_CONFIRMATION"),
 }
 EXIT_CONFIRMED = {
     "record_kind": "LIVE_EXIT_EVENT",
     "live_exit_event_id": "lexit-1",
     "mainline_id": "ml-1",
     "identity_cycle_id": "cyc-1",
-    # Round-13 fix batch 7 (R2-01 item 2): completed to the
-    # SS2.7.2 full body form (see FADE above).
     "business_effective_date": "2026-12-18",
     "exit_basis_kind": "CONFIRMED_FORMAL_FADE",
     "related_fade_event_ref": "fade-1",
     "evidence_refs": ["ev-exit"],
+    **_cmd_hdr("CMD_LIVE_EXIT"),
 }
 
 
@@ -266,15 +279,11 @@ class SectionReductionTest(unittest.TestCase):
                 "role_change_event_id": "chg-1",
                 "mainline_id": "ml-1", "identity_cycle_id": "cyc-1",
                 "role_type": "FORMAL_LEADER",
-                "business_effective_date": "2026-12-18"}],
-            # Fix batch 2: same-day selection is by the ledger
-            # APPLIED stamp only -- the fixture carries chg-1's
-            # applied stamp (local date 2026-12-18) exactly as
-            # the reduction records it; the business-date
-            # comparison is abolished.
-            "change_applied_at": {
-                "chg-1": datetime(2026, 12, 18, 2, 0,
-                                  tzinfo=timezone.utc)},
+                "business_effective_date": "2026-12-18",
+                **_cmd_hdr(
+                    "CMD_ROLE_CHANGE",
+                    datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)),
+            }],
             "pool_segments": {}, "pool_exits": {}, "event_ids": [],
         }
 

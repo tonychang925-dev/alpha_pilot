@@ -878,6 +878,7 @@ class CmdChainService:
                         "derivation context fails closed")
                 exit_segment_ids.add(
                     body["qualification_segment_id"])
+        from core.contracts.cmd import strip_record_header
         if registry_body is not None:
             ctx["identity_cycle_id"] = \
                 registry_body.get("identity_cycle_id")
@@ -886,13 +887,17 @@ class CmdChainService:
         if kind == "RESTART_MAINLINE" and registry_body is not None:
             # SS2.5.2 (fix round 3 item 3): the RESTART registry
             # spec body binds the target's existing identity_status
-            # from its current registry body.
-            ctx["current_registry_body"] = registry_body
+            # from its current registry body (draft-stage body
+            # without the 14-field UnifiedFormalRecordHeader).
+            ctx["current_registry_body"] = strip_record_header(
+                registry_body)
         if kind == "EXIT_LIVE":
             if registry_body is not None:
-                ctx["current_registry_body"] = registry_body
+                ctx["current_registry_body"] = strip_record_header(
+                    registry_body)
             if scope_body is not None:
-                ctx["current_scope_body"] = scope_body
+                ctx["current_scope_body"] = strip_record_header(
+                    scope_body)
             segment_keys = {}
             # Fix round 9 (C leg, same-class closure): the
             # container itself is guarded before the element
@@ -939,7 +944,8 @@ class CmdChainService:
             # shape let the membership test raise a bare
             # TypeError.
             if type(target) is str and target in tenure_by_id:
-                ctx["active_tenure_body"] = tenure_by_id[target]
+                ctx["active_tenure_body"] = strip_record_header(
+                    tenure_by_id[target])
         if kind == "ADMIT_POOL_QUALIFICATION":
             seg_key = (typed.get("stock_id"),
                        typed.get("domain_type"),
@@ -2702,6 +2708,11 @@ class CmdChainService:
         _check_refs_shape(
             draft_fields["prior_applied_dependency_refs"],
             "prior_applied_dependency_refs")
+        # SS2.1 hard rule: command payloads are strictly forbidden from
+        # self-filling any of the 14 UnifiedFormalRecordHeader fields or
+        # a nested record_header key (write-side BLOCKED).
+        from core.contracts.cmd import assert_payload_forbids_record_header
+        assert_payload_forbids_record_header(draft_fields["typed_payload"])
         # Slice 2 (SS2.11.1, fix round item 3): a draft that CARRIES
         # expected_effect_specs must carry exactly the FULL
         # ExpectedEffectSpec derivation of its kind and typed_payload

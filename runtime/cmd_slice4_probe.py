@@ -58,7 +58,17 @@ from psycopg2.extras import Json
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.contracts.cmd import digest_of, environment_lock_key  # noqa: E402
+from core.contracts.cmd import (  # noqa: E402
+    CmdContractError,
+    ObjectKey,
+    TypedFormalObject,
+    UnifiedFormalRecordHeader,
+    assert_payload_forbids_record_header,
+    derive_expected_effect_specs,
+    digest_of,
+    environment_lock_key,
+    validate_record_source,
+)
 from runtime import cmd_slice4_seg4_prep as seg4  # noqa: E402
 from source_adapters.market import cmd_ac06_readback_postgres as ac06  # noqa: E402
 from source_adapters.market import cmd_controlled_entry_postgres as entry  # noqa: E402
@@ -67,10 +77,53 @@ from source_adapters.market import cmd_identity_postgres as identity  # noqa: E4
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
 from source_adapters.market.cmd_postgres import build_m01_calendar_port  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 43
+EXPECTED_PROBE_STEPS = 49
 
-DELIVERY_DB = "alphapilot_cmd_iso_slice4"
-DELIVERY_RUN_SCOPE = "cmd-slice4-delivery-20261222"
+# Dedicated isolated delivery DB for record-header hard gate (RH-REG-03):
+# leaves pre-existing alphapilot_cmd_iso_slice4 untouched.
+DELIVERY_DB = "alphapilot_cmd_iso_record_header"
+DELIVERY_RUN_SCOPE = "cmd-record-header-delivery-20261224"
+
+_RH_SHA_SRC = hashlib.sha256(b"s4:rh:source:digest").hexdigest()
+_RH_SHA_BASE = hashlib.sha256(b"s4:rh:baseline:digest").hexdigest()
+
+
+def _rh_cmd_header(
+    record_source: str,
+    *,
+    origin_cmd: str,
+    origin_at: datetime,
+    last_cmd: str | None = None,
+    last_at: datetime | None = None,
+    origin_approval: str = "oa-iso-0001",
+    last_approval: str | None = None,
+) -> dict:
+    return UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id=origin_cmd,
+        origin_approval_ref=origin_approval,
+        origin_cmd_applied_at=origin_at,
+        last_change_command_id=origin_cmd if last_cmd is None else last_cmd,
+        last_change_approval_ref=(
+            origin_approval if last_approval is None else last_approval
+        ),
+        last_change_cmd_applied_at=origin_at if last_at is None else last_at,
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _rh_baseline_header(
+    record_source: str,
+    *,
+    source_ref: str = "baseline:s4:rh:init-001",
+    source_digest: str = _RH_SHA_BASE,
+    manifest_ref: str = "im-mx-0001",
+) -> dict:
+    return UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref=source_ref,
+        baseline_source_digest=source_digest,
+        initialization_manifest_ref=manifest_ref,
+        record_source=record_source,
+    ).to_json_dict()
 
 CE = "cmd_executor_01"
 CDB = "cmd_draft_builder_01"
@@ -766,20 +819,44 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
     # any historical immutable rows untouched).
     v_reg = "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r1"
     v_scope = "cmd:iso:LIVE_SCOPE:2026-12-03:LIVE_SCOPE_LEDGER_AS_OF:r1"
+    _est_reg_rec = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "cmd-test-ac06-001",
+        "canonical_subject_key": "subj:cmd-test-ac06-001",
+        "identity_cycle_id": "cyc-ac06-001",
+        "identity_status": None,
+        "is_live": True,
+        "valid_from": "2026-12-03",
+        "valid_to": None,
+        "current_scope_version": "scope-ac06-v1",
+        **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-s4-ac06-est",
+                         origin_at=t_day_10),
+    }
+    _est_scope_rec = {
+        "record_kind": "SCOPE_RECORD",
+        "mainline_id": "cmd-test-ac06-001",
+        "identity_cycle_id": "cyc-ac06-001",
+        "scope_version": "scope-ac06-v1",
+        "member_root_ids": ["root-ac06-001"],
+        "member_stock_ids": ["000001.SZ", "600519.SH"],
+        "scope_members_verified": True,
+        "member_overrides": [],
+        "source_asset_ref": "asset:m08:ac06-001",
+        "source_version_ref": "ver:m08:ac06-001",
+        "source_digest": _RH_SHA_SRC,
+        "source_as_of": t_t1_eod.isoformat(),
+        "source_cutoff_at": t_day_10.isoformat(),
+        "root_member_mapping_ref": "map:root:ac06-001",
+        "valid_from": "2026-12-03",
+        "valid_to": None,
+        **_rh_cmd_header("CMD_SCOPE", origin_cmd="cmd-s4-ac06-est",
+                         origin_at=t_day_10),
+    }
     _seed_ac06_snapshot_and_registry(
         mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY", version=v_reg,
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
-        records=[{
-            "mainline_id": "cmd-test-ac06-001",
-            "identity_cycle_id": "cyc-ac06-001",
-            "is_live": True,
-            "identity_status": None,
-            "current_scope_version": "scope-ac06-v1",
-            "valid_from": "2026-12-03",
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_IDENTITY",
-        }],
+        records=[_est_reg_rec],
         companion_refs=[{"domain": "LIVE_SCOPE", "snapshot_version": v_scope}],
         command_refs=["cmd-s4-ac06-est"],
         revision=1, registry_entry_id="svr-s4-ac06-reg-1",
@@ -788,16 +865,7 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         mfx, env=env, domain_name="LIVE_SCOPE", version=v_scope,
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
-        records=[{
-            "mainline_id": "cmd-test-ac06-001",
-            "identity_cycle_id": "cyc-ac06-001",
-            "scope_version": "scope-ac06-v1",
-            "member_stock_ids": ["000001.SZ", "600519.SH"],
-            "member_root_ids": ["root-ac06-001"],
-            "scope_members_verified": True,
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_SCOPE",
-        }],
+        records=[_est_scope_rec],
         companion_refs=[{"domain": "REGISTRY_LIVE_IDENTITY",
                          "snapshot_version": v_reg}],
         command_refs=["cmd-s4-ac06-est"],
@@ -810,14 +878,9 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
         records=[{
-            "mainline_id": "cmd-test-ac06-001",
-            "identity_cycle_id": "cyc-ac06-001",
-            "is_live": True,
-            "identity_status": None,
-            "current_scope_version": "scope-ac06-v1",
-            "valid_from": "2026-12-03",
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_IDENTITY",
+            **_est_reg_rec,
+            **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-s4-ac06-est2",
+                             origin_at=t_day_10),
         }],
         companion_refs=[{"domain": "LIVE_SCOPE", "snapshot_version": v_scope2}],
         command_refs=["cmd-s4-ac06-est2"],
@@ -828,14 +891,9 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
         records=[{
-            "mainline_id": "cmd-test-ac06-001",
-            "identity_cycle_id": "cyc-ac06-001",
-            "scope_version": "scope-ac06-v1",
-            "member_stock_ids": ["000001.SZ", "600519.SH"],
-            "member_root_ids": ["root-ac06-001"],
-            "scope_members_verified": True,
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_SCOPE",
+            **_est_scope_rec,
+            **_rh_cmd_header("CMD_SCOPE", origin_cmd="cmd-s4-ac06-est2",
+                             origin_at=t_day_10),
         }],
         companion_refs=[{"domain": "REGISTRY_LIVE_IDENTITY",
                          "snapshot_version": v_reg2}],
@@ -887,21 +945,45 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         origin_kind="COMMAND",
         records=[],
         historical_records=[{
+            "record_kind": "ROLE_TENURE",
             "role_record_id": "role-s4-ac06-rev1",
             "mainline_id": "cmd-test-ac06-001",
             "identity_cycle_id": "cyc-ac06-001",
             "stock_id": "600519.SH",
             "role_type": "FORMAL_LEADER",
             "valid_from": "2026-12-02",
-            "origin_cmd_applied_at": t_t1_eod.isoformat(),
-            "cmd_applied_at": t_t1_eod.isoformat(),
-            "is_cmd_effective": True,
+            "valid_to": "2026-12-03",
+            "effective_from": "2026-12-02",
             "revoked_or_replaced_trade_date": "2026-12-03",
             "revoked_cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_ROLE",
+            "ended_trade_date": None,
+            "ended_cmd_applied_at": None,
+            **_rh_cmd_header("CMD_ROLE", origin_cmd="cmd-s4-ac06-role-init",
+                             origin_at=t_t1_eod, last_cmd="cmd-s4-ac06-role",
+                             last_at=t_day_10),
         }],
-        same_day_changes=[{"event_id": "rc-s4-ac06-rev1",
-                           "role_record_id": "role-s4-ac06-rev1"}],
+        same_day_changes=[{
+            "record_kind": "ROLE_CHANGE_EVENT",
+            "role_change_event_id": "rc-s4-ac06-rev1",
+            "change_kind": "REVOKE_ROLE",
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "role_type": "FORMAL_LEADER",
+            "old_stock_id": "600519.SH",
+            "new_stock_id": None,
+            "old_role_record_id": "role-s4-ac06-rev1",
+            "new_role_record_id": None,
+            "business_effective_date": "2026-12-03",
+            "valid_from": "2026-12-02",
+            "valid_to": "2026-12-03",
+            "revoked_or_replaced_trade_date": "2026-12-03",
+            "revoked_cmd_applied_at": t_day_10.isoformat(),
+            "ended_trade_date": None,
+            "ended_cmd_applied_at": None,
+            "evidence_refs": ["ev:ac06:role-rev1"],
+            **_rh_cmd_header("CMD_ROLE_CHANGE", origin_cmd="cmd-s4-ac06-role",
+                             origin_at=t_day_10),
+        }],
         same_day_refs=["role-s4-ac06-rev1"],
         contains_same_day=True,
         command_refs=["cmd-s4-ac06-role"],
@@ -934,23 +1016,33 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         origin_kind="COMMAND",
         records=[
             {
-                "event_kind": "FADE_CONFIRMATION_EVENT",
+                "record_kind": "FADE_CONFIRMATION_EVENT",
                 "fade_event_id": "fade-s4-ac06-001",
                 "mainline_id": "cmd-test-ac06-002",
                 "identity_cycle_id": "cyc-ac06-002",
-                "ap_r11b_confirmed": True,
-                "cmd_applied_at": t_t1_eod.isoformat(),
-                "record_source": "CMD_FADE_CONFIRMATION",
+                "business_effective_date": "2026-12-02",
+                "candidate_asset_ref": "asset:m11:fade-ac06-001",
+                "candidate_version_ref": "ver:m11:fade-ac06-001",
+                "candidate_digest": _RH_SHA_SRC,
+                "candidate_live_snapshot_version": v_reg,
+                "candidate_scope_version": "scope-ac06-v1",
+                "evidence_refs": ["ev:ac06:fade-001"],
+                **_rh_cmd_header("CMD_FADE_CONFIRMATION",
+                                 origin_cmd="cmd-s4-ac06-fade-conf",
+                                 origin_at=t_t1_eod),
             },
             {
-                "event_kind": "LIVE_EXIT_EVENT",
+                "record_kind": "LIVE_EXIT_EVENT",
                 "live_exit_event_id": "exit-s4-ac06-001",
                 "mainline_id": "cmd-test-ac06-002",
                 "identity_cycle_id": "cyc-ac06-002",
-                "ap_r11b_confirmed": True,
-                "live_exit_cmd_applied": True,
-                "cmd_applied_at": t_day_10.isoformat(),
-                "record_source": "CMD_LIVE_EXIT",
+                "business_effective_date": "2026-12-03",
+                "exit_basis_kind": "CONFIRMED_FORMAL_FADE",
+                "related_fade_event_ref": "fade-s4-ac06-001",
+                "evidence_refs": ["ev:ac06:exit-001"],
+                **_rh_cmd_header("CMD_LIVE_EXIT",
+                                 origin_cmd="cmd-s4-ac06-fade",
+                                 origin_at=t_day_10),
             },
         ],
         command_refs=["cmd-s4-ac06-fade"],
@@ -982,16 +1074,21 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_t1_eod, cutoff_at=t_t1_eod,
         origin_kind="LEDGER_AS_OF_DERIVATION",
         records=[{
+            "record_kind": "ROLE_TENURE",
             "role_record_id": "role-s4-ac06-t1-01",
             "mainline_id": "cmd-test-ac06-001",
             "identity_cycle_id": "cyc-ac06-001",
             "stock_id": "600519.SH",
             "role_type": "FORMAL_LEADER",
             "valid_from": "2026-12-01",
-            "origin_cmd_applied_at": t0_init.isoformat(),
-            "cmd_applied_at": t0_init.isoformat(),
-            "is_cmd_effective": True,
-            "record_source": "CMD_ROLE",
+            "valid_to": None,
+            "effective_from": "2026-12-01",
+            "revoked_or_replaced_trade_date": None,
+            "revoked_cmd_applied_at": None,
+            "ended_trade_date": None,
+            "ended_cmd_applied_at": None,
+            **_rh_cmd_header("CMD_ROLE", origin_cmd="cmd-s4-ac06-role-t0",
+                             origin_at=t0_init),
         }],
         contains_same_day=False,
         command_refs=[],
@@ -1026,13 +1123,18 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
         records=[{
+            "record_kind": "MAINLINE_ANNOTATION",
             "annotation_id": "anno-s4-ac06-001",
             "mainline_id": "cmd-test-ac06-001",
             "identity_cycle_id": "cyc-ac06-001",
             "annotation_kind": "OBSERVATION",
             "business_effective_date": "2026-12-03",
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_FORMAL_ANNOTATION",
+            "evidence_refs": ["ev:ac06:anno-001"],
+            "proposal_ref": "pr-iso-sys-0001",
+            "proposal_digest": _RH_SHA_SRC,
+            **_rh_cmd_header("CMD_FORMAL_ANNOTATION",
+                             origin_cmd="cmd-s4-ac06-anno",
+                             origin_at=t_day_10),
         }],
         command_refs=["cmd-s4-ac06-anno"],
         revision=1, registry_entry_id="svr-s4-ac06-anno-1",
@@ -1061,13 +1163,13 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
         records=[{
+            **_est_scope_rec,
             "mainline_id": "cmd-test-ac06-bad",
             "scope_version": "scope-ac06-bad",
             "member_stock_ids": ["600519.SH"],
             "member_root_ids": ["root-ac06-bad"],
-            "scope_members_verified": True,
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_SCOPE",
+            **_rh_cmd_header("CMD_SCOPE", origin_cmd="cmd-s4-ac06-bad-st5",
+                             origin_at=t_day_10),
         }],
         command_refs=["cmd-s4-ac06-bad-st5"],
         revision=99, registry_entry_id="svr-s4-ac06-bad-st5",
@@ -1100,13 +1202,18 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
         origin_kind="COMMAND",
         records=[{
+            "record_kind": "MAINLINE_ANNOTATION",
             "annotation_id": "anno-s4-ac06-r12a",
             "mainline_id": "cmd-test-ac06-001",
             "identity_cycle_id": "cyc-ac06-001",
             "annotation_kind": "OBSERVATION",
             "business_effective_date": "2026-12-03",
-            "cmd_applied_at": t_day_10.isoformat(),
-            "record_source": "CMD_FORMAL_ANNOTATION",
+            "evidence_refs": ["ev:ac06:r12a"],
+            "proposal_ref": "pr-iso-sys-0001",
+            "proposal_digest": _RH_SHA_SRC,
+            **_rh_cmd_header("CMD_FORMAL_ANNOTATION",
+                             origin_cmd="cmd-s4-ac06-r12a",
+                             origin_at=t_day_10),
         }],
         command_refs=["cmd-s4-ac06-r12a"],
         revision=2, registry_entry_id="svr-s4-ac06-r12a",
@@ -1164,15 +1271,20 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
             "event_kind": "POOL_QUALIFICATION_RECORD",
             "event_mutation_kind": "CREATED",
             "event_body": {
+                "record_kind": "POOL_QUALIFICATION_RECORD",
                 "qualification_segment_id": "seg-s4-ac06-p1",
+                "previous_qualification_segment_id": None,
                 "qualification_key": qkey_p1,
                 "entry_trade_date": "2026-12-02",
                 "admitted_trade_date": "2026-12-02",
-                "origin_cmd_applied_at": t_t1_p1.isoformat(),
-                "cmd_applied_at": t_t1_p1.isoformat(),
-                "is_effective": True,
                 "origin_attribution": "m11:e1:ac06-p1",
-                "record_source": "CMD_POOL",
+                "related_observation_ref": None,
+                "scope_version_ref": "scope-ac06-v1",
+                "identity_cycle_id": "cyc-ac06-001",
+                "registry_identity_ref": v_reg,
+                "is_effective": True,
+                **_rh_cmd_header("CMD_POOL", origin_cmd="cmd-s4-ac06-pool-p1",
+                                 origin_at=t_t1_p1),
             },
         }],
     )
@@ -1187,15 +1299,20 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
         trade_date=t_day, ledger_as_of=t_t1_p1, cutoff_at=t_t1_p1,
         origin_kind="LEDGER_AS_OF_DERIVATION",
         records=[{
+            "record_kind": "POOL_QUALIFICATION_RECORD",
             "qualification_segment_id": "seg-s4-ac06-p1",
+            "previous_qualification_segment_id": None,
             "qualification_key": qkey_p1,
             "entry_trade_date": "2026-12-02",
             "admitted_trade_date": "2026-12-02",
-            "origin_cmd_applied_at": t_t1_p1.isoformat(),
-            "cmd_applied_at": t_t1_p1.isoformat(),
-            "is_effective": True,
             "origin_attribution": "m11:e1:ac06-p1",
-            "record_source": "CMD_POOL",
+            "related_observation_ref": None,
+            "scope_version_ref": "scope-ac06-v1",
+            "identity_cycle_id": "cyc-ac06-001",
+            "registry_identity_ref": v_reg,
+            "is_effective": True,
+            **_rh_cmd_header("CMD_POOL", origin_cmd="cmd-s4-ac06-pool-p1",
+                             origin_at=t_t1_p1),
         }],
         contains_same_day=False, command_refs=[],
         authorization_refs=["ra-mx-0001"], run_manifest_ref="rm-mx-0001",
@@ -1266,15 +1383,20 @@ def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
             "event_kind": "POOL_QUALIFICATION_RECORD",
             "event_mutation_kind": "CREATED",
             "event_body": {
+                "record_kind": "POOL_QUALIFICATION_RECORD",
                 "qualification_segment_id": "seg-s4-ac06-p3",
+                "previous_qualification_segment_id": None,
                 "qualification_key": qkey_p3,
                 "entry_trade_date": "2026-12-03",
                 "admitted_trade_date": "2026-12-03",
-                "origin_cmd_applied_at": t_day_10.isoformat(),
-                "cmd_applied_at": t_day_10.isoformat(),
-                "is_effective": True,
                 "origin_attribution": "m11:e1:ac06-p3",
-                "record_source": "CMD_POOL",
+                "related_observation_ref": None,
+                "scope_version_ref": "scope-ac06-v1",
+                "identity_cycle_id": "cyc-ac06-001",
+                "registry_identity_ref": v_reg,
+                "is_effective": True,
+                **_rh_cmd_header("CMD_POOL", origin_cmd="cmd-s4-ac06-pool-p3",
+                                 origin_at=t_day_10),
             },
         }],
     )
@@ -1337,15 +1459,20 @@ def _seed_ac06_pool_p4_drift(mfx, env: str, t_day_11: datetime) -> dict:
             "event_kind": "POOL_QUALIFICATION_RECORD",
             "event_mutation_kind": "CREATED",
             "event_body": {
+                "record_kind": "POOL_QUALIFICATION_RECORD",
                 "qualification_segment_id": "seg-s4-ac06-p4",
+                "previous_qualification_segment_id": None,
                 "qualification_key": qkey_p4,
                 "entry_trade_date": "2026-12-03",
                 "admitted_trade_date": "2026-12-03",
-                "origin_cmd_applied_at": t_day_11.isoformat(),
-                "cmd_applied_at": t_day_11.isoformat(),
-                "is_effective": True,
                 "origin_attribution": "m11:e1:ac06-p4",
-                "record_source": "CMD_POOL",
+                "related_observation_ref": None,
+                "scope_version_ref": "scope-ac06-v1",
+                "identity_cycle_id": "cyc-ac06-001",
+                "registry_identity_ref": "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r1",
+                "is_effective": True,
+                **_rh_cmd_header("CMD_POOL", origin_cmd="cmd-s4-ac06-pool-p4",
+                                 origin_at=t_day_11),
             },
         }],
     )
@@ -2915,13 +3042,14 @@ def run_probe(dbname: str = DELIVERY_DB,
     step(
         "seg4_a11_samples_m09_asymmetry_and_hard_gate",
         a11_res["ok"] is True
-        and a11_res["record_header_hard_gate_implemented"] is False
+        and a11_res["record_header_hard_gate_implemented"] is True
         and a11_res["m09_blocked_save_not_readback_guard_present"] is True
-        and a11_res["a11_readiness"] == "BLOCKED_BY_RECORD_HEADER_HARD_GATE"
+        and a11_res["a11_readiness"]
+        == "RECORD_HEADER_LANDED_AWAITING_FORMAL_ACCEPTANCE_GATES"
         and a11_res["formal_a11_verdict"] == "NOT_RUN",
         f"A11 CMD + M02/M05/M09/M10/M12 sample registry verified; M09 "
         f"BLOCKED save-not-readback guard intact; UnifiedFormalRecordHeader "
-        f"hard gate honestly open (readiness={a11_res['a11_readiness']}, "
+        f"hard gate landed (readiness={a11_res['a11_readiness']}, "
         f"formal A11=NOT_RUN)",
     )
 
@@ -2962,6 +3090,428 @@ def run_probe(dbname: str = DELIVERY_DB,
         "Segment-4 committed evidence files reconciled (manifest, A04 "
         "comparison JSON, A11 sample registry MD, A12 fail-closed JSON; "
         "all formal verdicts NOT_RUN)",
+    )
+
+    # =====================================================================
+    # Record-Header Hard Gate live 5434 probes (SS2.1, SS2.1.1, SS2.11.1,
+    # SS9.11 G10 ST5) -- real PG 5434 roles, zero doubles
+    # =====================================================================
+    t_t1_p1 = ac_fx["t_t1_p1"]
+    t_t1_eod = ac_fx["t_t1_eod"]
+    t_day_10 = ac_fx["t_day_10"]
+
+    _rh_reg_biz = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "cmd-test-rh-001",
+        "canonical_subject_key": "subj:cmd-test-rh-001",
+        "identity_cycle_id": "cyc-rh-001",
+        "identity_status": None,
+        "is_live": True,
+        "valid_from": "2026-12-02",
+        "valid_to": None,
+        "current_scope_version": "scope-rh-v1",
+    }
+
+    # RH-1: CMD fractal positive (origin < last_change == cmd_applied_at)
+    v_rh_cmd = "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r50"
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY", version=v_rh_cmd,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_cut,
+        origin_kind="COMMAND",
+        records=[{
+            **_rh_reg_biz,
+            **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-origin-01",
+                             origin_at=t_t1_p1, last_cmd="cmd-rh-last-02",
+                             last_at=t_day_10),
+        }],
+        command_refs=["cmd-rh-last-02"],
+        revision=50, registry_entry_id="svr-s4-rh-cmd-pos",
+    )
+    rh_cmd_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY", snapshot_version=v_rh_cmd,
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-rh-cmd-pos", correlation_id="corr-s4-rh-cmd-pos",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    rh_cmd_audit = ac06.read_audit_access_record(dbname, rh_cmd_gate.audit_id)
+    step(
+        "rh_cmd_fractal_positive",
+        rh_cmd_gate.read_status == "COMPLETE"
+        and rh_cmd_gate.truth_code == "ST1"
+        and rh_cmd_gate.envelope is not None
+        and len(rh_cmd_gate.envelope.records) == 1
+        and rh_cmd_gate.envelope.records[0]["record_provenance_kind"] == "CMD"
+        and rh_cmd_gate.envelope.records[0]["is_cmd_effective"] is True
+        and rh_cmd_gate.envelope.records[0]["is_confirmed"] is True
+        and rh_cmd_gate.envelope.records[0]["baseline_source_ref"] is None
+        and rh_cmd_audit is not None
+        and rh_cmd_audit["auth_decision"] == "ALLOWED",
+        f"SS2.1 CMD fractal positive: 14-field UnifiedFormalRecordHeader "
+        f"(origin<last_change==cmd_applied_at, is_cmd_effective=True, "
+        f"baseline triple NULL) read via G01-G14 -> COMPLETE (ST1), "
+        f"AuditAccessRecord {rh_cmd_audit['audit_id']} ALLOWED",
+    )
+
+    # RH-2: INITIALIZATION_BASELINE fractal positive (is_cmd_effective=None,
+    # all 7 CMD fields None, valid_from <= local_date_utc8(ledger_as_of))
+    v_rh_base = "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r51"
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY", version=v_rh_base,
+        trade_date=t_day, ledger_as_of=t_t1_eod, cutoff_at=t_cut,
+        origin_kind="INITIALIZATION",
+        records=[{
+            **_rh_reg_biz,
+            "valid_from": "2026-12-01",
+            **_rh_baseline_header("CMD_IDENTITY"),
+        }],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001",
+        revision=51, registry_entry_id="svr-s4-rh-base-pos",
+    )
+    rh_base_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY", snapshot_version=v_rh_base,
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-rh-base-pos", correlation_id="corr-s4-rh-base-pos",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    rh_base_audit = ac06.read_audit_access_record(dbname, rh_base_gate.audit_id)
+    step(
+        "rh_baseline_fractal_positive",
+        rh_base_gate.read_status == "COMPLETE"
+        and rh_base_gate.truth_code == "ST1"
+        and rh_base_gate.envelope is not None
+        and len(rh_base_gate.envelope.records) == 1
+        and rh_base_gate.envelope.records[0]["record_provenance_kind"]
+        == "INITIALIZATION_BASELINE"
+        and rh_base_gate.envelope.records[0]["is_cmd_effective"] is None
+        and rh_base_gate.envelope.records[0]["cmd_applied_at"] is None
+        and rh_base_gate.envelope.records[0]["is_confirmed"] is True
+        and rh_base_audit is not None
+        and rh_base_audit["auth_decision"] == "ALLOWED",
+        f"SS2.1 INITIALIZATION_BASELINE fractal positive: 14-field header "
+        f"(all 7 CMD fields NULL, is_cmd_effective=None, baseline triple "
+        f"verified, valid_from<=ledger_as_of) read via G01-G14 -> COMPLETE "
+        f"(ST1), AuditAccessRecord {rh_base_audit['audit_id']} ALLOWED",
+    )
+
+    # RH-3: Cross-fractal violations refused (write-side + live DB G10 ST5)
+    rh_cross_write_blocked = 0
+    for bad_kwargs in (
+        dict(record_provenance_kind="CMD", origin_command_id="cmd-1",
+             origin_approval_ref="oa-1", origin_cmd_applied_at=t_t1_p1,
+             last_change_command_id="cmd-1", last_change_approval_ref="oa-1",
+             last_change_cmd_applied_at=t_t1_p1, cmd_applied_at=t_t1_p1,
+             baseline_source_ref="baseline:leak", baseline_source_digest=None,
+             initialization_manifest_ref=None, record_source="CMD_IDENTITY",
+             is_cmd_effective=True, is_confirmed=True),
+        dict(record_provenance_kind="CMD", origin_command_id="cmd-1",
+             origin_approval_ref="oa-1", origin_cmd_applied_at=t_t1_p1,
+             last_change_command_id="cmd-1", last_change_approval_ref="oa-1",
+             last_change_cmd_applied_at=t_t1_p1, cmd_applied_at=t_t1_p1,
+             baseline_source_ref=None, baseline_source_digest=None,
+             initialization_manifest_ref=None, record_source="CMD_IDENTITY",
+             is_cmd_effective=None, is_confirmed=True),
+        dict(record_provenance_kind="INITIALIZATION_BASELINE",
+             origin_command_id=None, origin_approval_ref=None,
+             origin_cmd_applied_at=None, last_change_command_id=None,
+             last_change_approval_ref=None, last_change_cmd_applied_at=None,
+             cmd_applied_at=t_t1_p1, baseline_source_ref="baseline:init:01",
+             baseline_source_digest=_RH_SHA_BASE,
+             initialization_manifest_ref="im-mx-0001",
+             record_source="CMD_IDENTITY", is_cmd_effective=None,
+             is_confirmed=True),
+        dict(record_provenance_kind="INITIALIZATION_BASELINE",
+             origin_command_id=None, origin_approval_ref=None,
+             origin_cmd_applied_at=None, last_change_command_id=None,
+             last_change_approval_ref=None, last_change_cmd_applied_at=None,
+             cmd_applied_at=None, baseline_source_ref="baseline:init:01",
+             baseline_source_digest=_RH_SHA_BASE,
+             initialization_manifest_ref="im-mx-0001",
+             record_source="CMD_IDENTITY", is_cmd_effective=True,
+             is_confirmed=True),
+    ):
+        try:
+            UnifiedFormalRecordHeader(**bad_kwargs)
+        except CmdContractError:
+            rh_cross_write_blocked += 1
+
+    v_rh_bad_cross = (
+        "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r52"
+    )
+    bad_cross_rec = {
+        **_rh_reg_biz,
+        **_rh_baseline_header("CMD_IDENTITY"),
+        "cmd_applied_at": t_t1_p1.isoformat(),
+        "is_cmd_effective": True,
+    }
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY",
+        version=v_rh_bad_cross, trade_date=t_day, ledger_as_of=t_day_10,
+        cutoff_at=t_cut, origin_kind="INITIALIZATION",
+        records=[bad_cross_rec], command_refs=[],
+        authorization_refs=["ia-mx-0001"], run_manifest_ref="im-mx-0001",
+        revision=52, registry_entry_id="svr-s4-rh-bad-cross",
+    )
+    rh_cross_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version=v_rh_bad_cross, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-rh-bad-cross", correlation_id="corr-s4-rh-bad-cross",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    rh_cross_audit = ac06.read_audit_access_record(
+        dbname, rh_cross_gate.audit_id)
+    step(
+        "rh_cross_fractal_violations_rejected",
+        rh_cross_write_blocked == 4
+        and rh_cross_gate.read_status == "BLOCKED"
+        and rh_cross_gate.truth_code == "ST5"
+        and rh_cross_gate.envelope is None
+        and rh_cross_audit is not None
+        and rh_cross_audit["auth_decision"] == "DENIED"
+        and rh_cross_audit["deny_reason_code"] == "G10_RECORD_HEADER_INVALID",
+        f"SS2.1 cross-fractal violations refused: 4/4 write-side "
+        f"CmdContractError + live DB hybrid baseline/CMD row -> G10 ST5 "
+        f"({rh_cross_audit['deny_reason_code']}, envelope=None, "
+        f"AuditAccessRecord {rh_cross_audit['audit_id']} DENIED)",
+    )
+
+    # RH-4: SS2.1.1 record_source cross-binding & 16-value forbidden set
+    # (write-side + live DB G10 ST5)
+    rh_src_write_blocked = 0
+    for src_val, obj_k, dom_n in (
+        ("CMD_SCOPE", "REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY"),
+        ("CMD_LIVE_EXIT", "FADE_CONFIRMATION_EVENT", "FORMAL_FADE_CMD"),
+        ("TMP_MEMORY", "REGISTRY_RECORD", "REGISTRY_LIVE_IDENTITY"),
+        ("JIUYAN_RAW35", "ROLE_TENURE", "PRIOR_ROLE_T_MINUS_1"),
+    ):
+        try:
+            validate_record_source(src_val, object_kind=obj_k, domain=dom_n)
+        except CmdContractError:
+            rh_src_write_blocked += 1
+
+    rh_src_gates = []
+    for idx_s, (ver_s, reg_s, bad_src) in enumerate((
+        ("cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r53",
+         "svr-s4-rh-src-cross", "CMD_SCOPE"),
+        ("cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r54",
+         "svr-s4-rh-src-tmp", "TMP_MEMORY"),
+        ("cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r55",
+         "svr-s4-rh-src-m10", "JIUYAN_RAW35"),
+    ), start=53):
+        bad_src_rec = {
+            **_rh_reg_biz,
+            **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-src",
+                             origin_at=t_t1_p1),
+            "record_source": bad_src,
+        }
+        _seed_ac06_snapshot_and_registry(
+            mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY",
+            version=ver_s, trade_date=t_day, ledger_as_of=t_day_10,
+            cutoff_at=t_cut, origin_kind="COMMAND",
+            records=[bad_src_rec], command_refs=["cmd-rh-src"],
+            revision=idx_s, registry_entry_id=reg_s,
+        )
+        g_res = ac06.read_formal_snapshot_g01_g14(
+            dbname, caller_pid=M12, env_kind="ISOLATED",
+            snapshot_domain="REGISTRY_LIVE_IDENTITY", snapshot_version=ver_s,
+            trade_date=t_day, cutoff_at=t_cut,
+            run_id=f"run-s4-rh-src-{idx_s}",
+            correlation_id=f"corr-s4-rh-src-{idx_s}",
+            run_scope=run_scope, calendar_port=cal_port,
+        )
+        g_aud = ac06.read_audit_access_record(dbname, g_res.audit_id)
+        rh_src_gates.append((bad_src, g_res, g_aud))
+    step(
+        "rh_record_source_cross_bind_and_forbidden_rejected",
+        rh_src_write_blocked == 4
+        and all(
+            g.read_status == "BLOCKED" and g.truth_code == "ST5"
+            and g.envelope is None and a is not None
+            and a["auth_decision"] == "DENIED"
+            and a["deny_reason_code"] == "G10_RECORD_SOURCE_FORBIDDEN"
+            for _s, g, a in rh_src_gates
+        ),
+        "SS2.1.1 record_source cross-domain/cross-kind & forbidden set "
+        "(CMD_SCOPE on REGISTRY, TMP_MEMORY M12, JIUYAN_RAW35 M10): 4/4 "
+        "write-side blocked + 3/3 live DB reads -> G10 ST5 "
+        "(G10_RECORD_SOURCE_FORBIDDEN, envelope=None, DENIED audited)",
+    )
+
+    # RH-5: Command payload self-filling header fields + TypedFormalObject
+    # DRAFT_FORM vs EFFECTIVE_FORM fractal guards
+    rh_payload_blocked = 0
+    for bad_key, bad_val in (
+        ("record_provenance_kind", "CMD"),
+        ("cmd_applied_at", t_day_10.isoformat()),
+        ("record_source", "CMD_IDENTITY"),
+        ("is_cmd_effective", True),
+        ("record_header", {"record_source": "CMD_IDENTITY"}),
+    ):
+        try:
+            derive_expected_effect_specs(
+                "ANNOTATE_MAINLINE",
+                {
+                    "mainline_id": "cmd-test-rh-001",
+                    "identity_cycle_id": "cyc-rh-001",
+                    "annotation_kind": "OBSERVATION",
+                    "business_effective_date": "2026-12-03",
+                    bad_key: bad_val,
+                },
+            )
+        except CmdContractError:
+            rh_payload_blocked += 1
+
+    tfo_key = ObjectKey("REGISTRY_LIVE_IDENTITY", ("cmd-test-rh-001",))
+    tfo_biz = {k: v for k, v in _rh_reg_biz.items() if k != "record_kind"}
+    tfo_draft = TypedFormalObject(
+        object_kind="REGISTRY_RECORD", lifecycle_form="DRAFT_FORM",
+        domain="REGISTRY_LIVE_IDENTITY", object_key=tfo_key,
+        typed_body=tfo_biz, record_header=None,
+    )
+    tfo_draft_hdr_refused = False
+    try:
+        TypedFormalObject(
+            object_kind="REGISTRY_RECORD", lifecycle_form="DRAFT_FORM",
+            domain="REGISTRY_LIVE_IDENTITY", object_key=tfo_key,
+            typed_body=tfo_biz,
+            record_header=UnifiedFormalRecordHeader.from_mapping(
+                _rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-tfo",
+                               origin_at=t_t1_p1)),
+        )
+    except CmdContractError:
+        tfo_draft_hdr_refused = True
+    tfo_eff_none_refused = False
+    try:
+        TypedFormalObject(
+            object_kind="REGISTRY_RECORD", lifecycle_form="EFFECTIVE_FORM",
+            domain="REGISTRY_LIVE_IDENTITY", object_key=tfo_key,
+            typed_body=tfo_biz, record_header=None,
+        )
+    except CmdContractError:
+        tfo_eff_none_refused = True
+    tfo_eff = TypedFormalObject(
+        object_kind="REGISTRY_RECORD", lifecycle_form="EFFECTIVE_FORM",
+        domain="REGISTRY_LIVE_IDENTITY", object_key=tfo_key,
+        typed_body=tfo_biz,
+        record_header=UnifiedFormalRecordHeader.from_mapping(
+            _rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-tfo",
+                           origin_at=t_t1_p1)),
+    )
+    step(
+        "rh_payload_self_fill_and_typed_formal_object_guards",
+        rh_payload_blocked == 5
+        and tfo_draft.record_header is None
+        and tfo_draft_hdr_refused
+        and tfo_eff_none_refused
+        and tfo_eff.record_header is not None
+        and tfo_eff.record_header.record_source == "CMD_IDENTITY",
+        "SS2.1 payload self-fill refusal (5/5 header keys blocked at "
+        "derive_expected_effect_specs) + SS2.11.1 TypedFormalObject "
+        "DRAFT_FORM(record_header=None) vs EFFECTIVE_FORM(non-null "
+        "UnifiedFormalRecordHeader) verified",
+    )
+
+    # RH-6: G10 ST5 live DB negatives for missing origin key (S01r),
+    # cmd_applied_at mismatch (S03r), T-1 same-day leakage (S05r), and
+    # non-exact bool (S07r)
+    rec_s01r = {
+        **_rh_reg_biz,
+        **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-s01r",
+                         origin_at=t_t1_p1),
+    }
+    del rec_s01r["origin_command_id"]
+
+    rec_s03r = {
+        **_rh_reg_biz,
+        **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-s03r",
+                         origin_at=t_t1_p1, last_at=t_day_10),
+    }
+    rec_s03r["cmd_applied_at"] = t_t1_p1.isoformat()
+
+    rec_s05r = {
+        "record_kind": "ROLE_TENURE",
+        "role_record_id": "role-rh-s05r",
+        "mainline_id": "cmd-test-rh-001",
+        "identity_cycle_id": "cyc-rh-001",
+        "role_type": "FORMAL_LEADER",
+        "stock_id": "600519.SH",
+        "valid_from": "2026-12-01",
+        "valid_to": None,
+        "effective_from": "2026-12-01",
+        "revoked_or_replaced_trade_date": None,
+        "revoked_cmd_applied_at": None,
+        "ended_trade_date": None,
+        "ended_cmd_applied_at": None,
+        **_rh_cmd_header("CMD_ROLE", origin_cmd="cmd-rh-s05r",
+                         origin_at=t_t1_p1, last_at=t_day_10),
+    }
+
+    rec_s07r = {
+        **_rh_reg_biz,
+        "is_live": "true",
+        **_rh_cmd_header("CMD_IDENTITY", origin_cmd="cmd-rh-s07r",
+                         origin_at=t_t1_p1),
+    }
+
+    rh_g10_cases = [
+        ("s01r", "REGISTRY_LIVE_IDENTITY",
+         "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r56",
+         "svr-s4-rh-s01r", 56, t_day_10, t_cut, rec_s01r,
+         "G10_RECORD_HEADER_MISSING_KEYS"),
+        ("s03r", "REGISTRY_LIVE_IDENTITY",
+         "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r57",
+         "svr-s4-rh-s03r", 57, t_day_10, t_cut, rec_s03r,
+         "G10_RECORD_HEADER_INVALID"),
+        ("s05r", "PRIOR_ROLE_T_MINUS_1",
+         "cmd:iso:PRIOR_ROLE_T_MINUS_1:2026-12-03:T_MINUS_1_PRIOR_ANCHOR:r60",
+         "svr-s4-rh-s05r-g10", 60, t_t1_eod, t_t1_eod, rec_s05r,
+         "G10_TEMPORAL_CHAIN_VIOLATION"),
+        ("s07r", "REGISTRY_LIVE_IDENTITY",
+         "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r59",
+         "svr-s4-rh-s07r", 59, t_day_10, t_cut, rec_s07r,
+         "G10_NON_EXACT_BOOL"),
+    ]
+    rh_g10_results = []
+    for tag, dom_n, ver_s, reg_s, rev_n, la_dt, cut_dt, bad_r, exp_code in rh_g10_cases:
+        _seed_ac06_snapshot_and_registry(
+            mfx, env=env, domain_name=dom_n, version=ver_s,
+            trade_date=t_day, ledger_as_of=la_dt, cutoff_at=cut_dt,
+            origin_kind=("LEDGER_AS_OF_DERIVATION"
+                         if dom_n == "PRIOR_ROLE_T_MINUS_1" else "COMMAND"),
+            records=[bad_r],
+            command_refs=([] if dom_n == "PRIOR_ROLE_T_MINUS_1"
+                          else [f"cmd-rh-{tag}"]),
+            authorization_refs=(["ra-mx-0001"]
+                                if dom_n == "PRIOR_ROLE_T_MINUS_1"
+                                else ["oa-iso-0001"]),
+            run_manifest_ref=("rm-mx-0001"
+                              if dom_n == "PRIOR_ROLE_T_MINUS_1" else None),
+            revision=rev_n, registry_entry_id=reg_s,
+        )
+        g_res = ac06.read_formal_snapshot_g01_g14(
+            dbname, caller_pid=M12, env_kind="ISOLATED",
+            snapshot_domain=dom_n, snapshot_version=ver_s,
+            trade_date=t_day, cutoff_at=t_cut,
+            run_id=f"run-s4-rh-{tag}", correlation_id=f"corr-s4-rh-{tag}",
+            run_scope=run_scope, calendar_port=cal_port,
+        )
+        g_aud = ac06.read_audit_access_record(dbname, g_res.audit_id)
+        rh_g10_results.append((tag, exp_code, g_res, g_aud))
+    step(
+        "rh_g10_read_gate_st5_temporal_and_keys",
+        all(
+            g.read_status == "BLOCKED" and g.truth_code == "ST5"
+            and g.envelope is None and a is not None
+            and a["auth_decision"] == "DENIED"
+            and a["deny_reason_code"] == exp_code
+            for _tag, exp_code, g, a in rh_g10_results
+        ),
+        "SS9.11 G10 live DB ST5 negatives (4/4): S01r missing origin key, "
+        "S03r cmd_applied_at mismatch, S05r T-1 same-day leakage, S07r "
+        "non-exact bool -> all BLOCKED (ST5, envelope=None, DENIED audited)",
     )
 
     # -- public terminal check ---------------------------------------------

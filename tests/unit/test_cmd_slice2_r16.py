@@ -91,6 +91,7 @@ from datetime import datetime, timezone
 
 from core.contracts.cmd import (
     CmdContractError,
+    UnifiedFormalRecordHeader,
     canonical_encode,
     sha256_hex,
 )
@@ -151,28 +152,54 @@ def _validate(enumeration, items, records, status="VERIFIED",
         is_verified_legal_empty=legal_empty, **kwargs)
 
 
-def _registry_body(mid, cycle, valid_from, valid_to, is_live):
+def _cmd_hdr(record_source, origin_at, last_at=None):
+    last_at = origin_at if last_at is None else last_at
+    return UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id="cmd-r16-1",
+        origin_approval_ref="app-r16-1",
+        origin_cmd_applied_at=origin_at,
+        last_change_command_id="cmd-r16-2",
+        last_change_approval_ref="app-r16-2",
+        last_change_cmd_applied_at=last_at,
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _base_hdr(record_source):
+    return UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref="asset-r16",
+        baseline_source_digest="a" * 64,
+        initialization_manifest_ref="init-r16",
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _registry_body(mid, cycle, valid_from, valid_to, is_live,
+                   *, origin_at=None, last_at=None):
+    hdr = (_cmd_hdr("CMD_IDENTITY", origin_at, last_at)
+           if origin_at is not None else _base_hdr("CMD_IDENTITY"))
     return {
         "record_kind": "REGISTRY_RECORD", "mainline_id": mid,
         "identity_cycle_id": cycle, "valid_from": valid_from,
         "valid_to": valid_to, "is_live": is_live,
+        **hdr,
     }
 
 
 def _tenure(rid, mid, cycle, role, valid_from, valid_to,
             revoked_stamp=None, ended_stamp=None,
-            revoked_date=None, ended_date=None):
-    # Unlike the r15 helper, the two BUSINESS end dates are
-    # parameters: real REPLACE / END shapes carry them set, and
-    # hardcoding them to None is exactly what masked item 3.
+            revoked_date=None, ended_date=None,
+            origin_at=None, last_at=None, baseline=False):
+    if baseline:
+        hdr = _base_hdr("CMD_ROLE")
+    else:
+        _o = origin_at or datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        _l = last_at or _o
+        hdr = _cmd_hdr("CMD_ROLE", _o, _l)
     return {
         "record_kind": "ROLE_TENURE", "role_record_id": rid,
         "mainline_id": mid, "identity_cycle_id": cycle,
         "role_type": role,
-        # Round-13 fix batch 7 (R2-01 item 2): completed to
-        # the SS2.9 full body form (stock_id / effective_from)
-        # -- the write-side closed key set now refuses partial
-        # bodies at _validate_snapshot_coverage.
         "stock_id": f"stk-{rid}",
         "valid_from": valid_from, "valid_to": valid_to,
         "effective_from": valid_from,
@@ -180,6 +207,7 @@ def _tenure(rid, mid, cycle, role, valid_from, valid_to,
         "revoked_cmd_applied_at": revoked_stamp,
         "ended_trade_date": ended_date,
         "ended_cmd_applied_at": ended_stamp,
+        **hdr,
     }
 
 
@@ -609,11 +637,10 @@ class PriorBodyResetTest(unittest.TestCase):
                                   None, True)
         state["registry_versions"] = [registry]
         state["registry"] = {"ml-2": registry}
-        state["tenures"] = {body["role_record_id"]: body}
-        state["tenure_versions"] = [body]
-        state["record_applied"] = {
-            ("ROLE_TENURE", body["role_record_id"]): (
-                _stamp(2026, 12, 10), _stamp(2026, 12, 16))}
+        stamped = {**body, **_cmd_hdr(
+            "CMD_ROLE", _stamp(2026, 12, 10), _stamp(2026, 12, 16))}
+        state["tenures"] = {stamped["role_record_id"]: stamped}
+        state["tenure_versions"] = [stamped]
         return state
 
     def _assert_fully_reset(self, body):
@@ -702,19 +729,19 @@ class PriorAppliedGateBothEndsTest(unittest.TestCase):
     slots obey the same origin gate; a no-stamp baseline
     tenure is UNKNOWN (UB-13), never VERIFIED_PRESENT."""
 
-    def _state(self, registry_mid="ml-2"):
+    def _state(self, registry_mid="ml-2", *, reg_origin=None, reg_last=None):
         state = _base_state()
-        registry = _registry_body(registry_mid, "cyc-1",
-                                  "2026-12-01", None, True)
+        registry = _registry_body(
+            registry_mid, "cyc-1", "2026-12-01", None, True,
+            origin_at=reg_origin, last_at=reg_last)
         state["registry_versions"] = [registry]
         state["registry"] = {registry_mid: registry}
         return state
 
     def test_slot_origin_applied_on_t_excluded(self):
-        state = self._state("ml-4")
-        state["record_applied"] = {
-            ("REGISTRY_RECORD", "ml-4", "cyc-1"): (
-                _stamp(2026, 12, 21), _stamp(2026, 12, 21))}
+        state = self._state(
+            "ml-4", reg_origin=_stamp(2026, 12, 21),
+            reg_last=_stamp(2026, 12, 21))
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-21",
             prev_trade_date="2026-12-18")
@@ -723,10 +750,9 @@ class PriorAppliedGateBothEndsTest(unittest.TestCase):
     def test_slot_origin_weekend_applied_included(self):
         # Control: origin applied Saturday, T Monday -- the
         # cycle existed before T and its slot is enumerated.
-        state = self._state("ml-4")
-        state["record_applied"] = {
-            ("REGISTRY_RECORD", "ml-4", "cyc-1"): (
-                _stamp(2026, 12, 19), _stamp(2026, 12, 19))}
+        state = self._state(
+            "ml-4", reg_origin=_stamp(2026, 12, 19),
+            reg_last=_stamp(2026, 12, 19))
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-21",
             prev_trade_date="2026-12-18")
@@ -736,20 +762,14 @@ class PriorAppliedGateBothEndsTest(unittest.TestCase):
              ("ml-4", "cyc-1", "FORMAL_ZHONGJUN")})
 
     def test_tenure_origin_weekend_applied_enters_records(self):
-        # Mira's shape: prev Friday 2026-12-18, origin
-        # Saturday 2026-12-19, T Monday 2026-12-21.  The old
-        # prev-anchored origin gate killed this tenure; the
-        # T-anchored gate admits it (its business window
-        # covers T-1: a backdated appointment).
         state = self._state("ml-3")
         body = _tenure(
             "rr-weekend", "ml-3", "cyc-1", "FORMAL_LEADER",
-            "2026-12-16", None)
+            "2026-12-16", None,
+            origin_at=_stamp(2026, 12, 19),
+            last_at=_stamp(2026, 12, 19))
         state["tenures"] = {"rr-weekend": body}
         state["tenure_versions"] = [body]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-weekend"): (
-                _stamp(2026, 12, 19), _stamp(2026, 12, 19))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-21",
             prev_trade_date="2026-12-18")
@@ -759,24 +779,21 @@ class PriorAppliedGateBothEndsTest(unittest.TestCase):
         self.assertEqual(section["historical_records"], [])
 
     def test_last_change_on_t_rolls_back_to_t_minus_1_version(self):
-        # The tenure was replaced by a command applied on T:
-        # the current body is the END shape and must never
-        # enter the T-1 section raw; the section carries the
-        # T-1 version body from tenure_versions.
         creation = _tenure(
             "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", None)
+            "2026-12-05", None,
+            origin_at=_stamp(2026, 12, 10),
+            last_at=_stamp(2026, 12, 10))
         ended = _tenure(
             "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", "2026-12-17",
             revoked_stamp="2026-12-18T02:00:00+00:00",
-            revoked_date="2026-12-18")
+            revoked_date="2026-12-18",
+            origin_at=_stamp(2026, 12, 10),
+            last_at=_stamp(2026, 12, 18))
         state = self._state()
         state["tenures"] = {"rr-old": ended}
         state["tenure_versions"] = [creation, ended]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-old"): (
-                _stamp(2026, 12, 10), _stamp(2026, 12, 18))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
@@ -792,25 +809,24 @@ class PriorAppliedGateBothEndsTest(unittest.TestCase):
             "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", "2026-12-17",
             revoked_stamp="2026-12-18T02:00:00+00:00",
-            revoked_date="2026-12-18")
+            revoked_date="2026-12-18",
+            origin_at=_stamp(2026, 12, 10),
+            last_at=_stamp(2026, 12, 18))
         state = self._state()
         state["tenures"] = {"rr-old": ended}
         state["tenure_versions"] = [ended]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-old"): (
-                _stamp(2026, 12, 10), _stamp(2026, 12, 18))}
         with self.assertRaises(Slice2Blocked):
             _section_for_domain(
                 state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
                 prev_trade_date="2026-12-17")
 
     def test_no_stamp_tenure_slot_is_unknown(self):
-        # UB-13: a baseline tenure with no CMD applied time
-        # is never VERIFIED_PRESENT; its slot is UNKNOWN and
-        # the coverage status follows.
+        # UB-13: an INITIALIZATION_BASELINE tenure carries no CMD
+        # applied time (origin_cmd_applied_at=None,
+        # is_cmd_effective=None); its slot is UNKNOWN.
         body = _tenure(
             "rr-baseline", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", None)
+            "2026-12-05", None, baseline=True)
         state = self._state()
         state["tenures"] = {"rr-baseline": body}
         section = _section_for_domain(

@@ -79,6 +79,7 @@ from pathlib import Path
 
 from core.contracts.cmd import (
     CmdContractError,
+    UnifiedFormalRecordHeader,
     canonical_encode,
     sha256_hex,
 )
@@ -104,25 +105,51 @@ SELF_APPLIED_STAMP_CODE = "RECORD_APPLIED_STAMP_MALFORMED"
 SELF_VERSION_KEY_CODE = "PRIOR_TENURE_VERSION_KEY_MISMATCH"
 
 
+def _cmd_hdr(record_source, origin_at, last_at=None):
+    last_at = origin_at if last_at is None else last_at
+    return UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id="cmd-r17-1",
+        origin_approval_ref="app-r17-1",
+        origin_cmd_applied_at=origin_at,
+        last_change_command_id="cmd-r17-2",
+        last_change_approval_ref="app-r17-2",
+        last_change_cmd_applied_at=last_at,
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _base_hdr(record_source):
+    return UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref="asset-r17",
+        baseline_source_digest="a" * 64,
+        initialization_manifest_ref="init-r17",
+        record_source=record_source,
+    ).to_json_dict()
+
+
 def _registry_body(mid, cycle, valid_from, valid_to, is_live):
     return {
         "record_kind": "REGISTRY_RECORD", "mainline_id": mid,
         "identity_cycle_id": cycle, "valid_from": valid_from,
         "valid_to": valid_to, "is_live": is_live,
+        **_base_hdr("CMD_IDENTITY"),
     }
 
 
 def _tenure(rid, mid, cycle, role, valid_from, valid_to,
             revoked_stamp=None, ended_stamp=None,
-            revoked_date=None, ended_date=None):
+            revoked_date=None, ended_date=None,
+            origin_at=None, last_at=None, baseline=False):
+    if baseline:
+        hdr = _base_hdr("CMD_ROLE")
+    else:
+        _o = origin_at or datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        _l = last_at or _o
+        hdr = _cmd_hdr("CMD_ROLE", _o, _l)
     return {
         "record_kind": "ROLE_TENURE", "role_record_id": rid,
         "mainline_id": mid, "identity_cycle_id": cycle,
         "role_type": role,
-        # Round-13 fix batch 7 (R2-01 item 2): completed to
-        # the SS2.9 full body form (stock_id / effective_from)
-        # -- the write-side closed key set now refuses partial
-        # bodies at _validate_snapshot_coverage.
         "stock_id": f"stk-{rid}",
         "valid_from": valid_from, "valid_to": valid_to,
         "effective_from": valid_from,
@@ -130,6 +157,7 @@ def _tenure(rid, mid, cycle, role, valid_from, valid_to,
         "revoked_cmd_applied_at": revoked_stamp,
         "ended_trade_date": ended_date,
         "ended_cmd_applied_at": ended_stamp,
+        **hdr,
     }
 
 
@@ -239,7 +267,8 @@ class FrozenReasonCodeTest(unittest.TestCase):
 
     def test_command_prior_no_stamp_code_is_frozen(self):
         body = _tenure("rr-baseline", "ml-2", "cyc-1",
-                       "FORMAL_LEADER", "2026-12-05", None)
+                       "FORMAL_LEADER", "2026-12-05", None,
+                       baseline=True)
         state = _prior_state()
         state["tenures"] = {"rr-baseline": body}
         section = _section_for_domain(
@@ -475,15 +504,15 @@ class AdjacencyTest(unittest.TestCase):
 
     def test_mixed_slot_is_unknown_as_a_whole(self):
         nostamp = _tenure("rr-nostamp", "ml-2", "cyc-1",
-                          "FORMAL_LEADER", "2026-12-05", None)
+                          "FORMAL_LEADER", "2026-12-05", None,
+                          baseline=True)
         stamped = _tenure("rr-stamped", "ml-2", "cyc-1",
-                          "FORMAL_LEADER", "2026-12-05", None)
+                          "FORMAL_LEADER", "2026-12-05", None,
+                          origin_at=_stamp(2026, 12, 10),
+                          last_at=_stamp(2026, 12, 10))
         state = _prior_state()
         state["tenures"] = {"rr-nostamp": nostamp,
                             "rr-stamped": stamped}
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-stamped"): (
-                _stamp(2026, 12, 10), _stamp(2026, 12, 10))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
@@ -494,26 +523,26 @@ class AdjacencyTest(unittest.TestCase):
 
     def test_malformed_applied_stamp_refuses(self):
         body = _tenure("rr-badstamp", "ml-2", "cyc-1",
-                       "FORMAL_LEADER", "2026-12-05", None)
+                       "FORMAL_LEADER", "2026-12-05", None,
+                       origin_at=_stamp(2026, 12, 10),
+                       last_at=_stamp(2026, 12, 10))
+        body["origin_cmd_applied_at"] = "garbage-stamp"
         state = _prior_state()
         state["tenures"] = {"rr-badstamp": body}
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-badstamp"): (
-                "garbage-stamp", _stamp(2026, 12, 10))}
         with self.assertRaises(Slice2Blocked) as caught:
             _section_for_domain(
                 state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
                 prev_trade_date="2026-12-17")
-        # SELF-CHOSEN code: no frozen literal covers a
-        # malformed ledger applied stamp.
         self.assertEqual(caught.exception.failure_code,
                          SELF_APPLIED_STAMP_CODE)
 
     def test_malformed_registry_origin_stamp_refuses(self):
         state = _prior_state()
-        state["record_applied"] = {
-            ("REGISTRY_RECORD", "ml-2", "cyc-1"): (
-                "garbage-stamp", _stamp(2026, 12, 10))}
+        reg = {**state["registry"]["ml-2"], **_cmd_hdr(
+            "CMD_IDENTITY", _stamp(2026, 12, 10), _stamp(2026, 12, 10))}
+        reg["origin_cmd_applied_at"] = "garbage-stamp"
+        state["registry_versions"] = [reg]
+        state["registry"] = {"ml-2": reg}
         with self.assertRaises(Slice2Blocked) as caught:
             _section_for_domain(
                 state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
@@ -526,23 +555,22 @@ class AdjacencyTest(unittest.TestCase):
             "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", "2026-12-17",
             revoked_stamp="2026-12-18T02:00:00+00:00",
-            revoked_date="2026-12-18")
+            revoked_date="2026-12-18",
+            origin_at=_stamp(2026, 12, 10),
+            last_at=_stamp(2026, 12, 18))
         alien = _tenure(
             "rr-old", "ml-9", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", None,
-            revoked_stamp="2026-12-15T02:00:00+00:00")
+            revoked_stamp="2026-12-15T02:00:00+00:00",
+            origin_at=_stamp(2026, 12, 10),
+            last_at=_stamp(2026, 12, 15))
         state = _prior_state()
         state["tenures"] = {"rr-old": ended}
         state["tenure_versions"] = [alien]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-old"): (
-                _stamp(2026, 12, 10), _stamp(2026, 12, 18))}
         with self.assertRaises(Slice2Blocked) as caught:
             _section_for_domain(
                 state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
                 prev_trade_date="2026-12-17")
-        # SELF-CHOSEN code: no frozen literal covers a
-        # rolled-back version bound to another object key.
         self.assertEqual(caught.exception.failure_code,
                          SELF_VERSION_KEY_CODE)
 

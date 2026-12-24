@@ -41,6 +41,7 @@ from __future__ import annotations
 import unittest
 from datetime import date, datetime, timezone
 
+from core.contracts.cmd import UnifiedFormalRecordHeader
 from engines.cmd_engine.write_set import (
     Slice2Blocked,
     _section_for_domain,
@@ -57,15 +58,40 @@ BUSINESS = "2026-12-18"
 PREV = "2026-12-17"
 
 
+def _base_hdr(record_source):
+    return UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref="asset-r19",
+        baseline_source_digest="a" * 64,
+        initialization_manifest_ref="init-r19",
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _cmd_hdr(record_source, origin_at, last_at=None):
+    last_at = origin_at if last_at is None else last_at
+    return UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id="cmd-r19-1",
+        origin_approval_ref="app-r19-1",
+        origin_cmd_applied_at=origin_at,
+        last_change_command_id="cmd-r19-2",
+        last_change_approval_ref="app-r19-2",
+        last_change_cmd_applied_at=last_at,
+        record_source=record_source,
+    ).to_json_dict()
+
+
 def _registry_body(mid, cycle, valid_from, valid_to, is_live):
     return {
         "record_kind": "REGISTRY_RECORD", "mainline_id": mid,
         "identity_cycle_id": cycle, "valid_from": valid_from,
         "valid_to": valid_to, "is_live": is_live,
+        **_base_hdr("CMD_IDENTITY"),
     }
 
 
 def _tenure(rid, mid, cycle, role, valid_from, valid_to, **ends):
+    origin_at = ends.pop("origin_at", _stamp(2026, 12, 10))
+    last_at = ends.pop("last_at", origin_at)
     body = {
         "record_kind": "ROLE_TENURE", "role_record_id": rid,
         "mainline_id": mid, "identity_cycle_id": cycle,
@@ -75,6 +101,7 @@ def _tenure(rid, mid, cycle, role, valid_from, valid_to, **ends):
         "revoked_cmd_applied_at": None,
         "ended_trade_date": None,
         "ended_cmd_applied_at": None,
+        **_cmd_hdr("CMD_ROLE", origin_at, last_at),
     }
     body.update(ends)
     return body
@@ -107,9 +134,11 @@ def _same_day_state(stamp_marker):
     state = _base_state()
     state["registry"] = {"ml-1": _registry_body(
         "ml-1", "cyc-1", "2026-12-01", None, True)}
-    state["change_events"] = [_change_event("chg-1")]
+    ev = _change_event("chg-1")
     if stamp_marker is not _ABSENT:
-        state["change_applied_at"] = {"chg-1": stamp_marker}
+        ev["last_change_cmd_applied_at"] = stamp_marker
+        ev["cmd_applied_at"] = stamp_marker
+    state["change_events"] = [ev]
     return state
 
 
@@ -210,7 +239,9 @@ class RollbackVersionFullShapeTest(unittest.TestCase):
             "rr-1", "ml-2", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", "2026-12-17",
             revoked_or_replaced_trade_date="2026-12-18",
-            revoked_cmd_applied_at="2026-12-18T02:00:00+00:00")
+            revoked_cmd_applied_at="2026-12-18T02:00:00+00:00",
+            origin_at=_stamp(2026, 12, 10),
+            last_at=_stamp(2026, 12, 18))
         state = _base_state()
         registry = _registry_body("ml-2", "cyc-1", "2026-12-01",
                                   None, True)
@@ -218,9 +249,6 @@ class RollbackVersionFullShapeTest(unittest.TestCase):
         state["registry"] = {"ml-2": registry}
         state["tenures"] = {"rr-1": current}
         state["tenure_versions"] = [version]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-1"): (
-                _stamp(2026, 12, 10), _stamp(2026, 12, 18))}
         return state
 
     def _section(self, version):
