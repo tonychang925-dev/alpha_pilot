@@ -478,7 +478,7 @@ _DDL = (
         coverage_status text NOT NULL,
         coverage_enumeration jsonb NOT NULL,
         coverage_items jsonb NOT NULL,
-        is_verified_legal_empty boolean NOT NULL,
+        is_verified_legal_empty boolean,
         origin_kind text NOT NULL,
         parent_snapshot_refs jsonb NOT NULL,
         companion_snapshot_refs jsonb NOT NULL,
@@ -512,7 +512,7 @@ _DDL = (
         ledger_as_of timestamptz NOT NULL,
         assembled_at timestamptz NOT NULL,
         coverage_status text NOT NULL,
-        is_verified_legal_empty boolean NOT NULL,
+        is_verified_legal_empty boolean,
         content_digest text NOT NULL,
         companion_refs jsonb NOT NULL,
         origin_kind text NOT NULL,
@@ -684,7 +684,7 @@ _DDL = (
         snapshot_refs jsonb NOT NULL,
         verified_ledger_as_of timestamptz NOT NULL,
         verified_ledger_event_refs jsonb NOT NULL,
-        reduction_preview_digest text NOT NULL,
+        reduction_preview_digest text,
         readback_status text NOT NULL,
         diagnostics jsonb NOT NULL,
         verified_at timestamptz NOT NULL,
@@ -805,6 +805,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_spre_terminal_attempt
       (production_attempt_id)
   WHERE result_status IN ('SUCCEEDED', 'BLOCKED', 'FAILED')
 """
+
+# SS7.10 / AC-06 (slice-4 segment 3): one PostCommitReadbackRecord per
+# (environment, publication_set_ref, target_domain) on the command path
+# (production_result_set_ref is NULL on the command path, so the table
+# UNIQUE on production_result_set_ref alone does not guard command
+# duplicates).  Also align reduction_preview_digest (NULL required for
+# SNAPSHOT_READBACK, non-NULL required for LEDGER_ONLY_READBACK) and
+# is_verified_legal_empty (NULL for non-COMPLETE) on already-deployed
+# isolated databases with zero UPDATE / zero mutation of immutable rows.
+_PCR_COMMAND_DOMAIN_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pcr_env_pubset_domain
+  ON cmd_core.post_commit_readback_record
+      (environment_binding_digest, publication_set_ref, target_domain)
+  WHERE publication_set_ref IS NOT NULL
+"""
+
+_SLICE4_SEG3_NULLABILITY_SQL = (
+    """
+    ALTER TABLE cmd_core.post_commit_readback_record
+      ALTER COLUMN reduction_preview_digest DROP NOT NULL
+    """,
+    """
+    ALTER TABLE cmd_core.formal_history_snapshot
+      ALTER COLUMN is_verified_legal_empty DROP NOT NULL
+    """,
+    """
+    ALTER TABLE cmd_core.snapshot_version_registry
+      ALTER COLUMN is_verified_legal_empty DROP NOT NULL
+    """,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1496,6 +1526,9 @@ def deploy_matrix(dbname: str) -> dict:
                 cur.execute(statement)
             cur.execute(_FAA_FRACTAL_INDEX_SQL)
             cur.execute(_SPRE_TERMINAL_INDEX_SQL)
+            cur.execute(_PCR_COMMAND_DOMAIN_INDEX_SQL)
+            for statement in _SLICE4_SEG3_NULLABILITY_SQL:
+                cur.execute(statement)
             for table in MATRIX_TABLES:
                 cur.execute(
                     f"ALTER TABLE cmd_core.{table} "

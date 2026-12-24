@@ -1,4 +1,4 @@
-"""CMD slice-4 probe: acceptance binding (segments 1-2).
+"""CMD slice-4 probe: acceptance binding (segments 1-3).
 
 Deploys the slices 1-3 isolated CMD stack (identity trust root,
 domain ledgers, permission matrix) into an isolated database on
@@ -6,33 +6,27 @@ the 5434 drill cluster (delivery database
 ``alphapilot_cmd_iso_slice4``; the integration test passes a fresh
 HEAD-bound database through the same code path), then runs the
 slice-4 live evidence steps for the controlled-entry service layer
-(``cmd_controlled_entry_postgres``):
+(``cmd_controlled_entry_postgres`` and ``cmd_ac06_readback_postgres``):
 
 Segment 1:
   PERM-38b body (SS8.2 item 4) & SS8.2 item 3 failure-terminal
   pairing (method A); ENV-18 landing (SS9.11 G03).
 
 Segment 2:
-  CMD-A10 body (SS5.6, SS4.4.2, S3-REG-23): controlled explicit
-  version-registry query interface ``list_snapshot_versions`` --
-  unallocated CMD_VERSION_READER BLOCKED with ADMISSION_REJECTION
-  and zero existence leakage across populated vs empty domains;
-  partial-allocation / non-reader / unauthenticated callers
-  BLOCKED; allocated reader returns explicit version list;
-  non-formal domain / bad basis / implicit token refused.
+  CMD-A10 body (SS5.6, SS4.4.2, S3-REG-23) & CMD-A13 acceptance row
+  body (SS3.10, SS3.3.1, SS3.9.1, SS3.9.3, SS5.5, S3-REG-24).
 
-  CMD-A13 acceptance row body (SS3.10, SS3.3.1, SS3.9.1, SS3.9.3,
-  SS5.5, S3-REG-24): controlled pre-execution withdrawal interface
-  ``withdraw_before_execution`` -- withdrawing an APPLIED command
-  returns BLOCKED with zero decision/queue writes and an
-  ADMISSION_REJECTION row; legal OWNER_APPROVED withdrawal commits
-  OwnerDecisionEvent + QueueVersionEvent(WITHDRAWN) atomically with
-  zero failure-audit rows; already-WITHDRAWN / COMMIT_UNKNOWN /
-  terminal-BLOCKED / partial-commit consistency violation /
-  non-owner / unauthenticated attempts are all BLOCKED; bare
-  APPLYING with zero committed objects is withdrawable; real
-  cross-session concurrency proves SS5.5 advisory lock
-  serialization.
+Segment 3:
+  AC-06 consumption leg body (Contract line 389, Design SS7.10,
+  SS8.1.1, SS8.6, SS9.11 G01-G14, SS13.8 CMD-R01a-R19b):
+  dual-fractal post-commit readback (per-domain SNAPSHOT_READBACK
+  through real G01-G14 gate + domain-applicable real M09/M10/M11/M14
+  consumer adapters; watermark-bound LEDGER_ONLY_READBACK with full
+  ledger reduction, same-watermark projection verification, late
+  readback CMD-R16a disclosure, projection drift CMD-R16b BLOCKED,
+  structural ST5 BLOCKED, G14 audit fail-closed CMD-R12a FAILED,
+  historical pool G11 CMD-R13, principal/env/executor zero-write
+  isolation, and per-domain idempotency / anti-contradiction).
 
 Every step runs against the real database with real login roles --
 no doubles anywhere in the chain.  Formal verdicts stay NOT_RUN;
@@ -45,7 +39,7 @@ import hashlib
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from psycopg2.extras import Json
@@ -53,12 +47,14 @@ from psycopg2.extras import Json
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.contracts.cmd import digest_of, environment_lock_key  # noqa: E402
+from source_adapters.market import cmd_ac06_readback_postgres as ac06  # noqa: E402
 from source_adapters.market import cmd_controlled_entry_postgres as entry  # noqa: E402
 from source_adapters.market import cmd_domain_postgres as domain  # noqa: E402
 from source_adapters.market import cmd_identity_postgres as identity  # noqa: E402
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
+from source_adapters.market.cmd_postgres import build_m01_calendar_port  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 25
+EXPECTED_PROBE_STEPS = 38
 
 DELIVERY_DB = "alphapilot_cmd_iso_slice4"
 DELIVERY_RUN_SCOPE = "cmd-slice4-delivery-20261222"
@@ -194,14 +190,22 @@ def _admin_qve_rows(dbname: str, queue_version_id: str,
         conn.close()
 
 
-def _admin_svr_count(dbname: str, snapshot_domain: str) -> int:
+def _admin_svr_count(dbname: str, snapshot_domain: str,
+                     trade_date: date = None) -> int:
     conn = _admin(dbname)
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT count(*) FROM "
-                "cmd_core.snapshot_version_registry "
-                "WHERE snapshot_domain = %s", (snapshot_domain,))
+            if trade_date is None:
+                cur.execute(
+                    "SELECT count(*) FROM "
+                    "cmd_core.snapshot_version_registry "
+                    "WHERE snapshot_domain = %s", (snapshot_domain,))
+            else:
+                cur.execute(
+                    "SELECT count(*) FROM "
+                    "cmd_core.snapshot_version_registry "
+                    "WHERE snapshot_domain = %s AND trade_date = %s",
+                    (snapshot_domain, trade_date))
             return int(cur.fetchone()[0])
     finally:
         conn.close()
@@ -448,6 +452,891 @@ def _seed_a13_chain(dbname: str, fx, mfx, env: str,
                   "ANALYST_CONFIRMED", base_t + timedelta(seconds=20),
                   "ANALYST_REVIEW", "ar-iso-0001")
     return digests
+
+
+def _admin_pcr_rows(dbname: str, *, publication_set_ref: str = None,
+                    production_result_set_ref: str = None):
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            if publication_set_ref is not None:
+                cur.execute(
+                    "SELECT readback_id, readback_kind, target_domain, "
+                    "receipt_ref, publication_set_ref, "
+                    "production_result_set_ref, consumer_principal_id, "
+                    "consumer_principal_kind, "
+                    "consumer_verified_identity_ref, snapshot_refs, "
+                    "verified_ledger_as_of, verified_ledger_event_refs, "
+                    "reduction_preview_digest, readback_status, "
+                    "diagnostics, verified_at, record_digest "
+                    "FROM cmd_core.post_commit_readback_record "
+                    "WHERE publication_set_ref = %s "
+                    "ORDER BY target_domain ASC, readback_id ASC",
+                    (publication_set_ref,))
+            else:
+                cur.execute(
+                    "SELECT readback_id, readback_kind, target_domain, "
+                    "receipt_ref, publication_set_ref, "
+                    "production_result_set_ref, consumer_principal_id, "
+                    "consumer_principal_kind, "
+                    "consumer_verified_identity_ref, snapshot_refs, "
+                    "verified_ledger_as_of, verified_ledger_event_refs, "
+                    "reduction_preview_digest, readback_status, "
+                    "diagnostics, verified_at, record_digest "
+                    "FROM cmd_core.post_commit_readback_record "
+                    "WHERE production_result_set_ref = %s "
+                    "ORDER BY target_domain ASC, readback_id ASC",
+                    (production_result_set_ref,))
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def _recompute_pcr_digest_matches(row: tuple, env: str) -> bool:
+    fields = {
+        "consumer_principal_id": row[6],
+        "consumer_principal_kind": row[7],
+        "consumer_verified_identity_ref": row[8],
+        "diagnostics": row[14],
+        "environment_binding": env,
+        "production_result_set_ref": row[5],
+        "publication_set_ref": row[4],
+        "readback_id": row[0],
+        "readback_kind": row[1],
+        "readback_status": row[13],
+        "receipt_ref": row[3],
+        "reduction_preview_digest": row[12],
+        "snapshot_refs": row[9],
+        "target_domain": row[2],
+        "verified_at": row[15],
+        "verified_ledger_as_of": row[10],
+        "verified_ledger_event_refs": row[11],
+    }
+    return ac06.compute_post_commit_readback_digest(fields) == row[16]
+
+
+def _seed_ac06_snapshot_and_registry(
+    mfx, *, env: str, domain_name: str, version: str, trade_date: date,
+    ledger_as_of: datetime, cutoff_at: datetime, origin_kind: str,
+    records: list, historical_records: list = None,
+    same_day_changes: list = None, same_day_refs: list = None,
+    contains_same_day: bool = False, companion_refs: list = None,
+    command_refs: list = None, authorization_refs: list = None,
+    run_manifest_ref: str = None, revision: int = 1,
+    registry_entry_id: str, tamper_registry_digest: bool = False,
+) -> str:
+    """Persist one G01-G14-compliant formal_history_snapshot + matching
+    snapshot_version_registry row through CMD_EXECUTOR's own session
+    (idempotent on snapshot_version / registry_entry_id)."""
+    historical_records = historical_records or []
+    same_day_changes = same_day_changes or []
+    same_day_refs = same_day_refs or []
+    companion_refs = companion_refs or []
+    command_refs = command_refs or []
+    authorization_refs = authorization_refs or ["oa-iso-0001"]
+    basis = ac06.FORMAL_DOMAIN_BASIS[domain_name]
+    is_legal_empty = (len(records) == 0)
+    cov_enum = {"enumeration_status": "VERIFIED", "object_count": len(records)}
+    cov_items = []
+    snap_fields = {
+        "authorization_refs": authorization_refs,
+        "candidate_channel_status": None,
+        "command_refs": command_refs,
+        "companion_snapshot_refs": companion_refs,
+        "contains_same_day_t_cmd_changes": contains_same_day,
+        "coverage_enumeration": cov_enum,
+        "coverage_items": cov_items,
+        "coverage_status": "VERIFIED",
+        "cutoff_at": cutoff_at,
+        "diagnostics": [],
+        "digest_schema_version": ac06.DIGEST_SCHEMA_V1,
+        "environment_binding": env,
+        "historical_records": historical_records,
+        "is_verified_legal_empty": is_legal_empty,
+        "isolated_unconfirmed_candidates": [],
+        "ledger_as_of": ledger_as_of,
+        "origin_kind": origin_kind,
+        "parent_snapshot_refs": [],
+        "read_semantics": "CURRENT_READ",
+        "records": records,
+        "run_manifest_ref": run_manifest_ref,
+        "same_day_role_changes": same_day_changes,
+        "same_day_role_cmd_change_refs": same_day_refs,
+        "seed_provenance": None,
+        "snapshot_as_of_basis": basis,
+        "snapshot_domain": domain_name,
+        "snapshot_version": version,
+        "trade_date": trade_date,
+    }
+    content_digest = ac06.compute_persisted_snapshot_digest(snap_fields)
+    fhs_row = {
+        "environment_binding_digest": env,
+        "snapshot_domain": domain_name,
+        "snapshot_version": version,
+        "trade_date": trade_date,
+        "cutoff_at": cutoff_at,
+        "ledger_as_of": ledger_as_of,
+        "snapshot_as_of_basis": basis,
+        "read_semantics": "CURRENT_READ",
+        "contains_same_day_t_cmd_changes": contains_same_day,
+        "coverage_status": "VERIFIED",
+        "coverage_enumeration": Json(cov_enum),
+        "coverage_items": Json(cov_items),
+        "is_verified_legal_empty": is_legal_empty,
+        "origin_kind": origin_kind,
+        "parent_snapshot_refs": Json([]),
+        "companion_snapshot_refs": Json(companion_refs),
+        "command_refs": Json(command_refs),
+        "authorization_refs": Json(authorization_refs),
+        "run_manifest_ref": run_manifest_ref,
+        "seed_provenance": Json(None),
+        "records": Json(records),
+        "historical_records": Json(historical_records),
+        "same_day_role_changes": Json(same_day_changes),
+        "same_day_role_cmd_change_refs": Json(same_day_refs),
+        "isolated_unconfirmed_candidates": Json([]),
+        "candidate_channel_status": Json(None),
+        "diagnostics": Json([]),
+        "content_digest": content_digest,
+        "digest_schema_version": ac06.DIGEST_SCHEMA_V1,
+        "read_status": "COMPLETE",
+    }
+    if not mfx._exists("cmd_core", "formal_history_snapshot",
+                       "snapshot_version", version):
+        mfx.insert_row(mfx.CE, "formal_history_snapshot", fhs_row)
+
+    reg_digest = (
+        hashlib.sha256(f"tampered:{version}".encode("utf-8")).hexdigest()
+        if tamper_registry_digest else content_digest
+    )
+    mfx._put(mfx.CE, "snapshot_version_registry", "registry_entry_id", {
+        "registry_entry_id": registry_entry_id,
+        "environment_binding_digest": env,
+        "snapshot_domain": domain_name,
+        "trade_date": trade_date,
+        "snapshot_as_of_basis": basis,
+        "revision": revision,
+        "snapshot_version": version,
+        "ledger_as_of": ledger_as_of,
+        "assembled_at": cutoff_at,
+        "coverage_status": "VERIFIED",
+        "is_verified_legal_empty": is_legal_empty,
+        "content_digest": reg_digest,
+        "companion_refs": Json(companion_refs),
+        "origin_kind": origin_kind,
+        "authorization_ref": authorization_refs[0],
+    })
+    return content_digest
+
+
+def _seed_ac06_command_commit(
+    mfx, *, env: str, command_id: str, command_kind: str, target_domain: str,
+    pub_set_id: str, receipt_id: str, audit_id: str, cmd_applied_at: datetime,
+    produced_snapshot_refs: list, domain_events: list,
+):
+    """Persist one committed isolated command tuple (command_ledger,
+    command_audit_ledger, domain_event_ledger, publication_set_ledger,
+    applied_command_receipt) through CMD_EXECUTOR's own session."""
+    idem = f"idem:{command_id}"
+    cmd_row = mfx._command_row(command_id, f"ac06:{command_id}")
+    cmd_row["command_kind"] = command_kind
+    cmd_row["target_domain"] = target_domain
+    cmd_row["execution_idempotency_key"] = idem
+    cmd_row["cmd_applied_at"] = cmd_applied_at
+    mfx._put(mfx.CE, "command_ledger", "command_id", cmd_row)
+
+    audit_row = dict(mfx.rows["command_audit_ledger"])
+    audit_row["audit_id"] = audit_id
+    audit_row["command_id"] = command_id
+    audit_row["command_kind"] = command_kind
+    audit_row["target_domain"] = target_domain
+    audit_row["cmd_applied_at"] = cmd_applied_at
+    audit_row["publication_set_ref"] = pub_set_id
+    audit_row["after_snapshot_refs"] = Json(produced_snapshot_refs)
+    audit_row["audit_digest"] = hashlib.sha256(
+        f"ac06:ca:{command_id}".encode("utf-8")).hexdigest()
+    mfx._put(mfx.CE, "command_audit_ledger", "audit_id", audit_row)
+
+    ev_ids = []
+    for ev in domain_events:
+        ev_ids.append(ev["domain_event_id"])
+        mfx._put(mfx.CE, "domain_event_ledger", "domain_event_id", {
+            "domain_event_id": ev["domain_event_id"],
+            "environment_binding_digest": env,
+            "command_id": command_id,
+            "command_group_id": None,
+            "group_execution_order": 0,
+            "snapshot_domain": ev["snapshot_domain"],
+            "object_key": Json(ev["object_key"]),
+            "event_kind": ev["event_kind"],
+            "event_mutation_kind": ev["event_mutation_kind"],
+            "event_body": Json(ev["event_body"]),
+            "cmd_applied_at": cmd_applied_at,
+            **mfx._triple(mfx.CE, "executor"),
+            "event_digest": hashlib.sha256(
+                f"ac06:de:{ev['domain_event_id']}".encode("utf-8")
+            ).hexdigest(),
+        })
+    ev_ids.sort()
+    mfx._put(mfx.CE, "publication_set_ledger", "publication_set_id", {
+        "publication_set_id": pub_set_id,
+        "environment_binding_digest": env,
+        "command_group_id": None,
+        "command_ids": Json([command_id]),
+        "produced_snapshot_refs": Json(produced_snapshot_refs),
+        "ledger_event_refs": Json(ev_ids),
+        "companion_bindings": Json([]),
+        "cmd_applied_at": cmd_applied_at,
+        "publication_digest": hashlib.sha256(
+            f"ac06:ps:{pub_set_id}".encode("utf-8")).hexdigest(),
+    })
+    mfx._put(mfx.CE, "applied_command_receipt", "receipt_id", {
+        "receipt_id": receipt_id,
+        "environment_binding_digest": env,
+        "command_id": command_id,
+        "command_group_id": None,
+        "execution_idempotency_key": idem,
+        "approval_ref": "oa-iso-0001",
+        "command_digest": hashlib.sha256(
+            f"ac06:cd:{command_id}".encode("utf-8")).hexdigest(),
+        "cmd_applied_at": cmd_applied_at,
+        "publication_set_ref": pub_set_id,
+        "after_snapshot_refs": Json(produced_snapshot_refs),
+        "establish_key_bindings": Json([]),
+        "in_tx_readback_checklist_digest": hashlib.sha256(
+            f"ac06:chk:{command_id}".encode("utf-8")).hexdigest(),
+        "approved_effect_snapshot_digest": hashlib.sha256(
+            f"ac06:eff:{command_id}".encode("utf-8")).hexdigest(),
+        "receipt_digest": hashlib.sha256(
+            f"ac06:acr:{receipt_id}".encode("utf-8")).hexdigest(),
+    })
+
+
+def _seed_ac06_chain(dbname: str, mfx, env: str) -> dict:
+    """Build dedicated AC-06 isolated fixtures through real CMD_EXECUTOR
+    login sessions (idempotent across separate-process dual runs).
+
+    All dates use real 5432 SSE open trading day 2026-12-03 (with
+    T-1 = 2026-12-02) so G05 M01 read_calendar checks execute against
+    real trading calendar truth.
+    """
+    utc8 = timezone(timedelta(hours=8))
+    t_day = date(2026, 12, 3)  # real SSE open trading day
+    t_closed = date(2026, 12, 5)  # real SSE Saturday (closed)
+    t0_init = datetime(2026, 12, 1, 15, 0, 0, tzinfo=utc8)
+    t_t1_p1 = datetime(2026, 12, 2, 10, 0, 0, tzinfo=utc8)
+    t_t1_p2 = datetime(2026, 12, 2, 14, 0, 0, tzinfo=utc8)
+    t_t1_eod = datetime(2026, 12, 2, 15, 0, 0, tzinfo=utc8)
+    t_day_10 = datetime(2026, 12, 3, 10, 0, 0, tzinfo=utc8)
+    t_day_11 = datetime(2026, 12, 3, 11, 0, 0, tzinfo=utc8)
+    t_day_cut = datetime(2026, 12, 3, 15, 30, 0, tzinfo=utc8)
+
+    # Remove only the synthetic slice-3 matrix placeholder seg-mx-0001
+    # from the mutable non-source ActivePoolSegmentProjection table
+    # through CMD_EXECUTOR (SS8.6 sole DELETE holder on this non-source
+    # index table; zero mutation to any immutable ledger table).
+    ce_conn = identity.role_connection(dbname, CE)
+    try:
+        with ce_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM cmd_core.active_pool_segment_projection "
+                "WHERE environment_binding_digest = %s "
+                "AND active_segment_id = 'seg-mx-0001'",
+                (env,))
+        ce_conn.commit()
+    finally:
+        ce_conn.close()
+
+    # 1. ESTABLISH_MAINLINE producing REGISTRY_LIVE_IDENTITY + LIVE_SCOPE
+    # (r1 companions for role/fade/anno/prior_role; r2 dedicated AC-06
+    # readback publication set ps-s4-ac06-est2 so delivery DB preserves
+    # any historical immutable rows untouched).
+    v_reg = "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r1"
+    v_scope = "cmd:iso:LIVE_SCOPE:2026-12-03:LIVE_SCOPE_LEDGER_AS_OF:r1"
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY", version=v_reg,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "is_live": True,
+            "identity_status": None,
+            "current_scope_version": "scope-ac06-v1",
+            "valid_from": "2026-12-03",
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_IDENTITY",
+        }],
+        companion_refs=[{"domain": "LIVE_SCOPE", "snapshot_version": v_scope}],
+        command_refs=["cmd-s4-ac06-est"],
+        revision=1, registry_entry_id="svr-s4-ac06-reg-1",
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="LIVE_SCOPE", version=v_scope,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "scope_version": "scope-ac06-v1",
+            "member_stock_ids": ["000001.SZ", "600519.SH"],
+            "member_root_ids": ["root-ac06-001"],
+            "scope_members_verified": True,
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_SCOPE",
+        }],
+        companion_refs=[{"domain": "REGISTRY_LIVE_IDENTITY",
+                         "snapshot_version": v_reg}],
+        command_refs=["cmd-s4-ac06-est"],
+        revision=10, registry_entry_id="svr-s4-ac06-scope-1",
+    )
+    v_reg2 = "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r2"
+    v_scope2 = "cmd:iso:LIVE_SCOPE:2026-12-03:LIVE_SCOPE_LEDGER_AS_OF:r2"
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY", version=v_reg2,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "is_live": True,
+            "identity_status": None,
+            "current_scope_version": "scope-ac06-v1",
+            "valid_from": "2026-12-03",
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_IDENTITY",
+        }],
+        companion_refs=[{"domain": "LIVE_SCOPE", "snapshot_version": v_scope2}],
+        command_refs=["cmd-s4-ac06-est2"],
+        revision=2, registry_entry_id="svr-s4-ac06-reg-2",
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="LIVE_SCOPE", version=v_scope2,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "scope_version": "scope-ac06-v1",
+            "member_stock_ids": ["000001.SZ", "600519.SH"],
+            "member_root_ids": ["root-ac06-001"],
+            "scope_members_verified": True,
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_SCOPE",
+        }],
+        companion_refs=[{"domain": "REGISTRY_LIVE_IDENTITY",
+                         "snapshot_version": v_reg2}],
+        command_refs=["cmd-s4-ac06-est2"],
+        revision=11, registry_entry_id="svr-s4-ac06-scope-2",
+    )
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-est2",
+        command_kind="ESTABLISH_MAINLINE",
+        target_domain="REGISTRY_LIVE_IDENTITY",
+        pub_set_id="ps-s4-ac06-est2", receipt_id="acr-s4-ac06-est2",
+        audit_id="ca-s4-ac06-est2", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[
+            ["REGISTRY_LIVE_IDENTITY", v_reg2],
+            ["LIVE_SCOPE", v_scope2],
+        ],
+        domain_events=[
+            {
+                "domain_event_id": "de-s4-ac06-est2-reg",
+                "snapshot_domain": "REGISTRY_LIVE_IDENTITY",
+                "object_key": {"domain": "REGISTRY_LIVE_IDENTITY",
+                               "parts": ["cmd-test-ac06-001"]},
+                "event_kind": "REGISTRY_RECORD",
+                "event_mutation_kind": "CREATED",
+                "event_body": {"mainline_id": "cmd-test-ac06-001",
+                               "identity_cycle_id": "cyc-ac06-001"},
+            },
+            {
+                "domain_event_id": "de-s4-ac06-est2-scope",
+                "snapshot_domain": "LIVE_SCOPE",
+                "object_key": {"domain": "LIVE_SCOPE",
+                               "parts": ["cmd-test-ac06-001"]},
+                "event_kind": "SCOPE_RECORD",
+                "event_mutation_kind": "CREATED",
+                "event_body": {"mainline_id": "cmd-test-ac06-001",
+                               "scope_version": "scope-ac06-v1"},
+            },
+        ],
+    )
+
+    # 2. REVOKE_ROLE producing SAME_DAY_ROLE_AS_OF_T (applicable: M11 only)
+    v_sdrole = (
+        "cmd:iso:SAME_DAY_ROLE_AS_OF_T:2026-12-03:"
+        "LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T:r1"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="SAME_DAY_ROLE_AS_OF_T", version=v_sdrole,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[],
+        historical_records=[{
+            "role_record_id": "role-s4-ac06-rev1",
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "stock_id": "600519.SH",
+            "role_type": "FORMAL_LEADER",
+            "valid_from": "2026-12-02",
+            "origin_cmd_applied_at": t_t1_eod.isoformat(),
+            "cmd_applied_at": t_t1_eod.isoformat(),
+            "is_cmd_effective": True,
+            "revoked_or_replaced_trade_date": "2026-12-03",
+            "revoked_cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_ROLE",
+        }],
+        same_day_changes=[{"event_id": "rc-s4-ac06-rev1",
+                           "role_record_id": "role-s4-ac06-rev1"}],
+        same_day_refs=["role-s4-ac06-rev1"],
+        contains_same_day=True,
+        command_refs=["cmd-s4-ac06-role"],
+        revision=1, registry_entry_id="svr-s4-ac06-sdrole-1",
+    )
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-role",
+        command_kind="REVOKE_ROLE", target_domain="SAME_DAY_ROLE_AS_OF_T",
+        pub_set_id="ps-s4-ac06-role", receipt_id="acr-s4-ac06-role",
+        audit_id="ca-s4-ac06-role", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[["SAME_DAY_ROLE_AS_OF_T", v_sdrole]],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-role-rev1",
+            "snapshot_domain": "SAME_DAY_ROLE_AS_OF_T",
+            "object_key": {"domain": "SAME_DAY_ROLE_AS_OF_T",
+                           "parts": ["cmd-test-ac06-001", "cyc-ac06-001",
+                                     "FORMAL_LEADER"]},
+            "event_kind": "ROLE_TENURE",
+            "event_mutation_kind": "REVOKED",
+            "event_body": {"role_record_id": "role-s4-ac06-rev1"},
+        }],
+    )
+
+    # 3. EXIT_LIVE(CONFIRMED_FORMAL_FADE) producing FORMAL_FADE_CMD
+    # (applicable: M11 + M14 only)
+    v_fade = "cmd:iso:FORMAL_FADE_CMD:2026-12-03:FORMAL_FADE_LEDGER_AS_OF:r1"
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="FORMAL_FADE_CMD", version=v_fade,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[
+            {
+                "event_kind": "FADE_CONFIRMATION_EVENT",
+                "fade_event_id": "fade-s4-ac06-001",
+                "mainline_id": "cmd-test-ac06-002",
+                "identity_cycle_id": "cyc-ac06-002",
+                "ap_r11b_confirmed": True,
+                "cmd_applied_at": t_t1_eod.isoformat(),
+                "record_source": "CMD_FADE_CONFIRMATION",
+            },
+            {
+                "event_kind": "LIVE_EXIT_EVENT",
+                "live_exit_event_id": "exit-s4-ac06-001",
+                "mainline_id": "cmd-test-ac06-002",
+                "identity_cycle_id": "cyc-ac06-002",
+                "ap_r11b_confirmed": True,
+                "live_exit_cmd_applied": True,
+                "cmd_applied_at": t_day_10.isoformat(),
+                "record_source": "CMD_LIVE_EXIT",
+            },
+        ],
+        command_refs=["cmd-s4-ac06-fade"],
+        revision=1, registry_entry_id="svr-s4-ac06-fade-1",
+    )
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-fade",
+        command_kind="EXIT_LIVE", target_domain="FORMAL_FADE_CMD",
+        pub_set_id="ps-s4-ac06-fade", receipt_id="acr-s4-ac06-fade",
+        audit_id="ca-s4-ac06-fade", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[["FORMAL_FADE_CMD", v_fade]],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-fade-exit",
+            "snapshot_domain": "FORMAL_FADE_CMD",
+            "object_key": {"domain": "FORMAL_FADE_CMD",
+                           "parts": ["cmd-test-ac06-002", "cyc-ac06-002"]},
+            "event_kind": "LIVE_EXIT_EVENT",
+            "event_mutation_kind": "CREATED",
+            "event_body": {"live_exit_event_id": "exit-s4-ac06-001"},
+        }],
+    )
+
+    # 4. T-1 PRIOR_ROLE_T_MINUS_1 production result set (M10 + M11 + M14)
+    v_prior_role = (
+        "cmd:iso:PRIOR_ROLE_T_MINUS_1:2026-12-03:T_MINUS_1_PRIOR_ANCHOR:r1"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="PRIOR_ROLE_T_MINUS_1", version=v_prior_role,
+        trade_date=t_day, ledger_as_of=t_t1_eod, cutoff_at=t_t1_eod,
+        origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[{
+            "role_record_id": "role-s4-ac06-t1-01",
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "stock_id": "600519.SH",
+            "role_type": "FORMAL_LEADER",
+            "valid_from": "2026-12-01",
+            "origin_cmd_applied_at": t0_init.isoformat(),
+            "cmd_applied_at": t0_init.isoformat(),
+            "is_cmd_effective": True,
+            "record_source": "CMD_ROLE",
+        }],
+        contains_same_day=False,
+        command_refs=[],
+        authorization_refs=["ra-mx-0001"],
+        run_manifest_ref="rm-mx-0001",
+        revision=1, registry_entry_id="svr-s4-ac06-prole-1",
+    )
+    mfx._put(mfx.CE, "snapshot_production_result_set_ledger", "result_set_id", {
+        "result_set_id": "sprs-s4-ac06-prior-role",
+        "environment_binding_digest": env,
+        "production_kind": "DERIVATION",
+        "manifest_ref": "rm-mx-0001",
+        "manifest_digest": hashlib.sha256(b"ac06:rm:prole").hexdigest(),
+        "authorization_ref": "ra-mx-0001",
+        "produced_snapshot_refs": Json([["PRIOR_ROLE_T_MINUS_1", v_prior_role]]),
+        "production_registration_refs": Json(["spreg-mx-0001"]),
+        "companion_bindings": Json([]),
+        "ledger_as_of": t_t1_eod,
+        "assembled_at": t_t1_eod,
+        "in_tx_readback_checklist_digest":
+            hashlib.sha256(b"ac06:chk:prole").hexdigest(),
+        "result_set_digest": hashlib.sha256(b"ac06:sprs:prole").hexdigest(),
+    })
+
+    # 5. ANNOTATE_MAINLINE producing FORMAL_ANNOTATION (honestly () adapters)
+    v_anno = (
+        "cmd:iso:FORMAL_ANNOTATION:2026-12-03:"
+        "FORMAL_ANNOTATION_LEDGER_AS_OF:r1"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="FORMAL_ANNOTATION", version=v_anno,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "annotation_id": "anno-s4-ac06-001",
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "annotation_kind": "OBSERVATION",
+            "business_effective_date": "2026-12-03",
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_FORMAL_ANNOTATION",
+        }],
+        command_refs=["cmd-s4-ac06-anno"],
+        revision=1, registry_entry_id="svr-s4-ac06-anno-1",
+    )
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-anno",
+        command_kind="ANNOTATE_MAINLINE", target_domain="FORMAL_ANNOTATION",
+        pub_set_id="ps-s4-ac06-anno", receipt_id="acr-s4-ac06-anno",
+        audit_id="ca-s4-ac06-anno", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[["FORMAL_ANNOTATION", v_anno]],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-anno-1",
+            "snapshot_domain": "FORMAL_ANNOTATION",
+            "object_key": {"domain": "FORMAL_ANNOTATION",
+                           "parts": ["cmd-test-ac06-001", "cyc-ac06-001"]},
+            "event_kind": "MAINLINE_ANNOTATION",
+            "event_mutation_kind": "CREATED",
+            "event_body": {"annotation_id": "anno-s4-ac06-001"},
+        }],
+    )
+
+    # 6. Structural ST5 negative: registry digest mismatch on LIVE_SCOPE
+    v_bad_st5 = "cmd:iso:LIVE_SCOPE:2026-12-03:LIVE_SCOPE_LEDGER_AS_OF:r99"
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="LIVE_SCOPE", version=v_bad_st5,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "mainline_id": "cmd-test-ac06-bad",
+            "scope_version": "scope-ac06-bad",
+            "member_stock_ids": ["600519.SH"],
+            "member_root_ids": ["root-ac06-bad"],
+            "scope_members_verified": True,
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_SCOPE",
+        }],
+        command_refs=["cmd-s4-ac06-bad-st5"],
+        revision=99, registry_entry_id="svr-s4-ac06-bad-st5",
+        tamper_registry_digest=True,
+    )
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-bad-st5",
+        command_kind="ESTABLISH_MAINLINE", target_domain="LIVE_SCOPE",
+        pub_set_id="ps-s4-ac06-bad-st5", receipt_id="acr-s4-ac06-bad-st5",
+        audit_id="ca-s4-ac06-bad-st5", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[["LIVE_SCOPE", v_bad_st5]],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-bad-st5",
+            "snapshot_domain": "LIVE_SCOPE",
+            "object_key": {"domain": "LIVE_SCOPE",
+                           "parts": ["cmd-test-ac06-bad"]},
+            "event_kind": "SCOPE_RECORD",
+            "event_mutation_kind": "CREATED",
+            "event_body": {"scope_version": "scope-ac06-bad"},
+        }],
+    )
+
+    # 7. CMD-R12a G14 audit fail-closed target command
+    v_r12a = (
+        "cmd:iso:FORMAL_ANNOTATION:2026-12-03:"
+        "FORMAL_ANNOTATION_LEDGER_AS_OF:r2"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="FORMAL_ANNOTATION", version=v_r12a,
+        trade_date=t_day, ledger_as_of=t_day_10, cutoff_at=t_day_cut,
+        origin_kind="COMMAND",
+        records=[{
+            "annotation_id": "anno-s4-ac06-r12a",
+            "mainline_id": "cmd-test-ac06-001",
+            "identity_cycle_id": "cyc-ac06-001",
+            "annotation_kind": "OBSERVATION",
+            "business_effective_date": "2026-12-03",
+            "cmd_applied_at": t_day_10.isoformat(),
+            "record_source": "CMD_FORMAL_ANNOTATION",
+        }],
+        command_refs=["cmd-s4-ac06-r12a"],
+        revision=2, registry_entry_id="svr-s4-ac06-r12a",
+    )
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-r12a",
+        command_kind="ANNOTATE_MAINLINE", target_domain="FORMAL_ANNOTATION",
+        pub_set_id="ps-s4-ac06-r12a", receipt_id="acr-s4-ac06-r12a",
+        audit_id="ca-s4-ac06-r12a", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[["FORMAL_ANNOTATION", v_r12a]],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-r12a",
+            "snapshot_domain": "FORMAL_ANNOTATION",
+            "object_key": {"domain": "FORMAL_ANNOTATION",
+                           "parts": ["cmd-test-ac06-r12a"]},
+            "event_kind": "MAINLINE_ANNOTATION",
+            "event_mutation_kind": "CREATED",
+            "event_body": {"annotation_id": "anno-s4-ac06-r12a"},
+        }],
+    )
+
+    # 8. Pure-ledger pool commands + InitializationBaseline + CMD-R13
+    # historical T-1 ACTIVE_POOL_T_MINUS_1 snapshot
+    v_pool_init = (
+        "cmd:iso:ACTIVE_POOL_T_MINUS_1:2026-12-02:T_MINUS_1_POOL_BASELINE:r0"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="ACTIVE_POOL_T_MINUS_1", version=v_pool_init,
+        trade_date=date(2026, 12, 2), ledger_as_of=t0_init, cutoff_at=t0_init,
+        origin_kind="INITIALIZATION", records=[], contains_same_day=False,
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=1,
+        registry_entry_id="svr-s4-ac06-pool-init",
+    )
+
+    qkey_p1 = {
+        "stock_id": "600519.SH",
+        "domain_type": "MAINLINE",
+        "domain_id": "cmd-test-ac06-001",
+        "path_id": "PATH_GENE",
+    }
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-pool-p1",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        target_domain="ACTIVE_POOL_T_MINUS_1",
+        pub_set_id="ps-s4-ac06-pool-p1", receipt_id="acr-s4-ac06-pool-p1",
+        audit_id="ca-s4-ac06-pool-p1", cmd_applied_at=t_t1_p1,
+        produced_snapshot_refs=[],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-pool-p1",
+            "snapshot_domain": "ACTIVE_POOL_T_MINUS_1",
+            "object_key": {"domain": "ACTIVE_POOL_T_MINUS_1",
+                           "parts": ["600519.SH", "MAINLINE",
+                                     "cmd-test-ac06-001", "PATH_GENE"]},
+            "event_kind": "POOL_QUALIFICATION_RECORD",
+            "event_mutation_kind": "CREATED",
+            "event_body": {
+                "qualification_segment_id": "seg-s4-ac06-p1",
+                "qualification_key": qkey_p1,
+                "entry_trade_date": "2026-12-02",
+                "admitted_trade_date": "2026-12-02",
+                "origin_cmd_applied_at": t_t1_p1.isoformat(),
+                "cmd_applied_at": t_t1_p1.isoformat(),
+                "is_effective": True,
+                "origin_attribution": "m11:e1:ac06-p1",
+                "record_source": "CMD_POOL",
+            },
+        }],
+    )
+
+    # Historical T-1 ACTIVE_POOL_T_MINUS_1 snapshot at t1 (before P2 exit)
+    # for CMD-R13 G11 historical ledger-as-of reduction proof.
+    v_pool_hist = (
+        "cmd:iso:ACTIVE_POOL_T_MINUS_1:2026-12-03:T_MINUS_1_POOL_BASELINE:r1"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="ACTIVE_POOL_T_MINUS_1", version=v_pool_hist,
+        trade_date=t_day, ledger_as_of=t_t1_p1, cutoff_at=t_t1_p1,
+        origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[{
+            "qualification_segment_id": "seg-s4-ac06-p1",
+            "qualification_key": qkey_p1,
+            "entry_trade_date": "2026-12-02",
+            "admitted_trade_date": "2026-12-02",
+            "origin_cmd_applied_at": t_t1_p1.isoformat(),
+            "cmd_applied_at": t_t1_p1.isoformat(),
+            "is_effective": True,
+            "origin_attribution": "m11:e1:ac06-p1",
+            "record_source": "CMD_POOL",
+        }],
+        contains_same_day=False, command_refs=[],
+        authorization_refs=["ra-mx-0001"], run_manifest_ref="rm-mx-0001",
+        revision=1, registry_entry_id="svr-s4-ac06-pool-hist",
+    )
+    mfx._put(mfx.CE, "snapshot_production_result_set_ledger", "result_set_id", {
+        "result_set_id": "sprs-s4-ac06-hist-pool",
+        "environment_binding_digest": env,
+        "production_kind": "DERIVATION",
+        "manifest_ref": "rm-mx-0001",
+        "manifest_digest": hashlib.sha256(b"ac06:rm:hpool").hexdigest(),
+        "authorization_ref": "ra-mx-0001",
+        "produced_snapshot_refs": Json([["ACTIVE_POOL_T_MINUS_1", v_pool_hist]]),
+        "production_registration_refs": Json(["spreg-mx-0001"]),
+        "companion_bindings": Json([]),
+        "ledger_as_of": t_t1_p1,
+        "assembled_at": t_t1_p1,
+        "in_tx_readback_checklist_digest":
+            hashlib.sha256(b"ac06:chk:hpool").hexdigest(),
+        "result_set_digest": hashlib.sha256(b"ac06:sprs:hpool").hexdigest(),
+    })
+
+    # P2 EXIT_POOL_QUALIFICATION at t2 > t1 (exits seg-s4-ac06-p1)
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-pool-p2",
+        command_kind="EXIT_POOL_QUALIFICATION",
+        target_domain="ACTIVE_POOL_T_MINUS_1",
+        pub_set_id="ps-s4-ac06-pool-p2", receipt_id="acr-s4-ac06-pool-p2",
+        audit_id="ca-s4-ac06-pool-p2", cmd_applied_at=t_t1_p2,
+        produced_snapshot_refs=[],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-pool-p2",
+            "snapshot_domain": "ACTIVE_POOL_T_MINUS_1",
+            "object_key": {"domain": "ACTIVE_POOL_T_MINUS_1",
+                           "parts": ["600519.SH", "MAINLINE",
+                                     "cmd-test-ac06-001", "PATH_GENE"]},
+            "event_kind": "POOL_EXIT_EVENT",
+            "event_mutation_kind": "EXITED",
+            "event_body": {
+                "target_qualification_segment_id": "seg-s4-ac06-p1",
+                "qualification_key": qkey_p1,
+                "exit_reason": "EXIT_RECOMMENDED_MA10_BREAK",
+            },
+        }],
+    )
+
+    # P3 ADMIT_POOL_QUALIFICATION at t3 (matching ActivePoolSegmentProjection)
+    qkey_p3 = {
+        "stock_id": "000001.SZ",
+        "domain_type": "MAINLINE",
+        "domain_id": "cmd-test-ac06-001",
+        "path_id": "PATH_STRONG_TREND",
+    }
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-pool-p3",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        target_domain="ACTIVE_POOL_T_MINUS_1",
+        pub_set_id="ps-s4-ac06-pool-p3", receipt_id="acr-s4-ac06-pool-p3",
+        audit_id="ca-s4-ac06-pool-p3", cmd_applied_at=t_day_10,
+        produced_snapshot_refs=[],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-pool-p3",
+            "snapshot_domain": "ACTIVE_POOL_T_MINUS_1",
+            "object_key": {"domain": "ACTIVE_POOL_T_MINUS_1",
+                           "parts": ["000001.SZ", "MAINLINE",
+                                     "cmd-test-ac06-001",
+                                     "PATH_STRONG_TREND"]},
+            "event_kind": "POOL_QUALIFICATION_RECORD",
+            "event_mutation_kind": "CREATED",
+            "event_body": {
+                "qualification_segment_id": "seg-s4-ac06-p3",
+                "qualification_key": qkey_p3,
+                "entry_trade_date": "2026-12-03",
+                "admitted_trade_date": "2026-12-03",
+                "origin_cmd_applied_at": t_day_10.isoformat(),
+                "cmd_applied_at": t_day_10.isoformat(),
+                "is_effective": True,
+                "origin_attribution": "m11:e1:ac06-p3",
+                "record_source": "CMD_POOL",
+            },
+        }],
+    )
+    mfx._put(mfx.CE, "active_pool_segment_projection", "active_segment_id", {
+        "environment_binding_digest": env,
+        "snapshot_domain": "ACTIVE_POOL_T_MINUS_1",
+        "qualification_key": Json(qkey_p3),
+        "active_segment_id": "seg-s4-ac06-p3",
+        "identity_cycle_id": "cyc-ac06-001",
+        "last_command_id": "cmd-s4-ac06-pool-p3",
+        "last_maintenance_ref": "maint:ac06:p3",
+        "maintenance_kind": "COMMAND_APPLIED",
+        "updated_at": t_day_10,
+    })
+
+    return {
+        "trade_date": t_day,
+        "closed_date": t_closed,
+        "cutoff_at": t_day_cut,
+        "t_t1_p1": t_t1_p1,
+        "t_t1_p2": t_t1_p2,
+        "t_t1_eod": t_t1_eod,
+        "t_day_10": t_day_10,
+        "t_day_11": t_day_11,
+        "v_reg": v_reg,
+        "v_scope": v_scope,
+        "v_sdrole": v_sdrole,
+        "v_fade": v_fade,
+        "v_prior_role": v_prior_role,
+        "v_anno": v_anno,
+        "v_bad_st5": v_bad_st5,
+        "v_r12a": v_r12a,
+        "v_pool_hist": v_pool_hist,
+    }
+
+
+def _seed_ac06_pool_p4_drift(mfx, env: str, t_day_11: datetime) -> dict:
+    """Seed P4 ADMIT_POOL_QUALIFICATION at latest watermark t4 > t3
+    WITHOUT inserting seg-s4-ac06-p4 into ActivePoolSegmentProjection
+    (real same-watermark drift fixture for CMD-R16b)."""
+    qkey_p4 = {
+        "stock_id": "600036.SH",
+        "domain_type": "MAINLINE",
+        "domain_id": "cmd-test-ac06-001",
+        "path_id": "PATH_GENE",
+    }
+    _seed_ac06_command_commit(
+        mfx, env=env, command_id="cmd-s4-ac06-pool-p4",
+        command_kind="ADMIT_POOL_QUALIFICATION",
+        target_domain="ACTIVE_POOL_T_MINUS_1",
+        pub_set_id="ps-s4-ac06-pool-p4", receipt_id="acr-s4-ac06-pool-p4",
+        audit_id="ca-s4-ac06-pool-p4", cmd_applied_at=t_day_11,
+        produced_snapshot_refs=[],
+        domain_events=[{
+            "domain_event_id": "de-s4-ac06-pool-p4",
+            "snapshot_domain": "ACTIVE_POOL_T_MINUS_1",
+            "object_key": {"domain": "ACTIVE_POOL_T_MINUS_1",
+                           "parts": ["600036.SH", "MAINLINE",
+                                     "cmd-test-ac06-001", "PATH_GENE"]},
+            "event_kind": "POOL_QUALIFICATION_RECORD",
+            "event_mutation_kind": "CREATED",
+            "event_body": {
+                "qualification_segment_id": "seg-s4-ac06-p4",
+                "qualification_key": qkey_p4,
+                "entry_trade_date": "2026-12-03",
+                "admitted_trade_date": "2026-12-03",
+                "origin_cmd_applied_at": t_day_11.isoformat(),
+                "cmd_applied_at": t_day_11.isoformat(),
+                "is_effective": True,
+                "origin_attribution": "m11:e1:ac06-p4",
+                "record_source": "CMD_POOL",
+            },
+        }],
+    )
+    return qkey_p4
 
 
 def run_probe(dbname: str = DELIVERY_DB,
@@ -831,9 +1720,10 @@ def run_probe(dbname: str = DELIVERY_DB,
     # =====================================================================
     # Segment 2: CMD-A10 controlled version-registry entry (SS5.6, SS4.4.2)
     # =====================================================================
-    svr_live_admin = _admin_svr_count(dbname, "LIVE_SCOPE")
-    svr_reg_admin = _admin_svr_count(dbname, "REGISTRY_LIVE_IDENTITY")
     fixture_date = matrix._FIXTURE_EPOCH.date()
+    svr_live_admin = _admin_svr_count(dbname, "LIVE_SCOPE", fixture_date)
+    svr_reg_admin = _admin_svr_count(
+        dbname, "REGISTRY_LIVE_IDENTITY", fixture_date)
 
     a10_cvr_live = entry.list_snapshot_versions(
         dbname, caller_pid=CVR, snapshot_domain="LIVE_SCOPE",
@@ -1226,6 +2116,752 @@ def run_probe(dbname: str = DELIVERY_DB,
          f"BLOCKED ({res_missing_wd.failure_code}); concurrent "
          f"pg_advisory_xact_lock serialization verified "
          f"(t_done >= t_release)")
+
+    # =====================================================================
+    # Segment 3: AC-06 post-commit readback consumption leg (Contract L389,
+    # Design SS7.10 / SS8.1.1 / SS9.11 G01-G14 / SS13.8 CMD-R01a-R19b)
+    # =====================================================================
+    cal_port = build_m01_calendar_port()
+    ac_fx = _seed_ac06_chain(dbname, mfx, env)
+    t_day = ac_fx["trade_date"]
+    t_cut = ac_fx["cutoff_at"]
+
+    # 3.1 ESTABLISH_MAINLINE -> per-domain SNAPSHOT_READBACK
+    # (REGISTRY_LIVE_IDENTITY + LIVE_SCOPE; applicable: M09/M10/M11/M14)
+    est_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-est2", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-est", correlation_id="corr-s4-ac06-est",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    est_rows = _admin_pcr_rows(dbname, publication_set_ref="ps-s4-ac06-est2")
+    est_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for o in est_outcomes for aid in o.audit_ids
+    ]
+    est_consumers = {
+        o.target_domain: tuple(a.consumer for a in o.adapter_results)
+        for o in est_outcomes
+    }
+    est_gate_ok = all(
+        ac06.check_post_commit_consumption_gate(
+            dbname, consumer_pid=M12, env_kind="ISOLATED",
+            target_domain=dom, publication_set_ref="ps-s4-ac06-est2",
+            run_scope=run_scope,
+        ).status == "ALLOWED"
+        for dom in ("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE")
+    )
+    step(
+        "ac06_snapshot_readback_establish_live_scope",
+        len(est_outcomes) == 2
+        and len(est_rows) == 2
+        and all(
+            o.readback_kind == "SNAPSHOT_READBACK"
+            and o.readback_status == "VERIFIED"
+            and len(o.snapshot_refs) == 1
+            and o.snapshot_refs[0][0] == o.target_domain
+            and o.verified_ledger_as_of == ac_fx["t_day_10"]
+            and o.reduction_preview_digest is None
+            and all(a.status == "VERIFIED" for a in o.adapter_results)
+            for o in est_outcomes
+        )
+        and est_consumers["REGISTRY_LIVE_IDENTITY"]
+        == ("M09", "M10", "M11", "M14")
+        and est_consumers["LIVE_SCOPE"] == ("M09", "M10", "M11", "M14")
+        and all(_recompute_pcr_digest_matches(r, env) for r in est_rows)
+        and all(r[12] is None for r in est_rows)
+        and len(est_audits) >= 2
+        and all(a is not None and a["auth_decision"] == "ALLOWED"
+                and a["verified_caller_principal_id"] == M12
+                for a in est_audits)
+        and est_gate_ok,
+        f"AC-06 SNAPSHOT_READBACK (ESTABLISH_MAINLINE): 2 per-domain "
+        f"VERIFIED rows (REGISTRY_LIVE_IDENTITY + LIVE_SCOPE), "
+        f"reduction_preview_digest=None, 17-key record_digest recomputed OK, "
+        f"applicable real adapters={est_consumers}, AuditAccessRecord "
+        f"landed={len(est_audits)} (CMD_AUDIT_READER readback ALLOWED)",
+    )
+
+    # 3.2 REVOKE_ROLE -> SAME_DAY_ROLE_AS_OF_T (applicable: M11 only)
+    role_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-role", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-role", correlation_id="corr-s4-ac06-role",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    role_rows = _admin_pcr_rows(dbname, publication_set_ref="ps-s4-ac06-role")
+    role_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in role_outcomes[0].audit_ids
+    ]
+    step(
+        "ac06_snapshot_readback_same_day_role_m11",
+        len(role_outcomes) == 1
+        and len(role_rows) == 1
+        and role_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and role_outcomes[0].readback_status == "VERIFIED"
+        and role_outcomes[0].target_domain == "SAME_DAY_ROLE_AS_OF_T"
+        and role_outcomes[0].snapshot_refs
+        == (("SAME_DAY_ROLE_AS_OF_T", ac_fx["v_sdrole"]),)
+        and role_outcomes[0].reduction_preview_digest is None
+        and tuple(a.consumer for a in role_outcomes[0].adapter_results)
+        == ("M11",)
+        and role_outcomes[0].adapter_results[0].status == "VERIFIED"
+        and _recompute_pcr_digest_matches(role_rows[0], env)
+        and len(role_audits) == 1
+        and role_audits[0] is not None
+        and role_audits[0]["auth_decision"] == "ALLOWED",
+        f"AC-06 SNAPSHOT_READBACK (SAME_DAY_ROLE_AS_OF_T): VERIFIED via "
+        f"applicable adapter M11 only "
+        f"({role_outcomes[0].adapter_results[0].detail}); M09/M10/M14 not "
+        f"forced; AuditAccessRecord {role_audits[0]['audit_id']} persisted",
+    )
+
+    # 3.3 EXIT_LIVE(CONFIRMED_FORMAL_FADE) -> FORMAL_FADE_CMD (M11 + M14 only)
+    fade_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-fade", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-fade", correlation_id="corr-s4-ac06-fade",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    fade_rows = _admin_pcr_rows(dbname, publication_set_ref="ps-s4-ac06-fade")
+    fade_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in fade_outcomes[0].audit_ids
+    ]
+    step(
+        "ac06_snapshot_readback_formal_fade_m11_m14",
+        len(fade_outcomes) == 1
+        and len(fade_rows) == 1
+        and fade_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and fade_outcomes[0].readback_status == "VERIFIED"
+        and fade_outcomes[0].target_domain == "FORMAL_FADE_CMD"
+        and fade_outcomes[0].reduction_preview_digest is None
+        and tuple(a.consumer for a in fade_outcomes[0].adapter_results)
+        == ("M11", "M14")
+        and all(a.status == "VERIFIED"
+                for a in fade_outcomes[0].adapter_results)
+        and _recompute_pcr_digest_matches(fade_rows[0], env)
+        and len(fade_audits) == 1
+        and fade_audits[0] is not None
+        and fade_audits[0]["auth_decision"] == "ALLOWED",
+        f"AC-06 SNAPSHOT_READBACK (FORMAL_FADE_CMD): VERIFIED via "
+        f"applicable adapters M11 + M14 only (M09/M10 not forced); "
+        f"AuditAccessRecord {fade_audits[0]['audit_id']} persisted",
+    )
+
+    # 3.4 T-1 PRIOR_ROLE_T_MINUS_1 production result set (M10 + M11 + M14)
+    prole_outcomes = ac06.verify_production_result_set_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        production_result_set_id="sprs-s4-ac06-prior-role",
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-prole", correlation_id="corr-s4-ac06-prole",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    prole_rows = _admin_pcr_rows(
+        dbname, production_result_set_ref="sprs-s4-ac06-prior-role")
+    prole_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in prole_outcomes[0].audit_ids
+    ]
+    step(
+        "ac06_snapshot_readback_prior_role_t1_m10_m11_m14",
+        len(prole_outcomes) == 1
+        and len(prole_rows) == 1
+        and prole_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and prole_outcomes[0].readback_status == "VERIFIED"
+        and prole_outcomes[0].target_domain == "PRIOR_ROLE_T_MINUS_1"
+        and prole_outcomes[0].verified_ledger_as_of == ac_fx["t_t1_eod"]
+        and prole_outcomes[0].reduction_preview_digest is None
+        and prole_rows[0][3] is None and prole_rows[0][4] is None
+        and prole_rows[0][5] == "sprs-s4-ac06-prior-role"
+        and tuple(a.consumer for a in prole_outcomes[0].adapter_results)
+        == ("M10", "M11", "M14")
+        and all(a.status == "VERIFIED"
+                for a in prole_outcomes[0].adapter_results)
+        and _recompute_pcr_digest_matches(prole_rows[0], env)
+        and len(prole_audits) == 1
+        and prole_audits[0] is not None
+        and prole_audits[0]["auth_decision"] == "ALLOWED",
+        f"AC-06 SNAPSHOT_READBACK (PRIOR_ROLE_T_MINUS_1 T-1 derivation): "
+        f"VERIFIED via applicable adapters M10 + M11 + M14 only (M09 not "
+        f"forced); production_result_set_ref bound with receipt/pubset NULL; "
+        f"AuditAccessRecord {prole_audits[0]['audit_id']} persisted",
+    )
+
+    # 3.5 ANNOTATE_MAINLINE -> FORMAL_ANNOTATION (honestly () adapters,
+    # G01-G14 + AuditAccessRecord + PostCommitReadbackRecord verified)
+    anno_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-anno", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-anno", correlation_id="corr-s4-ac06-anno",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    anno_rows = _admin_pcr_rows(dbname, publication_set_ref="ps-s4-ac06-anno")
+    anno_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in anno_outcomes[0].audit_ids
+    ]
+    step(
+        "ac06_snapshot_readback_formal_annotation_gate_only",
+        len(anno_outcomes) == 1
+        and len(anno_rows) == 1
+        and anno_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and anno_outcomes[0].readback_status == "VERIFIED"
+        and anno_outcomes[0].target_domain == "FORMAL_ANNOTATION"
+        and anno_outcomes[0].reduction_preview_digest is None
+        and anno_outcomes[0].adapter_results == ()
+        and _recompute_pcr_digest_matches(anno_rows[0], env)
+        and len(anno_audits) == 1
+        and anno_audits[0] is not None
+        and anno_audits[0]["auth_decision"] == "ALLOWED",
+        f"AC-06 SNAPSHOT_READBACK (FORMAL_ANNOTATION): G01-G14 + "
+        f"AuditAccessRecord {anno_audits[0]['audit_id']} + "
+        f"PostCommitReadbackRecord VERIFIED; applicable consumer adapters="
+        f"() honestly disclosed (IF-11 FormalAnnotationReadResult not yet "
+        f"in frozen M12/M14 contracts, zero fabricated adapter)",
+    )
+
+    # 3.6 Pure-ledger ADMIT_POOL_QUALIFICATION on-time LEDGER_ONLY_READBACK
+    # (P3 is at t_latest on fresh Run 1; on Run 2 P4 is already present and
+    # P3's already-landed VERIFIED record is idempotently reused).
+    p3_existing_before = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-pool-p3")
+    p3_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-pool-p3", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-p3", correlation_id="corr-s4-ac06-p3",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    p3_rows = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-pool-p3")
+    p3_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in p3_outcomes[0].audit_ids
+    ]
+    p3_on_time_first_run = (
+        len(p3_existing_before) == 0
+        and p3_outcomes[0].reused is False
+        and p3_outcomes[0].diagnostics == ()
+    )
+    p3_idempotent_rerun = (
+        len(p3_existing_before) == 1
+        and p3_outcomes[0].reused is True
+    )
+    step(
+        "ac06_ledger_only_readback_ontime_verified",
+        len(p3_outcomes) == 1
+        and len(p3_rows) == 1
+        and p3_outcomes[0].readback_kind == "LEDGER_ONLY_READBACK"
+        and p3_outcomes[0].readback_status == "VERIFIED"
+        and p3_outcomes[0].snapshot_refs == ()
+        and p3_outcomes[0].verified_ledger_as_of == ac_fx["t_day_10"]
+        and p3_outcomes[0].verified_ledger_event_refs
+        == ("de-s4-ac06-pool-p3",)
+        and type(p3_outcomes[0].reduction_preview_digest) is str
+        and len(p3_outcomes[0].reduction_preview_digest) == 64
+        and _recompute_pcr_digest_matches(p3_rows[0], env)
+        and (p3_on_time_first_run or p3_idempotent_rerun)
+        and len(p3_audits) == 1
+        and p3_audits[0] is not None
+        and p3_audits[0]["auth_decision"] == "ALLOWED",
+        f"AC-06 LEDGER_ONLY_READBACK (ADMIT_POOL P3): snapshot_refs=(), "
+        f"verified_ledger_as_of==cmd_applied_at, "
+        f"verified_ledger_event_refs=('de-s4-ac06-pool-p3',), "
+        f"reduction_preview_digest={p3_outcomes[0].reduction_preview_digest[:12]}..., "
+        f"mode={'first-run-ontime-projection-checked' if p3_on_time_first_run else 'rerun-idempotent-reuse'}, "
+        f"AuditAccessRecord {p3_audits[0]['audit_id']} persisted",
+    )
+
+    # 3.7 Late LEDGER_ONLY_READBACK (CMD-R16a): P1 (ADMIT) at t1 and P2
+    # (EXIT) at t2 > t1 (both < t_latest); late readback judges strictly
+    # by each receipt watermark's full ledger reduction and discloses
+    # PROJECTION_CHECK_SKIPPED_SUPERSEDED_BY_NEWER_LEDGER_WATERMARK.
+    p1_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-pool-p1", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-p1-late", correlation_id="corr-s4-ac06-p1-late",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    p1_rows = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-pool-p1")
+    p1_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in p1_outcomes[0].audit_ids
+    ]
+    p1_diag_codes = [d.code for d in p1_outcomes[0].diagnostics]
+    p2_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-pool-p2", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-p2-exit", correlation_id="corr-s4-ac06-p2-exit",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    p2_rows = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-pool-p2")
+    p2_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in p2_outcomes[0].audit_ids
+    ]
+    p2_diag_codes = [d.code for d in p2_outcomes[0].diagnostics]
+    step(
+        "ac06_ledger_only_readback_late_superseded_verified",
+        len(p1_outcomes) == 1
+        and len(p1_rows) == 1
+        and p1_outcomes[0].readback_kind == "LEDGER_ONLY_READBACK"
+        and p1_outcomes[0].readback_status == "VERIFIED"
+        and p1_outcomes[0].snapshot_refs == ()
+        and p1_outcomes[0].verified_ledger_as_of == ac_fx["t_t1_p1"]
+        and p1_outcomes[0].verified_ledger_event_refs
+        == ("de-s4-ac06-pool-p1",)
+        and type(p1_outcomes[0].reduction_preview_digest) is str
+        and len(p1_outcomes[0].reduction_preview_digest) == 64
+        and ac06.PROJECTION_SKIP_CODE in p1_diag_codes
+        and _recompute_pcr_digest_matches(p1_rows[0], env)
+        and len(p1_audits) == 1
+        and p1_audits[0] is not None
+        and p1_audits[0]["auth_decision"] == "ALLOWED"
+        and len(p2_outcomes) == 1
+        and len(p2_rows) == 1
+        and p2_outcomes[0].readback_kind == "LEDGER_ONLY_READBACK"
+        and p2_outcomes[0].readback_status == "VERIFIED"
+        and p2_outcomes[0].snapshot_refs == ()
+        and p2_outcomes[0].verified_ledger_as_of == ac_fx["t_t1_p2"]
+        and p2_outcomes[0].verified_ledger_event_refs
+        == ("de-s4-ac06-pool-p2",)
+        and p2_outcomes[0].reduction_preview_digest
+        != p1_outcomes[0].reduction_preview_digest
+        and ac06.PROJECTION_SKIP_CODE in p2_diag_codes
+        and _recompute_pcr_digest_matches(p2_rows[0], env)
+        and len(p2_audits) == 1
+        and p2_audits[0] is not None
+        and p2_audits[0]["auth_decision"] == "ALLOWED",
+        f"CMD-R16a late LEDGER_ONLY_READBACK (ADMIT P1 at t1 + EXIT P2 at "
+        f"t2 < t_latest): both VERIFIED via watermark full ledger reduction "
+        f"(snapshot_refs=(), distinct previews, not falsely BLOCKED by "
+        f"evolved projection), diagnostics={p1_diag_codes}, "
+        f"AuditAccessRecord {p1_audits[0]['audit_id']} & "
+        f"{p2_audits[0]['audit_id']} persisted",
+    )
+
+    # 3.8 Same-watermark projection drift (CMD-R16b): seed P4 at latest
+    # watermark t4 WITHOUT seg-s4-ac06-p4 in ActivePoolSegmentProjection ->
+    # lands PostCommitReadbackRecord(LEDGER_ONLY_READBACK, BLOCKED), leaves
+    # committed history intact, blocks consumption for P4 scope.
+    qkey_p4 = _seed_ac06_pool_p4_drift(mfx, env, ac_fx["t_day_11"])
+    p4_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-pool-p4", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-p4-drift", correlation_id="corr-s4-ac06-p4-drift",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    p4_rows = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-pool-p4")
+    p4_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in p4_outcomes[0].audit_ids
+    ]
+    p4_gate = ac06.check_post_commit_consumption_gate(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        target_domain="ACTIVE_POOL_T_MINUS_1",
+        publication_set_ref="ps-s4-ac06-pool-p4", run_scope=run_scope,
+    )
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM cmd_core.domain_event_ledger "
+                "WHERE domain_event_id = 'de-s4-ac06-pool-p4'")
+            p4_event_still_present = int(cur.fetchone()[0]) == 1
+    finally:
+        conn.close()
+    step(
+        "ac06_ledger_only_readback_projection_drift_blocked",
+        len(p4_outcomes) == 1
+        and len(p4_rows) == 1
+        and p4_outcomes[0].readback_kind == "LEDGER_ONLY_READBACK"
+        and p4_outcomes[0].readback_status == "BLOCKED"
+        and p4_outcomes[0].snapshot_refs == ()
+        and "PROJECTION_DIVERGENCE"
+        in [d.code for d in p4_outcomes[0].diagnostics]
+        and _recompute_pcr_digest_matches(p4_rows[0], env)
+        and p4_event_still_present
+        and p4_gate.status == "BLOCKED"
+        and p4_gate.reason_code == "POST_COMMIT_READBACK_BLOCKED"
+        and len(p4_audits) == 1
+        and p4_audits[0] is not None
+        and p4_audits[0]["auth_decision"] == "DENIED",
+        f"CMD-R16b same-watermark projection drift (P4 at t_latest): "
+        f"landed PostCommitReadbackRecord(BLOCKED, PROJECTION_DIVERGENCE), "
+        f"committed ledger row intact (zero rollback/delete), consumption "
+        f"gate={p4_gate.status}({p4_gate.reason_code}), AuditAccessRecord "
+        f"{p4_audits[0]['audit_id']} DENIED",
+    )
+
+    # 3.9 Structural G08 ST5 mismatch -> SNAPSHOT_READBACK BLOCKED,
+    # committed history untouched, affected scope consumption blocked.
+    bad_outcomes = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-bad-st5", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-bad-st5", correlation_id="corr-s4-ac06-bad-st5",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    bad_rows = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-bad-st5")
+    bad_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in bad_outcomes[0].audit_ids
+    ]
+    bad_gate = ac06.check_post_commit_consumption_gate(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        target_domain="LIVE_SCOPE",
+        publication_set_ref="ps-s4-ac06-bad-st5", run_scope=run_scope,
+    )
+    conn = _admin(dbname)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM cmd_core.formal_history_snapshot "
+                "WHERE snapshot_version = %s", (ac_fx["v_bad_st5"],))
+            bad_snap_still_present = int(cur.fetchone()[0]) == 1
+    finally:
+        conn.close()
+    step(
+        "ac06_snapshot_readback_structural_st5_blocked",
+        len(bad_outcomes) == 1
+        and len(bad_rows) == 1
+        and bad_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and bad_outcomes[0].readback_status == "BLOCKED"
+        and bad_outcomes[0].reduction_preview_digest is None
+        and "G08_THREE_WAY_DIGEST_MISMATCH"
+        in [d.code for d in bad_outcomes[0].diagnostics]
+        and _recompute_pcr_digest_matches(bad_rows[0], env)
+        and bad_snap_still_present
+        and bad_gate.status == "BLOCKED"
+        and bad_gate.reason_code == "POST_COMMIT_READBACK_BLOCKED"
+        and len(bad_audits) == 1
+        and bad_audits[0] is not None
+        and bad_audits[0]["auth_decision"] == "DENIED"
+        and bad_audits[0]["deny_reason_code"]
+        == "G08_THREE_WAY_DIGEST_MISMATCH",
+        f"AC-06 structural ST5 failure: G08 three-way digest mismatch -> "
+        f"PostCommitReadbackRecord(SNAPSHOT_READBACK, BLOCKED, "
+        f"reduction_preview_digest=None), committed snapshot untouched, "
+        f"consumption gate={bad_gate.status}({bad_gate.reason_code}), "
+        f"AuditAccessRecord {bad_audits[0]['audit_id']} DENIED",
+    )
+
+    # 3.10 Technical G14 audit failure (CMD-R12a): deterministic PG REVOKE
+    # INSERT on audit_access_record from role_m12_consumer_reader -> read
+    # gate fails closed with FAILED (zero payload), readback lands FAILED,
+    # committed history untouched, consumption blocked; GRANT restored in
+    # finally.
+    r12a_outcomes = None
+    admin_r12a = _admin(dbname)
+    try:
+        with admin_r12a.cursor() as cur:
+            cur.execute(
+                "REVOKE INSERT ON TABLE cmd_core.audit_access_record "
+                "FROM role_m12_consumer_reader")
+        admin_r12a.commit()
+        r12a_outcomes = ac06.verify_command_post_commit_readback(
+            dbname, consumer_pid=M12, env_kind="ISOLATED",
+            receipt_id="acr-s4-ac06-r12a", trade_date=t_day, cutoff_at=t_cut,
+            run_id="run-s4-ac06-r12a", correlation_id="corr-s4-ac06-r12a",
+            run_scope=run_scope, calendar_port=cal_port,
+        )
+    finally:
+        with admin_r12a.cursor() as cur:
+            cur.execute(
+                "GRANT INSERT ON TABLE cmd_core.audit_access_record "
+                "TO role_m12_consumer_reader")
+        admin_r12a.commit()
+        admin_r12a.close()
+    r12a_rows = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-r12a")
+    r12a_gate = ac06.check_post_commit_consumption_gate(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        target_domain="FORMAL_ANNOTATION",
+        publication_set_ref="ps-s4-ac06-r12a", run_scope=run_scope,
+    )
+    step(
+        "ac06_readback_g14_audit_failure_failed",
+        r12a_outcomes is not None
+        and len(r12a_outcomes) == 1
+        and len(r12a_rows) == 1
+        and r12a_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and r12a_outcomes[0].readback_status == "FAILED"
+        and r12a_outcomes[0].reduction_preview_digest is None
+        and r12a_outcomes[0].audit_ids == ()
+        and "G14_AUDIT_WRITE_FAILED"
+        in [d.code for d in r12a_outcomes[0].diagnostics]
+        and _recompute_pcr_digest_matches(r12a_rows[0], env)
+        and r12a_gate.status == "BLOCKED"
+        and r12a_gate.reason_code == "POST_COMMIT_READBACK_FAILED",
+        f"CMD-R12a G14 fail-closed technical fault: real PG REVOKE INSERT "
+        f"on audit_access_record -> G14 42501 -> read gate FAILED (zero "
+        f"payload) -> PostCommitReadbackRecord(FAILED), consumption "
+        f"gate={r12a_gate.status}({r12a_gate.reason_code}); GRANT restored",
+    )
+
+    # 3.11 Authority & G01/G03/G05/executor zero-write guards
+    exec_refused = False
+    try:
+        ac06.verify_command_post_commit_readback(
+            dbname, consumer_pid=CE, env_kind="ISOLATED",
+            receipt_id="acr-s4-ac06-est2", trade_date=t_day, cutoff_at=t_cut,
+            run_id="run-s4-ac06-exec-neg",
+            correlation_id="corr-s4-ac06-exec-neg",
+            run_scope=run_scope, calendar_port=cal_port,
+        )
+    except ac06.PostCommitReadbackAuthError:
+        exec_refused = True
+
+    exec_direct_sqlstate = None
+    ce_conn = identity.role_connection(dbname, CE)
+    try:
+        with ce_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO cmd_core.post_commit_readback_record (
+                    readback_id, environment_binding_digest, readback_kind,
+                    target_domain, receipt_ref, publication_set_ref,
+                    production_result_set_ref, consumer_principal_id,
+                    consumer_principal_kind, consumer_verified_identity_ref,
+                    snapshot_refs, verified_ledger_as_of,
+                    verified_ledger_event_refs, reduction_preview_digest,
+                    readback_status, diagnostics, verified_at, record_digest)
+                VALUES ('pcr-s4-exec-neg', %s, 'SNAPSHOT_READBACK',
+                        'LIVE_SCOPE', 'acr-s4-ac06-est2', 'ps-s4-ac06-est2',
+                        NULL, %s, 'CMD_EXECUTOR', %s, '[]'::jsonb, %s,
+                        '[]'::jsonb, NULL, 'VERIFIED', '[]'::jsonb, %s, %s)
+                """,
+                (env, CE, identity.registration_id_for(CE), t_day, t_day,
+                 hashlib.sha256(b"exec-neg").hexdigest()))
+        ce_conn.commit()
+    except Exception as exc:  # noqa: BLE001 -- sqlstate asserted
+        exec_direct_sqlstate = getattr(exc, "pgcode", None)
+        ce_conn.rollback()
+    finally:
+        ce_conn.close()
+
+    revoked_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=identity.FIXTURE_PRINCIPAL_ID, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version=ac_fx["v_reg"], trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-revoked", correlation_id="corr-s4-ac06-revoked",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    revoked_audit = ac06.read_audit_access_record(
+        dbname, revoked_gate.audit_id)
+    unalloc_domain_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="UNALLOCATED_DOMAIN_PROBE",
+        snapshot_version=ac_fx["v_reg"], trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-g02", correlation_id="corr-s4-ac06-g02",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    unalloc_audit = ac06.read_audit_access_record(
+        dbname, unalloc_domain_gate.audit_id)
+    formal_env_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="FORMAL",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version=ac_fx["v_reg"], trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-formal", correlation_id="corr-s4-ac06-formal",
+        run_scope=None, calendar_port=cal_port,
+    )
+    closed_day_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version=ac_fx["v_reg"], trade_date=ac_fx["closed_date"],
+        cutoff_at=t_cut, run_id="run-s4-ac06-closed",
+        correlation_id="corr-s4-ac06-closed", run_scope=run_scope,
+        calendar_port=cal_port,
+    )
+    implicit_ver_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version="latest", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-latest", correlation_id="corr-s4-ac06-latest",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    step(
+        "ac06_principal_env_authority_and_executor_zero_write",
+        exec_refused
+        and exec_direct_sqlstate == "42501"
+        and revoked_gate.read_status == "BLOCKED"
+        and revoked_gate.envelope is None
+        and revoked_audit is not None
+        and revoked_audit["auth_decision"] == "DENIED"
+        and revoked_audit["verified_caller_principal_id"] is None
+        and revoked_audit["declared_caller_id"]
+        == identity.FIXTURE_PRINCIPAL_ID
+        and unalloc_domain_gate.read_status == "BLOCKED"
+        and unalloc_domain_gate.truth_code == "G02_DENIED"
+        and unalloc_audit is not None
+        and unalloc_audit["deny_reason_code"] == "M12_PERMISSION_DENIED"
+        and formal_env_gate.read_status == "BLOCKED"
+        and formal_env_gate.truth_code == "ST5"
+        and formal_env_gate.envelope is None
+        and closed_day_gate.read_status == "BLOCKED"
+        and closed_day_gate.truth_code == "G05_CALENDAR"
+        and "NON_TRADING_DAY_READ_REQUEST"
+        in [d.code for d in closed_day_gate.diagnostics]
+        and closed_day_gate.envelope is None
+        and implicit_ver_gate.read_status == "BLOCKED"
+        and implicit_ver_gate.truth_code == "G04_INVALID"
+        and implicit_ver_gate.envelope is None,
+        f"AC-06 authority & G01-G05 guards: CMD_EXECUTOR refused "
+        f"(service + DB 42501 zero write); revoked principal BLOCKED "
+        f"(G01 DENIED, verified_caller=NULL, declared={identity.FIXTURE_PRINCIPAL_ID}); "
+        f"unallocated domain -> G02 M12_PERMISSION_DENIED; FORMAL -> G03 ST5; "
+        f"closed day 2026-12-05 -> G05 NON_TRADING_DAY_READ_REQUEST; "
+        f"implicit 'latest' -> G04_INVALID",
+    )
+
+    # 3.12 Per-domain idempotency reuse & anti-contradiction guard
+    est_replay = ac06.verify_command_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        receipt_id="acr-s4-ac06-est2", trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-est-replay",
+        correlation_id="corr-s4-ac06-est-replay",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    est_rows_after = _admin_pcr_rows(
+        dbname, publication_set_ref="ps-s4-ac06-est2")
+
+    # Temporarily restore seg-s4-ac06-p4 in ActivePoolSegmentProjection so
+    # re-running P4 computes VERIFIED against the already-landed BLOCKED
+    # record -> must deterministically refuse with
+    # PostCommitReadbackConflictError; remove seg-s4-ac06-p4 in finally.
+    conflict_refused = False
+    ce_conn = identity.role_connection(dbname, CE)
+    try:
+        with ce_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO cmd_core.active_pool_segment_projection (
+                    environment_binding_digest, snapshot_domain,
+                    qualification_key, active_segment_id,
+                    identity_cycle_id, last_command_id,
+                    last_maintenance_ref, maintenance_kind, updated_at)
+                VALUES (%s, 'ACTIVE_POOL_T_MINUS_1', %s, 'seg-s4-ac06-p4',
+                        'cyc-ac06-001', 'cmd-s4-ac06-pool-p4',
+                        'maint:ac06:p4-tmp', 'COMMAND_APPLIED', %s)
+                ON CONFLICT DO NOTHING
+                """,
+                (env, Json(qkey_p4), ac_fx["t_day_11"]))
+        ce_conn.commit()
+        try:
+            ac06.verify_command_post_commit_readback(
+                dbname, consumer_pid=M12, env_kind="ISOLATED",
+                receipt_id="acr-s4-ac06-pool-p4", trade_date=t_day,
+                cutoff_at=t_cut, run_id="run-s4-ac06-p4-conflict",
+                correlation_id="corr-s4-ac06-p4-conflict",
+                run_scope=run_scope, calendar_port=cal_port,
+            )
+        except ac06.PostCommitReadbackConflictError:
+            conflict_refused = True
+    finally:
+        with ce_conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM cmd_core.active_pool_segment_projection "
+                "WHERE environment_binding_digest = %s "
+                "AND active_segment_id = 'seg-s4-ac06-p4'",
+                (env,))
+        ce_conn.commit()
+        ce_conn.close()
+
+    # DB-level partial unique index uq_pcr_env_pubset_domain backstop (23505)
+    dup_sqlstate = None
+    m12_conn = identity.role_connection(dbname, M12)
+    try:
+        with m12_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO cmd_core.post_commit_readback_record (
+                    readback_id, environment_binding_digest, readback_kind,
+                    target_domain, receipt_ref, publication_set_ref,
+                    production_result_set_ref, consumer_principal_id,
+                    consumer_principal_kind, consumer_verified_identity_ref,
+                    snapshot_refs, verified_ledger_as_of,
+                    verified_ledger_event_refs, reduction_preview_digest,
+                    readback_status, diagnostics, verified_at, record_digest)
+                VALUES ('pcr-s4-dup-neg', %s, 'SNAPSHOT_READBACK',
+                        'REGISTRY_LIVE_IDENTITY', 'acr-s4-ac06-est2',
+                        'ps-s4-ac06-est2', NULL, %s, 'M12_CONSUMER_READER',
+                        %s, '[]'::jsonb, %s, '[]'::jsonb, NULL, 'BLOCKED',
+                        '[]'::jsonb, %s, %s)
+                """,
+                (env, M12, identity.registration_id_for(M12),
+                 ac_fx["t_day_10"], ac_fx["t_day_10"],
+                 hashlib.sha256(b"dup-neg").hexdigest()))
+        m12_conn.commit()
+    except Exception as exc:  # noqa: BLE001 -- sqlstate asserted
+        dup_sqlstate = getattr(exc, "pgcode", None)
+        m12_conn.rollback()
+    finally:
+        m12_conn.close()
+
+    step(
+        "ac06_idempotency_and_contradiction_guard",
+        len(est_replay) == 2
+        and all(o.reused is True for o in est_replay)
+        and [o.readback_id for o in est_replay]
+        == [o.readback_id for o in est_outcomes]
+        and len(est_rows_after) == 2
+        and conflict_refused
+        and len(_admin_pcr_rows(
+            dbname, publication_set_ref="ps-s4-ac06-pool-p4")) == 1
+        and dup_sqlstate == "23505",
+        f"AC-06 idempotency & anti-contradiction: consistent rerun reused "
+        f"2/2 readback_ids with zero new rows; contradictory VERIFIED-over-"
+        f"BLOCKED rerun deterministically refused "
+        f"(PostCommitReadbackConflictError); direct duplicate INSERT hit "
+        f"DB partial unique index uq_pcr_env_pubset_domain (sqlstate "
+        f"{dup_sqlstate})",
+    )
+
+    # 3.13 Historical T-1 ACTIVE_POOL_T_MINUS_1 snapshot (CMD-R13):
+    # segment seg-s4-ac06-p1 was active at t1 and EXITED at t2 (absent from
+    # current ActivePoolSegmentProjection); G11 verifies against t1 full
+    # ledger reduction + M11 _validate_pool_snapshot + M14
+    # project_implicated_anchor -> VERIFIED!
+    hpool_outcomes = ac06.verify_production_result_set_post_commit_readback(
+        dbname, consumer_pid=M12, env_kind="ISOLATED",
+        production_result_set_id="sprs-s4-ac06-hist-pool",
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ac06-r13", correlation_id="corr-s4-ac06-r13",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    hpool_rows = _admin_pcr_rows(
+        dbname, production_result_set_ref="sprs-s4-ac06-hist-pool")
+    hpool_audits = [
+        ac06.read_audit_access_record(dbname, aid)
+        for aid in hpool_outcomes[0].audit_ids
+    ]
+    step(
+        "ac06_historical_pool_snapshot_g11_r13_verified",
+        len(hpool_outcomes) == 1
+        and len(hpool_rows) == 1
+        and hpool_outcomes[0].readback_kind == "SNAPSHOT_READBACK"
+        and hpool_outcomes[0].readback_status == "VERIFIED"
+        and hpool_outcomes[0].target_domain == "ACTIVE_POOL_T_MINUS_1"
+        and hpool_outcomes[0].verified_ledger_as_of == ac_fx["t_t1_p1"]
+        and hpool_outcomes[0].reduction_preview_digest is None
+        and tuple(a.consumer for a in hpool_outcomes[0].adapter_results)
+        == ("M11", "M14")
+        and all(a.status == "VERIFIED"
+                for a in hpool_outcomes[0].adapter_results)
+        and _recompute_pcr_digest_matches(hpool_rows[0], env)
+        and len(hpool_audits) == 1
+        and hpool_audits[0] is not None
+        and hpool_audits[0]["auth_decision"] == "ALLOWED",
+        f"CMD-R13 G11 historical pool snapshot at t1 (after t2 exit evolved "
+        f"ActivePoolSegmentProjection): verified via t1 full ledger "
+        f"reduction + M11 _validate_pool_snapshot + M14 "
+        f"project_implicated_anchor -> VERIFIED; AuditAccessRecord "
+        f"{hpool_audits[0]['audit_id']} persisted",
+    )
 
     # -- public terminal check ---------------------------------------------
     counts = identity.public_counts()

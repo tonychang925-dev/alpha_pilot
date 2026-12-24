@@ -415,6 +415,38 @@ DIGEST_KEY_SETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ),
         ("result_digest",),
     ),
+    # SS7.4.1 true list (slice-4 segment 3: AC-06 post-commit readback
+    # and G08 three-way canonical snapshot digest recomputation).
+    "PersistedFormalHistorySnapshot": (
+        (
+            "authorization_refs", "candidate_channel_status",
+            "command_refs", "companion_snapshot_refs",
+            "contains_same_day_t_cmd_changes", "coverage_enumeration",
+            "coverage_items", "coverage_status", "cutoff_at",
+            "diagnostics", "digest_schema_version",
+            "environment_binding", "historical_records",
+            "is_verified_legal_empty", "isolated_unconfirmed_candidates",
+            "ledger_as_of", "origin_kind", "parent_snapshot_refs",
+            "read_semantics", "records", "run_manifest_ref",
+            "same_day_role_changes", "same_day_role_cmd_change_refs",
+            "seed_provenance", "snapshot_as_of_basis",
+            "snapshot_domain", "snapshot_version", "trade_date",
+        ),
+        ("content_digest",),
+    ),
+    "PostCommitReadbackRecord": (
+        (
+            "consumer_principal_id", "consumer_principal_kind",
+            "consumer_verified_identity_ref", "diagnostics",
+            "environment_binding", "production_result_set_ref",
+            "publication_set_ref", "readback_id", "readback_kind",
+            "readback_status", "receipt_ref",
+            "reduction_preview_digest", "snapshot_refs",
+            "target_domain", "verified_at", "verified_ledger_as_of",
+            "verified_ledger_event_refs",
+        ),
+        ("record_digest",),
+    ),
 }
 
 

@@ -1449,3 +1449,29 @@ def withdraw_before_execution(dbname: str, *, caller_pid: str,
 
     return WithdrawalResult(
         "WITHDRAWN", landed[0], landed[1], None, None, "WITHDRAWN", False)
+
+
+# ---------------------------------------------------------------------------
+# Segment 3: AC-06 post-commit readback & M12 G01-G14 read gate re-exports
+# (implemented in source_adapters/market/cmd_ac06_readback_postgres.py)
+# ---------------------------------------------------------------------------
+
+from source_adapters.market.cmd_ac06_readback_postgres import (  # noqa: E402,F401
+    APPLICABLE_CONSUMERS_BY_DOMAIN,
+    PROJECTION_SKIP_CODE,
+    ConsumerAdapterVerification,
+    ConsumptionGateVerdict,
+    FormalReadGateResult,
+    PostCommitDomainOutcome,
+    PostCommitReadbackAuthError,
+    PostCommitReadbackConflictError,
+    check_post_commit_consumption_gate,
+    compute_persisted_snapshot_digest,
+    compute_post_commit_readback_digest,
+    read_audit_access_record,
+    read_formal_snapshot_g01_g14,
+    reduce_pool_ledger_as_of,
+    verify_command_post_commit_readback,
+    verify_domain_consumer_adapters,
+    verify_production_result_set_post_commit_readback,
+)
