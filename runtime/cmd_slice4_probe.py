@@ -1,4 +1,4 @@
-"""CMD slice-4 probe: acceptance binding (segments 1-3).
+"""CMD slice-4 probe: acceptance binding (segments 1-4).
 
 Deploys the slices 1-3 isolated CMD stack (identity trust root,
 domain ledgers, permission matrix) into an isolated database on
@@ -6,7 +6,9 @@ the 5434 drill cluster (delivery database
 ``alphapilot_cmd_iso_slice4``; the integration test passes a fresh
 HEAD-bound database through the same code path), then runs the
 slice-4 live evidence steps for the controlled-entry service layer
-(``cmd_controlled_entry_postgres`` and ``cmd_ac06_readback_postgres``):
+(``cmd_controlled_entry_postgres`` and ``cmd_ac06_readback_postgres``)
+and segment-4 acceptance-binding preparation
+(``cmd_slice4_seg4_prep``):
 
 Segment 1:
   PERM-38b body (SS8.2 item 4) & SS8.2 item 3 failure-terminal
@@ -28,6 +30,16 @@ Segment 3:
   historical pool G11 CMD-R13, principal/env/executor zero-write
   isolation, and per-domain idempotency / anti-contradiction).
 
+Segment 4:
+  Acceptance-binding execution preparation (formal verdicts A04/A11/
+  A12/A13/FINAL remain NOT_RUN): A04 RUN_BOUND dual-path comparison
+  (live 5432 SELECT-only vs isolated read-only file snapshot + price/
+  ratio tamper negatives + disconnected ATA independence + zero
+  production file-fallback scan), A11 CMD & five-module sample
+  integrity + M09 BLOCKED asymmetry + record-header hard gate check,
+  A12 fail-closed check against existing M14WorkshopAssemblyService
+  (OPEN-M14-03), and evidence artifact reconciliation.
+
 Every step runs against the real database with real login roles --
 no doubles anywhere in the chain.  Formal verdicts stay NOT_RUN;
 this probe is isolated live evidence only.
@@ -47,6 +59,7 @@ from psycopg2.extras import Json
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.contracts.cmd import digest_of, environment_lock_key  # noqa: E402
+from runtime import cmd_slice4_seg4_prep as seg4  # noqa: E402
 from source_adapters.market import cmd_ac06_readback_postgres as ac06  # noqa: E402
 from source_adapters.market import cmd_controlled_entry_postgres as entry  # noqa: E402
 from source_adapters.market import cmd_domain_postgres as domain  # noqa: E402
@@ -54,7 +67,7 @@ from source_adapters.market import cmd_identity_postgres as identity  # noqa: E4
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
 from source_adapters.market.cmd_postgres import build_m01_calendar_port  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 38
+EXPECTED_PROBE_STEPS = 43
 
 DELIVERY_DB = "alphapilot_cmd_iso_slice4"
 DELIVERY_RUN_SCOPE = "cmd-slice4-delivery-20261222"
@@ -2861,6 +2874,94 @@ def run_probe(dbname: str = DELIVERY_DB,
         f"reduction + M11 _validate_pool_snapshot + M14 "
         f"project_implicated_anchor -> VERIFIED; AuditAccessRecord "
         f"{hpool_audits[0]['audit_id']} persisted",
+    )
+
+    # -- Segment 4: acceptance-binding execution preparation (NOT_RUN) -----
+    import json as _json
+
+    a04_res = seg4.run_a04_dual_path_prep()
+    step(
+        "seg4_a04_run_bound_dual_path_reconciled",
+        a04_res["ok"]
+        and a04_res["formal_a04_verdict"] == "NOT_RUN"
+        and a04_res["dual_path_comparison"]["matched"] is True
+        and a04_res["dual_path_comparison"]["mismatch_count"] == 0
+        and a04_res["path1_ata_select_only_audit"]["all_readonly_on"] is True
+        and a04_res["path1_ata_select_only_audit"]["commit_calls"] == 0
+        and a04_res["path2_isolated_file_audit"]["ata_db_calls"] == 0,
+        f"A04 RUN_BOUND ({a04_res['run_bound_id']}) Path1 ATA SELECT-only "
+        f"({a04_res['path1_ata_select_only_audit']['query_count']} queries, "
+        f"0 commits) vs Path2 isolated files (0 ATA calls, 8 files verified): "
+        f"0 mismatches across 7 datasets (taxonomy={a04_res['dual_path_comparison']['key_metrics_reconciled']['taxonomy_run_bound_rows']} "
+        f"RUN_BOUND); formal A04=NOT_RUN",
+    )
+
+    neg = a04_res["negatives"]
+    step(
+        "seg4_a04_negatives_tamper_offline_no_fallback",
+        neg["price_anchor_tamper_negative"]["ok"] is True
+        and neg["ratio_tolerance_tamper_negative"]["ok"] is True
+        and neg["disconnected_ata_independence"]["ok"] is True
+        and neg["zero_production_file_fallback"]["ok"] is True
+        and neg["zero_production_file_fallback"]["hits"] == [],
+        f"A04 negatives: price tamper (000001.SZ close) pinpointed, ratio "
+        f"tamper (>1e-9 on pct_chg) pinpointed, disconnected ATA Path2 "
+        f"independent (0 ATA calls), production scan "
+        f"({neg['zero_production_file_fallback']['files_scanned']} files, "
+        f"0 file-fallback hits)",
+    )
+
+    a11_res = seg4.run_a11_sample_integrity_checks()
+    step(
+        "seg4_a11_samples_m09_asymmetry_and_hard_gate",
+        a11_res["ok"] is True
+        and a11_res["record_header_hard_gate_implemented"] is False
+        and a11_res["m09_blocked_save_not_readback_guard_present"] is True
+        and a11_res["a11_readiness"] == "BLOCKED_BY_RECORD_HEADER_HARD_GATE"
+        and a11_res["formal_a11_verdict"] == "NOT_RUN",
+        f"A11 CMD + M02/M05/M09/M10/M12 sample registry verified; M09 "
+        f"BLOCKED save-not-readback guard intact; UnifiedFormalRecordHeader "
+        f"hard gate honestly open (readiness={a11_res['a11_readiness']}, "
+        f"formal A11=NOT_RUN)",
+    )
+
+    a12_res = seg4.run_a12_fail_closed_check()
+    step(
+        "seg4_a12_fail_closed_open_m14_03",
+        a12_res["ok"] is True
+        and a12_res["new_entry_invented"] is False
+        and a12_res["self_selected_business_params"] is False
+        and a12_res["hard_gate_constants"]["OPEN_M14_03_A12_WHITELIST_FROZEN"] is False
+        and a12_res["case_default_unfrozen_policy"]["fail_closed_ok"] is True
+        and a12_res["case_adversarial_self_claimed_frozen_dto"]["fail_closed_ok"] is True
+        and a12_res["formal_a12_verdict"] == "NOT_RUN",
+        "A12 existing M14WorkshopAssemblyService entry fail-closed verified "
+        "(OPEN-M14-03 unfrozen & adversarial self-claimed frozen both BLOCKED "
+        "M14_INVALID_A12_PARAM_SPEC, zero port calls, zero side effects; "
+        "formal A12=NOT_RUN)",
+    )
+
+    ev_a04 = _json.loads(
+        seg4.A04_COMPARISON_EVIDENCE_PATH.read_text(encoding="utf-8")
+    )
+    ev_a12 = _json.loads(
+        seg4.A12_EVIDENCE_PATH.read_text(encoding="utf-8")
+    )
+    ev_manifest = _json.loads(
+        (seg4.A04_SNAPSHOT_DIR / "manifest.json").read_text(encoding="utf-8")
+    )
+    step(
+        "seg4_evidence_files_reconciled",
+        ev_manifest["run_bound_id"] == seg4.A04_RUN_BOUND_ID
+        and ev_manifest["formal_a04_verdict"] == "NOT_RUN"
+        and ev_a04["ok"] is True
+        and ev_a04["formal_a04_verdict"] == "NOT_RUN"
+        and ev_a12["ok"] is True
+        and ev_a12["formal_a12_verdict"] == "NOT_RUN"
+        and (seg4.EVIDENCE_DIR / "a11_samples_registry.md").is_file(),
+        "Segment-4 committed evidence files reconciled (manifest, A04 "
+        "comparison JSON, A11 sample registry MD, A12 fail-closed JSON; "
+        "all formal verdicts NOT_RUN)",
     )
 
     # -- public terminal check ---------------------------------------------

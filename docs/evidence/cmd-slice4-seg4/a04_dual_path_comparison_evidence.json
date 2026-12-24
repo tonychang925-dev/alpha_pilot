@@ -1,0 +1,206 @@
+{
+  "commercial_compatibility": "UNVERIFIED",
+  "dataset_date": "2026-12-03",
+  "dual_path_comparison": {
+    "dataset_row_counts": {
+      "index_daily_kline": {
+        "path1_rows": 1,
+        "path2_rows": 1
+      },
+      "official_hotspots": {
+        "path1_rows": 913,
+        "path2_rows": 913
+      },
+      "official_l1_catalog": {
+        "path1_rows": 778,
+        "path2_rows": 778
+      },
+      "stock_daily_snapshot": {
+        "path1_rows": 5576,
+        "path2_rows": 5576
+      },
+      "stock_fund_flow_daily": {
+        "path1_rows": 5166,
+        "path2_rows": 5166
+      },
+      "taxonomy_edges": {
+        "path1_rows": 8807,
+        "path2_rows": 8807
+      },
+      "trade_calendar": {
+        "path1_rows": 1,
+        "path2_rows": 1
+      }
+    },
+    "key_metrics_reconciled": {
+      "equity_breadth": {
+        "advance": 3534,
+        "advance_ratio": "0.6337876614060258249641319943",
+        "big_loss_count": 117,
+        "decline": 1866,
+        "flat": 176,
+        "total": 5576
+      },
+      "official_hotspots_batch_id": "snapshot_agg:2026-12-03:166",
+      "official_hotspots_rows": 913,
+      "official_l1_catalog_hash": "dcfff4eb4f57044eb4a6f3ad2f1b499ac57eba543f99b23624fb77e935c93682",
+      "sse_index_ohlc": {
+        "close": "3664.021",
+        "high": "3673.763",
+        "low": "3649.466",
+        "open": "3657.994",
+        "volume_raw": "44298364200"
+      },
+      "taxonomy_run_bound_hash": "43ea352528b960c7f182b09116de77aa73d5cc4506377a05056de14dc66d907e",
+      "taxonomy_run_bound_rows": 8807,
+      "tushare_moneyflow": {
+        "large_net_total_yuan": "-24728938400.00",
+        "valid_count": 5166
+      }
+    },
+    "matched": true,
+    "mismatch_count": 0,
+    "mismatches": [],
+    "tolerance_policy": {
+      "auto_waive": false,
+      "price_amount_count_identity": "ZERO_TOLERANCE",
+      "ratio_relative_tolerance": "1E-9"
+    }
+  },
+  "formal_a04_verdict": "NOT_RUN",
+  "manifest_integrity_after": {
+    "failures": [],
+    "ok": true,
+    "run_bound_id": "A04-RUN-BOUND-20261203-20261224",
+    "verified_file_count": 8
+  },
+  "manifest_integrity_before": {
+    "failures": [],
+    "ok": true,
+    "run_bound_id": "A04-RUN-BOUND-20261203-20261224",
+    "verified_file_count": 8
+  },
+  "negatives": {
+    "disconnected_ata_independence": {
+      "ata_db_calls": 0,
+      "equity_rows": 5576,
+      "official_l1_hash": "dcfff4eb4f57044eb4a6f3ad2f1b499ac57eba543f99b23624fb77e935c93682",
+      "ok": true,
+      "taxonomy_rows": 8807
+    },
+    "price_anchor_tamper_negative": {
+      "manifest_tamper_detected": true,
+      "mismatch": {
+        "dataset": "stock_daily_snapshot",
+        "field_name": "close",
+        "path1_value": "12.1000",
+        "path2_value": "12.1100",
+        "record_key": "000001.SZ",
+        "relative_error": null,
+        "source_attribution": "PATH1_ATA_VS_PATH2_ISOLATED_FILE",
+        "tolerance_class": "ZERO_TOLERANCE_PRICE_AMOUNT"
+      },
+      "ok": true
+    },
+    "ratio_tolerance_tamper_negative": {
+      "manifest_tamper_detected": true,
+      "mismatch": {
+        "dataset": "stock_daily_snapshot",
+        "field_name": "pct_chg",
+        "path1_value": "-0.0826",
+        "path2_value": "-0.082600001",
+        "record_key": "000001.SZ",
+        "relative_error": "1.210653738369809462835236527e-8",
+        "source_attribution": "PATH1_ATA_VS_PATH2_ISOLATED_FILE",
+        "tolerance_class": "RATIO_REL_1E_9"
+      },
+      "ok": true
+    },
+    "zero_production_file_fallback": {
+      "files_scanned": 79,
+      "hits": [],
+      "ok": true,
+      "prod_dirs_scanned": [
+        "core",
+        "engines",
+        "source_adapters",
+        "apps"
+      ]
+    }
+  },
+  "ok": true,
+  "path1_ata_select_only_audit": {
+    "all_readonly_on": true,
+    "commit_calls": 0,
+    "connection_readonly_checks": 10,
+    "database_identity": "127.0.0.1:5432/stock_data_test",
+    "queries": [
+      {
+        "param_count": 3,
+        "sql_head": "SELECT c.exchange, c.cal_date, c.is_open, c.pretrade_date, c.loaded_at, (SELECT max(p.cal_date) FROM trade_calendar p WHERE p.exchange = c.exchange AND p.is_ope"
+      },
+      {
+        "param_count": 4,
+        "sql_head": "SELECT index_code, market, trade_date, index_name, open, high, low, close, pre_close, pct_chg, volume, amount, source, created_at, updated_at FROM index_daily_k"
+      },
+      {
+        "param_count": 2,
+        "sql_head": "SELECT trade_date, stock_id, stock_name, open_price, high_price, low_price, close_price, pre_close, pct_chg, volume, amount, source_name, created_at, updated_at"
+      },
+      {
+        "param_count": 2,
+        "sql_head": "SELECT trade_date, ts_code, buy_elg_amount_yuan, buy_lg_amount_yuan, sell_elg_amount_yuan, sell_lg_amount_yuan, available_at, collected_at, created_at, source_n"
+      },
+      {
+        "param_count": 1,
+        "sql_head": "SELECT id, trade_date, provider::text AS provider, status::text AS status, affected_rows, warnings_json, finished_at FROM subject_rank_daily_build_run WHERE tra"
+      },
+      {
+        "param_count": 1,
+        "sql_head": "SELECT subject_key::text AS subject_key, rank_date, heat, source_system::text AS source_system FROM subject_rank_daily WHERE rank_date = %s ORDER BY heat DESC N"
+      },
+      {
+        "param_count": 0,
+        "sql_head": "SELECT host(inet_server_addr()) AS host, inet_server_port() AS port, current_database() AS database_name"
+      },
+      {
+        "param_count": 1,
+        "sql_head": "SELECT subject_key::text AS subject_key, subject_name::text AS subject_name, parent_subject_key::text AS parent_subject_key, node_level, source_type::text AS so"
+      },
+      {
+        "param_count": 0,
+        "sql_head": "SELECT host(inet_server_addr()) AS host, inet_server_port() AS port, current_database() AS database_name"
+      },
+      {
+        "param_count": 0,
+        "sql_head": "SELECT id, parent_subject_key::text AS parent_subject_key, child_subject_key::text AS child_subject_key, relation_type::text AS relation_type, source_file::text"
+      }
+    ],
+    "query_count": 10
+  },
+  "path2_isolated_file_audit": {
+    "ata_db_calls": 0,
+    "manifest_hashes_verified": true,
+    "run_bound_id": "A04-RUN-BOUND-20261203-20261224",
+    "snapshot_dir": "docs/evidence/cmd-slice4-seg4/a04_run_bound_20261203"
+  },
+  "prep_conclusion": "PREPARED_VERIFIED",
+  "public_counts_after": {
+    "cmd_schemas_in_formal": 0,
+    "extra_tables_in_public": 0,
+    "identity_tables_in_public": 0,
+    "m12_assets": 0,
+    "m12_audit_records": 0,
+    "m12_formal_history_snapshots": 0
+  },
+  "public_counts_before": {
+    "cmd_schemas_in_formal": 0,
+    "extra_tables_in_public": 0,
+    "identity_tables_in_public": 0,
+    "m12_assets": 0,
+    "m12_audit_records": 0,
+    "m12_formal_history_snapshots": 0
+  },
+  "run_bound_id": "A04-RUN-BOUND-20261203-20261224",
+  "snapshot_dir": "docs/evidence/cmd-slice4-seg4/a04_run_bound_20261203"
+}

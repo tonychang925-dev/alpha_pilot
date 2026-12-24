@@ -1,0 +1,104 @@
+{
+  "binding_annotation": "RUN_BOUND_SNAPSHOT_NOT_PUBLICATION",
+  "commercial_compatibility": "UNVERIFIED",
+  "dataset_trade_date": "2026-12-03",
+  "export_select_only_audit": {
+    "all_readonly_on": true,
+    "commit_calls": 0,
+    "connection_readonly_checks": 10,
+    "query_count": 10
+  },
+  "exported_at_utc": "2026-12-24T09:33:11.515374Z",
+  "files": [
+    {
+      "byte_size": 148,
+      "canonical_content_hash": null,
+      "dataset": "trade_calendar",
+      "filename": "trade_calendar.jsonl.gz",
+      "row_count": 1,
+      "sha256": "d0ac9f6f1fac71451084b59f1d3aa2d4d03d080fbd14073f65a675874b81dfdb"
+    },
+    {
+      "byte_size": 265,
+      "canonical_content_hash": null,
+      "dataset": "index_daily_kline",
+      "filename": "index_daily_kline.jsonl.gz",
+      "row_count": 1,
+      "sha256": "76f5db3daf4e74ed61a06fd13f6b42da418409695322ca0f6cccbea202a1bf8b"
+    },
+    {
+      "byte_size": 220346,
+      "canonical_content_hash": null,
+      "dataset": "stock_daily_snapshot",
+      "filename": "stock_daily_snapshot.jsonl.gz",
+      "row_count": 5576,
+      "sha256": "a9104150db1f226be833d097ff63f7c0ec895abf80814d4733d5678844fb506c"
+    },
+    {
+      "byte_size": 105073,
+      "canonical_content_hash": null,
+      "dataset": "stock_fund_flow_daily",
+      "filename": "stock_fund_flow_daily.jsonl.gz",
+      "row_count": 5166,
+      "sha256": "65a105bb2a41e18583af573f1a9a0198a8979e06e7a6b5735058b0ac21d8c27e"
+    },
+    {
+      "byte_size": 5372,
+      "canonical_content_hash": null,
+      "dataset": "official_hotspots",
+      "filename": "official_hotspots.jsonl.gz",
+      "row_count": 913,
+      "sha256": "c97ee20eefdc0e5e8262b9abedd092fb6b149e63f82c20e130e2e6f876b8070e"
+    },
+    {
+      "byte_size": 11247,
+      "canonical_content_hash": "dcfff4eb4f57044eb4a6f3ad2f1b499ac57eba543f99b23624fb77e935c93682",
+      "dataset": "official_l1_catalog",
+      "filename": "official_l1_catalog.jsonl.gz",
+      "row_count": 778,
+      "sha256": "655dd448e2d5f111cd3c3750d527561fd951ef199de0d0141656c2b0b847e856"
+    },
+    {
+      "byte_size": 33864,
+      "canonical_content_hash": "43ea352528b960c7f182b09116de77aa73d5cc4506377a05056de14dc66d907e",
+      "dataset": "taxonomy_edges",
+      "filename": "taxonomy_edges.jsonl.gz",
+      "row_count": 8807,
+      "sha256": "6da4ddd21896c77ed38b6770275f83a43426ec57423db5520ed66a583894fad1"
+    },
+    {
+      "byte_size": 222,
+      "canonical_content_hash": null,
+      "dataset": "official_hotspots_credential",
+      "filename": "official_hotspots_credential.json",
+      "row_count": 1,
+      "sha256": "7814600be182c247081ed9a6520ca528843a1b538a8129d187d9dd3aea1ca6f5"
+    }
+  ],
+  "formal_a04_verdict": "NOT_RUN",
+  "non_production_notice": "ISOLATED A04 FIXED-DATASET VERIFICATION SNAPSHOT ONLY; MUST NEVER BE WIRED AS A PRODUCTION FALLBACK.",
+  "official_l1_catalog_binding": {
+    "content_hash": "dcfff4eb4f57044eb4a6f3ad2f1b499ac57eba543f99b23624fb77e935c93682",
+    "hash_spec": "official_root_catalog_v1",
+    "ingest_batch_id": "phase_d_20261029",
+    "matches_signed_hash": true,
+    "row_count": 778,
+    "signed_hash": "dcfff4eb4f57044eb4a6f3ad2f1b499ac57eba543f99b23624fb77e935c93682"
+  },
+  "read_semantics": "CURRENT_READ",
+  "run_bound_id": "A04-RUN-BOUND-20261203-20261224",
+  "source_database_identity": "127.0.0.1:5432/stock_data_test",
+  "taxonomy_drift_disclosure": {
+    "binding_annotation": "RUN_BOUND_SNAPSHOT_NOT_PUBLICATION",
+    "current_run_bound_hash": "43ea352528b960c7f182b09116de77aa73d5cc4506377a05056de14dc66d907e",
+    "current_run_bound_rows": 8807,
+    "delta_vs_20261126": 77,
+    "delta_vs_20261212": 12,
+    "hash_spec": "taxonomy_v1",
+    "policy": "Bound to current RUN_BOUND snapshot without altering data or forcing legacy anchors; formal publication requires re-signing.",
+    "signed_20261126_hash": "0af67481aa5b019cd04c9b8da06921ced6762084486d5d7abaa6f6ed2f0001d0",
+    "signed_20261126_rows": 8730,
+    "stage1_20261212_hash": "7d0b35248c00dd977c372216a3975cec615456cd76931396bbac9bec765499a9",
+    "stage1_20261212_rows": 8795
+  }
+}

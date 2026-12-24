@@ -1,7 +1,8 @@
 """CMD slice-4 live integration test: acceptance binding
-(segments 1-3: controlled-entry service layer -- PERM-38b, ENV-18,
-CMD-A10, CMD-A13, and AC-06 post-commit readback consumption leg)
-against the real 5434 drill cluster.
+(segments 1-4: controlled-entry service layer -- PERM-38b, ENV-18,
+CMD-A10, CMD-A13, AC-06 post-commit readback consumption leg, and
+segment-4 acceptance-binding execution preparation for A04/A11/A12)
+against the real 5434 drill cluster and SELECT-only 5432 ATA source.
 
 Gated by ALPHAPILOT_CMD_SLICE4_PROBE=1 (mirrors the slice-3 probe
 gate): without the gate the test skips, because it deploys real
