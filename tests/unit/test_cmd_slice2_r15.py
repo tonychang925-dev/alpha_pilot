@@ -55,6 +55,7 @@ from datetime import datetime, timezone
 
 from core.contracts.cmd import (
     CmdContractError,
+    UnifiedFormalRecordHeader,
     canonical_encode,
     sha256_hex,
 )
@@ -104,30 +105,53 @@ def _validate(enumeration, items, records, status="VERIFIED",
         is_verified_legal_empty=legal_empty, **kwargs)
 
 
+def _cmd_hdr(record_source, origin_at, last_at=None):
+    last_at = origin_at if last_at is None else last_at
+    return UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id="cmd-r15-1",
+        origin_approval_ref="app-r15-1",
+        origin_cmd_applied_at=origin_at,
+        last_change_command_id="cmd-r15-2",
+        last_change_approval_ref="app-r15-2",
+        last_change_cmd_applied_at=last_at,
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _base_hdr(record_source):
+    return UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref="asset-r15",
+        baseline_source_digest="a" * 64,
+        initialization_manifest_ref="init-r15",
+        record_source=record_source,
+    ).to_json_dict()
+
+
 def _registry_body(mid, cycle, valid_from, valid_to, is_live):
     return {
         "record_kind": "REGISTRY_RECORD", "mainline_id": mid,
         "identity_cycle_id": cycle, "valid_from": valid_from,
         "valid_to": valid_to, "is_live": is_live,
+        **_base_hdr("CMD_IDENTITY"),
     }
 
 
 def _tenure(rid, mid, cycle, role, valid_from, valid_to,
-            revoked_at=None, ended_at=None):
+            revoked_at=None, ended_at=None,
+            origin_at=None, last_at=None):
+    _o = origin_at or datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+    _l = last_at or _o
     return {
         "record_kind": "ROLE_TENURE", "role_record_id": rid,
         "mainline_id": mid, "identity_cycle_id": cycle,
         "role_type": role,
-        # Round-13 fix batch 7 (R2-01 item 2): completed to
-        # the SS2.9 full body form (stock_id / effective_from)
-        # -- the write-side closed key set now refuses partial
-        # bodies at _validate_snapshot_coverage.
         "stock_id": f"stk-{rid}",
         "valid_from": valid_from, "valid_to": valid_to,
         "effective_from": valid_from,
         "revoked_or_replaced_trade_date": None,
         "revoked_cmd_applied_at": revoked_at,
         "ended_trade_date": None, "ended_cmd_applied_at": ended_at,
+        **_cmd_hdr("CMD_ROLE", _o, _l),
     }
 
 
@@ -481,14 +505,12 @@ class PriorAppliedGateTest(unittest.TestCase):
         # business-window-only reconstruction files it as a T-1
         # record.
         state = self._state_with_ml2()
-        backdated = _tenure(
-            "rr-backdated", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", None)
-        state["tenures"] = {"rr-backdated": backdated}
         stamp = datetime(2026, 12, 18, 2, 0,
                          tzinfo=timezone.utc)
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-backdated"): (stamp, stamp)}
+        backdated = _tenure(
+            "rr-backdated", "ml-2", "cyc-1", "FORMAL_LEADER",
+            "2026-12-05", None, origin_at=stamp, last_at=stamp)
+        state["tenures"] = {"rr-backdated": backdated}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
@@ -496,35 +518,19 @@ class PriorAppliedGateTest(unittest.TestCase):
         self.assertEqual(section["historical_records"], [])
 
     def test_replaced_today_old_segment_is_t_minus_1_body(self):
-        # The old segment was replaced by a command applied
-        # today; at T-1 it was the active tenure.  The section
-        # files it in records as the T-1 point-in-time body
-        # (valid_to / end stamps reset), which is the only
-        # shape the SS2.2.3 validator accepts in records.
         state = self._state_with_ml2()
+        t10 = datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        t18 = datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)
         old = _tenure(
             "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", "2026-12-17",
-            revoked_at="2026-12-18T02:00:00+00:00")
+            revoked_at="2026-12-18T02:00:00+00:00",
+            origin_at=t10, last_at=t18)
         state["tenures"] = {"rr-old": old}
-        # Batch 3 (supplementary group 1): the UB-12 gates
-        # read both applied ends -- the origin (the
-        # appointment, applied 2026-12-10) precedes T and the
-        # last change (the replacement) was applied on T
-        # itself, so the section carries the T-1 VERSION body
-        # from tenure_versions rather than the current body
-        # reset in place; a stamp-less tenure would be UB-13
-        # UNKNOWN and never reach records at all.
         creation = _tenure(
             "rr-old", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", None)
+            "2026-12-05", None, origin_at=t10, last_at=t10)
         state["tenure_versions"] = [creation, old]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-old"): (
-                datetime(2026, 12, 10, 2, 0,
-                         tzinfo=timezone.utc),
-                datetime(2026, 12, 18, 2, 0,
-                         tzinfo=timezone.utc))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")
@@ -553,26 +559,16 @@ class PriorAppliedGateTest(unittest.TestCase):
                   section_date="2026-12-17")
 
     def test_future_valid_to_tenure_is_active_at_t_minus_1(self):
-        # Revoked applied before T-1 but with its business end
-        # still in the future at T-1: the conjunctive end test
-        # keeps it out of historical_records (the stamp alone
-        # no longer decides).
         state = self._state_with_ml2()
+        t10 = datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        t16 = datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc)
         future = _tenure(
             "rr-future", "ml-2", "cyc-1", "FORMAL_LEADER",
             "2026-12-05", "2026-12-20",
-            revoked_at="2026-12-16T02:00:00+00:00")
+            revoked_at="2026-12-16T02:00:00+00:00",
+            origin_at=t10, last_at=t16)
         state["tenures"] = {"rr-future": future}
-        # Batch 3 (supplementary group 1): both applied ends
-        # precede T, so the current body IS the T-1 body;
-        # without the stamps the slot would be UB-13 UNKNOWN.
         state["tenure_versions"] = [future]
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-future"): (
-                datetime(2026, 12, 10, 2, 0,
-                         tzinfo=timezone.utc),
-                datetime(2026, 12, 16, 2, 0,
-                         tzinfo=timezone.utc))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")

@@ -43,7 +43,12 @@ from __future__ import annotations
 
 import unittest
 
-from core.contracts.cmd import CmdContractError
+from datetime import datetime, timezone
+
+from core.contracts.cmd import (
+    CmdContractError,
+    UnifiedFormalRecordHeader,
+)
 from engines.cmd_engine.write_set import (
     Slice2Blocked,
     _build_snapshot_coverage,
@@ -302,7 +307,13 @@ class SectionClosedKeySetTest(unittest.TestCase):
             is_verified_legal_empty=is_empty)
 
     def test_clean_record_passes(self):
-        self._validate([_registry()])
+        hdr = UnifiedFormalRecordHeader.for_baseline(
+            baseline_source_ref="asset-r20",
+            baseline_source_digest="a" * 64,
+            initialization_manifest_ref="init-r20",
+            record_source="CMD_IDENTITY",
+        ).to_json_dict()
+        self._validate([{**_registry(), **hdr}])
 
     def test_missing_field_refused(self):
         body = _registry()

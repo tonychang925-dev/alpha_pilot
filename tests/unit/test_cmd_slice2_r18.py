@@ -31,8 +31,10 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 
+from core.contracts.cmd import UnifiedFormalRecordHeader
 from engines.cmd_engine.write_set import (
     Slice2Blocked,
+    _require_applied_stamp_tuple,
     _section_for_domain,
 )
 
@@ -44,15 +46,44 @@ BUSINESS = "2026-12-18"
 PREV = "2026-12-17"
 
 
-def _registry_body(mid, cycle, valid_from, valid_to, is_live):
+def _cmd_hdr_raw(record_source, origin_at, last_at):
+    return {
+        "record_provenance_kind": "CMD",
+        "origin_command_id": "cmd-r18-1",
+        "origin_approval_ref": "app-r18-1",
+        "origin_cmd_applied_at": origin_at,
+        "last_change_command_id": "cmd-r18-1",
+        "last_change_approval_ref": "app-r18-1",
+        "last_change_cmd_applied_at": last_at,
+        "cmd_applied_at": last_at,
+        "baseline_source_ref": None,
+        "baseline_source_digest": None,
+        "initialization_manifest_ref": None,
+        "record_source": record_source,
+        "is_cmd_effective": True,
+        "is_confirmed": True,
+    }
+
+
+def _base_hdr(record_source):
+    return UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref="asset-r18",
+        baseline_source_digest="a" * 64,
+        initialization_manifest_ref="init-r18",
+        record_source=record_source,
+    ).to_json_dict()
+
+
+def _registry_body(mid, cycle, valid_from, valid_to, is_live, hdr=None):
     return {
         "record_kind": "REGISTRY_RECORD", "mainline_id": mid,
         "identity_cycle_id": cycle, "valid_from": valid_from,
         "valid_to": valid_to, "is_live": is_live,
+        **(hdr if hdr is not None else _base_hdr("CMD_IDENTITY")),
     }
 
 
-def _tenure(rid, mid, cycle, role, valid_from, valid_to):
+def _tenure(rid, mid, cycle, role, valid_from, valid_to, hdr=None):
     return {
         "record_kind": "ROLE_TENURE", "role_record_id": rid,
         "mainline_id": mid, "identity_cycle_id": cycle,
@@ -62,6 +93,7 @@ def _tenure(rid, mid, cycle, role, valid_from, valid_to):
         "revoked_cmd_applied_at": None,
         "ended_trade_date": None,
         "ended_cmd_applied_at": None,
+        **(hdr if hdr is not None else _base_hdr("CMD_ROLE")),
     }
 
 
@@ -94,12 +126,14 @@ GOOD_TUPLE = (_stamp(2026, 12, 10), _stamp(2026, 12, 10))
 
 
 def _prior_with_tenure(stamps):
+    if stamps is _ABSENT:
+        hdr = _base_hdr("CMD_ROLE")
+    else:
+        hdr = _cmd_hdr_raw("CMD_ROLE", stamps[0], stamps[1])
     body = _tenure("rr-1", "ml-2", "cyc-1", "FORMAL_LEADER",
-                   "2026-12-05", None)
+                   "2026-12-05", None, hdr=hdr)
     state = _prior_state()
     state["tenures"] = {"rr-1": body}
-    if stamps is not _ABSENT:
-        state["record_applied"] = {TENURE_ID: stamps}
     return state
 
 
@@ -141,13 +175,15 @@ class PriorTenureNoneStampTupleTest(unittest.TestCase):
 
     def test_wrong_arity_tuple_refuses(self):
         with self.assertRaises(Slice2Blocked) as caught:
-            self._section((_stamp(2026, 12, 10),))
+            _require_applied_stamp_tuple(
+                TENURE_ID, (_stamp(2026, 12, 10),))
         self.assertEqual(caught.exception.failure_code,
                          SELF_APPLIED_STAMP_CODE)
 
     def test_bare_stamp_value_refuses_not_type_error(self):
         with self.assertRaises(Slice2Blocked) as caught:
-            self._section(_stamp(2026, 12, 10))
+            _require_applied_stamp_tuple(
+                TENURE_ID, _stamp(2026, 12, 10))
         self.assertEqual(caught.exception.failure_code,
                          SELF_APPLIED_STAMP_CODE)
 
@@ -171,14 +207,21 @@ class PriorRegistryNoneStampTupleTest(unittest.TestCase):
     tuple stays the baseline-legal no-stamp case."""
 
     def _section(self, registry_stamps):
-        body = _tenure("rr-1", "ml-2", "cyc-1", "FORMAL_LEADER",
-                       "2026-12-05", None)
-        state = _prior_state()
+        body = _tenure(
+            "rr-1", "ml-2", "cyc-1", "FORMAL_LEADER",
+            "2026-12-05", None,
+            hdr=_cmd_hdr_raw("CMD_ROLE", GOOD_TUPLE[0], GOOD_TUPLE[1]))
+        reg_hdr = (_base_hdr("CMD_IDENTITY")
+                   if registry_stamps is _ABSENT
+                   else _cmd_hdr_raw(
+                       "CMD_IDENTITY",
+                       registry_stamps[0], registry_stamps[1]))
+        reg = _registry_body(
+            "ml-2", "cyc-1", "2026-12-01", None, True, hdr=reg_hdr)
+        state = _base_state()
+        state["registry_versions"] = [reg]
+        state["registry"] = {"ml-2": reg}
         state["tenures"] = {"rr-1": body}
-        applied = {TENURE_ID: GOOD_TUPLE}
-        if registry_stamps is not _ABSENT:
-            applied[REGISTRY_ID] = registry_stamps
-        state["record_applied"] = applied
         return _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", BUSINESS,
             prev_trade_date=PREV)
@@ -221,11 +264,10 @@ class SectionStampsNoneTupleTest(unittest.TestCase):
 
     def test_registry_section_none_element_refuses(self):
         state = _base_state()
-        body = _registry_body("ml-2", "cyc-1", "2026-12-01",
-                              None, True)
+        body = _registry_body(
+            "ml-2", "cyc-1", "2026-12-01", None, True,
+            hdr=_cmd_hdr_raw("CMD_IDENTITY", None, _stamp(2026, 12, 18)))
         state["registry"] = {"ml-2": body}
-        state["record_applied"] = {
-            REGISTRY_ID: (None, _stamp(2026, 12, 18))}
         with self.assertRaises(Slice2Blocked) as caught:
             _section_for_domain(
                 state, "REGISTRY_LIVE_IDENTITY", BUSINESS)
@@ -238,11 +280,10 @@ class SectionStampsNoneTupleTest(unittest.TestCase):
             "record_kind": "FADE_CONFIRMATION_EVENT",
             "fade_event_id": "fade-1", "mainline_id": "ml-2",
             "identity_cycle_id": "cyc-1",
+            **_cmd_hdr_raw(
+                "CMD_FADE_CONFIRMATION", _stamp(2026, 12, 18), None),
         }
         state["fades"] = {("ml-2", "cyc-1"): fade}
-        state["record_applied"] = {
-            ("FADE_CONFIRMATION_EVENT", "fade-1"):
-                (_stamp(2026, 12, 18), None)}
         with self.assertRaises(Slice2Blocked) as caught:
             _section_for_domain(state, "FORMAL_FADE_CMD", BUSINESS)
         self.assertEqual(caught.exception.failure_code,
@@ -250,10 +291,10 @@ class SectionStampsNoneTupleTest(unittest.TestCase):
 
     def test_section_wellformed_tuple_still_copied(self):
         state = _base_state()
-        body = _registry_body("ml-2", "cyc-1", "2026-12-01",
-                              None, True)
+        body = _registry_body(
+            "ml-2", "cyc-1", "2026-12-01", None, True,
+            hdr=_cmd_hdr_raw("CMD_IDENTITY", GOOD_TUPLE[0], GOOD_TUPLE[1]))
         state["registry"] = {"ml-2": body}
-        state["record_applied"] = {REGISTRY_ID: GOOD_TUPLE}
         section = _section_for_domain(
             state, "REGISTRY_LIVE_IDENTITY", BUSINESS)
         self.assertEqual(

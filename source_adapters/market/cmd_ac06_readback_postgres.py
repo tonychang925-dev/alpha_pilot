@@ -89,11 +89,18 @@ from core.contracts import m11 as C11
 from core.contracts import m12 as C12
 from core.contracts import m14 as C14
 from core.contracts.cmd import (
+    ALLOWED_RECORD_SOURCES_BY_DOMAIN,
+    FORBIDDEN_CMD_RECORD_SOURCES,
+    FORMAL_OBJECT_BODY_KEYS,
+    RECORD_HEADER_FIELD_SET,
+    CmdContractError,
     EnvironmentBinding,
     canonical_encode,
     digest_of,
+    extract_record_header,
     require_sha256_hex,
     sha256_hex,
+    validate_record_source,
 )
 from core.contracts.m01 import Diagnostic
 from core.contracts.m05 import ArtifactStatus
@@ -146,16 +153,224 @@ T_MINUS_1_DOMAINS = frozenset({
     "ACTIVE_POOL_T_MINUS_1",
 })
 
-# SS2.1.1 allowed record_source per domain.
-ALLOWED_RECORD_SOURCES_BY_DOMAIN = {
-    "REGISTRY_LIVE_IDENTITY": frozenset({"CMD_IDENTITY"}),
-    "LIVE_SCOPE": frozenset({"CMD_SCOPE"}),
-    "PRIOR_ROLE_T_MINUS_1": frozenset({"CMD_ROLE"}),
-    "SAME_DAY_ROLE_AS_OF_T": frozenset({"CMD_ROLE", "CMD_ROLE_CHANGE"}),
-    "ACTIVE_POOL_T_MINUS_1": frozenset({"CMD_POOL"}),
-    "FORMAL_FADE_CMD": frozenset({"CMD_FADE_CONFIRMATION", "CMD_LIVE_EXIT"}),
-    "FORMAL_ANNOTATION": frozenset({"CMD_FORMAL_ANNOTATION"}),
+# SS2.3.4 allowed record kinds per domain for G10 closed-key validation.
+_G10_RECORDS_KINDS_BY_DOMAIN: dict[str, frozenset[str]] = {
+    "REGISTRY_LIVE_IDENTITY": frozenset({"REGISTRY_RECORD"}),
+    "LIVE_SCOPE": frozenset({"SCOPE_RECORD"}),
+    "PRIOR_ROLE_T_MINUS_1": frozenset({"ROLE_TENURE"}),
+    "SAME_DAY_ROLE_AS_OF_T": frozenset({"ROLE_TENURE"}),
+    "ACTIVE_POOL_T_MINUS_1": frozenset({"POOL_QUALIFICATION_RECORD"}),
+    "FORMAL_FADE_CMD": frozenset({
+        "FADE_CONFIRMATION_EVENT", "LIVE_EXIT_EVENT",
+    }),
+    "FORMAL_ANNOTATION": frozenset({"MAINLINE_ANNOTATION"}),
 }
+
+_G10_BOOL_BUSINESS_FIELDS: dict[str, tuple[str, ...]] = {
+    "REGISTRY_RECORD": ("is_live",),
+    "SCOPE_RECORD": ("scope_members_verified",),
+    "POOL_QUALIFICATION_RECORD": ("is_effective",),
+}
+
+
+def validate_g10_snapshot_records(
+    snapshot_domain: str,
+    *,
+    records: tuple[Any, ...],
+    historical_records: tuple[Any, ...],
+    same_day_role_changes: tuple[Any, ...],
+    ledger_as_of: Any,
+    cutoff_at: Any,
+    req_cutoff_at: Any,
+    trade_date: date,
+) -> tuple[str, str, str] | None:
+    """SS9.11 G10 full closed-key, fractal UnifiedFormalRecordHeader,
+    SS2.1.1 record_source whitelist/forbidden-set, and temporal-chain
+    validator.
+
+    Returns ``None`` when every record passes, or ``(code, message,
+    field_name)`` to be rejected as ``ST5``.
+    """
+    if (not _is_aware(ledger_as_of)
+            or not _is_aware(cutoff_at)
+            or not _is_aware(req_cutoff_at)
+            or ledger_as_of > cutoff_at
+            or cutoff_at > req_cutoff_at):
+        return (
+            "G10_CUTOFF_ORDER_VIOLATION",
+            "ledger_as_of <= cutoff_at <= req.cutoff_at violated",
+            "cutoff_at",
+        )
+    if snapshot_domain not in _G10_RECORDS_KINDS_BY_DOMAIN:
+        return (
+            "G10_UNKNOWN_DOMAIN",
+            f"unknown snapshot_domain {snapshot_domain!r}",
+            "snapshot_domain",
+        )
+    if (snapshot_domain != "SAME_DAY_ROLE_AS_OF_T"
+            and len(same_day_role_changes) > 0):
+        return (
+            "G10_NON_SAME_DAY_ROLE_CHANGES",
+            "only SAME_DAY_ROLE_AS_OF_T may carry same_day_role_changes",
+            "same_day_role_changes",
+        )
+
+    buckets: list[tuple[str, tuple[Any, ...], frozenset[str]]] = [
+        ("records", records, _G10_RECORDS_KINDS_BY_DOMAIN[snapshot_domain]),
+    ]
+    if historical_records:
+        hist_kinds = (
+            frozenset({"ROLE_TENURE"})
+            if snapshot_domain in ("PRIOR_ROLE_T_MINUS_1",
+                                   "SAME_DAY_ROLE_AS_OF_T")
+            else frozenset()
+        )
+        buckets.append(("historical_records", historical_records, hist_kinds))
+    if same_day_role_changes:
+        buckets.append((
+            "same_day_role_changes",
+            same_day_role_changes,
+            frozenset({"ROLE_CHANGE_EVENT"}),
+        ))
+
+    for bucket_name, bucket_recs, allowed_kinds in buckets:
+        for rec in bucket_recs:
+            if not isinstance(rec, dict):
+                return (
+                    "G10_RECORD_NOT_OBJECT",
+                    f"{bucket_name} element must be object dict",
+                    bucket_name,
+                )
+            if not allowed_kinds:
+                return (
+                    "G10_UNEXPECTED_BUCKET_RECORDS",
+                    f"{snapshot_domain} cannot carry {bucket_name}",
+                    bucket_name,
+                )
+            explicit_kind = rec.get("record_kind")
+            if len(allowed_kinds) == 1:
+                kind = next(iter(allowed_kinds))
+                if "record_kind" in rec and explicit_kind != kind:
+                    return (
+                        "G10_RECORD_KIND_MISMATCH",
+                        f"{bucket_name} record_kind {explicit_kind!r} != "
+                        f"expected {kind!r}",
+                        "record_kind",
+                    )
+            else:
+                # FORMAL_FADE_CMD: strictly FADE_CONFIRMATION_EVENT or
+                # LIVE_EXIT_EVENT (never ambiguous or cross-bound).
+                has_fade_id = "fade_event_id" in rec
+                has_exit_id = "live_exit_event_id" in rec
+                if has_fade_id == has_exit_id:
+                    return (
+                        "G10_RECORD_KIND_MISMATCH",
+                        "FORMAL_FADE_CMD record must uniquely carry either "
+                        "fade_event_id or live_exit_event_id",
+                        "records",
+                    )
+                inferred = (
+                    "FADE_CONFIRMATION_EVENT" if has_fade_id
+                    else "LIVE_EXIT_EVENT"
+                )
+                if "record_kind" in rec and explicit_kind != inferred:
+                    return (
+                        "G10_RECORD_KIND_MISMATCH",
+                        f"FORMAL_FADE_CMD record_kind {explicit_kind!r} "
+                        f"contradicts inferred {inferred!r}",
+                        "record_kind",
+                    )
+                kind = inferred
+
+            # SS2.1.1 record_source whitelist + 16-value forbidden set
+            # checked before closed-key detail so forbidden sources report
+            # their dedicated code cleanly.
+            rsrc = rec.get("record_source")
+            try:
+                validate_record_source(
+                    rsrc, object_kind=kind, domain=snapshot_domain,
+                )
+            except CmdContractError as exc:
+                return (
+                    "G10_RECORD_SOURCE_FORBIDDEN",
+                    str(exc),
+                    "record_source",
+                )
+
+            # SS2.1 + SS2.3.4 closed key set (exact business keys +
+            # exact 14 UnifiedFormalRecordHeader keys + optional
+            # matching record_kind discriminator).
+            business_keys = FORMAL_OBJECT_BODY_KEYS[kind]
+            base_closed = business_keys | RECORD_HEADER_FIELD_SET
+            rec_keys = set(rec.keys())
+            missing_hdr = RECORD_HEADER_FIELD_SET - rec_keys
+            if missing_hdr:
+                return (
+                    "G10_RECORD_HEADER_MISSING_KEYS",
+                    f"{kind} missing UnifiedFormalRecordHeader keys "
+                    f"{sorted(missing_hdr)}",
+                    "record_header",
+                )
+            if rec_keys != base_closed and \
+                    rec_keys != (base_closed | {"record_kind"}):
+                return (
+                    "G10_CLOSED_KEY_SET_MISMATCH",
+                    f"{kind} key set mismatch; missing="
+                    f"{sorted(base_closed - rec_keys)} extra="
+                    f"{sorted(rec_keys - (base_closed | {'record_kind'}), key=repr)}",
+                    bucket_name,
+                )
+
+            # Exact bool check on boolean business fields (S07r).
+            for bfield in _G10_BOOL_BUSINESS_FIELDS.get(kind, ()):
+                if type(rec[bfield]) is not bool:
+                    return (
+                        "G10_NON_EXACT_BOOL",
+                        f"{kind}.{bfield} must be exact bool, got "
+                        f"{rec[bfield]!r}",
+                        bfield,
+                    )
+
+            # SS2.1 14-field fractal header validation & temporal chain.
+            try:
+                header = extract_record_header(
+                    rec, object_kind=kind, domain=snapshot_domain,
+                )
+            except CmdContractError as exc:
+                return (
+                    "G10_RECORD_HEADER_INVALID",
+                    str(exc),
+                    "record_header",
+                )
+
+            valid_from_val = None
+            if "valid_from" in rec and rec["valid_from"] is not None:
+                valid_from_val = _parse_date(rec["valid_from"])
+                if valid_from_val is None:
+                    return (
+                        "G10_INVALID_VALID_FROM",
+                        f"{kind}.valid_from is not a valid ISO date: "
+                        f"{rec['valid_from']!r}",
+                        "valid_from",
+                    )
+
+            try:
+                header.validate_temporal_chain(
+                    ledger_as_of=ledger_as_of,
+                    cutoff_at=cutoff_at,
+                    req_cutoff_at=req_cutoff_at,
+                    domain=snapshot_domain,
+                    trade_date=trade_date,
+                    valid_from=valid_from_val,
+                )
+            except CmdContractError as exc:
+                return (
+                    "G10_TEMPORAL_CHAIN_VIOLATION",
+                    str(exc),
+                    "cmd_applied_at",
+                )
+
+    return None
 
 # SS6.3 / SS9.4-SS9.7 domain-applicable frozen consumer adapters.
 # FORMAL_ANNOTATION has no frozen M09/M10/M11/M14 consumer DTO yet
@@ -1448,39 +1663,21 @@ def read_formal_snapshot_g01_g14(
                         f"{persisted_status!r}",
                         "read_status")
 
-        # G10: closed record keys, record_source whitelist & timestamps
-        allowed_sources = ALLOWED_RECORD_SOURCES_BY_DOMAIN[snapshot_domain]
-        if (not _is_aware(row_dict["ledger_as_of"])
-                or not _is_aware(row_dict["cutoff_at"])
-                or row_dict["ledger_as_of"] > row_dict["cutoff_at"]
-                or row_dict["cutoff_at"] > cutoff_at):
-            return _st5("G10_CUTOFF_ORDER_VIOLATION",
-                        "ledger_as_of <= cutoff_at <= req.cutoff_at violated",
-                        "cutoff_at")
-
-        for rec in (*records, *historical_records):
-            if not isinstance(rec, dict):
-                return _st5("G10_RECORD_NOT_OBJECT",
-                            "snapshot record must be object dict", "records")
-            rsrc = rec.get("record_source")
-            if (type(rsrc) is not str or not rsrc.strip()
-                    or rsrc in FORBIDDEN_FORMAL_RECORD_SOURCES
-                    or rsrc not in allowed_sources):
-                return _st5("G10_RECORD_SOURCE_FORBIDDEN",
-                            f"record_source {rsrc!r} outside allowed "
-                            f"{sorted(allowed_sources)}",
-                            "record_source")
-            rec_applied = _parse_dt(rec.get("cmd_applied_at"))
-            if rec_applied is not None:
-                if rec_applied > row_dict["ledger_as_of"]:
-                    return _st5("G10_RECORD_APPLIED_AFTER_WATERMARK",
-                                "record cmd_applied_at > ledger_as_of",
-                                "cmd_applied_at")
-                if (snapshot_domain in T_MINUS_1_DOMAINS
-                        and _local_date_utc8(rec_applied) >= trade_date):
-                    return _st5("G10_T_MINUS_1_RECORD_TIME_VIOLATION",
-                                "T-1 record cmd_applied_at local date >= T",
-                                "cmd_applied_at")
+        # G10: closed record keys, 14-field fractal UnifiedFormalRecordHeader,
+        # SS2.1.1 record_source whitelist/forbidden set & temporal chain.
+        same_day_changes = tuple(row_dict["same_day_role_changes"] or ())
+        g10_err = validate_g10_snapshot_records(
+            snapshot_domain,
+            records=records,
+            historical_records=historical_records,
+            same_day_role_changes=same_day_changes,
+            ledger_as_of=row_dict["ledger_as_of"],
+            cutoff_at=row_dict["cutoff_at"],
+            req_cutoff_at=cutoff_at,
+            trade_date=trade_date,
+        )
+        if g10_err is not None:
+            return _st5(g10_err[0], g10_err[1], g10_err[2])
 
         # G11: role invariants (role_type, single active leader) and
         # historical pool reduction at row.ledger_as_of (NEVER current
@@ -2318,14 +2515,15 @@ def _verify_m11_fade(
     entries: list[C11.MainlineFormalFadeRecordView] = []
     for mid, m_recs in sorted(by_mid.items()):
         exit_rec = next(
-            (r for r in m_recs if r.get("event_kind") == "LIVE_EXIT_EVENT"
-             or r.get("live_exit_cmd_applied") is True),
+            (r for r in m_recs
+             if r.get("record_kind") == "LIVE_EXIT_EVENT"
+             or "live_exit_event_id" in r),
             None,
         )
         conf_rec = next(
             (r for r in m_recs
-             if r.get("event_kind") == "FADE_CONFIRMATION_EVENT"
-             or r.get("ap_r11b_confirmed") is True),
+             if r.get("record_kind") == "FADE_CONFIRMATION_EVENT"
+             or "fade_event_id" in r),
             None,
         )
         if exit_rec is not None and conf_rec is not None:

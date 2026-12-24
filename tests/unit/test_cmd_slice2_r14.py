@@ -37,7 +37,10 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 
-from core.contracts.cmd import CmdContractError
+from core.contracts.cmd import (
+    CmdContractError,
+    UnifiedFormalRecordHeader,
+)
 from engines.cmd_engine.write_set import (
     Slice2Blocked,
     _build_snapshot_coverage,
@@ -136,6 +139,17 @@ class EnumerationNotReverseDerivedTest(unittest.TestCase):
             "revoked_cmd_applied_at": None,
             "ended_trade_date": None,
             "ended_cmd_applied_at": None,
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-1",
+                origin_approval_ref="app-r14-1",
+                origin_cmd_applied_at=datetime(
+                    2026, 12, 10, 2, 0, tzinfo=timezone.utc),
+                last_change_command_id="cmd-r14-2",
+                last_change_approval_ref="app-r14-2",
+                last_change_cmd_applied_at=datetime(
+                    2026, 12, 16, 2, 0, tzinfo=timezone.utc),
+                record_source="CMD_ROLE",
+            ).to_json_dict(),
         }
         enumeration, items, status, legal_empty = \
             _build_snapshot_coverage(
@@ -361,20 +375,38 @@ class SectionCalibreTest(unittest.TestCase):
             "role_change_event_id": "chg-backdated",
             "mainline_id": "ml-1", "identity_cycle_id": "cyc-1",
             "role_type": "FORMAL_LEADER",
-            "business_effective_date": "2026-12-17"}
+            "business_effective_date": "2026-12-17",
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-b",
+                origin_approval_ref="app-r14-b",
+                origin_cmd_applied_at=datetime(
+                    2026, 12, 18, 3, 0, tzinfo=timezone.utc),
+                last_change_command_id="cmd-r14-b",
+                last_change_approval_ref="app-r14-b",
+                last_change_cmd_applied_at=datetime(
+                    2026, 12, 18, 3, 0, tzinfo=timezone.utc),
+                record_source="CMD_ROLE_CHANGE",
+            ).to_json_dict(),
+        }
         not_yet = {
             "record_kind": "ROLE_CHANGE_EVENT",
             "role_change_event_id": "chg-not-yet",
             "mainline_id": "ml-1", "identity_cycle_id": "cyc-1",
             "role_type": "FORMAL_LEADER",
-            "business_effective_date": "2026-12-18"}
-        state["change_events"] = [backdated, not_yet]
-        state["change_applied_at"] = {
-            "chg-backdated": datetime(2026, 12, 18, 3, 0,
-                                      tzinfo=timezone.utc),
-            "chg-not-yet": datetime(2026, 12, 18, 17, 0,
-                                    tzinfo=timezone.utc),
+            "business_effective_date": "2026-12-18",
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-n",
+                origin_approval_ref="app-r14-n",
+                origin_cmd_applied_at=datetime(
+                    2026, 12, 18, 17, 0, tzinfo=timezone.utc),
+                last_change_command_id="cmd-r14-n",
+                last_change_approval_ref="app-r14-n",
+                last_change_cmd_applied_at=datetime(
+                    2026, 12, 18, 17, 0, tzinfo=timezone.utc),
+                record_source="CMD_ROLE_CHANGE",
+            ).to_json_dict(),
         }
+        state["change_events"] = [backdated, not_yet]
         section = _section_for_domain(
             state, "SAME_DAY_ROLE_AS_OF_T", "2026-12-18",
             as_of_date="2026-12-18")
@@ -393,57 +425,88 @@ class SectionCalibreTest(unittest.TestCase):
         # valid_to = T-1, replaced stamp today) was the active
         # T-1 tenure and belongs in PRIOR records.
         state = self._base_state()
+        _reg_hdr = UnifiedFormalRecordHeader.for_baseline(
+            baseline_source_ref="asset-reg-r14",
+            baseline_source_digest="a" * 64,
+            initialization_manifest_ref="init-r14",
+            record_source="CMD_IDENTITY",
+        ).to_json_dict()
         bodies = [
-            _registry_body("ml-1", "cyc-1", "2026-12-01",
-                           "2026-12-17", False),
-            _registry_body("ml-1", "cyc-2", "2026-12-18", None, True),
-            _registry_body("ml-2", "cyc-1", "2026-12-01", None, True),
-            _registry_body("ml-3", "cyc-1", "2026-12-01",
-                           "2026-12-18", False),
+            {**_registry_body("ml-1", "cyc-1", "2026-12-01",
+                              "2026-12-17", False), **_reg_hdr},
+            {**_registry_body("ml-1", "cyc-2", "2026-12-18", None, True),
+             **_reg_hdr},
+            {**_registry_body("ml-2", "cyc-1", "2026-12-01", None, True),
+             **_reg_hdr},
+            {**_registry_body("ml-3", "cyc-1", "2026-12-01",
+                              "2026-12-18", False), **_reg_hdr},
         ]
         state["registry_versions"] = bodies
         state["registry"] = {"ml-1": bodies[1], "ml-2": bodies[2]}
-        replaced_old = _tenure(
-            "rr-ml2-old", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", "2026-12-17",
-            revoked_at="2026-12-18T02:00:00+00:00")
-        replaced_new = _tenure(
-            "rr-ml2-new", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-18", None)
-        ml3_active = _tenure(
-            "rr-ml3", "ml-3", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", None)
+        _t10 = datetime(2026, 12, 10, 2, 0, tzinfo=timezone.utc)
+        _t16 = datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc)
+        _t18 = datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)
+        replaced_old = {
+            **_tenure(
+                "rr-ml2-old", "ml-2", "cyc-1", "FORMAL_LEADER",
+                "2026-12-05", "2026-12-17",
+                revoked_at="2026-12-18T02:00:00+00:00"),
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-a",
+                origin_approval_ref="app-r14-a",
+                origin_cmd_applied_at=_t10,
+                last_change_command_id="cmd-r14-r",
+                last_change_approval_ref="app-r14-r",
+                last_change_cmd_applied_at=_t18,
+                record_source="CMD_ROLE",
+            ).to_json_dict(),
+        }
+        replaced_new = {
+            **_tenure(
+                "rr-ml2-new", "ml-2", "cyc-1", "FORMAL_LEADER",
+                "2026-12-18", None),
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-r",
+                origin_approval_ref="app-r14-r",
+                origin_cmd_applied_at=_t18,
+                last_change_command_id="cmd-r14-r",
+                last_change_approval_ref="app-r14-r",
+                last_change_cmd_applied_at=_t18,
+                record_source="CMD_ROLE",
+            ).to_json_dict(),
+        }
+        ml3_active = {
+            **_tenure(
+                "rr-ml3", "ml-3", "cyc-1", "FORMAL_LEADER",
+                "2026-12-05", None),
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-3",
+                origin_approval_ref="app-r14-3",
+                origin_cmd_applied_at=_t10,
+                last_change_command_id="cmd-r14-3b",
+                last_change_approval_ref="app-r14-3b",
+                last_change_cmd_applied_at=_t16,
+                record_source="CMD_ROLE",
+            ).to_json_dict(),
+        }
         for body in (replaced_old, replaced_new, ml3_active):
             state["tenures"][body["role_record_id"]] = body
             state["tenure_versions"].append(body)
-        # Batch 3 (Mira #15 comment 7881476248, supplementary
-        # group 1): the UB-12 gates read both applied ends and
-        # a stamp-less tenure is UB-13 UNKNOWN, so the fixture
-        # carries the ledger applied stamps -- rr-ml2-old was
-        # appointed before T and replaced on T (its T-1
-        # version body precedes it in tenure_versions),
-        # rr-ml2-new was appointed on T, rr-ml3 was last
-        # changed before T.
-        creation_old = _tenure(
-            "rr-ml2-old", "ml-2", "cyc-1", "FORMAL_LEADER",
-            "2026-12-05", None)
+        creation_old = {
+            **_tenure(
+                "rr-ml2-old", "ml-2", "cyc-1", "FORMAL_LEADER",
+                "2026-12-05", None),
+            **UnifiedFormalRecordHeader.for_cmd(
+                origin_command_id="cmd-r14-a",
+                origin_approval_ref="app-r14-a",
+                origin_cmd_applied_at=_t10,
+                last_change_command_id="cmd-r14-a",
+                last_change_approval_ref="app-r14-a",
+                last_change_cmd_applied_at=_t10,
+                record_source="CMD_ROLE",
+            ).to_json_dict(),
+        }
         state["tenure_versions"].insert(0, creation_old)
-        state["record_applied"] = {
-            ("ROLE_TENURE", "rr-ml2-old"): (
-                datetime(2026, 12, 10, 2, 0,
-                         tzinfo=timezone.utc),
-                datetime(2026, 12, 18, 2, 0,
-                         tzinfo=timezone.utc)),
-            ("ROLE_TENURE", "rr-ml2-new"): (
-                datetime(2026, 12, 18, 2, 0,
-                         tzinfo=timezone.utc),
-                datetime(2026, 12, 18, 2, 0,
-                         tzinfo=timezone.utc)),
-            ("ROLE_TENURE", "rr-ml3"): (
-                datetime(2026, 12, 10, 2, 0,
-                         tzinfo=timezone.utc),
-                datetime(2026, 12, 16, 2, 0,
-                         tzinfo=timezone.utc))}
         section = _section_for_domain(
             state, "PRIOR_ROLE_T_MINUS_1", "2026-12-18",
             prev_trade_date="2026-12-17")

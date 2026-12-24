@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Mapping
@@ -1610,10 +1610,16 @@ LOCK_DERIVED_FIELD_ALIASES = {
 
 def _payload_mapping(typed_payload) -> dict:
     """Normalise a draft typed_payload (tuple of pairs, list of pairs
-    or mapping) to a plain dict; any other shape fails closed."""
+    or mapping) to a plain dict; any other shape fails closed.
+
+    SS2.1 hard rule: command payloads are strictly forbidden from
+    self-filling UnifiedFormalRecordHeader fields (the 14 closed header
+    keys or a nested ``record_header`` key).  Any attempt raises
+    CmdContractError (write-side BLOCKED).
+    """
     if isinstance(typed_payload, Mapping):
-        return dict(typed_payload)
-    if isinstance(typed_payload, (tuple, list)):
+        out = dict(typed_payload)
+    elif isinstance(typed_payload, (tuple, list)):
         out = {}
         for item in typed_payload:
             if not isinstance(item, (tuple, list)) or len(item) != 2:
@@ -1628,10 +1634,12 @@ def _payload_mapping(typed_payload) -> dict:
                 raise CmdContractError(
                     f"typed_payload key {key!r} is duplicated (SS3.1)")
             out[key] = value
-        return out
-    raise CmdContractError(
-        "typed_payload must be a mapping or a tuple of (key, value) "
-        "pairs (SS3.1)")
+    else:
+        raise CmdContractError(
+            "typed_payload must be a mapping or a tuple of (key, value) "
+            "pairs (SS3.1)")
+    assert_payload_forbids_record_header(out)
+    return out
 
 
 def _spec_norm(value):
@@ -2530,3 +2538,866 @@ def build_readback_record(*, command_id: str, command_kind: str,
         record["reduction_preview_digest"],
         record["cmd_applied_at"])))
     return record
+
+
+# ---------------------------------------------------------------------------
+# SS2.1 UnifiedFormalRecordHeader (14-field closed key set, strict two-way
+# provenance fractal: CMD vs INITIALIZATION_BASELINE), SS2.1.1 record_source
+# eight-value per-domain/kind unique binding & 16-value forbidden set, and
+# SS2.11.1 TypedFormalObject (DRAFT_FORM vs EFFECTIVE_FORM).
+#
+# Authority: frozen AP-PHASE1A-CMD-DETAILED-DESIGN-v0.1 (v0.1.8, SHA-256
+# fb0f4404...) SS2.1, SS2.1.1, SS2.5-SS2.10, SS2.11.1, SS9.11 G10; frozen
+# AP-PHASE1A-CMD-CONTRACT-v0.1 (SHA-256 9292d75c...) G10.
+# ---------------------------------------------------------------------------
+
+_UTC8 = timezone(timedelta(hours=8))
+
+RECORD_PROVENANCE_KINDS = frozenset({"CMD", "INITIALIZATION_BASELINE"})
+
+# SS2.1 exact 14-field closed key set.  Missing keys and None are strictly
+# distinct; extra keys are always rejected (write-side BLOCKED, G10 ST5).
+RECORD_HEADER_FIELDS: tuple[str, ...] = (
+    "record_provenance_kind",
+    "origin_command_id",
+    "origin_approval_ref",
+    "origin_cmd_applied_at",
+    "last_change_command_id",
+    "last_change_approval_ref",
+    "last_change_cmd_applied_at",
+    "cmd_applied_at",
+    "baseline_source_ref",
+    "baseline_source_digest",
+    "initialization_manifest_ref",
+    "record_source",
+    "is_cmd_effective",
+    "is_confirmed",
+)
+RECORD_HEADER_FIELD_SET = frozenset(RECORD_HEADER_FIELDS)
+FORBIDDEN_PAYLOAD_HEADER_KEYS = (
+    RECORD_HEADER_FIELD_SET | frozenset({"record_header"})
+)
+
+# SS2.1.1 closed eight-value allowed set for CMD formal records/events.
+FORMAL_RECORD_SOURCES = frozenset({
+    "CMD_IDENTITY",
+    "CMD_SCOPE",
+    "CMD_ROLE",
+    "CMD_ROLE_CHANGE",
+    "CMD_POOL",
+    "CMD_FADE_CONFIRMATION",
+    "CMD_LIVE_EXIT",
+    "CMD_FORMAL_ANNOTATION",
+})
+
+# SS2.1.1 exact one-to-one binding per formal record/event kind.
+RECORD_SOURCE_BY_OBJECT_KIND: dict[str, str] = {
+    "REGISTRY_RECORD": "CMD_IDENTITY",
+    "SCOPE_RECORD": "CMD_SCOPE",
+    "ROLE_TENURE": "CMD_ROLE",
+    "ROLE_CHANGE_EVENT": "CMD_ROLE_CHANGE",
+    "POOL_QUALIFICATION_RECORD": "CMD_POOL",
+    "POOL_EXIT_EVENT": "CMD_POOL",
+    "FADE_CONFIRMATION_EVENT": "CMD_FADE_CONFIRMATION",
+    "LIVE_EXIT_EVENT": "CMD_LIVE_EXIT",
+    "MAINLINE_ANNOTATION": "CMD_FORMAL_ANNOTATION",
+}
+
+# SS2.11.1 INTERMEDIATE_STATE_REGISTRATION reuses its triggering domain's
+# record_source without expanding the SS2.1.1 eight-value set.
+INTERMEDIATE_STATE_RECORD_SOURCE_BY_STATE_KIND: dict[str, str] = {
+    "FADE_CONFIRMED_NOT_EXITED": "CMD_FADE_CONFIRMATION",
+    "LIVE_EXITED_POOL_PENDING": "CMD_LIVE_EXIT",
+    "SCOPE_CHANGED_ROLE_POOL_PENDING": "CMD_SCOPE",
+}
+
+# SS2.1.1 per-domain allowed record_source set (CMD seven formal domains).
+ALLOWED_RECORD_SOURCES_BY_DOMAIN: dict[str, frozenset[str]] = {
+    "REGISTRY_LIVE_IDENTITY": frozenset({"CMD_IDENTITY"}),
+    "LIVE_SCOPE": frozenset({"CMD_SCOPE"}),
+    "PRIOR_ROLE_T_MINUS_1": frozenset({"CMD_ROLE"}),
+    "SAME_DAY_ROLE_AS_OF_T": frozenset({"CMD_ROLE", "CMD_ROLE_CHANGE"}),
+    "ACTIVE_POOL_T_MINUS_1": frozenset({"CMD_POOL"}),
+    "FORMAL_FADE_CMD": frozenset({"CMD_FADE_CONFIRMATION", "CMD_LIVE_EXIT"}),
+    "FORMAL_ANNOTATION": frozenset({"CMD_FORMAL_ANNOTATION"}),
+}
+
+# SS2.1.1 M12 forbidden set (11 literals, verbatim incl. TMP_MEMORY).
+M12_FORBIDDEN_RECORD_SOURCES = frozenset({
+    "LEGACY_CSV",
+    "OLD_REPORT",
+    "UNCONFIRMED_DRAFT",
+    "UNCONFIRMED_NOMINATED",
+    "M10_UNCONFIRMED_CANDIDATE",
+    "M09_FADE_CANDIDATE",
+    "M09_R1",
+    "M09_R2",
+    "CW_OPINION",
+    "AI_OPINION",
+    "TMP_MEMORY",
+})
+
+# SS2.1.1 M10 additional forbidden literals (5 literals, verbatim).
+M10_ADDITIONAL_FORBIDDEN_RECORD_SOURCES = frozenset({
+    "CSV",
+    "LEGACY_REPORT",
+    "NOMINATED",
+    "M4E_SCORE",
+    "JIUYAN_RAW35",
+})
+
+# Full 16-value forbidden set; no aliases, no auto-conversion.
+FORBIDDEN_CMD_RECORD_SOURCES = (
+    M12_FORBIDDEN_RECORD_SOURCES | M10_ADDITIONAL_FORBIDDEN_RECORD_SOURCES
+)
+
+# SS2.5-SS2.10 / SS2.11.1 / SS2.13.1 closed business key sets (excluding
+# the 14-field UnifiedFormalRecordHeader) for all ten EFFECT_OBJECT_KINDS.
+FORMAL_OBJECT_BODY_KEYS: dict[str, frozenset[str]] = {
+    "REGISTRY_RECORD": frozenset({
+        "mainline_id", "canonical_subject_key",
+        "identity_cycle_id", "identity_status", "is_live",
+        "valid_from", "valid_to", "current_scope_version",
+    }),
+    "SCOPE_RECORD": frozenset({
+        "mainline_id", "identity_cycle_id", "scope_version",
+        "member_root_ids", "member_stock_ids",
+        "scope_members_verified", "member_overrides",
+        "source_asset_ref", "source_version_ref",
+        "source_digest", "source_as_of", "source_cutoff_at",
+        "root_member_mapping_ref", "valid_from", "valid_to",
+    }),
+    "FADE_CONFIRMATION_EVENT": frozenset({
+        "fade_event_id", "mainline_id", "identity_cycle_id",
+        "business_effective_date", "candidate_asset_ref",
+        "candidate_version_ref", "candidate_digest",
+        "candidate_live_snapshot_version",
+        "candidate_scope_version", "evidence_refs",
+    }),
+    "LIVE_EXIT_EVENT": frozenset({
+        "live_exit_event_id", "mainline_id",
+        "identity_cycle_id", "business_effective_date",
+        "exit_basis_kind", "related_fade_event_ref",
+        "evidence_refs",
+    }),
+    "MAINLINE_ANNOTATION": frozenset({
+        "annotation_id", "mainline_id", "identity_cycle_id",
+        "annotation_kind", "business_effective_date",
+        "evidence_refs", "proposal_ref", "proposal_digest",
+    }),
+    "ROLE_TENURE": frozenset({
+        "role_record_id", "mainline_id", "identity_cycle_id",
+        "role_type", "stock_id", "valid_from", "valid_to",
+        "effective_from", "revoked_or_replaced_trade_date",
+        "revoked_cmd_applied_at", "ended_trade_date",
+        "ended_cmd_applied_at",
+    }),
+    "ROLE_CHANGE_EVENT": frozenset({
+        "role_change_event_id", "change_kind", "mainline_id",
+        "identity_cycle_id", "role_type", "old_stock_id",
+        "new_stock_id", "old_role_record_id",
+        "new_role_record_id", "business_effective_date",
+        "valid_from", "valid_to",
+        "revoked_or_replaced_trade_date",
+        "revoked_cmd_applied_at", "ended_trade_date",
+        "ended_cmd_applied_at", "evidence_refs",
+    }),
+    "POOL_QUALIFICATION_RECORD": frozenset({
+        "qualification_segment_id",
+        "previous_qualification_segment_id", "qualification_key",
+        "entry_trade_date", "admitted_trade_date",
+        "origin_attribution", "related_observation_ref",
+        "scope_version_ref", "identity_cycle_id",
+        "registry_identity_ref", "is_effective",
+    }),
+    "POOL_EXIT_EVENT": frozenset({
+        "pool_exit_event_id", "qualification_segment_id",
+        "qualification_key", "exit_trade_date", "exit_reason",
+        "related_fade_event_ref", "related_live_exit_event_ref",
+        "correction_ref",
+    }),
+    "INTERMEDIATE_STATE_REGISTRATION": frozenset({
+        "intermediate_state_id", "state_kind", "mainline_id",
+        "identity_cycle_id", "environment_binding",
+        "affected_consumer_scopes", "lineage_root_command_ref",
+        "origin_command_ref", "origin_correction_command_ref",
+        "related_event_refs", "release_condition", "created_at",
+        "registration_digest",
+    }),
+}
+
+# The 9 concrete record/event kinds across the six formal record domains
+# that carry the 14-field UnifiedFormalRecordHeader inline in persisted
+# formal records / snapshots (SS2.5-SS2.10).
+HEADER_CARRYING_OBJECT_KINDS = frozenset(RECORD_SOURCE_BY_OBJECT_KIND.keys())
+
+LIFECYCLE_FORMS = frozenset({"DRAFT_FORM", "EFFECTIVE_FORM"})
+
+# SS2.11.1 allowed domain per TypedFormalObject.object_kind.
+OBJECT_KIND_ALLOWED_DOMAINS: dict[str, frozenset[str]] = {
+    "REGISTRY_RECORD": frozenset({"REGISTRY_LIVE_IDENTITY"}),
+    "SCOPE_RECORD": frozenset({"LIVE_SCOPE"}),
+    "FADE_CONFIRMATION_EVENT": frozenset({"FORMAL_FADE_CMD"}),
+    "LIVE_EXIT_EVENT": frozenset({"FORMAL_FADE_CMD"}),
+    "MAINLINE_ANNOTATION": frozenset({"FORMAL_ANNOTATION"}),
+    "ROLE_TENURE": frozenset({"SAME_DAY_ROLE_AS_OF_T"}),
+    "ROLE_CHANGE_EVENT": frozenset({"SAME_DAY_ROLE_AS_OF_T"}),
+    "POOL_QUALIFICATION_RECORD": frozenset({"ACTIVE_POOL_T_MINUS_1"}),
+    "POOL_EXIT_EVENT": frozenset({"ACTIVE_POOL_T_MINUS_1"}),
+    "INTERMEDIATE_STATE_REGISTRATION": frozenset({
+        "FORMAL_FADE_CMD", "REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE",
+    }),
+}
+
+INTERMEDIATE_STATE_DOMAIN_BY_STATE_KIND: dict[str, str] = {
+    "FADE_CONFIRMED_NOT_EXITED": "FORMAL_FADE_CMD",
+    "LIVE_EXITED_POOL_PENDING": "REGISTRY_LIVE_IDENTITY",
+    "SCOPE_CHANGED_ROLE_POOL_PENDING": "LIVE_SCOPE",
+}
+
+# SS2.11.1 required non-null primary identifier field in EFFECTIVE_FORM.
+_EFFECTIVE_REQUIRED_ID_FIELD: dict[str, str] = {
+    "REGISTRY_RECORD": "mainline_id",
+    "SCOPE_RECORD": "scope_version",
+    "FADE_CONFIRMATION_EVENT": "fade_event_id",
+    "LIVE_EXIT_EVENT": "live_exit_event_id",
+    "MAINLINE_ANNOTATION": "annotation_id",
+    "ROLE_TENURE": "role_record_id",
+    "ROLE_CHANGE_EVENT": "role_change_event_id",
+    "POOL_QUALIFICATION_RECORD": "qualification_segment_id",
+    "POOL_EXIT_EVENT": "pool_exit_event_id",
+    "INTERMEDIATE_STATE_REGISTRATION": "intermediate_state_id",
+}
+
+
+def _require_nonblank_str(value: Any, field_name: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise CmdContractError(
+            f"SS2.1:{field_name} must be a non-empty non-blank str, "
+            f"got {value!r}")
+    return value
+
+
+def _require_aware_datetime(value: Any, field_name: str) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None or \
+            value.utcoffset() is None:
+        raise CmdContractError(
+            f"SS2.1:{field_name} must be a timezone-aware datetime, "
+            f"got {value!r}")
+    return value
+
+
+def _parse_aware_datetime_value(value: Any, field_name: str) -> datetime:
+    if type(value) is datetime:
+        return _require_aware_datetime(value, field_name)
+    if type(value) is str and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            raise CmdContractError(
+                f"SS2.1:{field_name} is not a valid ISO-8601 datetime: "
+                f"{value!r}") from None
+        return _require_aware_datetime(parsed, field_name)
+    raise CmdContractError(
+        f"SS2.1:{field_name} must be a timezone-aware datetime or ISO "
+        f"string, got {value!r}")
+
+
+def validate_record_source(record_source: Any, *,
+                           object_kind: str | None = None,
+                           domain: str | SnapshotDomain | None = None,
+                           state_kind: str | None = None) -> str:
+    """SS2.1.1 strict record_source validation (no aliases, no conversion).
+
+    Checks, in order:
+    1. Exact ``str`` type (no strip / case folding / alias mapping).
+    2. Explicit rejection of the 16-value forbidden set (M12 11 incl.
+       TMP_MEMORY + M10 5 additional).
+    3. Membership in the eight-value closed allowed set.
+    4. Exact per-object-kind binding (and state_kind for intermediate
+       states) and per-domain binding when supplied.
+    """
+    if type(record_source) is not str:
+        raise CmdContractError(
+            f"SS2.1.1:record_source must be a str, got "
+            f"{type(record_source).__name__}")
+    if record_source in FORBIDDEN_CMD_RECORD_SOURCES:
+        raise CmdContractError(
+            f"SS2.1.1:record_source={record_source!r} is in the explicit "
+            "forbidden set (M12/M10); zero aliases, zero auto-conversion")
+    if record_source not in FORMAL_RECORD_SOURCES:
+        raise CmdContractError(
+            f"SS2.1.1:record_source={record_source!r} outside the closed "
+            f"eight-value allowed set {sorted(FORMAL_RECORD_SOURCES)}")
+    if object_kind is not None:
+        if object_kind == "INTERMEDIATE_STATE_REGISTRATION":
+            if state_kind is not None:
+                expected_is = INTERMEDIATE_STATE_RECORD_SOURCE_BY_STATE_KIND.get(
+                    state_kind)
+                if expected_is is None:
+                    raise CmdContractError(
+                        f"SS2.11.1:unknown intermediate state_kind "
+                        f"{state_kind!r}")
+                if record_source != expected_is:
+                    raise CmdContractError(
+                        f"SS2.11.1:INTERMEDIATE_STATE_REGISTRATION("
+                        f"{state_kind}) requires record_source="
+                        f"{expected_is!r}, got {record_source!r}")
+            elif record_source not in frozenset(
+                    INTERMEDIATE_STATE_RECORD_SOURCE_BY_STATE_KIND.values()):
+                raise CmdContractError(
+                    f"SS2.11.1:INTERMEDIATE_STATE_REGISTRATION cannot "
+                    f"carry record_source={record_source!r}")
+        else:
+            expected = RECORD_SOURCE_BY_OBJECT_KIND.get(object_kind)
+            if expected is None:
+                raise CmdContractError(
+                    f"SS2.1.1:unknown object_kind {object_kind!r}")
+            if record_source != expected:
+                raise CmdContractError(
+                    f"SS2.1.1:{object_kind} uniquely binds record_source="
+                    f"{expected!r}, got {record_source!r}")
+    if domain is not None:
+        dom_str = _domain_value(domain)
+        if object_kind == "INTERMEDIATE_STATE_REGISTRATION":
+            if state_kind is not None:
+                exp_dom = INTERMEDIATE_STATE_DOMAIN_BY_STATE_KIND.get(
+                    state_kind)
+                if dom_str != exp_dom:
+                    raise CmdContractError(
+                        f"SS2.11.1:INTERMEDIATE_STATE_REGISTRATION("
+                        f"{state_kind}) requires domain={exp_dom!r}, got "
+                        f"{dom_str!r}")
+            elif dom_str not in OBJECT_KIND_ALLOWED_DOMAINS[
+                    "INTERMEDIATE_STATE_REGISTRATION"]:
+                raise CmdContractError(
+                    f"SS2.11.1:INTERMEDIATE_STATE_REGISTRATION cannot use "
+                    f"domain={dom_str!r}")
+        else:
+            allowed_dom = ALLOWED_RECORD_SOURCES_BY_DOMAIN.get(dom_str)
+            if allowed_dom is None:
+                raise CmdContractError(
+                    f"SS2.1.1:domain {dom_str!r} is not one of the seven CMD "
+                    "formal domains")
+            if record_source not in allowed_dom:
+                raise CmdContractError(
+                    f"SS2.1.1:domain {dom_str} allows record_source in "
+                    f"{sorted(allowed_dom)}, got {record_source!r}")
+    return record_source
+
+
+def assert_payload_forbids_record_header(payload: Any,
+                                         *, _path: str = "typed_payload"
+                                         ) -> None:
+    """SS2.1 hard rule: command payloads must NEVER self-fill any of the
+    14 UnifiedFormalRecordHeader fields or a ``record_header`` key.
+
+    Recursively inspects mappings and pair-sequences / containers inside
+    ``typed_payload``; any hit raises CmdContractError (write-side BLOCKED).
+    """
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            if type(key) is str and key in FORBIDDEN_PAYLOAD_HEADER_KEYS:
+                raise CmdContractError(
+                    f"SS2.1:command payload must not self-fill record "
+                    f"header field {key!r} at {_path}; the CMD write port "
+                    "generates UnifiedFormalRecordHeader exclusively")
+            assert_payload_forbids_record_header(
+                value, _path=f"{_path}.{key}")
+    elif isinstance(payload, (tuple, list)):
+        for idx, item in enumerate(payload):
+            if (isinstance(item, (tuple, list)) and len(item) == 2
+                    and type(item[0]) is str
+                    and item[0] in FORBIDDEN_PAYLOAD_HEADER_KEYS):
+                raise CmdContractError(
+                    f"SS2.1:command payload must not self-fill record "
+                    f"header field {item[0]!r} at {_path}[{idx}]; the "
+                    "CMD write port generates UnifiedFormalRecordHeader "
+                    "exclusively")
+            if isinstance(item, (Mapping, tuple, list)):
+                assert_payload_forbids_record_header(
+                    item, _path=f"{_path}[{idx}]")
+
+
+@dataclass(frozen=True)
+class UnifiedFormalRecordHeader:
+    """SS2.1 14-field closed-key formal record header.
+
+    Strict two-way fractal discriminated by ``record_provenance_kind``:
+    * ``CMD``: origin triple + last_change triple + ``cmd_applied_at ==
+      last_change_cmd_applied_at`` all non-null (aware datetimes,
+      ``origin_cmd_applied_at <= last_change_cmd_applied_at``), baseline
+      triple all ``None``, ``is_cmd_effective is True``,
+      ``is_confirmed is True``.
+    * ``INITIALIZATION_BASELINE``: all seven CMD fields ``None``,
+      baseline triple all non-null (64-hex lowercase digest),
+      ``is_cmd_effective is None``, ``is_confirmed is True``.
+    """
+
+    record_provenance_kind: str
+    origin_command_id: str | None
+    origin_approval_ref: str | None
+    origin_cmd_applied_at: datetime | None
+    last_change_command_id: str | None
+    last_change_approval_ref: str | None
+    last_change_cmd_applied_at: datetime | None
+    cmd_applied_at: datetime | None
+    baseline_source_ref: str | None
+    baseline_source_digest: str | None
+    initialization_manifest_ref: str | None
+    record_source: str
+    is_cmd_effective: bool | None
+    is_confirmed: bool
+
+    _canonical_keys = RECORD_HEADER_FIELDS
+
+    def __post_init__(self) -> None:
+        _closed(self.record_provenance_kind, RECORD_PROVENANCE_KINDS,
+                "record_provenance_kind")
+        validate_record_source(self.record_source)
+        if type(self.is_confirmed) is not bool or self.is_confirmed is not True:
+            raise CmdContractError(
+                "SS2.1:is_confirmed must be exact bool True, got "
+                f"{self.is_confirmed!r}")
+        if self.record_provenance_kind == "CMD":
+            _require_nonblank_str(self.origin_command_id, "origin_command_id")
+            _require_nonblank_str(
+                self.origin_approval_ref, "origin_approval_ref")
+            origin_at = _require_aware_datetime(
+                self.origin_cmd_applied_at, "origin_cmd_applied_at")
+            _require_nonblank_str(
+                self.last_change_command_id, "last_change_command_id")
+            _require_nonblank_str(
+                self.last_change_approval_ref, "last_change_approval_ref")
+            last_at = _require_aware_datetime(
+                self.last_change_cmd_applied_at, "last_change_cmd_applied_at")
+            compat_at = _require_aware_datetime(
+                self.cmd_applied_at, "cmd_applied_at")
+            if origin_at > last_at:
+                raise CmdContractError(
+                    "SS2.1:CMD header requires origin_cmd_applied_at <= "
+                    "last_change_cmd_applied_at")
+            if compat_at != last_at:
+                raise CmdContractError(
+                    "SS2.1:CMD header requires exact equality "
+                    "cmd_applied_at == last_change_cmd_applied_at")
+            for bfield in ("baseline_source_ref", "baseline_source_digest",
+                           "initialization_manifest_ref"):
+                if getattr(self, bfield) is not None:
+                    raise CmdContractError(
+                        f"SS2.1:CMD fractal requires {bfield} is None, "
+                        f"got {getattr(self, bfield)!r}")
+            if type(self.is_cmd_effective) is not bool or \
+                    self.is_cmd_effective is not True:
+                raise CmdContractError(
+                    "SS2.1:CMD fractal requires is_cmd_effective is exact "
+                    f"bool True, got {self.is_cmd_effective!r}")
+        else:
+            # INITIALIZATION_BASELINE fractal
+            for cfield in ("origin_command_id", "origin_approval_ref",
+                           "origin_cmd_applied_at", "last_change_command_id",
+                           "last_change_approval_ref",
+                           "last_change_cmd_applied_at", "cmd_applied_at"):
+                if getattr(self, cfield) is not None:
+                    raise CmdContractError(
+                        f"SS2.1:INITIALIZATION_BASELINE fractal requires "
+                        f"{cfield} is None, got {getattr(self, cfield)!r}")
+            _require_nonblank_str(
+                self.baseline_source_ref, "baseline_source_ref")
+            require_sha256_hex(
+                self.baseline_source_digest, "baseline_source_digest")
+            _require_nonblank_str(
+                self.initialization_manifest_ref,
+                "initialization_manifest_ref")
+            if self.is_cmd_effective is not None:
+                raise CmdContractError(
+                    "SS2.1:INITIALIZATION_BASELINE fractal requires "
+                    f"is_cmd_effective is None, got "
+                    f"{self.is_cmd_effective!r}")
+
+    def as_fields(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in RECORD_HEADER_FIELDS}
+
+    def to_json_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k in RECORD_HEADER_FIELDS:
+            v = getattr(self, k)
+            out[k] = v.isoformat() if type(v) is datetime else v
+        return out
+
+    def validate_temporal_chain(
+        self, *,
+        ledger_as_of: datetime,
+        cutoff_at: datetime,
+        req_cutoff_at: datetime | None = None,
+        domain: str | SnapshotDomain | None = None,
+        trade_date: date | None = None,
+        valid_from: date | None = None,
+    ) -> None:
+        """SS2.1 / SS9.11 G10 temporal chain validation."""
+        la = _require_aware_datetime(ledger_as_of, "ledger_as_of")
+        ca = _require_aware_datetime(cutoff_at, "cutoff_at")
+        if la > ca:
+            raise CmdContractError(
+                "SS9.11 G10:ledger_as_of must be <= cutoff_at")
+        if req_cutoff_at is not None:
+            rca = _require_aware_datetime(req_cutoff_at, "req_cutoff_at")
+            if ca > rca:
+                raise CmdContractError(
+                    "SS9.11 G10:cutoff_at must be <= req.context.cutoff_at")
+        dom_str = _domain_value(domain) if domain is not None else None
+        if self.record_provenance_kind == "CMD":
+            assert self.origin_cmd_applied_at is not None
+            assert self.last_change_cmd_applied_at is not None
+            assert self.cmd_applied_at is not None
+            if not (self.origin_cmd_applied_at
+                    <= self.last_change_cmd_applied_at
+                    == self.cmd_applied_at <= la <= ca):
+                raise CmdContractError(
+                    "SS9.11 G10:CMD temporal chain violated: "
+                    "origin_cmd_applied_at <= last_change_cmd_applied_at "
+                    "== cmd_applied_at <= ledger_as_of <= cutoff_at")
+            if dom_str in ("PRIOR_ROLE_T_MINUS_1", "ACTIVE_POOL_T_MINUS_1") \
+                    and trade_date is not None:
+                origin_d = self.origin_cmd_applied_at.astimezone(_UTC8).date()
+                last_d = self.last_change_cmd_applied_at.astimezone(
+                    _UTC8).date()
+                if origin_d >= trade_date:
+                    raise CmdContractError(
+                        "SS9.11 G10:T-1 domain origin_cmd_applied_at UTC+8 "
+                        f"date {origin_d} must be < trade_date {trade_date}")
+                if last_d >= trade_date:
+                    raise CmdContractError(
+                        "SS9.11 G10:T-1 domain last_change_cmd_applied_at "
+                        f"UTC+8 date {last_d} must be < trade_date "
+                        f"{trade_date}")
+        else:
+            if valid_from is not None:
+                la_date = la.astimezone(_UTC8).date()
+                if valid_from > la_date:
+                    raise CmdContractError(
+                        "SS9.11 G10:INITIALIZATION_BASELINE valid_from "
+                        f"{valid_from} must be <= local_date_utc8("
+                        f"ledger_as_of) {la_date}")
+
+    @classmethod
+    def for_cmd(
+        cls, *,
+        origin_command_id: str,
+        origin_approval_ref: str,
+        origin_cmd_applied_at: datetime,
+        last_change_command_id: str,
+        last_change_approval_ref: str,
+        last_change_cmd_applied_at: datetime,
+        record_source: str,
+        cmd_applied_at: datetime | None = None,
+        is_cmd_effective: bool = True,
+        is_confirmed: bool = True,
+        object_kind: str | None = None,
+        domain: str | SnapshotDomain | None = None,
+        state_kind: str | None = None,
+    ) -> "UnifiedFormalRecordHeader":
+        validate_record_source(
+            record_source, object_kind=object_kind, domain=domain,
+            state_kind=state_kind)
+        compat = (last_change_cmd_applied_at
+                  if cmd_applied_at is None else cmd_applied_at)
+        return cls(
+            record_provenance_kind="CMD",
+            origin_command_id=origin_command_id,
+            origin_approval_ref=origin_approval_ref,
+            origin_cmd_applied_at=origin_cmd_applied_at,
+            last_change_command_id=last_change_command_id,
+            last_change_approval_ref=last_change_approval_ref,
+            last_change_cmd_applied_at=last_change_cmd_applied_at,
+            cmd_applied_at=compat,
+            baseline_source_ref=None,
+            baseline_source_digest=None,
+            initialization_manifest_ref=None,
+            record_source=record_source,
+            is_cmd_effective=is_cmd_effective,
+            is_confirmed=is_confirmed,
+        )
+
+    @classmethod
+    def for_baseline(
+        cls, *,
+        baseline_source_ref: str,
+        baseline_source_digest: str,
+        initialization_manifest_ref: str,
+        record_source: str,
+        is_cmd_effective: None = None,
+        is_confirmed: bool = True,
+        object_kind: str | None = None,
+        domain: str | SnapshotDomain | None = None,
+        state_kind: str | None = None,
+    ) -> "UnifiedFormalRecordHeader":
+        validate_record_source(
+            record_source, object_kind=object_kind, domain=domain,
+            state_kind=state_kind)
+        return cls(
+            record_provenance_kind="INITIALIZATION_BASELINE",
+            origin_command_id=None,
+            origin_approval_ref=None,
+            origin_cmd_applied_at=None,
+            last_change_command_id=None,
+            last_change_approval_ref=None,
+            last_change_cmd_applied_at=None,
+            cmd_applied_at=None,
+            baseline_source_ref=baseline_source_ref,
+            baseline_source_digest=baseline_source_digest,
+            initialization_manifest_ref=initialization_manifest_ref,
+            record_source=record_source,
+            is_cmd_effective=is_cmd_effective,
+            is_confirmed=is_confirmed,
+        )
+
+    @classmethod
+    def from_mapping(
+        cls, mapping: Mapping[str, Any], *,
+        object_kind: str | None = None,
+        domain: str | SnapshotDomain | None = None,
+        state_kind: str | None = None,
+    ) -> "UnifiedFormalRecordHeader":
+        if not isinstance(mapping, Mapping):
+            raise CmdContractError(
+                "SS2.1:record header must be a mapping with the exact "
+                "14-field closed key set")
+        keys = set(mapping.keys())
+        if keys != RECORD_HEADER_FIELD_SET:
+            raise CmdContractError(
+                "SS2.1:UnifiedFormalRecordHeader closed 14-field key set "
+                f"mismatch; missing="
+                f"{sorted(RECORD_HEADER_FIELD_SET - keys)} extra="
+                f"{sorted(keys - RECORD_HEADER_FIELD_SET, key=repr)}")
+        validate_record_source(
+            mapping["record_source"], object_kind=object_kind,
+            domain=domain, state_kind=state_kind)
+        prov = mapping["record_provenance_kind"]
+        _closed(prov, RECORD_PROVENANCE_KINDS, "record_provenance_kind")
+
+        def _dt_or_none(field_name: str) -> datetime | None:
+            raw = mapping[field_name]
+            if raw is None:
+                return None
+            return _parse_aware_datetime_value(raw, field_name)
+
+        return cls(
+            record_provenance_kind=prov,
+            origin_command_id=mapping["origin_command_id"],
+            origin_approval_ref=mapping["origin_approval_ref"],
+            origin_cmd_applied_at=_dt_or_none("origin_cmd_applied_at"),
+            last_change_command_id=mapping["last_change_command_id"],
+            last_change_approval_ref=mapping["last_change_approval_ref"],
+            last_change_cmd_applied_at=_dt_or_none(
+                "last_change_cmd_applied_at"),
+            cmd_applied_at=_dt_or_none("cmd_applied_at"),
+            baseline_source_ref=mapping["baseline_source_ref"],
+            baseline_source_digest=mapping["baseline_source_digest"],
+            initialization_manifest_ref=mapping["initialization_manifest_ref"],
+            record_source=mapping["record_source"],
+            is_cmd_effective=mapping["is_cmd_effective"],
+            is_confirmed=mapping["is_confirmed"],
+        )
+
+
+def strip_record_header(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow dict copy of ``record`` without the 14 SS2.1 header
+    fields (SS2.11.1 ``BodyOf`` projection)."""
+    return {
+        k: v for k, v in record.items()
+        if k not in RECORD_HEADER_FIELD_SET
+    }
+
+
+def extract_record_header(
+    record: Mapping[str, Any], *,
+    object_kind: str | None = None,
+    domain: str | SnapshotDomain | None = None,
+    state_kind: str | None = None,
+) -> UnifiedFormalRecordHeader:
+    """Extract and strictly validate the 14-field UnifiedFormalRecordHeader
+    embedded on a formal record mapping."""
+    if not isinstance(record, Mapping):
+        raise CmdContractError("SS2.1:formal record must be a mapping")
+    missing = RECORD_HEADER_FIELD_SET - set(record.keys())
+    if missing:
+        raise CmdContractError(
+            "SS2.1:formal record missing required UnifiedFormalRecordHeader "
+            f"fields: {sorted(missing)}")
+    header_map = {k: record[k] for k in RECORD_HEADER_FIELDS}
+    return UnifiedFormalRecordHeader.from_mapping(
+        header_map, object_kind=object_kind, domain=domain,
+        state_kind=state_kind)
+
+
+@dataclass(frozen=True)
+class TypedFormalObject:
+    """SS2.11.1 TypedFormalObject discriminated union with strict
+    ``lifecycle_form`` fractal:
+
+    * ``DRAFT_FORM``: ``record_header`` MUST be ``None`` (correction/command
+      draft payloads may never carry a record header).
+    * ``EFFECTIVE_FORM``: ``record_header`` MUST be a valid non-null
+      ``UnifiedFormalRecordHeader`` whose ``record_source`` matches
+      ``object_kind`` (or ``state_kind`` for intermediate states), and the
+      object's primary identifier in ``typed_body`` MUST be non-null.
+    """
+
+    object_kind: str
+    lifecycle_form: str
+    domain: str | SnapshotDomain
+    object_key: ObjectKey
+    typed_body: tuple[tuple[str, Any], ...]
+    record_header: UnifiedFormalRecordHeader | None
+
+    _canonical_keys = (
+        "object_kind", "lifecycle_form", "domain", "object_key",
+        "typed_body", "record_header",
+    )
+
+    def __post_init__(self) -> None:
+        _closed(self.object_kind, EFFECT_OBJECT_KINDS, "object_kind")
+        _closed(self.lifecycle_form, LIFECYCLE_FORMS, "lifecycle_form")
+        dom_str = _domain_value(self.domain)
+        allowed_domains = OBJECT_KIND_ALLOWED_DOMAINS[self.object_kind]
+        if dom_str not in allowed_domains:
+            raise CmdContractError(
+                f"SS2.11.1:{self.object_kind} allows domain in "
+                f"{sorted(allowed_domains)}, got {dom_str!r}")
+        if not isinstance(self.object_key, ObjectKey):
+            raise CmdContractError(
+                "SS2.11.1:object_key must be an ObjectKey instance")
+        if _domain_value(self.object_key.domain) != dom_str:
+            raise CmdContractError(
+                f"SS2.11.1:object_key.domain "
+                f"{_domain_value(self.object_key.domain)!r} != domain "
+                f"{dom_str!r}")
+        # Normalise typed_body as closed key set (business keys ONLY,
+        # never carrying any of the 14 UnifiedFormalRecordHeader keys).
+        if isinstance(self.typed_body, Mapping):
+            body_dict = dict(self.typed_body)
+        elif isinstance(self.typed_body, tuple):
+            body_dict = {}
+            for item in self.typed_body:
+                if not isinstance(item, tuple) or len(item) != 2 or \
+                        type(item[0]) is not str:
+                    raise CmdContractError(
+                        "SS2.11.1:typed_body must be a tuple of "
+                        "(field_name, value) pairs")
+                if item[0] in body_dict:
+                    raise CmdContractError(
+                        f"SS2.11.1:duplicate typed_body key {item[0]!r}")
+                body_dict[item[0]] = item[1]
+        else:
+            raise CmdContractError(
+                "SS2.11.1:typed_body must be a tuple of (key, value) pairs "
+                "or mapping")
+        leaked_hdr = set(body_dict.keys()) & FORBIDDEN_PAYLOAD_HEADER_KEYS
+        if leaked_hdr:
+            raise CmdContractError(
+                "SS2.11.1:typed_body must contain business fields only, "
+                f"never record header fields {sorted(leaked_hdr)}")
+        expected_keys = FORMAL_OBJECT_BODY_KEYS[self.object_kind]
+        if set(body_dict.keys()) != expected_keys:
+            raise CmdContractError(
+                f"SS2.11.1:{self.object_kind} typed_body closed key set "
+                f"mismatch; missing="
+                f"{sorted(expected_keys - set(body_dict.keys()))} extra="
+                f"{sorted(set(body_dict.keys()) - expected_keys, key=repr)}")
+        state_kind = None
+        if self.object_kind == "INTERMEDIATE_STATE_REGISTRATION":
+            state_kind = body_dict.get("state_kind")
+            expected_is_dom = INTERMEDIATE_STATE_DOMAIN_BY_STATE_KIND.get(
+                state_kind)
+            if expected_is_dom is None:
+                raise CmdContractError(
+                    f"SS2.11.1:invalid intermediate state_kind "
+                    f"{state_kind!r}")
+            if dom_str != expected_is_dom:
+                raise CmdContractError(
+                    f"SS2.11.1:INTERMEDIATE_STATE_REGISTRATION({state_kind}) "
+                    f"requires domain={expected_is_dom!r}, got {dom_str!r}")
+        if self.lifecycle_form == "DRAFT_FORM":
+            if self.record_header is not None:
+                raise CmdContractError(
+                    "SS2.11.1:TypedFormalObject(DRAFT_FORM) MUST carry "
+                    "record_header=None")
+        else:
+            # EFFECTIVE_FORM
+            if not isinstance(self.record_header, UnifiedFormalRecordHeader):
+                raise CmdContractError(
+                    "SS2.11.1:TypedFormalObject(EFFECTIVE_FORM) requires a "
+                    "non-null UnifiedFormalRecordHeader")
+            validate_record_source(
+                self.record_header.record_source,
+                object_kind=self.object_kind,
+                domain=dom_str,
+                state_kind=state_kind,
+            )
+            id_field = _EFFECTIVE_REQUIRED_ID_FIELD[self.object_kind]
+            id_val = body_dict.get(id_field)
+            if type(id_val) is not str or not id_val.strip():
+                raise CmdContractError(
+                    f"SS2.11.1:TypedFormalObject(EFFECTIVE_FORM) "
+                    f"{self.object_kind} requires non-blank {id_field}, "
+                    f"got {id_val!r}")
+        # Store deterministic canonical tuple form on frozen dataclass.
+        norm_body = tuple(sorted(
+            body_dict.items(), key=lambda kv: kv[0].encode("utf-8")))
+        object.__setattr__(self, "typed_body", norm_body)
+
+    def body_dict(self) -> dict[str, Any]:
+        return dict(self.typed_body)
+
+    def as_fields(self) -> dict[str, Any]:
+        return {
+            "object_kind": self.object_kind,
+            "lifecycle_form": self.lifecycle_form,
+            "domain": self.domain,
+            "object_key": self.object_key,
+            "typed_body": self.typed_body,
+            "record_header": self.record_header,
+        }
+
+    def to_effective_record(self, *, include_record_kind: bool = True
+                            ) -> dict[str, Any]:
+        """Project an EFFECTIVE_FORM object to its flat persisted record dict
+        (business fields + 14-field UnifiedFormalRecordHeader)."""
+        if self.lifecycle_form != "EFFECTIVE_FORM" or \
+                self.record_header is None:
+            raise CmdContractError(
+                "SS2.11.1:only EFFECTIVE_FORM TypedFormalObject can project "
+                "to a persisted effective record")
+        out = dict(self.typed_body)
+        if include_record_kind:
+            out["record_kind"] = self.object_kind
+        if self.object_kind in HEADER_CARRYING_OBJECT_KINDS:
+            out.update(self.record_header.to_json_dict())
+        return out
+
+    @classmethod
+    def from_effective_record(
+        cls, record: Mapping[str, Any], *,
+        object_kind: str,
+        domain: str | SnapshotDomain,
+        object_key: ObjectKey,
+    ) -> "TypedFormalObject":
+        """Reconstruct an EFFECTIVE_FORM TypedFormalObject from a flat
+        persisted record dict carrying the 14-field header."""
+        header = extract_record_header(
+            record, object_kind=object_kind, domain=domain)
+        body = strip_record_header(record)
+        body.pop("record_kind", None)
+        return cls(
+            object_kind=object_kind,
+            lifecycle_form="EFFECTIVE_FORM",
+            domain=domain,
+            object_key=object_key,
+            typed_body=tuple(sorted(
+                body.items(), key=lambda kv: kv[0].encode("utf-8"))),
+            record_header=header,
+        )

@@ -42,8 +42,14 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from core.contracts.cmd import (
+    HEADER_CARRYING_OBJECT_KINDS,
     LOCK_DERIVED_FIELD_ALIASES,
+    RECORD_HEADER_FIELDS,
+    RECORD_HEADER_FIELD_SET,
+    RECORD_SOURCE_BY_OBJECT_KIND,
     CmdContractError,
+    UnifiedFormalRecordHeader,
+    assert_payload_forbids_record_header,
     build_readback_record,
     canonical_encode,
     classify_root_overlap,
@@ -53,8 +59,11 @@ from core.contracts.cmd import (
     derive_spec_derivation,
     digest_of,
     execution_idempotency_key,
+    extract_record_header,
     normalize_effect_specs,
     sha256_hex,
+    strip_record_header,
+    validate_record_source,
     _payload_mapping,
     _spec_norm,
 )
@@ -623,19 +632,12 @@ def _reduce(store, binding_digest: str) -> dict:
         # reduced (baseline records first, then ledger events) --
         # the SS2.2.4 FADE universe and the T-1 companion are
         # computed over ALL identity cycles, not only the selected
-        # current body per mainline; and the ledger row's
-        # cmd_applied_at per role change event -- SS2.9.5 selects
-        # same-day changes by their APPLIED date, which the event
-        # body itself does not carry.
+        # current body per mainline.
+        # Record-header hard gate: the retired ledger-row proxy
+        # maps (record_applied / change_applied_at) are replaced
+        # by the real 14-field UnifiedFormalRecordHeader carried
+        # directly on every baseline and command record.
         "registry_versions": [],
-        "change_applied_at": {},
-        # Round-13 residual fix batch 2: per-record origin /
-        # last-change applied stamps (the ledger rows'
-        # cmd_applied_at), keyed by _record_applied_identity --
-        # the SS2.4 rule-3 record-level contains derivation and
-        # the UB-12 PRIOR applied gates read these, never a
-        # domain-wide ledger scan.
-        "record_applied": {},
     }
     # SS2.14: the reduction source is BaselineSource(d) + the domain
     # event ledger.  Baseline records seed the state first (identity,
@@ -896,14 +898,6 @@ def _reduce(store, binding_digest: str) -> dict:
         elif kind == "POOL_EXIT_EVENT":
             _require_reduce_key_str(
                 body, "qualification_segment_id", kind)
-        _applied_identity = _record_applied_identity(kind, body)
-        if _applied_identity is not None:
-            _stamp = row["cmd_applied_at"]
-            _previous = state["record_applied"].get(
-                _applied_identity)
-            state["record_applied"][_applied_identity] = (
-                (_previous[0], _stamp) if _previous is not None
-                else (_stamp, _stamp))
         if kind == "REGISTRY_RECORD":
             state["registry"][body["mainline_id"]] = body
             state["registry_versions"].append(body)
@@ -923,8 +917,6 @@ def _reduce(store, binding_digest: str) -> dict:
             state["tenure_versions"].append(body)
         elif kind == "ROLE_CHANGE_EVENT":
             state["change_events"].append(body)
-            state["change_applied_at"][
-                body["role_change_event_id"]] = row["cmd_applied_at"]
         elif kind == "POOL_QUALIFICATION_RECORD":
             state["pool_segments"][body["qualification_segment_id"]] = body
         elif kind == "POOL_EXIT_EVENT":
@@ -2283,7 +2275,7 @@ def _plan_exit_live(ctx):
         "related_fade_event_ref": related_fade,
         "evidence_refs": list(_refs(typed, "evidence_refs")),
     }
-    registry_body = dict(state["registry"][mainline_id])
+    registry_body = strip_record_header(state["registry"][mainline_id])
     # SS2.5.1 / SS2.6.1 exit value rules (fix round 5 item 1):
     # the exited Registry body keeps its valid_from, gains
     # valid_to = the exit business date and loses its current
@@ -2292,7 +2284,7 @@ def _plan_exit_live(ctx):
     registry_body["is_live"] = False
     registry_body["valid_to"] = ctx["business_date"]
     registry_body["current_scope_version"] = None
-    scope_body = dict(state["scopes"][mainline_id])
+    scope_body = strip_record_header(state["scopes"][mainline_id])
     scope_body["valid_to"] = ctx["business_date"]
     # SS2.11.1 derivation order (slice-2 fix round item 2):
     # REGISTRY_RECORD, SCOPE_RECORD, LIVE_EXIT_EVENT, then the
@@ -3300,36 +3292,150 @@ def _require_applied_stamp_tuple(identity, stamps):
     return origin_date, last_date
 
 
-def _section_applied_stamps(state, bodies):
-    """The origin / last-change applied stamps of exactly the
-    records a section carries, read from the reduction's
-    per-record applied map; baseline-seeded records have no CMD
-    applied stamps and are absent."""
-    applied = state.get("record_applied") or {}
+def _as_aware_dt(value):
+    """Return an aware datetime from either an aware datetime object or
+    an aware ISO datetime string, else None."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value
+    return _parse_aware_iso(value)
+
+
+def _extract_header_stamps(body, *, identity=None):
+    """Read (origin_date, last_change_date) directly from a record's
+    SS2.1 UnifiedFormalRecordHeader (replacing the retired ledger-row
+    record_applied proxy).
+
+    Returns:
+    * ``None`` when ``record_provenance_kind == "INITIALIZATION_BASELINE"``
+      after strictly verifying the baseline header fractal (all CMD
+      timestamps/ids None, ``is_cmd_effective is None``,
+      ``is_confirmed is True``, baseline triple non-blank).
+    * ``(origin_date_iso, last_change_date_iso)`` when
+      ``record_provenance_kind == "CMD"`` after verifying exact
+      ``is_cmd_effective is True`` (UB-12 item 5), ``is_confirmed is
+      True``, baseline triple None, and both applied timestamps usable
+      aware datetimes with ``origin <= last_change == cmd_applied_at``.
+    """
+    if not isinstance(body, dict):
+        raise Slice2Blocked(
+            "RECORD_HEADER_PROVENANCE_INVALID",
+            f"SS2.1:record {identity} is not a mapping")
+    prov = body.get("record_provenance_kind")
+    if prov == "INITIALIZATION_BASELINE":
+        for cfield in ("origin_command_id", "origin_approval_ref",
+                       "origin_cmd_applied_at", "last_change_command_id",
+                       "last_change_approval_ref",
+                       "last_change_cmd_applied_at", "cmd_applied_at"):
+            if body.get(cfield) is not None:
+                raise Slice2Blocked(
+                    "RECORD_HEADER_FRACTAL_VIOLATION",
+                    f"SS2.1:INITIALIZATION_BASELINE record {identity} "
+                    f"must carry {cfield}=None")
+        if body.get("is_cmd_effective") is not None:
+            raise Slice2Blocked(
+                "RECORD_HEADER_FRACTAL_VIOLATION",
+                f"SS2.1:INITIALIZATION_BASELINE record {identity} "
+                "must carry is_cmd_effective=None")
+        if type(body.get("is_confirmed")) is not bool or \
+                body.get("is_confirmed") is not True:
+            raise Slice2Blocked(
+                "RECORD_HEADER_FRACTAL_VIOLATION",
+                f"SS2.1:INITIALIZATION_BASELINE record {identity} "
+                "must carry is_confirmed=True")
+        for bfield in ("baseline_source_ref", "baseline_source_digest",
+                       "initialization_manifest_ref"):
+            val = body.get(bfield)
+            if type(val) is not str or not val.strip():
+                raise Slice2Blocked(
+                    "RECORD_HEADER_FRACTAL_VIOLATION",
+                    f"SS2.1:INITIALIZATION_BASELINE record {identity} "
+                    f"missing non-blank {bfield}")
+        return None
+    if prov == "CMD":
+        if type(body.get("is_cmd_effective")) is not bool or \
+                body.get("is_cmd_effective") is not True:
+            raise Slice2Blocked(
+                "RECORD_HEADER_IS_CMD_EFFECTIVE_INVALID",
+                f"SS2.1/UB-12:CMD record {identity} must carry exact "
+                f"bool is_cmd_effective=True, got "
+                f"{body.get('is_cmd_effective')!r}")
+        if type(body.get("is_confirmed")) is not bool or \
+                body.get("is_confirmed") is not True:
+            raise Slice2Blocked(
+                "RECORD_HEADER_FRACTAL_VIOLATION",
+                f"SS2.1:CMD record {identity} must carry exact bool "
+                "is_confirmed=True")
+        for bfield in ("baseline_source_ref", "baseline_source_digest",
+                       "initialization_manifest_ref"):
+            if body.get(bfield) is not None:
+                raise Slice2Blocked(
+                    "RECORD_HEADER_FRACTAL_VIOLATION",
+                    f"SS2.1:CMD record {identity} must carry {bfield}=None")
+        origin_raw = body.get("origin_cmd_applied_at")
+        last_raw = body.get("last_change_cmd_applied_at")
+        compat_raw = body.get("cmd_applied_at")
+        origin_date, last_date = _require_applied_stamp_tuple(
+            identity, (origin_raw, last_raw))
+        origin_dt = _as_aware_dt(origin_raw)
+        last_dt = _as_aware_dt(last_raw)
+        compat_dt = _as_aware_dt(compat_raw)
+        if origin_dt is None or last_dt is None or compat_dt is None or \
+                origin_dt > last_dt or compat_dt != last_dt:
+            raise Slice2Blocked(
+                "RECORD_APPLIED_STAMP_MALFORMED",
+                f"SS2.1:CMD record {identity} violates origin <= "
+                "last_change == cmd_applied_at")
+        return origin_date, last_date
+    raise Slice2Blocked(
+        "RECORD_HEADER_PROVENANCE_INVALID",
+        f"SS2.1:record {identity} carries invalid or missing "
+        f"record_provenance_kind={prov!r}")
+
+
+def _section_applied_stamps(bodies):
+    """Extract (origin_cmd_applied_at, last_change_cmd_applied_at)
+    directly from the SS2.1 UnifiedFormalRecordHeader on each CMD
+    record in ``bodies``; INITIALIZATION_BASELINE records carry no
+    CMD applied stamps and are absent."""
     out = {}
     for body in bodies:
         identity = _record_applied_identity(
             body.get("record_kind"), body)
-        if identity is not None and identity in applied:
-            # Batch 5: the copied pair is validated as a
-            # whole -- a None-element pair never silently
-            # feeds the SS2.4 rule-3 contains derivation
-            # as "not changed on the trade date".
-            _require_applied_stamp_tuple(
-                identity, applied[identity])
-            out[identity] = applied[identity]
+        if identity is None:
+            continue
+        parsed = _extract_header_stamps(body, identity=identity)
+        if parsed is not None:
+            out[identity] = (
+                body["origin_cmd_applied_at"],
+                body["last_change_cmd_applied_at"],
+            )
     return out
 
 
 def _section_records_changed_on(section, trade_date):
-    """SS2.4 rule 3 (round-13 residual fix batch 2, ruling (a)):
-    a domain contains same-day CMD changes when one of the
-    records IN THE ENVELOPE has its origin or last-change
-    applied stamp on the envelope trade_date -- a record-level
-    derivation over the envelope's own records, never a scan of
-    every ledger event of the domain (an event on a superseded
-    cycle the envelope does not carry changes nothing here)."""
-    stamps = (section or {}).get("record_applied_stamps") or {}
+    """SS2.4 rule 3: a non-T-1 domain contains same-day CMD changes
+    iff at least one CMD-provenance record IN THE ENVELOPE has its
+    header origin_cmd_applied_at or last_change_cmd_applied_at UTC+8
+    local date equal to ``trade_date`` (INITIALIZATION_BASELINE
+    records carry no CMD timestamp and never trigger True)."""
+    if not isinstance(section, dict):
+        return False
+    records = section.get("records")
+    if records is not None:
+        for body in records:
+            if not isinstance(body, dict):
+                continue
+            if body.get("record_provenance_kind") != "CMD":
+                continue
+            origin = body.get("origin_cmd_applied_at")
+            last = body.get("last_change_cmd_applied_at")
+            if _local_date8(origin) == trade_date or \
+                    _local_date8(last) == trade_date:
+                return True
+        return False
+    stamps = section.get("record_applied_stamps") or {}
     return any(
         _local_date8(origin) == trade_date
         or _local_date8(last) == trade_date
@@ -3409,7 +3515,7 @@ def _section_for_domain(state, domain, business_date,
                 "unknown_reasons": {},
                 "section_date": business_date,
                 "record_applied_stamps":
-                    _section_applied_stamps(state, records),
+                    _section_applied_stamps(records),
                 "universe_keys":
                     [(k,) for k in sorted(state["registry"])]}
     if domain == "LIVE_SCOPE":
@@ -3424,7 +3530,7 @@ def _section_for_domain(state, domain, business_date,
                 "unknown_reasons": unknown,
                 "section_date": business_date,
                 "record_applied_stamps":
-                    _section_applied_stamps(state, records),
+                    _section_applied_stamps(records),
                 "universe_keys": [(mid,) for mid in live]}
     if domain == "FORMAL_FADE_CMD":
         versions = state.get("registry_versions")
@@ -3444,7 +3550,7 @@ def _section_for_domain(state, domain, business_date,
                 "unknown_reasons": {},
                 "section_date": business_date,
                 "record_applied_stamps":
-                    _section_applied_stamps(state, records),
+                    _section_applied_stamps(records),
                 "universe_keys": sorted(universe)}
     if domain == "FORMAL_ANNOTATION":
         live_cycles = sorted(
@@ -3460,7 +3566,7 @@ def _section_for_domain(state, domain, business_date,
                 "unknown_reasons": {},
                 "section_date": business_date,
                 "record_applied_stamps":
-                    _section_applied_stamps(state, records),
+                    _section_applied_stamps(records),
                 "universe_keys": live_cycles}
     if domain in _ROLE_DOMAINS:
         if domain == "PRIOR_ROLE_T_MINUS_1":
@@ -3475,37 +3581,19 @@ def _section_for_domain(state, domain, business_date,
             versions = state.get("registry_versions")
             if versions is None:
                 versions = list(state["registry"].values())
-            applied = state.get("record_applied") or {}
-            # UB-12 (round-13 residual fix batch 3,
-            # supplementary group 1): the applied gates read
-            # BOTH ends of a record's ledger life, anchored on
-            # T (business_date) -- a cycle whose ORIGIN was
-            # applied on/after T did not exist for the T-1
-            # reconstruction and never enters the universe; an
-            # origin applied before T (a weekend application
-            # included) does, whatever T-1's own date was.  The
-            # batch-2 form anchored the origin gate on
-            # prev_trade_date and never read last_change at
-            # all, so a weekend-applied origin was mis-killed
-            # and a tenure changed on T entered with its
-            # current body, impersonating its T-1 body.
+            # UB-12 / SS2.1: read provenance, is_cmd_effective and
+            # both applied timestamps directly from each record's
+            # UnifiedFormalRecordHeader (no proxy map).
             slots = set()
             for body in versions:
                 if not _registry_live_on(body, prev_trade_date):
                     continue
-                origin = applied.get(_record_applied_identity(
-                    "REGISTRY_RECORD", body))
-                if origin is not None:
-                    # A PRESENT registry stamp tuple is
-                    # validated as a whole (batch 5): an
-                    # ABSENT tuple stays the baseline-legal
-                    # no-stamp case, but a tuple carrying a
-                    # None element is a malformed ledger
-                    # stamp, never a stamped record.
-                    origin_date, _registry_last_date = \
-                        _require_applied_stamp_tuple(
-                            _record_applied_identity(
-                                "REGISTRY_RECORD", body), origin)
+                reg_stamps = _extract_header_stamps(
+                    body,
+                    identity=_record_applied_identity(
+                        "REGISTRY_RECORD", body))
+                if reg_stamps is not None:
+                    origin_date, _registry_last_date = reg_stamps
                     if origin_date >= business_date:
                         continue
                 slots |= {(body["mainline_id"],
@@ -3518,34 +3606,19 @@ def _section_for_domain(state, domain, business_date,
                 if key not in slots or \
                         body["valid_from"] > prev_trade_date:
                     continue
-                stamps = applied.get(
-                    ("ROLE_TENURE", body["role_record_id"]))
                 _validate_tenure_end_shapes(body)
-                if stamps is None:
-                    # UB-13: a baseline tenure carries no CMD
-                    # applied time; its T-1 presence cannot be
-                    # verified and is never legitimised as
-                    # VERIFIED_PRESENT, nor silently dropped
-                    # into VERIFIED_ABSENT -- the slot is
-                    # UNKNOWN.  The reason code is the FROZEN
-                    # literal of SS2.9.5 (g) (design L340 /
-                    # L5630; contract L196 / L208), restored by
-                    # round-13 residual fix batch 4 item 2 --
-                    # never a self-chosen code.
+                tenure_stamps = _extract_header_stamps(
+                    body,
+                    identity=("ROLE_TENURE", body["role_record_id"]))
+                if tenure_stamps is None:
+                    # UB-13: INITIALIZATION_BASELINE tenure carries
+                    # origin_cmd_applied_at=None and
+                    # is_cmd_effective=None; its T-1 slot is UNKNOWN
+                    # with the frozen code BASELINE_CMD_TIME_UNAVAILABLE.
                     unknown_reasons[key] = \
                         "BASELINE_CMD_TIME_UNAVAILABLE"
                     continue
-                # A present stamp tuple is validated as a
-                # whole (batch 5): a None element refuses
-                # like a garbage stamp -- the batch-4
-                # per-element None exemption let (None,
-                # None) / (None, stamp) / (stamp, None)
-                # tenures enter as VERIFIED_PRESENT,
-                # bypassing the UB-13 UNKNOWN above.
-                origin_date, last_date = \
-                    _require_applied_stamp_tuple(
-                        ("ROLE_TENURE", body["role_record_id"]),
-                        stamps)
+                origin_date, last_date = tenure_stamps
                 if origin_date >= business_date:
                     # Created on/after T (e.g. a backdated
                     # appointment applied today): not a T-1
@@ -3642,72 +3715,34 @@ def _section_for_domain(state, domain, business_date,
                  for body in state["registry"].values()
                  if body["is_live"] is True
                  for role in _ROLE_DOMAIN_SLOTS}
-        applied_map = state.get("change_applied_at") or {}
-        # SS2.9.5 (round-13 residual R4, completed by fix batch
-        # 2 ruling (a)): same-day changes are selected by their
-        # APPLIED day, never by business_effective_date -- the
-        # set is every CMD_ROLE_CHANGE applied in this production
-        # cycle, including business-date-backdated events.  The
-        # anchor is the producing transaction's own applied local
-        # date (as_of_date), which IS the envelope trade_date
-        # under SS2.3.1; the tenure split anchors on the same
-        # date, so a backdated end applied today is historical
-        # in the envelope its own application produces instead
-        # of dying as NOT_YET_EFFECTIVE against the business
-        # date.  An event whose ledger row carries no applied
-        # stamp fails closed -- the business-date comparison
-        # is abolished (fix batch 2): every real ledger row carries
-        # cmd_applied_at, so a missing stamp is a broken
-        # reduction input, never a licence to guess by business
-        # date.
+        # SS2.9.5 / SS2.1: same-day CMD_ROLE_CHANGE events are
+        # selected strictly by their own UnifiedFormalRecordHeader
+        # last_change_cmd_applied_at (== cmd_applied_at) UTC+8 local
+        # date against anchor (no retired ledger-row proxy map).
         anchor = as_of_date or business_date
-        # Round-13 residual fix batch 3 (supplementary group
-        # 2, corrected ruling): the tenure split below anchors
-        # BOTH legs of the conjunctive end test on this anchor
-        # -- section_valid_date is abolished as a second
-        # anchor and is returned equal to the anchor.  The
-        # split-anchor form (valid leg on business_date)
-        # admitted a future-business-date end into today's
-        # envelope, violating TM-03; such a command is BLOCKED
-        # at the write-set entry, and its future-dated tenure
-        # is refused here as NOT_YET_EFFECTIVE.
         changes = []
         for body in state["change_events"]:
-            stamp = applied_map.get(body["role_change_event_id"])
+            stamp = body.get("last_change_cmd_applied_at")
             if stamp is None:
                 raise Slice2Blocked(
                     "SAME_DAY_CHANGE_APPLIED_STAMP_MISSING",
                     "SS2.9.5:role change event "
                     f"{body['role_change_event_id']} carries no "
-                    "ledger applied stamp; same-day selection is "
-                    "by applied date only and fails closed, never "
-                    "by a business-date comparison")
+                    "record-header last_change_cmd_applied_at; "
+                    "same-day selection is by applied date only and "
+                    "fails closed, never by a business-date "
+                    "comparison")
             stamp_date = _local_date8(stamp)
             if stamp_date is None:
-                # Round-13 residual fix batch 6 (Mira
-                # 7884096217 item 1): a PRESENT but unusable
-                # stamp is not an absent stamp -- the batch-5
-                # form let _local_date8's None fall through to
-                # the != anchor comparison, so a garbage /
-                # naive / integer / date-object / empty /
-                # bytes stamp silently dropped the event from
-                # the same-day set with no code at all, while
-                # the absent stamp beside it failed closed.
-                # Present-but-unusable refuses with the
-                # SELF-CHOSEN malformed code (Mira offered the
-                # missing code or a declared self-chosen
-                # malformed code; the missing code keeps its
-                # exact no-stamp meaning).
                 raise Slice2Blocked(
                     "SAME_DAY_CHANGE_APPLIED_STAMP_MALFORMED",
                     "SS2.9.5:role change event "
                     f"{body['role_change_event_id']} carries "
-                    f"the ledger applied stamp {stamp!r}, "
+                    f"last_change_cmd_applied_at {stamp!r}, "
                     "which is not a usable aware timestamp; "
                     "same-day selection fails closed on a "
                     "malformed stamp, never by silently "
-                    "excluding the event (round-13 residual "
-                    "fix batch 6; the code is SELF-CHOSEN)")
+                    "excluding the event")
             if stamp_date == anchor:
                 changes.append(body)
         changes.sort(key=lambda b: b["role_change_event_id"])
@@ -3917,7 +3952,8 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
                                 is_verified_legal_empty,
                                 diagnostics=None, cutoff_at=None,
                                 section_date=None,
-                                section_valid_date=None):
+                                section_valid_date=None,
+                                trade_date=None):
     """SS2.2.3 write-side structural validation (S2-01), with the
     G09/G10 guard discipline: any structural violation raises
     before the envelope is persisted, so the whole transaction
@@ -4184,40 +4220,49 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
             refuse(f"{what} carry a body whose object key "
                    "fields are missing or malformed")
 
-    # SS2.1 / SS2.3.4 closed key sets + SS2.2.3 C8 (Codex
-    # round-2 R2-01 item 2; round-13 fix batch 7): every body
-    # the write side is about to persist -- current records,
+    # SS2.1 / SS2.1.1 / SS2.3.4 closed key sets + 14-field
+    # UnifiedFormalRecordHeader + SS2.2.3 C8: every body the
+    # write side is about to persist -- current records,
     # historical records and same-day role changes alike --
-    # must carry EXACTLY the closed business key set of its
-    # record kind.  The pre-fix validator checked only the
-    # record_kind and the extractable object key, so a body
-    # with a malformed interior (a surplus legacy field, a
-    # missing design field) passed into a VERIFIED envelope;
-    # the full-body obligation lives on this write side (the
-    # G10 full form is a read gate and does not substitute for
-    # it).  The record-header fields are not part of the sets
-    # today (the pending Owner-ruling item of R2-01).
+    # must carry EXACTLY its closed business key set PLUS the
+    # 14-field UnifiedFormalRecordHeader PLUS record_kind, and
+    # pass full fractal header, record_source and temporal-chain
+    # validation before persistence.
+    _trade_date_obj = _iso_date_or_none(trade_date) \
+        if trade_date is not None else None
     for _body in list(records) + list(historical_records) + \
             list(same_day_role_changes):
         if not isinstance(_body, dict):
             continue
-        _closed = _SECTION_RECORD_BODY_KEYS.get(
-            _body.get("record_kind"))
+        _kind = _body.get("record_kind")
+        _closed = _SECTION_RECORD_BODY_KEYS.get(_kind)
         if _closed is None:
             refuse(
-                f"a snapshot body of kind "
-                f"{_body.get('record_kind')!r} has no "
+                f"a snapshot body of kind {_kind!r} has no "
                 "registered SS2.3.4 closed key set; the write "
                 "side fails closed (C8)")
-        elif set(_body) != _closed | {"record_kind"}:
+        _expected_full = _closed | RECORD_HEADER_FIELD_SET | {"record_kind"}
+        if set(_body) != _expected_full:
             refuse(
-                f"a snapshot {_body.get('record_kind')} body "
-                f"key set {sorted(_body)} does not equal the "
-                f"SS2.3.4 closed set "
-                f"{sorted(_closed | {'record_kind'})}; a "
-                "non-full-form body is refused at the write "
-                "side, never carried into a VERIFIED envelope "
+                f"a snapshot {_kind} body key set "
+                f"{sorted(_body, key=repr)} does not equal the "
+                f"SS2.1/SS2.3.4 closed set "
+                f"{sorted(_expected_full)}; missing="
+                f"{sorted(_expected_full - set(_body))} extra="
+                f"{sorted(set(_body) - _expected_full, key=repr)} "
                 "(SS2.2.3 C8)")
+        try:
+            _hdr = extract_record_header(
+                _body, object_kind=_kind, domain=domain)
+            if cutoff_moment is not None:
+                _hdr.validate_temporal_chain(
+                    ledger_as_of=cutoff_moment,
+                    cutoff_at=cutoff_moment,
+                    domain=domain,
+                    trade_date=_trade_date_obj,
+                )
+        except CmdContractError as _exc:
+            refuse(f"{_kind} UnifiedFormalRecordHeader violation: {_exc}")
 
     by_key = {}
     for body in records:
@@ -5101,7 +5146,8 @@ def _produce_snapshot(store, binding, *, domain, records, trade_date,
         diagnostics=diagnostics,
         cutoff_at=ledger_as_of.isoformat(),
         section_date=section.get("section_date"),
-        section_valid_date=section.get("section_valid_date"))
+        section_valid_date=section.get("section_valid_date"),
+        trade_date=trade_date)
     companion_refs = [dict(r) for r in companion_refs]
     change_refs = sorted(
         b["role_change_event_id"] for b in same_day_role_changes)
@@ -5523,13 +5569,114 @@ def apply_write_set(service, *, draft, approval, executor) -> dict:
         raise
 
 
+def _attach_cmd_record_header(event_kind, domain, body, *, state,
+                              command_id, approval_ref, cmd_applied_at,
+                              mutation):
+    """SS2.1 / SS2.1.1 write-port generation of the 14-field
+    UnifiedFormalRecordHeader (CMD fractal) for every formal record /
+    event emitted by a command transaction.
+
+    On UPDATE of a prior CMD-provenance record, ``origin_command_id``,
+    ``origin_approval_ref`` and ``origin_cmd_applied_at`` are preserved
+    verbatim (SS2.1: never overwritten on subsequent updates); on CREATE
+    or first CMD mutation of an INITIALIZATION_BASELINE record (pending
+    ruling RH-REG-01), origin equals the applying command.
+    """
+    if event_kind not in HEADER_CARRYING_OBJECT_KINDS:
+        return body
+    origin_cmd = command_id
+    origin_app = approval_ref
+    origin_at = cmd_applied_at
+    if mutation == "UPDATE":
+        prior = None
+        if event_kind == "REGISTRY_RECORD":
+            prior = state["registry"].get(body.get("mainline_id"))
+        elif event_kind == "SCOPE_RECORD":
+            prior = state["scopes"].get(body.get("mainline_id"))
+        elif event_kind == "ROLE_TENURE":
+            prior = state["tenures"].get(body.get("role_record_id"))
+        if isinstance(prior, dict) and \
+                prior.get("record_provenance_kind") == "CMD":
+            prior_hdr = extract_record_header(
+                prior, object_kind=event_kind, domain=domain)
+            origin_cmd = prior_hdr.origin_command_id
+            origin_app = prior_hdr.origin_approval_ref
+            origin_at = prior_hdr.origin_cmd_applied_at
+    header = UnifiedFormalRecordHeader.for_cmd(
+        origin_command_id=origin_cmd,
+        origin_approval_ref=origin_app,
+        origin_cmd_applied_at=origin_at,
+        last_change_command_id=command_id,
+        last_change_approval_ref=approval_ref,
+        last_change_cmd_applied_at=cmd_applied_at,
+        record_source=RECORD_SOURCE_BY_OBJECT_KIND[event_kind],
+        object_kind=event_kind,
+        domain=domain,
+    )
+    return {**strip_record_header(body), **header.to_json_dict()}
+
+
+def _attach_baseline_record_header(domain, kind, record, *, spec,
+                                   initialization_manifest_id):
+    """SS2.1 / SS2.1.1 write-port generation / verification of the
+    14-field UnifiedFormalRecordHeader (INITIALIZATION_BASELINE fractal)
+    during initialization baseline registration."""
+    source_refs = list(spec.get("source_asset_refs") or ())
+    source_digests = list(spec.get("source_digests") or ())
+    if not source_refs or len(source_refs) != len(source_digests):
+        raise CmdContractError(
+            f"SS2.1/SS2.14:{domain} CONSTRUCTED_RECORDS baseline "
+            "requires non-empty equal-length source_asset_refs and "
+            "source_digests to generate INITIALIZATION_BASELINE record "
+            "headers")
+    present_hdr_keys = set(record.keys()) & RECORD_HEADER_FIELD_SET
+    if present_hdr_keys:
+        if present_hdr_keys != RECORD_HEADER_FIELD_SET:
+            raise CmdContractError(
+                f"SS2.1:{domain} baseline {kind} carries a partial "
+                "UnifiedFormalRecordHeader; missing="
+                f"{sorted(RECORD_HEADER_FIELD_SET - present_hdr_keys)}")
+        header = extract_record_header(
+            record, object_kind=kind, domain=domain)
+        if header.record_provenance_kind != "INITIALIZATION_BASELINE":
+            raise CmdContractError(
+                f"SS2.1:{domain} baseline {kind} must carry "
+                "record_provenance_kind='INITIALIZATION_BASELINE', got "
+                f"{header.record_provenance_kind!r}")
+        if header.initialization_manifest_ref != initialization_manifest_id:
+            raise CmdContractError(
+                f"SS2.1:{domain} baseline {kind} "
+                f"initialization_manifest_ref="
+                f"{header.initialization_manifest_ref!r} != "
+                f"{initialization_manifest_id!r}")
+        if (header.baseline_source_ref, header.baseline_source_digest) \
+                not in set(zip(source_refs, source_digests)):
+            raise CmdContractError(
+                f"SS2.1:{domain} baseline {kind} (baseline_source_ref, "
+                "baseline_source_digest) not in spec source_asset_refs / "
+                "source_digests")
+        return {**strip_record_header(record), **header.to_json_dict()}
+    header = UnifiedFormalRecordHeader.for_baseline(
+        baseline_source_ref=source_refs[0],
+        baseline_source_digest=source_digests[0],
+        initialization_manifest_ref=initialization_manifest_id,
+        record_source=RECORD_SOURCE_BY_OBJECT_KIND[kind],
+        object_kind=kind,
+        domain=domain,
+    )
+    return {**record, **header.to_json_dict()}
+
+
 def _apply_write_set_body(service, *, draft, approval,
                           executor) -> dict:
     store = service._store
     binding = service._binding
     kind = draft["command_kind"]
     payload_fields = draft["payload"]
-    typed = _payload_mapping(payload_fields.get("typed_payload") or ())
+    try:
+        typed = _payload_mapping(payload_fields.get("typed_payload") or ())
+    except CmdContractError as exc:
+        raise Slice2Blocked("PAYLOAD_RECORD_HEADER_FORBIDDEN", str(exc))
     # Slice-2 fix round item 12: the execution entry refuses
     # group-shaped and catchup-locked drafts outright (the caller
     # finalises the audited BLOCKED trio); the write set never
@@ -5723,12 +5870,23 @@ def _apply_write_set_body(service, *, draft, approval,
     attempt = service._register_attempt(
         draft=draft, approval=approval, executor=executor)
     event_ids = []
+    headed_pool_bodies = {}
     for domain, object_key, event_kind, mutation, body in \
             plan["events"]:
+        effective_body = _attach_cmd_record_header(
+            event_kind, domain, body, state=state,
+            command_id=draft["command_id"],
+            approval_ref=approval["approval_id"],
+            cmd_applied_at=cmd_applied_at,
+            mutation=mutation)
+        if event_kind == "POOL_QUALIFICATION_RECORD":
+            headed_pool_bodies[
+                effective_body["qualification_segment_id"]] = effective_body
         event_ids.append(_emit_event(
             store, binding, executor, command_id=draft["command_id"],
             domain=domain, object_key=object_key,
-            event_kind=event_kind, mutation=mutation, body=body,
+            event_kind=event_kind, mutation=mutation,
+            body=effective_body,
             cmd_applied_at=cmd_applied_at))
     for registration in plan.get("intermediates_add", []):
         store.insert_row("intermediate_state_registration", registration)
@@ -5737,7 +5895,9 @@ def _apply_write_set_body(service, *, draft, approval,
             store, binding, registration=registration,
             condition=condition, command_id=draft["command_id"],
             cmd_applied_at=cmd_applied_at)
-    for body in plan.get("projections_add", []):
+    for raw_body in plan.get("projections_add", []):
+        body = headed_pool_bodies.get(
+            raw_body["qualification_segment_id"], raw_body)
         qualification_key = _segment_key_string(body)
         _qk = body["qualification_key"]
         store.insert_row("active_pool_segment_projection", {
@@ -6303,7 +6463,8 @@ def _validate_source_facts(domain, spec):
     for record in spec.get("records") or []:
         expected.append((
             _record_fact_key(domain, record),
-            canonical_encode(_spec_norm(_payload_mapping(record)))))
+            canonical_encode(_spec_norm(_payload_mapping(
+                strip_record_header(record))))))
     seen = []
     for fact in facts:
         fact_key = (fact["object_kind"], fact["domain"],
@@ -6999,12 +7160,25 @@ def _validate_baseline_record_shapes(domain, spec, *,
                 f"{kind!r} does not belong to this domain "
                 "(record/domain correspondence table); "
                 "fail-closed")
-        # Fix round 5 item 1.5: per-kind closed key sets -- the
-        # record's key set must equal the design business set
-        # union {record_kind} exactly, and the per-field value
-        # guards of _validate_baseline_body_values must hold.
+        # SS2.1 / SS2.14 closed key sets: a baseline input record
+        # carries either the exact design business key set union
+        # {record_kind} (write port generates its 14-field
+        # INITIALIZATION_BASELINE UnifiedFormalRecordHeader) OR that
+        # set PLUS the exact 14-field INITIALIZATION_BASELINE header
+        # (any partial header, CMD fractal, wrong/forbidden
+        # record_source or extra key is refused fail-closed).
         design_keys = _BASELINE_BODY_KEYS[kind] | {"record_kind"}
-        if set(record) != design_keys:
+        full_keys = design_keys | RECORD_HEADER_FIELD_SET
+        rec_keys = set(record)
+        if rec_keys == full_keys:
+            hdr = extract_record_header(
+                record, object_kind=kind, domain=domain)
+            if hdr.record_provenance_kind != "INITIALIZATION_BASELINE":
+                raise CmdContractError(
+                    f"SS2.1:{domain} baseline {kind} must carry "
+                    "record_provenance_kind='INITIALIZATION_BASELINE', "
+                    f"got {hdr.record_provenance_kind!r}")
+        elif rec_keys != design_keys:
             # Round-13 fix batch 8 (7886681103 Minor): the
             # diagnostic sorts the record's keys BY REPR --
             # a record carrying a non-string key made the
@@ -7015,8 +7189,8 @@ def _validate_baseline_record_shapes(domain, spec, *,
                 f"{sorted(record, key=repr)} does not equal "
                 f"the design closed set {sorted(design_keys)}"
                 f"; missing="
-                f"{sorted(design_keys - set(record))} surplus="
-                f"{sorted(set(record) - design_keys, key=repr)}"
+                f"{sorted(design_keys - rec_keys)} surplus="
+                f"{sorted(rec_keys - design_keys, key=repr)}"
                 "; a legacy-shape record is refused, never "
                 "silently carried")
         _validate_baseline_body_values(
@@ -7822,6 +7996,7 @@ def register_initialization_baselines(service, *, actor, run_scope,
             d for d in SEVEN_FORMAL_DOMAINS
             if d != "SAME_DAY_ROLE_AS_OF_T"]
         baseline_ids = {}
+        headed_records_by_domain = {}
         for domain in ordered:
             spec = domain_specs[domain]
             kind = spec.get("kind")
@@ -7904,6 +8079,18 @@ def register_initialization_baselines(service, *, actor, run_scope,
             # _validate_registry_baseline above.
             if domain != "REGISTRY_LIVE_IDENTITY":
                 _validate_source_facts(domain, spec)
+            # SS2.1 / SS2.1.1 write port: attach the 14-field
+            # INITIALIZATION_BASELINE UnifiedFormalRecordHeader to
+            # every CONSTRUCTED_RECORDS baseline record before
+            # persisting to initialization_baseline, snapshot and
+            # pool projection.
+            headed_records = [
+                _attach_baseline_record_header(
+                    domain, r["record_kind"], r, spec=spec,
+                    initialization_manifest_id=initialization_manifest_id)
+                for r in records
+            ]
+            headed_records_by_domain[domain] = headed_records
             baseline_id = _uid("base")
             baseline_ids[domain] = baseline_id
             payload = {
@@ -7911,7 +8098,7 @@ def register_initialization_baselines(service, *, actor, run_scope,
                     initialization_manifest_id,
                 "trade_date": trade_date,
                 "run_scope": run_scope,
-                "baseline_records": records,
+                "baseline_records": headed_records,
                 "source_asset_refs":
                     list(spec.get("source_asset_refs") or ()),
                 "source_digests":
@@ -7967,17 +8154,21 @@ def register_initialization_baselines(service, *, actor, run_scope,
             }
             store.insert_row("initialization_baseline", row)
             init_section = _initialization_section(
-                domain, records,
+                domain, headed_records,
                 registry_records=list(
-                    domain_specs["REGISTRY_LIVE_IDENTITY"].get(
-                        "records") or []),
+                    headed_records_by_domain.get(
+                        "REGISTRY_LIVE_IDENTITY",
+                        domain_specs["REGISTRY_LIVE_IDENTITY"].get(
+                            "records") or [])),
                 shared_role_records=list(
-                    domain_specs["SAME_DAY_ROLE_AS_OF_T"].get(
-                        "records") or []),
+                    headed_records_by_domain.get(
+                        "SAME_DAY_ROLE_AS_OF_T",
+                        domain_specs["SAME_DAY_ROLE_AS_OF_T"].get(
+                            "records") or [])),
                 prev_trade_date=calendar_day[1],
                 business_date=trade_date)
             version_out, _digest, _env = _produce_snapshot(
-                store, binding, domain=domain, records=records,
+                store, binding, domain=domain, records=headed_records,
                 section=init_section,
                 trade_date=trade_date,
                 ledger_as_of=ledger_as_of,
@@ -7989,8 +8180,8 @@ def register_initialization_baselines(service, *, actor, run_scope,
         # SS5.0.3 / SS2.14: baseline active pool segments project
         # in the same transaction, maintenance-bound to the
         # initialization manifest + baseline.
-        pool_spec = domain_specs["ACTIVE_POOL_T_MINUS_1"]
-        for record in pool_spec.get("records") or []:
+        for record in headed_records_by_domain.get(
+                "ACTIVE_POOL_T_MINUS_1", ()):
             qualification_key = _segment_key_string(record)
             _qk = record["qualification_key"]
             store.insert_row("active_pool_segment_projection", {

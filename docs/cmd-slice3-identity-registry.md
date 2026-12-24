@@ -169,9 +169,9 @@
 ## 机器计数块
 
 <!-- MACHINE-COUNTS-BEGIN
-head: 7004eb45e012b8202e601fe02e71cda694580280
-generated_at: 2026-12-24T09:45:37Z
-pytest_collected: 1085
+head: 361f21d15dea16815b8cf624aa4e8832fd709a8f
+generated_at: 2026-12-24T14:39:08Z
+pytest_collected: 1103
 probe_steps: 149
 probe_registrations: 18
 cmd_tests_passed: 1
