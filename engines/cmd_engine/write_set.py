@@ -3748,11 +3748,23 @@ def _section_for_domain(state, domain, business_date,
         changes.sort(key=lambda b: b["role_change_event_id"])
         slots |= {_record_object_key(b) for b in changes}
         records, historical = [], []
+        unknown_reasons = {}
         for body in state["tenures"].values():
             key = _record_object_key(body)
             if key not in slots:
                 continue
             _validate_tenure_end_shapes(body)
+            tenure_stamps = _extract_header_stamps(
+                body,
+                identity=("ROLE_TENURE", body["role_record_id"]))
+            if tenure_stamps is None:
+                # UB-13: INITIALIZATION_BASELINE tenure carries
+                # origin_cmd_applied_at=None and is_cmd_effective=None;
+                # its slot is UNKNOWN with BASELINE_CMD_TIME_UNAVAILABLE
+                # (consistent with PRIOR_ROLE_T_MINUS_1 and
+                # _initialization_section).
+                unknown_reasons[key] = "BASELINE_CMD_TIME_UNAVAILABLE"
+                continue
             if body["valid_to"] is None:
                 records.append(body)
             elif _tenure_ended_by(body, anchor, prior=False):
@@ -3766,13 +3778,18 @@ def _section_for_domain(state, domain, business_date,
                     f"effect at {anchor}; it is neither an "
                     "active tenure nor an ended historical tenure "
                     "and the reduction fails closed")
+        if unknown_reasons:
+            records = [b for b in records
+                       if _record_object_key(b) not in unknown_reasons]
+            historical = [b for b in historical
+                          if _record_object_key(b) not in unknown_reasons]
         records.sort(key=lambda b: (_record_object_key(b),
                                     b["role_record_id"]))
         historical.sort(key=lambda b: (_record_object_key(b),
                                        b["role_record_id"]))
         return {"records": records, "historical_records": historical,
                 "same_day_role_changes": changes,
-                "unknown_reasons": {},
+                "unknown_reasons": unknown_reasons,
                 "section_date": anchor,
                 "section_valid_date": anchor,
                 "universe_keys": sorted(slots)}

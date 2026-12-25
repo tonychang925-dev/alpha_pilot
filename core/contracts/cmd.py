@@ -28,6 +28,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Mapping
 
+from core.contracts.m01 import Diagnostic
 from core.contracts.m05 import ArtifactStatus, PublishEligibility, SaveStatus
 from core.contracts.m09 import M09EntryKind, R1NextStepAuthority
 from core.contracts.m10 import (
@@ -3401,3 +3402,573 @@ class TypedFormalObject:
                 body.items(), key=lambda kv: kv[0].encode("utf-8"))),
             record_header=header,
         )
+
+
+# ---------------------------------------------------------------------------
+# SS2.1 / Contract SS4.5 / Appendix B.1.1 UB-13 Consumption Propagation
+#
+# Trigger closed set:
+#   CMD_TIME_REQUIRED_KINDS = {
+#       ROLE_TENURE, POOL_QUALIFICATION_RECORD,
+#       FADE_CONFIRMATION_EVENT, LIVE_EXIT_EVENT,
+#   }
+# Trigger predicate:
+#   * ROLE_TENURE / POOL_QUALIFICATION_RECORD:
+#       record_provenance_kind == "INITIALIZATION_BASELINE"
+#       AND origin_cmd_applied_at is None
+#   * FADE_CONFIRMATION_EVENT:
+#       record_provenance_kind == "INITIALIZATION_BASELINE"
+#       AND fade_confirmation_cmd_applied_at is None (or header CMD time None)
+#   * LIVE_EXIT_EVENT:
+#       record_provenance_kind == "INITIALIZATION_BASELINE"
+#       AND live_exit_cmd_applied_at is None (or header CMD time None)
+#
+# Three-domain propagation equation (SS2.1 item 2 (a)-(c)):
+#   (a) Rewrite coverage_items[k] -> UNKNOWN (reason_code =
+#       "BASELINE_CMD_TIME_UNAVAILABLE") and append Diagnostic to both
+#       read envelope and consumer DTO diagnostics.
+#   (b) Per-domain projection:
+#       - Role domains (M10/M11): slot -> IDENTITY_UNKNOWN; baseline records
+#         never enter prior_formal_leaders / prior_formal_zhongjuns /
+#         active_formal_roles.
+#       - Pool domain (M11): qualification_key -> UNKNOWN; baseline records
+#         never enter active_records.
+#       - Fade domain (M11): latest cycle -> UNKNOWN and fade_state =
+#         FADE_STATUS_UNKNOWN (never VERIFIED_ABSENT / LIVE_EXISTING).
+#   (c) Recompute read_status from rewritten coverage_items:
+#       - Remaining verified slot/item >= 1 -> PARTIAL (is_verified_legal_empty=None)
+#       - Zero remaining verified slots/items -> UNKNOWN (records/entries=())
+#       - K_ub13 empty and all coverage verified -> COMPLETE.
+# ---------------------------------------------------------------------------
+
+CMD_TIME_REQUIRED_KINDS: frozenset[str] = frozenset({
+    "ROLE_TENURE",
+    "POOL_QUALIFICATION_RECORD",
+    "FADE_CONFIRMATION_EVENT",
+    "LIVE_EXIT_EVENT",
+})
+
+UB13_BASELINE_REASON_CODE = "BASELINE_CMD_TIME_UNAVAILABLE"
+
+UB13_PROPAGATION_DOMAINS: frozenset[str] = frozenset({
+    "PRIOR_ROLE_T_MINUS_1",
+    "SAME_DAY_ROLE_AS_OF_T",
+    "ACTIVE_POOL_T_MINUS_1",
+    "FORMAL_FADE_CMD",
+})
+
+COVERAGE_STATES: frozenset[str] = frozenset({
+    "VERIFIED_PRESENT",
+    "VERIFIED_ABSENT",
+    "UNKNOWN",
+})
+
+
+@dataclass(frozen=True)
+class CoverageItem:
+    """SS2.2.1 per-object coverage verification item (closed 7-field shape)."""
+
+    object_key: ObjectKey
+    coverage_state: str
+    source_snapshot_ref: str | None = None
+    source_digest: str | None = None
+    evidence_refs: tuple[str, ...] = ()
+    reason_code: str | None = None
+    observed_at: datetime | None = None
+
+    _canonical_keys = (
+        "object_key",
+        "coverage_state",
+        "source_snapshot_ref",
+        "source_digest",
+        "evidence_refs",
+        "reason_code",
+        "observed_at",
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.object_key, ObjectKey):
+            raise CmdContractError(
+                f"SS2.2.1:CoverageItem.object_key must be ObjectKey, "
+                f"got {type(self.object_key).__name__}"
+            )
+        if self.coverage_state not in COVERAGE_STATES:
+            raise CmdContractError(
+                f"SS2.2.1:CoverageItem.coverage_state={self.coverage_state!r} "
+                f"outside closed set {sorted(COVERAGE_STATES)}"
+            )
+        if not isinstance(self.evidence_refs, tuple) or any(
+            type(x) is not str or not x.strip() for x in self.evidence_refs
+        ):
+            raise CmdContractError(
+                "SS2.2.1:CoverageItem.evidence_refs must be a tuple of "
+                "non-blank strings"
+            )
+        if self.observed_at is not None:
+            _require_aware_datetime(self.observed_at, "observed_at")
+        if self.coverage_state in ("VERIFIED_PRESENT", "VERIFIED_ABSENT"):
+            if type(self.source_snapshot_ref) is not str or not self.source_snapshot_ref.strip():
+                raise CmdContractError(
+                    f"SS2.2.1:{self.coverage_state} requires non-blank "
+                    "source_snapshot_ref"
+                )
+            if self.source_snapshot_ref.strip().lower() in {
+                "latest", "current", "newest", "head", "default", "*",
+            }:
+                raise CmdContractError(
+                    "SS2.2.1:source_snapshot_ref forbids implicit tokens"
+                )
+            require_sha256_hex(self.source_digest, "source_digest")
+            if len(self.evidence_refs) < 1:
+                raise CmdContractError(
+                    f"SS2.2.1:{self.coverage_state} requires non-empty "
+                    "evidence_refs"
+                )
+            if self.observed_at is None:
+                raise CmdContractError(
+                    f"SS2.2.1:{self.coverage_state} requires observed_at"
+                )
+        else:
+            # UNKNOWN: must carry non-blank reason_code; never fabricate source
+            if type(self.reason_code) is not str or not self.reason_code.strip():
+                raise CmdContractError(
+                    "SS2.2.1:UNKNOWN CoverageItem requires non-blank "
+                    "reason_code"
+                )
+            if (
+                self.source_snapshot_ref is not None
+                or self.source_digest is not None
+                or len(self.evidence_refs) > 0
+            ):
+                raise CmdContractError(
+                    "SS2.2.1:UNKNOWN CoverageItem must not fabricate "
+                    "source_snapshot_ref/source_digest/evidence_refs"
+                )
+
+    def to_json_dict(self) -> dict[str, Any]:
+        dom = _domain_value(self.object_key.domain)
+        return {
+            "object_key": {
+                "domain": dom,
+                "components": list(self.object_key.parts),
+            },
+            "coverage_state": self.coverage_state,
+            "source_snapshot_ref": self.source_snapshot_ref,
+            "source_digest": self.source_digest,
+            "evidence_refs": list(self.evidence_refs),
+            "reason_code": self.reason_code,
+            "observed_at": (
+                self.observed_at.isoformat()
+                if self.observed_at is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> "CoverageItem":
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, Mapping):
+            raise CmdContractError(
+                f"SS2.2.1:CoverageItem expected mapping, got "
+                f"{type(raw).__name__}"
+            )
+        okey_raw = raw.get("object_key")
+        if isinstance(okey_raw, ObjectKey):
+            okey = okey_raw
+        elif isinstance(okey_raw, Mapping):
+            dom_raw = okey_raw.get("domain")
+            comps = okey_raw.get("components")
+            if comps is None:
+                comps = okey_raw.get("parts")
+            if type(dom_raw) is not str or not dom_raw.strip() or not isinstance(
+                comps, (list, tuple)
+            ):
+                raise CmdContractError(
+                    f"SS2.2.1:malformed CoverageItem.object_key {okey_raw!r}"
+                )
+            okey = ObjectKey(dom_raw, tuple(str(c) for c in comps))
+        else:
+            raise CmdContractError(
+                f"SS2.2.1:malformed CoverageItem.object_key {okey_raw!r}"
+            )
+        obs_raw = raw.get("observed_at")
+        obs_dt = (
+            None
+            if obs_raw is None
+            else _parse_aware_datetime_value(obs_raw, "observed_at")
+        )
+        ev_raw = raw.get("evidence_refs") or ()
+        return cls(
+            object_key=okey,
+            coverage_state=str(raw.get("coverage_state")),
+            source_snapshot_ref=raw.get("source_snapshot_ref"),
+            source_digest=raw.get("source_digest"),
+            evidence_refs=tuple(ev_raw),
+            reason_code=raw.get("reason_code"),
+            observed_at=obs_dt,
+        )
+
+
+def detect_formal_object_kind(
+    record: Mapping[str, Any], *, domain: str | None = None
+) -> str | None:
+    """Identify the SS2.5-SS2.10 formal record/event kind of a mapping."""
+    explicit = record.get("record_kind")
+    if type(explicit) is str and explicit in FORMAL_OBJECT_BODY_KEYS:
+        return explicit
+    if "role_record_id" in record:
+        return "ROLE_TENURE"
+    if "role_change_event_id" in record:
+        return "ROLE_CHANGE_EVENT"
+    if "qualification_segment_id" in record and "pool_exit_event_id" not in record:
+        return "POOL_QUALIFICATION_RECORD"
+    if "pool_exit_event_id" in record:
+        return "POOL_EXIT_EVENT"
+    if "fade_event_id" in record:
+        return "FADE_CONFIRMATION_EVENT"
+    if "live_exit_event_id" in record:
+        return "LIVE_EXIT_EVENT"
+    if "annotation_id" in record:
+        return "MAINLINE_ANNOTATION"
+    if "scope_version" in record and "member_stock_ids" in record:
+        return "SCOPE_RECORD"
+    if "canonical_subject_key" in record and "mainline_id" in record:
+        return "REGISTRY_RECORD"
+    if domain == "PRIOR_ROLE_T_MINUS_1":
+        return "ROLE_TENURE"
+    if domain == "ACTIVE_POOL_T_MINUS_1":
+        return "POOL_QUALIFICATION_RECORD"
+    return None
+
+
+def extract_record_object_key_parts(
+    domain: str, record: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """Extract SS2.2.0 canonical ObjectKey components for a formal record."""
+    dom = _domain_value(domain)
+    if dom in ("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE"):
+        return (str(record["mainline_id"]),)
+    if dom in ("PRIOR_ROLE_T_MINUS_1", "SAME_DAY_ROLE_AS_OF_T"):
+        return (
+            str(record["mainline_id"]),
+            str(record["identity_cycle_id"]),
+            str(record["role_type"]),
+        )
+    if dom in ("ACTIVE_POOL_T_MINUS_1", "OBSERVATION_POOL_T_MINUS_1"):
+        qkey = record.get("qualification_key")
+        if isinstance(qkey, Mapping):
+            return (
+                str(qkey["stock_id"]),
+                str(qkey["domain_type"]),
+                str(qkey["domain_id"]),
+                str(qkey["path_id"]),
+            )
+        if isinstance(qkey, (list, tuple)) and len(qkey) == 4:
+            return tuple(str(x) for x in qkey)
+        raise CmdContractError(
+            f"SS2.2.0:malformed pool qualification_key {qkey!r}"
+        )
+    if dom in ("FORMAL_FADE_CMD", "FORMAL_ANNOTATION"):
+        return (str(record["mainline_id"]), str(record["identity_cycle_id"]))
+    raise CmdContractError(f"SS2.2.0:unsupported snapshot domain {dom!r}")
+
+
+def is_ub13_baseline_record(
+    record: Mapping[str, Any],
+    *,
+    object_kind: str | None = None,
+    domain: str | None = None,
+) -> bool:
+    """SS2.1 / Contract SS4.5 UB-13 trigger predicate.
+
+    Closed trigger set:
+      CmdTimeRequiredKinds = {
+          ROLE_TENURE, POOL_QUALIFICATION_RECORD,
+          FADE_CONFIRMATION_EVENT, LIVE_EXIT_EVENT,
+      }
+    Predicate:
+      * ROLE_TENURE / POOL_QUALIFICATION_RECORD:
+          record_provenance_kind == "INITIALIZATION_BASELINE"
+          AND origin_cmd_applied_at is None
+      * FADE_CONFIRMATION_EVENT:
+          record_provenance_kind == "INITIALIZATION_BASELINE"
+          AND fade_confirmation_cmd_applied_at is None (or header CMD time None)
+      * LIVE_EXIT_EVENT:
+          record_provenance_kind == "INITIALIZATION_BASELINE"
+          AND live_exit_cmd_applied_at is None (or header CMD time None)
+
+    Non-time-required kinds (REGISTRY_RECORD, SCOPE_RECORD, MAINLINE_ANNOTATION)
+    always return False so baseline LiveScopeEntryView projects normally.
+    CMD records with missing timestamps also return False (they remain hard
+    structural violations, never masked as UB-13 UNKNOWN).
+    """
+    if not isinstance(record, Mapping):
+        return False
+    kind = object_kind or detect_formal_object_kind(record, domain=domain)
+    if kind not in CMD_TIME_REQUIRED_KINDS:
+        return False
+    if record.get("record_provenance_kind") != "INITIALIZATION_BASELINE":
+        return False
+    if kind in ("ROLE_TENURE", "POOL_QUALIFICATION_RECORD"):
+        return record.get("origin_cmd_applied_at") is None
+    if kind == "FADE_CONFIRMATION_EVENT":
+        if "fade_confirmation_cmd_applied_at" in record:
+            return record["fade_confirmation_cmd_applied_at"] is None
+        return (
+            record.get("origin_cmd_applied_at") is None
+            and record.get("cmd_applied_at") is None
+        )
+    if kind == "LIVE_EXIT_EVENT":
+        if "live_exit_cmd_applied_at" in record:
+            return record["live_exit_cmd_applied_at"] is None
+        return (
+            record.get("origin_cmd_applied_at") is None
+            and record.get("cmd_applied_at") is None
+        )
+    return False
+
+
+def recompute_ub13_read_status(
+    coverage_items: tuple[CoverageItem, ...],
+    *,
+    enumeration_status: str = "VERIFIED",
+) -> tuple[ArtifactStatus, str, bool | None, SnapshotEmptyKind | None]:
+    """SS2.1 (c) & SS9.12.1 deterministic read_status recomputation.
+
+    Returns ``(read_status, coverage_status, is_verified_legal_empty, empty_kind)``.
+    """
+    if enumeration_status not in ("VERIFIED", "UNKNOWN"):
+        raise CmdContractError(
+            f"SS2.2.2:invalid enumeration_status {enumeration_status!r}"
+        )
+    verified_present = 0
+    verified_absent = 0
+    unknown_count = 0
+    for item in coverage_items:
+        if item.coverage_state == "VERIFIED_PRESENT":
+            verified_present += 1
+        elif item.coverage_state == "VERIFIED_ABSENT":
+            verified_absent += 1
+        elif item.coverage_state == "UNKNOWN":
+            unknown_count += 1
+        else:
+            raise CmdContractError(
+                f"SS2.2.1:invalid coverage_state {item.coverage_state!r}"
+            )
+    verified_total = verified_present + verified_absent
+    if enumeration_status == "VERIFIED" and unknown_count == 0:
+        legal_empty = verified_present == 0
+        empty_kind = (
+            SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
+            if legal_empty
+            else SnapshotEmptyKind.NON_EMPTY
+        )
+        return ArtifactStatus.COMPLETE, "VERIFIED", legal_empty, empty_kind
+    if verified_total > 0:
+        return ArtifactStatus.PARTIAL, "UNKNOWN", None, None
+    return ArtifactStatus.UNKNOWN, "UNKNOWN", None, None
+
+
+@dataclass(frozen=True)
+class Ub13PropagationResult:
+    """Output of the SS2.1 three-domain UB-13 propagation equation."""
+
+    snapshot_domain: str
+    read_status: ArtifactStatus
+    coverage_status: str
+    is_verified_legal_empty: bool | None
+    empty_kind: SnapshotEmptyKind | None
+    records: tuple[Any, ...]
+    historical_records: tuple[Any, ...]
+    coverage_items: tuple[CoverageItem, ...]
+    ub13_keys: frozenset[tuple[str, ...]]
+    diagnostics: tuple[Diagnostic, ...]
+
+
+def apply_ub13_propagation(
+    snapshot_domain: str | SnapshotDomain,
+    *,
+    records: tuple[Any, ...] = (),
+    historical_records: tuple[Any, ...] = (),
+    coverage_items: tuple[Any, ...] = (),
+    enumeration_status: str = "VERIFIED",
+    diagnostics: tuple[Diagnostic, ...] = (),
+) -> Ub13PropagationResult:
+    """Apply the SS2.1 UB-13 three-domain propagation equation (a)-(c).
+
+    * For domains outside ``UB13_PROPAGATION_DOMAINS`` (e.g.
+      ``REGISTRY_LIVE_IDENTITY``, ``LIVE_SCOPE``, ``FORMAL_ANNOTATION``),
+      no record triggers UB-13; verified baseline records project normally.
+    * For role / pool / fade domains:
+      (a) Rewrites every ``k in K_ub13`` in ``coverage_items`` to
+          ``UNKNOWN`` with ``reason_code="BASELINE_CMD_TIME_UNAVAILABLE"``
+          and appends ``Diagnostic(code="BASELINE_CMD_TIME_UNAVAILABLE", ...)``.
+      (b) Excludes every UB-13 baseline record (and any record sharing a key
+          in ``K_ub13``) from ``records`` and ``historical_records`` so no
+          baseline record enters active role/pool sets and fade projects to
+          ``FADE_STATUS_UNKNOWN`` (never ``VERIFIED_ABSENT`` / ``LIVE_EXISTING``).
+      (c) Recomputes ``read_status`` via ``recompute_ub13_read_status``:
+          ``PARTIAL`` if >=1 verified slot/item remains, ``UNKNOWN`` with
+          empty ``records``/``historical_records`` if zero verified remain,
+          and ``COMPLETE`` only when ``K_ub13`` is empty and coverage is
+          fully verified.
+    """
+    dom = _domain_value(snapshot_domain)
+    parsed_items: list[CoverageItem] = [
+        CoverageItem.from_mapping(ci) for ci in coverage_items
+    ]
+    out_diags: list[Diagnostic] = list(diagnostics)
+
+    if dom not in UB13_PROPAGATION_DOMAINS:
+        read_status, cov_status, legal_empty, empty_kind = (
+            recompute_ub13_read_status(
+                tuple(parsed_items), enumeration_status=enumeration_status
+            )
+        )
+        out_records = tuple(records) if read_status is not ArtifactStatus.UNKNOWN else ()
+        out_hist = (
+            tuple(historical_records)
+            if read_status is not ArtifactStatus.UNKNOWN
+            else ()
+        )
+        if read_status is ArtifactStatus.COMPLETE:
+            legal_empty = len(out_records) == 0
+            empty_kind = (
+                SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
+                if legal_empty
+                else SnapshotEmptyKind.NON_EMPTY
+            )
+        return Ub13PropagationResult(
+            snapshot_domain=dom,
+            read_status=read_status,
+            coverage_status=cov_status,
+            is_verified_legal_empty=legal_empty,
+            empty_kind=empty_kind,
+            records=out_records,
+            historical_records=out_hist,
+            coverage_items=tuple(parsed_items),
+            ub13_keys=frozenset(),
+            diagnostics=tuple(out_diags),
+        )
+
+    ub13_keys: set[tuple[str, ...]] = set()
+    for rec in (*records, *historical_records):
+        if is_ub13_baseline_record(rec, domain=dom):
+            ub13_keys.add(extract_record_object_key_parts(dom, rec))
+    for ci in parsed_items:
+        if (
+            ci.coverage_state == "UNKNOWN"
+            and ci.reason_code == UB13_BASELINE_REASON_CODE
+        ):
+            ub13_keys.add(tuple(str(p) for p in ci.object_key.parts))
+
+    # (a) Rewrite coverage_items for all k in K_ub13
+    rewritten_items: list[CoverageItem] = []
+    seen_keys: set[tuple[str, ...]] = set()
+    for ci in parsed_items:
+        parts = tuple(str(p) for p in ci.object_key.parts)
+        seen_keys.add(parts)
+        if parts in ub13_keys:
+            rewritten_items.append(
+                CoverageItem(
+                    object_key=ci.object_key,
+                    coverage_state="UNKNOWN",
+                    source_snapshot_ref=None,
+                    source_digest=None,
+                    evidence_refs=(),
+                    reason_code=UB13_BASELINE_REASON_CODE,
+                    observed_at=None,
+                )
+            )
+        else:
+            rewritten_items.append(ci)
+
+    for missing_k in sorted(ub13_keys - seen_keys):
+        rewritten_items.append(
+            CoverageItem(
+                object_key=ObjectKey(dom, missing_k),
+                coverage_state="UNKNOWN",
+                source_snapshot_ref=None,
+                source_digest=None,
+                evidence_refs=(),
+                reason_code=UB13_BASELINE_REASON_CODE,
+                observed_at=None,
+            )
+        )
+    rewritten_items.sort(
+        key=lambda item: canonical_encode(tuple(item.object_key.parts))
+    )
+    final_items = tuple(rewritten_items)
+
+    # Append Diagnostic(code="BASELINE_CMD_TIME_UNAVAILABLE", ...) per k
+    existing_ub13_diag_keys = {
+        tuple(d.key)
+        for d in out_diags
+        if d.code == UB13_BASELINE_REASON_CODE
+    }
+    for k in sorted(ub13_keys):
+        dkey = (dom, *k)
+        if dkey not in existing_ub13_diag_keys and k not in existing_ub13_diag_keys:
+            out_diags.append(
+                Diagnostic(
+                    code=UB13_BASELINE_REASON_CODE,
+                    field="coverage_items",
+                    key=dkey,
+                    message=(
+                        f"UB-13: INITIALIZATION_BASELINE record in {dom} for "
+                        f"subject_ref={k!r} has no CMD applied timestamp; "
+                        "coverage rewritten to UNKNOWN (never VERIFIED_ABSENT)."
+                    ),
+                )
+            )
+            existing_ub13_diag_keys.add(dkey)
+
+    # (b) Strip baseline/UB-13 records from records and historical_records
+    kept_records = tuple(
+        rec
+        for rec in records
+        if not is_ub13_baseline_record(rec, domain=dom)
+        and extract_record_object_key_parts(dom, rec) not in ub13_keys
+    )
+    kept_hist = tuple(
+        rec
+        for rec in historical_records
+        if not is_ub13_baseline_record(rec, domain=dom)
+        and extract_record_object_key_parts(dom, rec) not in ub13_keys
+    )
+
+    # (c) Recompute read_status from rewritten coverage_items
+    read_status, cov_status, legal_empty, empty_kind = (
+        recompute_ub13_read_status(
+            final_items, enumeration_status=enumeration_status
+        )
+    )
+    if read_status is ArtifactStatus.UNKNOWN:
+        kept_records = ()
+        kept_hist = ()
+        legal_empty = None
+        empty_kind = None
+    elif read_status is ArtifactStatus.PARTIAL:
+        legal_empty = None
+        empty_kind = None
+    else:
+        legal_empty = len(kept_records) == 0
+        empty_kind = (
+            SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
+            if legal_empty
+            else SnapshotEmptyKind.NON_EMPTY
+        )
+
+    return Ub13PropagationResult(
+        snapshot_domain=dom,
+        read_status=read_status,
+        coverage_status=cov_status,
+        is_verified_legal_empty=legal_empty,
+        empty_kind=empty_kind,
+        records=kept_records,
+        historical_records=kept_hist,
+        coverage_items=final_items,
+        ub13_keys=frozenset(ub13_keys),
+        diagnostics=tuple(out_diags),
+    )

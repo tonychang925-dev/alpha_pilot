@@ -90,14 +90,21 @@ from core.contracts import m12 as C12
 from core.contracts import m14 as C14
 from core.contracts.cmd import (
     ALLOWED_RECORD_SOURCES_BY_DOMAIN,
+    CMD_TIME_REQUIRED_KINDS,
     FORBIDDEN_CMD_RECORD_SOURCES,
     FORMAL_OBJECT_BODY_KEYS,
     RECORD_HEADER_FIELD_SET,
+    UB13_BASELINE_REASON_CODE,
     CmdContractError,
+    CoverageItem,
     EnvironmentBinding,
+    ObjectKey,
+    Ub13PropagationResult,
+    apply_ub13_propagation,
     canonical_encode,
     digest_of,
     extract_record_header,
+    is_ub13_baseline_record,
     require_sha256_hex,
     sha256_hex,
     validate_record_source,
@@ -322,12 +329,23 @@ def validate_g10_snapshot_records(
                 )
 
             # Exact bool check on boolean business fields (S07r).
+            # SS9.6.3 / UB-13: INITIALIZATION_BASELINE POOL_QUALIFICATION_RECORD
+            # may carry is_effective=None (rewritten to UNKNOWN by UB-13).
             for bfield in _G10_BOOL_BUSINESS_FIELDS.get(kind, ()):
-                if type(rec[bfield]) is not bool:
+                val = rec[bfield]
+                if (
+                    kind == "POOL_QUALIFICATION_RECORD"
+                    and bfield == "is_effective"
+                    and rec.get("record_provenance_kind")
+                    == "INITIALIZATION_BASELINE"
+                    and val is None
+                ):
+                    continue
+                if type(val) is not bool:
                     return (
                         "G10_NON_EXACT_BOOL",
                         f"{kind}.{bfield} must be exact bool, got "
-                        f"{rec[bfield]!r}",
+                        f"{val!r}",
                         bfield,
                     )
 
@@ -1076,6 +1094,10 @@ class FormalReadGateResult:
     audit_id: str | None
     active_intermediate_state_refs: tuple[str, ...]
     diagnostics: tuple[Diagnostic, ...]
+    coverage_items: tuple[CoverageItem, ...] = ()
+    ub13_keys: frozenset[tuple[str, ...]] = frozenset()
+    projected_records: tuple[Any, ...] = ()
+    projected_historical_records: tuple[Any, ...] = ()
 
 
 def read_formal_snapshot_g01_g14(
@@ -1827,23 +1849,79 @@ def read_formal_snapshot_g01_g14(
                 ),),
             )
 
-        # Construct frozen M12 FormalHistorySnapshotEnvelope for the 6
+        # Apply SS2.1 / Contract SS4.5 UB-13 three-domain propagation
+        # equation (a)-(c) to the read projection.  Non-UB-13 domains
+        # (REGISTRY_LIVE_IDENTITY, LIVE_SCOPE, FORMAL_ANNOTATION) pass
+        # through unmodified so baseline LiveScopeEntryView projects
+        # normally.  Persisted raw_row remains untouched for audit.
+        row_diags: list[Diagnostic] = []
+        for raw_d in (row_dict.get("diagnostics") or ()):
+            if isinstance(raw_d, Diagnostic):
+                row_diags.append(raw_d)
+            elif isinstance(raw_d, dict) and raw_d.get("code"):
+                row_diags.append(Diagnostic(
+                    code=str(raw_d["code"]),
+                    message=str(raw_d.get("message") or raw_d["code"]),
+                    field=raw_d.get("field"),
+                    key=tuple(raw_d.get("key") or ()),
+                ))
+        combined_diags = tuple(row_diags) + tuple(g12b_diags)
+
+        ub13_res = apply_ub13_propagation(
+            snapshot_domain,
+            records=records,
+            historical_records=historical_records,
+            coverage_items=cov_items,
+            enumeration_status=(
+                enum_status if enum_status in ("VERIFIED", "UNKNOWN")
+                else "VERIFIED"
+            ),
+            diagnostics=combined_diags,
+        )
+
+        # When UB-13 triggered or coverage_items were explicitly supplied,
+        # use the recomputed status/records/legal_empty/empty_kind from
+        # SS2.1 (c).  When neither UB-13 nor coverage_items are present
+        # (legacy AC-06 fixtures with cov_items=[]), preserve the G09
+        # persisted status & records faithfully.
+        if ub13_res.ub13_keys or len(cov_items) > 0:
+            eff_status = ub13_res.read_status
+            eff_records = ub13_res.records
+            eff_hist = ub13_res.historical_records
+            eff_legal_empty = ub13_res.is_verified_legal_empty
+            eff_empty_kind = ub13_res.empty_kind
+            eff_cov_items = ub13_res.coverage_items
+            eff_diags = ub13_res.diagnostics
+        else:
+            eff_status = ArtifactStatus(persisted_status)
+            eff_records = records if eff_status is not ArtifactStatus.UNKNOWN else ()
+            eff_hist = (
+                historical_records
+                if eff_status is not ArtifactStatus.UNKNOWN
+                else ()
+            )
+            eff_legal_empty = (
+                legal_empty if eff_status is ArtifactStatus.COMPLETE else None
+            )
+            eff_empty_kind = (
+                SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
+                if eff_status is ArtifactStatus.COMPLETE and eff_legal_empty is True
+                else SnapshotEmptyKind.NON_EMPTY
+                if eff_status is ArtifactStatus.COMPLETE
+                else None
+            )
+            eff_cov_items = ()
+            eff_diags = combined_diags
+
+        # Construct M12 FormalHistorySnapshotEnvelope (IF-09 minimal
+        # carrier: PARTIAL + coverage_items + diagnostics) for the 6
         # frozen SnapshotDomain values (FORMAL_ANNOTATION and
-        # SAME_DAY_ROLE_AS_OF_T are outside frozen m12.SnapshotDomain
-        # per S3-REG-05, so envelope stays None for those two while
-        # raw_row carries the full G01-G14 verified snapshot).
+        # SAME_DAY_ROLE_AS_OF_T remain outside frozen m12.SnapshotDomain
+        # per S3-REG-05).
         envelope = None
         if snapshot_domain in {d.value for d in SnapshotDomain}:
-            env_status = ArtifactStatus(persisted_status)
-            empty_kind = None
-            if env_status is ArtifactStatus.COMPLETE:
-                empty_kind = (
-                    SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY
-                    if legal_empty is True
-                    else SnapshotEmptyKind.NON_EMPTY
-                )
             envelope = FormalHistorySnapshotEnvelope(
-                read_status=env_status,
+                read_status=eff_status,
                 snapshot_domain=SnapshotDomain(snapshot_domain),
                 echoed_snapshot_version=snapshot_version,
                 trade_date=trade_date,
@@ -1852,24 +1930,26 @@ def read_formal_snapshot_g01_g14(
                 snapshot_as_of_basis=row_dict["snapshot_as_of_basis"],
                 contains_same_day_t_cmd_changes=
                     row_dict["contains_same_day_t_cmd_changes"],
-                is_verified_legal_empty=legal_empty,
+                is_verified_legal_empty=eff_legal_empty,
                 seed_provenance=None,
-                records=records,
+                records=eff_records,
                 isolated_unconfirmed_candidates=(),
                 candidate_channel_status=None,
-                diagnostics=tuple(g12b_diags),
+                diagnostics=eff_diags,
                 projection_id=proj_id,
                 issued_by_read_port_id=port_id,
-                empty_kind=empty_kind,
+                empty_kind=eff_empty_kind,
+                coverage_items=eff_cov_items,
             )
 
         truth = (
-            "ST2" if persisted_status == "COMPLETE" and legal_empty is True
-            else "ST1" if persisted_status == "COMPLETE"
+            "ST2" if eff_status is ArtifactStatus.COMPLETE and eff_legal_empty is True
+            else "ST1" if eff_status is ArtifactStatus.COMPLETE
+            else "ST_PARTIAL" if eff_status is ArtifactStatus.PARTIAL
             else "ST3"
         )
         return FormalReadGateResult(
-            read_status=persisted_status,
+            read_status=eff_status.value,
             truth_code=truth,
             snapshot_domain=snapshot_domain,
             snapshot_version=snapshot_version,
@@ -1882,7 +1962,11 @@ def read_formal_snapshot_g01_g14(
             issued_by_read_port_id=port_id,
             audit_id=audit_id,
             active_intermediate_state_refs=active_is_refs,
-            diagnostics=tuple(g12b_diags),
+            diagnostics=eff_diags,
+            coverage_items=eff_cov_items,
+            ub13_keys=ub13_res.ub13_keys,
+            projected_records=eff_records,
+            projected_historical_records=eff_hist,
         )
     finally:
         conn.close()
@@ -2116,31 +2200,17 @@ def _verify_m10_live_scope(
     run_id: str,
     cal_port,
 ) -> ConsumerAdapterVerification:
-    joined, jdiags = _build_joint_live_scope_views(reg_gate, scope_gate)
-    if jdiags:
+    live_snap, jdiags = project_m10_live_snapshot(
+        reg_gate, scope_gate, trade_date=trade_date
+    )
+    if live_snap is None or jdiags:
         return ConsumerAdapterVerification(
             "M10", reg_gate.snapshot_domain, "BLOCKED",
-            f"M10 joint live/scope check failed: {jdiags[0].code}",
+            f"M10 joint live/scope check failed: "
+            f"{jdiags[0].code if jdiags else 'MISSING'}",
             diagnostics=tuple(jdiags),
         )
-    entries = tuple(
-        C10.LiveScopeEntryView(
-            mainline_id=e["mainline_id"],
-            is_live_existing=e["is_live_existing"],
-            scope_version=e["scope_version"],
-            member_stock_ids=e["member_stock_ids"],
-        )
-        for e in joined
-    )
-    live_snap = C10.PinnedLiveSnapshotReadResult(
-        read_status=ArtifactStatus.COMPLETE,
-        live_snapshot_version=reg_gate.snapshot_version,
-        trade_date=trade_date,
-        cutoff_at=reg_gate.raw_row["cutoff_at"],
-        read_semantics=READ_SEMANTICS_PHASE1A,
-        live_entries=entries,
-        diagnostics=(),
-    )
+    entries = live_snap.live_entries
     target_mid = entries[0].mainline_id if entries else "ml-zero-live-check"
     req = C10.PreCycleRoleFactsRequest(
         trade_date=trade_date,
@@ -2178,6 +2248,814 @@ def _verify_m10_live_scope(
     )
 
 
+def _slot_state_m10(cov_state: str) -> C10.PriorRoleAnchorState:
+    if cov_state == "VERIFIED_PRESENT":
+        return C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+    if cov_state == "VERIFIED_ABSENT":
+        return C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
+    return C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+
+
+def _slot_state_m11(cov_state: str) -> C11.FormalRolePresenceState:
+    if cov_state == "VERIFIED_PRESENT":
+        return C11.FormalRolePresenceState.PRESENT
+    if cov_state == "VERIFIED_ABSENT":
+        return C11.FormalRolePresenceState.LEGALLY_NO_ROLE
+    return C11.FormalRolePresenceState.IDENTITY_UNKNOWN
+
+
+def project_m10_live_snapshot(
+    reg_gate: FormalReadGateResult,
+    scope_gate: FormalReadGateResult,
+    *,
+    trade_date: date,
+) -> tuple[C10.PinnedLiveSnapshotReadResult | None, list[Diagnostic]]:
+    """Project G01-G14 verified REGISTRY_LIVE_IDENTITY + LIVE_SCOPE into
+    M10 PinnedLiveSnapshotReadResult (SS9.5.1, IF-02).
+
+    LiveScopeEntryView carries no CMD timestamp fields; verified
+    INITIALIZATION_BASELINE registry/scope records project normally
+    without UB-13 degradation.
+    """
+    joined, jdiags = _build_joint_live_scope_views(reg_gate, scope_gate)
+    if jdiags:
+        return None, jdiags
+    entries = tuple(
+        C10.LiveScopeEntryView(
+            mainline_id=e["mainline_id"],
+            is_live_existing=e["is_live_existing"],
+            scope_version=e["scope_version"],
+            member_stock_ids=e["member_stock_ids"],
+        )
+        for e in joined
+    )
+    combined_cov = tuple(reg_gate.coverage_items) + tuple(
+        scope_gate.coverage_items
+    )
+    combined_diags = tuple(reg_gate.diagnostics) + tuple(
+        scope_gate.diagnostics
+    )
+    status = ArtifactStatus(reg_gate.read_status)
+    if ArtifactStatus(scope_gate.read_status) is ArtifactStatus.PARTIAL and (
+        status is ArtifactStatus.COMPLETE
+    ):
+        status = ArtifactStatus.PARTIAL
+    return (
+        C10.PinnedLiveSnapshotReadResult(
+            read_status=status,
+            live_snapshot_version=reg_gate.snapshot_version,
+            trade_date=trade_date,
+            cutoff_at=reg_gate.raw_row["cutoff_at"],
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            live_entries=entries if status in (
+                ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL
+            ) else (),
+            diagnostics=combined_diags,
+            coverage_items=combined_cov,
+        ),
+        [],
+    )
+
+
+def project_m10_prior_role_snapshot(
+    role_gate: FormalReadGateResult,
+    *,
+    mainline_id: str,
+    trade_date: date,
+    scope_member_set: set[str] | None = None,
+) -> tuple[
+    C10.PinnedPriorRoleSnapshotReadResult | None,
+    tuple[C10.FormalAnchorIdentityRecord, ...],
+    tuple[C10.FormalAnchorIdentityRecord, ...],
+    list[Diagnostic],
+    str | None,
+]:
+    """Project a G01-G14 + UB-13 propagated PRIOR_ROLE_T_MINUS_1 gate
+    result into M10 PinnedPriorRoleSnapshotReadResult (IF-02),
+    FormalRoleRecordView (SS9.5.3), and FormalAnchorIdentityRecord (SS9.5.4).
+
+    Baseline records (INITIALIZATION_BASELINE with origin_cmd_applied_at=None)
+    are NEVER placed into prior_formal_leaders / prior_formal_zhongjuns and
+    NEVER produce FormalAnchorIdentityRecord; their slots deterministically
+    map to IDENTITY_UNKNOWN with BASELINE_CMD_TIME_UNAVAILABLE diagnostics.
+    """
+    row = role_gate.raw_row
+    if row is None:
+        return None, (), (), [_diag("M10_PRIOR_ROLE_ROW_MISSING",
+                                    "role_gate raw_row missing")], "M10_PRIOR_ROLE_ROW_MISSING"
+
+    proj_records = (
+        role_gate.projected_records
+        if (role_gate.ub13_keys or role_gate.coverage_items
+            or role_gate.projected_records)
+        else tuple(row["records"] or ())
+    )
+    mid_cov = tuple(
+        ci for ci in role_gate.coverage_items
+        if len(ci.object_key.parts) >= 3
+        and str(ci.object_key.parts[0]) == mainline_id
+    )
+    # Pick latest identity_cycle_id if multiple cycles appear for mainline_id
+    slot_cov_by_role: dict[str, CoverageItem] = {}
+    for ci in mid_cov:
+        role_k = str(ci.object_key.parts[2])
+        prev = slot_cov_by_role.get(role_k)
+        if prev is None or str(ci.object_key.parts[1]) >= str(
+            prev.object_key.parts[1]
+        ):
+            slot_cov_by_role[role_k] = ci
+
+    m_recs = [
+        r for r in proj_records
+        if str(r.get("mainline_id")) == mainline_id
+        and not is_ub13_baseline_record(r, domain="PRIOR_ROLE_T_MINUS_1")
+    ]
+    leaders: list[C10.FormalRoleRecordView] = []
+    zhongjuns: list[C10.FormalRoleRecordView] = []
+    inferred_scope: set[str] = set()
+    for r in m_recs:
+        rtype = str(r["role_type"])
+        slot_ci = slot_cov_by_role.get(rtype)
+        if slot_ci is not None and slot_ci.coverage_state == "UNKNOWN":
+            continue
+        eff_from = _parse_date(r.get("valid_from") or r.get("effective_from"))
+        cmd_at = _parse_dt(
+            r.get("origin_cmd_applied_at") or r.get("cmd_applied_at")
+        )
+        if eff_from is None or cmd_at is None:
+            err_msg = (
+                f"M10 prior role missing valid_from or cmd_applied_at "
+                f"for {mainline_id}"
+            )
+            return None, (), (), [_diag("M10_PRIOR_ROLE_MALFORMED", err_msg)], err_msg
+        view = C10.FormalRoleRecordView(
+            role_record_id=str(r["role_record_id"]),
+            mainline_id=mainline_id,
+            role_type=C10.FormalRoleType(rtype),
+            stock_id=str(r["stock_id"]),
+            effective_from=eff_from,
+            cmd_applied_at=cmd_at,
+            is_cmd_effective=r.get("is_cmd_effective"),
+            record_source=str(r["record_source"]),
+        )
+        inferred_scope.add(view.stock_id)
+        if view.role_type is C10.FormalRoleType.FORMAL_LEADER:
+            leaders.append(view)
+        else:
+            zhongjuns.append(view)
+
+    leaders.sort(key=lambda v: (v.stock_id, v.role_record_id))
+    zhongjuns.sort(key=lambda v: (v.stock_id, v.role_record_id))
+
+    if slot_cov_by_role:
+        leader_ci = slot_cov_by_role.get("FORMAL_LEADER")
+        zhongjun_ci = slot_cov_by_role.get("FORMAL_ZHONGJUN")
+        leader_state = (
+            _slot_state_m10(leader_ci.coverage_state)
+            if leader_ci is not None
+            else (
+                C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+                if role_gate.read_status == "UNKNOWN"
+                else C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+                if leaders
+                else C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
+            )
+        )
+        zhongjun_state = (
+            _slot_state_m10(zhongjun_ci.coverage_state)
+            if zhongjun_ci is not None
+            else (
+                C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+                if role_gate.read_status == "UNKNOWN"
+                else C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+                if zhongjuns
+                else C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
+            )
+        )
+        # SS9.5.2 single-mainline read_status recomputation from the two slots
+        verified_slots = sum(
+            s is not C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+            for s in (leader_state, zhongjun_state)
+        )
+        if role_gate.read_status == "UNKNOWN" or verified_slots == 0:
+            snap_status = ArtifactStatus.UNKNOWN
+            leaders = []
+            zhongjuns = []
+        elif verified_slots == 2:
+            snap_status = ArtifactStatus.COMPLETE
+        else:
+            snap_status = ArtifactStatus.PARTIAL
+    else:
+        if role_gate.read_status == "UNKNOWN":
+            snap_status = ArtifactStatus.UNKNOWN
+            leader_state = C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+            zhongjun_state = C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+            leaders = []
+            zhongjuns = []
+        else:
+            snap_status = ArtifactStatus(role_gate.read_status)
+            leader_state = (
+                C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+                if leaders
+                else C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
+            )
+            zhongjun_state = (
+                C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+                if zhongjuns
+                else C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
+            )
+
+    # Carry UB-13 / read-gate diagnostics relevant to this mainline or global
+    snap_diags = tuple(
+        d for d in role_gate.diagnostics
+        if not d.key or mainline_id in d.key
+    )
+    snap = C10.PinnedPriorRoleSnapshotReadResult(
+        read_status=snap_status,
+        role_snapshot_version=role_gate.snapshot_version,
+        mainline_id=mainline_id,
+        trade_date=trade_date,
+        cutoff_at=row["cutoff_at"],
+        read_semantics=READ_SEMANTICS_PHASE1A,
+        snapshot_as_of_basis=row["snapshot_as_of_basis"],
+        contains_same_day_t_cmd_changes=row["contains_same_day_t_cmd_changes"],
+        leader_anchor_state=leader_state,
+        prior_formal_leaders=tuple(leaders),
+        zhongjun_anchor_state=zhongjun_state,
+        prior_formal_zhongjuns=tuple(zhongjuns),
+        candidate_channel_status=None,
+        unconfirmed_candidates=(),
+        diagnostics=snap_diags,
+        coverage_items=mid_cov if mid_cov else role_gate.coverage_items,
+    )
+    eff_diags: list[Diagnostic] = []
+    if snap_status is ArtifactStatus.UNKNOWN:
+        eff_l: list[C10.FormalAnchorIdentityRecord] = []
+        eff_z: list[C10.FormalAnchorIdentityRecord] = []
+        err = None
+    else:
+        eff_l, eff_z, err = m10_role_research._extract_effective_prior_anchors(
+            snap,
+            mainline_id=mainline_id,
+            scope_member_set=(
+                scope_member_set
+                if scope_member_set is not None
+                else inferred_scope
+            ),
+            diags=eff_diags,
+        )
+    return snap, tuple(eff_l), tuple(eff_z), eff_diags, err
+
+
+def project_m11_live_snapshot(
+    reg_gate: FormalReadGateResult,
+    scope_gate: FormalReadGateResult,
+    *,
+    trade_date: date,
+) -> tuple[C11.PinnedLiveSnapshotReadResult | None, list[Diagnostic]]:
+    """Project G01-G14 verified REGISTRY_LIVE_IDENTITY + LIVE_SCOPE into
+    M11 PinnedLiveSnapshotReadResult (SS9.6.2, IF-03).
+
+    LiveScopeEntryView carries no CMD timestamp fields; verified
+    INITIALIZATION_BASELINE registry/scope records project normally
+    without UB-13 degradation.
+    """
+    joined, jdiags = _build_joint_live_scope_views(reg_gate, scope_gate)
+    if jdiags:
+        return None, jdiags
+    entries = tuple(
+        C11.LiveScopeEntryView(
+            mainline_id=e["mainline_id"],
+            is_live_existing=e["is_live_existing"],
+            scope_version=e["scope_version"],
+            member_stock_ids=e["member_stock_ids"],
+            scope_members_verified=e["scope_members_verified"],
+        )
+        for e in joined
+    )
+    combined_cov = tuple(reg_gate.coverage_items) + tuple(
+        scope_gate.coverage_items
+    )
+    combined_diags = tuple(reg_gate.diagnostics) + tuple(
+        scope_gate.diagnostics
+    )
+    status = ArtifactStatus(reg_gate.read_status)
+    if ArtifactStatus(scope_gate.read_status) is ArtifactStatus.PARTIAL and (
+        status is ArtifactStatus.COMPLETE
+    ):
+        status = ArtifactStatus.PARTIAL
+    return (
+        C11.PinnedLiveSnapshotReadResult(
+            read_status=status,
+            live_snapshot_version=reg_gate.snapshot_version,
+            trade_date=trade_date,
+            cutoff_at=reg_gate.raw_row["cutoff_at"],
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            live_entries=entries if status in (
+                ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL
+            ) else (),
+            diagnostics=combined_diags,
+            coverage_items=combined_cov,
+        ),
+        [],
+    )
+
+
+def project_m11_role_snapshot(
+    role_gate: FormalReadGateResult,
+    *,
+    trade_date: date,
+) -> tuple[C11.PinnedRoleSnapshotReadResult | None, str | None]:
+    """Project G01-G14 + UB-13 propagated PRIOR_ROLE_T_MINUS_1 or
+    SAME_DAY_ROLE_AS_OF_T into M11 PinnedRoleSnapshotReadResult (IF-03)
+    with per-slot leader_presence_state / zhongjun_presence_state (IF-04).
+
+    Baseline records never enter active_formal_roles / revoked_formal_roles;
+    their slots map to IDENTITY_UNKNOWN; UNKNOWN snapshots emit entries=().
+    """
+    row = role_gate.raw_row
+    if row is None:
+        return None, "role_gate raw_row missing"
+    domain = role_gate.snapshot_domain
+    eff_status = ArtifactStatus(role_gate.read_status)
+
+    if eff_status not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
+        return (
+            C11.PinnedRoleSnapshotReadResult(
+                read_status=eff_status,
+                role_snapshot_version=role_gate.snapshot_version,
+                trade_date=trade_date,
+                cutoff_at=row["cutoff_at"],
+                read_semantics=READ_SEMANTICS_PHASE1A,
+                snapshot_as_of_basis=row["snapshot_as_of_basis"],
+                contains_same_day_t_cmd_changes=False,
+                same_day_role_cmd_change_refs=(),
+                entries=(),
+                diagnostics=role_gate.diagnostics,
+                coverage_items=role_gate.coverage_items,
+            ),
+            None,
+        )
+
+    proj_records = (
+        role_gate.projected_records
+        if (role_gate.ub13_keys or role_gate.coverage_items
+            or role_gate.projected_records)
+        else tuple(row["records"] or ())
+    )
+    proj_hist = (
+        role_gate.projected_historical_records
+        if (role_gate.ub13_keys or role_gate.coverage_items
+            or role_gate.projected_historical_records)
+        else tuple(row["historical_records"] or ())
+    )
+
+    # Index latest-cycle slot coverage per (mainline_id, role_type)
+    cov_by_mid: dict[str, dict[str, CoverageItem]] = {}
+    for ci in role_gate.coverage_items:
+        if len(ci.object_key.parts) >= 3:
+            mid = str(ci.object_key.parts[0])
+            cyc = str(ci.object_key.parts[1])
+            rtype = str(ci.object_key.parts[2])
+            slots = cov_by_mid.setdefault(mid, {})
+            prev = slots.get(rtype)
+            if prev is None or cyc >= str(prev.object_key.parts[1]):
+                slots[rtype] = ci
+
+    active_by_mid: dict[str, list[C11.FormalRoleRecordView]] = {}
+    revoked_by_mid: dict[str, list[C11.FormalRoleRecordView]] = {}
+
+    for rec in proj_records:
+        if is_ub13_baseline_record(rec, domain=domain):
+            continue
+        mid = str(rec["mainline_id"])
+        rtype = str(rec["role_type"])
+        slot_ci = cov_by_mid.get(mid, {}).get(rtype)
+        if slot_ci is not None and slot_ci.coverage_state == "UNKNOWN":
+            continue
+        eff_from = _parse_date(rec.get("valid_from") or rec.get("effective_from"))
+        cmd_at = _parse_dt(
+            rec.get("origin_cmd_applied_at") or rec.get("cmd_applied_at")
+        )
+        if eff_from is None or cmd_at is None:
+            return None, f"M11 role active record missing date/time for {mid}"
+        active_by_mid.setdefault(mid, []).append(
+            C11.FormalRoleRecordView(
+                role_record_id=str(rec["role_record_id"]),
+                mainline_id=mid,
+                stock_id=str(rec["stock_id"]),
+                role_type=rtype,
+                effective_from=eff_from,
+                cmd_applied_at=cmd_at,
+                is_cmd_effective=rec.get("is_cmd_effective"),
+                revoked_or_replaced_trade_date=None,
+                revoked_cmd_applied_at=None,
+                record_source=str(rec["record_source"]),
+            )
+        )
+
+    for rec in proj_hist:
+        if is_ub13_baseline_record(rec, domain=domain):
+            continue
+        mid = str(rec["mainline_id"])
+        rtype = str(rec["role_type"])
+        slot_ci = cov_by_mid.get(mid, {}).get(rtype)
+        if slot_ci is not None and slot_ci.coverage_state == "UNKNOWN":
+            continue
+        eff_from = _parse_date(rec.get("valid_from") or rec.get("effective_from"))
+        cmd_at = _parse_dt(
+            rec.get("origin_cmd_applied_at") or rec.get("cmd_applied_at")
+        )
+        rev_date = _parse_date(
+            rec.get("revoked_or_replaced_trade_date") or rec.get("valid_to")
+        )
+        rev_at = _parse_dt(
+            rec.get("revoked_cmd_applied_at")
+            or rec.get("last_change_cmd_applied_at")
+        )
+        if eff_from is None or cmd_at is None or rev_date is None or rev_at is None:
+            return None, f"M11 role revoked record missing date/time for {mid}"
+        revoked_by_mid.setdefault(mid, []).append(
+            C11.FormalRoleRecordView(
+                role_record_id=str(rec["role_record_id"]),
+                mainline_id=mid,
+                stock_id=str(rec["stock_id"]),
+                role_type=rtype,
+                effective_from=eff_from,
+                cmd_applied_at=cmd_at,
+                is_cmd_effective=rec.get("is_cmd_effective"),
+                revoked_or_replaced_trade_date=rev_date,
+                revoked_cmd_applied_at=rev_at,
+                record_source=str(rec["record_source"]),
+            )
+        )
+
+    all_mids = sorted(
+        set(active_by_mid) | set(revoked_by_mid) | set(cov_by_mid)
+    )
+    entries: list[C11.MainlineRoleSnapshotEntry] = []
+    for mid in all_mids:
+        act = tuple(sorted(
+            active_by_mid.get(mid, ()),
+            key=lambda r: (r.role_type, r.stock_id, r.role_record_id),
+        ))
+        rev = tuple(sorted(
+            revoked_by_mid.get(mid, ()),
+            key=lambda r: (
+                r.revoked_or_replaced_trade_date or date.min,
+                r.role_record_id,
+            ),
+        ))
+        slots = cov_by_mid.get(mid, {})
+        has_leader = any(r.role_type == "FORMAL_LEADER" for r in act)
+        has_zhongjun = any(r.role_type == "FORMAL_ZHONGJUN" for r in act)
+        l_ci = slots.get("FORMAL_LEADER")
+        z_ci = slots.get("FORMAL_ZHONGJUN")
+        l_state = (
+            _slot_state_m11(l_ci.coverage_state)
+            if l_ci is not None
+            else (
+                C11.FormalRolePresenceState.PRESENT
+                if has_leader
+                else C11.FormalRolePresenceState.LEGALLY_NO_ROLE
+            )
+        )
+        z_state = (
+            _slot_state_m11(z_ci.coverage_state)
+            if z_ci is not None
+            else (
+                C11.FormalRolePresenceState.PRESENT
+                if has_zhongjun
+                else C11.FormalRolePresenceState.LEGALLY_NO_ROLE
+            )
+        )
+        entries.append(
+            C11.MainlineRoleSnapshotEntry(
+                mainline_id=mid,
+                role_presence_state=None,
+                active_formal_roles=act,
+                revoked_formal_roles=rev,
+                leader_presence_state=l_state,
+                zhongjun_presence_state=z_state,
+            )
+        )
+
+    return (
+        C11.PinnedRoleSnapshotReadResult(
+            read_status=eff_status,
+            role_snapshot_version=role_gate.snapshot_version,
+            trade_date=trade_date,
+            cutoff_at=row["cutoff_at"],
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            snapshot_as_of_basis=row["snapshot_as_of_basis"],
+            contains_same_day_t_cmd_changes=row["contains_same_day_t_cmd_changes"],
+            same_day_role_cmd_change_refs=tuple(
+                row["same_day_role_cmd_change_refs"] or ()
+            ),
+            entries=tuple(entries),
+            diagnostics=role_gate.diagnostics,
+            coverage_items=role_gate.coverage_items,
+        ),
+        None,
+    )
+
+
+def project_m11_pool_snapshot(
+    pool_gate: FormalReadGateResult,
+    *,
+    trade_date: date,
+    domain_filter: C11.QualificationDomainType | None = None,
+) -> tuple[C11.PinnedPoolSnapshotReadResult | None, str | None]:
+    """Project G01-G14 + UB-13 propagated ACTIVE_POOL_T_MINUS_1 into
+    M11 PinnedPoolSnapshotReadResult (IF-03) and
+    ActivePoolQualificationRecordView (SS9.6.3).
+
+    Baseline pool records never enter active_records; their four-tuple
+    keys remain UNKNOWN (BASELINE_CMD_TIME_UNAVAILABLE) in coverage_items;
+    UNKNOWN snapshots emit active_records=().
+    """
+    row = pool_gate.raw_row
+    if row is None:
+        return None, "pool_gate raw_row missing"
+    eff_status = ArtifactStatus(pool_gate.read_status)
+    if eff_status not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
+        return (
+            C11.PinnedPoolSnapshotReadResult(
+                read_status=eff_status,
+                pool_snapshot_version=pool_gate.snapshot_version,
+                trade_date=trade_date,
+                cutoff_at=row["cutoff_at"],
+                read_semantics=READ_SEMANTICS_PHASE1A,
+                snapshot_as_of_basis=row["snapshot_as_of_basis"],
+                contains_same_day_t_cmd_changes=row[
+                    "contains_same_day_t_cmd_changes"
+                ],
+                active_records=(),
+                rolling_10d_observed_pool_size=None,
+                diagnostics=pool_gate.diagnostics,
+                coverage_items=pool_gate.coverage_items,
+            ),
+            None,
+        )
+
+    proj_records = (
+        pool_gate.projected_records
+        if (pool_gate.ub13_keys or pool_gate.coverage_items
+            or pool_gate.projected_records)
+        else tuple(row["records"] or ())
+    )
+    active_views: list[C11.ActivePoolQualificationRecordView] = []
+    for rec in proj_records:
+        if is_ub13_baseline_record(rec, domain="ACTIVE_POOL_T_MINUS_1"):
+            continue
+        stock_id, dtype, did, pid = _canonical_pool_key(
+            rec["qualification_key"]
+        )
+        if domain_filter is not None and dtype != domain_filter.value:
+            continue
+        adm_date = _parse_date(
+            rec.get("admitted_trade_date") or rec.get("entry_trade_date")
+        )
+        cmd_at = _parse_dt(
+            rec.get("origin_cmd_applied_at") or rec.get("cmd_applied_at")
+        )
+        if adm_date is None or cmd_at is None:
+            return None, "M11 pool record missing admitted_trade_date or cmd_applied_at"
+        active_views.append(
+            C11.ActivePoolQualificationRecordView(
+                qualification_key=C11.QualificationKey(
+                    stock_id=stock_id,
+                    domain_type=C11.QualificationDomainType(dtype),
+                    domain_id=did,
+                    path_id=pid,
+                ),
+                admitted_trade_date=adm_date,
+                cmd_applied_at=cmd_at,
+                is_effective=rec.get("is_effective"),
+                origin_attribution=str(rec["origin_attribution"]),
+                record_source=str(rec["record_source"]),
+            )
+        )
+    active_views.sort(
+        key=lambda v: (
+            v.qualification_key.stock_id,
+            v.qualification_key.domain_type.value,
+            v.qualification_key.domain_id,
+            v.qualification_key.path_id,
+        )
+    )
+    return (
+        C11.PinnedPoolSnapshotReadResult(
+            read_status=eff_status,
+            pool_snapshot_version=pool_gate.snapshot_version,
+            trade_date=trade_date,
+            cutoff_at=row["cutoff_at"],
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            snapshot_as_of_basis=row["snapshot_as_of_basis"],
+            contains_same_day_t_cmd_changes=row[
+                "contains_same_day_t_cmd_changes"
+            ],
+            active_records=tuple(active_views),
+            rolling_10d_observed_pool_size=None,
+            diagnostics=pool_gate.diagnostics,
+            coverage_items=pool_gate.coverage_items,
+        ),
+        None,
+    )
+
+
+def project_m11_fade_snapshot(
+    fade_gate: FormalReadGateResult,
+    *,
+    trade_date: date,
+) -> tuple[C11.PinnedFormalFadeSnapshotReadResult | None, str | None]:
+    """Project G01-G14 + UB-13 propagated FORMAL_FADE_CMD into
+    M11 PinnedFormalFadeSnapshotReadResult (IF-03/IF-06) and
+    MainlineFormalFadeRecordView (SS9.6.7).
+
+    Deterministic PARTIAL / UB-13 rule (SS2.1 (b) & SS9.6.7):
+    * UNKNOWN snapshot -> entries=().
+    * PARTIAL/COMPLETE snapshot -> per mainline latest identity_cycle_id:
+      - UNKNOWN (including UB-13 baseline fade/exit events) ->
+        fade_state=FADE_STATUS_UNKNOWN, record_source="", flags/times=None
+        (NEVER VERIFIED_ABSENT or LIVE_EXISTING).
+      - Verified CMD FADE_CONFIRMATION_EVENT + LIVE_EXIT_EVENT ->
+        EXITED_FORMAL_FADE.
+      - VERIFIED_ABSENT -> LIVE_EXISTING (record_source="CMD_IDENTITY").
+    """
+    row = fade_gate.raw_row
+    if row is None:
+        return None, "fade_gate raw_row missing"
+    eff_status = ArtifactStatus(fade_gate.read_status)
+    if eff_status not in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
+        return (
+            C11.PinnedFormalFadeSnapshotReadResult(
+                read_status=eff_status,
+                formal_fade_snapshot_version=fade_gate.snapshot_version,
+                trade_date=trade_date,
+                cutoff_at=row["cutoff_at"],
+                read_semantics=READ_SEMANTICS_PHASE1A,
+                entries=(),
+                diagnostics=fade_gate.diagnostics,
+                coverage_items=fade_gate.coverage_items,
+            ),
+            None,
+        )
+
+    proj_records = (
+        fade_gate.projected_records
+        if (fade_gate.ub13_keys or fade_gate.coverage_items
+            or fade_gate.projected_records)
+        else tuple(row["records"] or ())
+    )
+    entries: list[C11.MainlineFormalFadeRecordView] = []
+
+    if fade_gate.coverage_items:
+        # Select latest identity_cycle_id per mainline_id from coverage_items
+        latest_cov_by_mid: dict[str, tuple[str, CoverageItem]] = {}
+        for ci in fade_gate.coverage_items:
+            if len(ci.object_key.parts) >= 2:
+                mid = str(ci.object_key.parts[0])
+                cyc = str(ci.object_key.parts[1])
+                prev = latest_cov_by_mid.get(mid)
+                if prev is None or cyc >= prev[0]:
+                    latest_cov_by_mid[mid] = (cyc, ci)
+
+        recs_by_cycle: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for rec in proj_records:
+            if is_ub13_baseline_record(rec, domain="FORMAL_FADE_CMD"):
+                continue
+            ck = (str(rec["mainline_id"]), str(rec["identity_cycle_id"]))
+            recs_by_cycle.setdefault(ck, []).append(rec)
+
+        for mid in sorted(latest_cov_by_mid):
+            cyc, ci = latest_cov_by_mid[mid]
+            if ci.coverage_state == "UNKNOWN":
+                entries.append(
+                    C11.MainlineFormalFadeRecordView(
+                        mainline_id=mid,
+                        fade_state=C11.FormalFadeRecordState.FADE_STATUS_UNKNOWN,
+                        formal_fade_record_ref=None,
+                        ap_r11b_confirmed=None,
+                        live_exit_cmd_applied=None,
+                        cmd_applied_at=None,
+                        record_source="",
+                    )
+                )
+                continue
+            m_recs = recs_by_cycle.get((mid, cyc), [])
+            exit_rec = next(
+                (r for r in m_recs
+                 if r.get("record_kind") == "LIVE_EXIT_EVENT"
+                 or "live_exit_event_id" in r),
+                None,
+            )
+            conf_rec = next(
+                (r for r in m_recs
+                 if r.get("record_kind") == "FADE_CONFIRMATION_EVENT"
+                 or "fade_event_id" in r),
+                None,
+            )
+            if exit_rec is not None and conf_rec is not None:
+                cmd_at = _parse_dt(
+                    exit_rec.get("origin_cmd_applied_at")
+                    or exit_rec.get("cmd_applied_at")
+                )
+                entries.append(
+                    C11.MainlineFormalFadeRecordView(
+                        mainline_id=mid,
+                        fade_state=C11.FormalFadeRecordState.EXITED_FORMAL_FADE,
+                        formal_fade_record_ref=str(
+                            exit_rec.get("live_exit_event_id")
+                            or conf_rec.get("fade_event_id")
+                            or "fade-ref"
+                        ),
+                        ap_r11b_confirmed=True,
+                        live_exit_cmd_applied=True,
+                        cmd_applied_at=cmd_at,
+                        record_source=str(exit_rec["record_source"]),
+                    )
+                )
+            else:
+                # VERIFIED_ABSENT -> LIVE_EXISTING derived from companion
+                # identity (SS9.6.7: record_source="CMD_IDENTITY")
+                entries.append(
+                    C11.MainlineFormalFadeRecordView(
+                        mainline_id=mid,
+                        fade_state=C11.FormalFadeRecordState.LIVE_EXISTING,
+                        formal_fade_record_ref=None,
+                        ap_r11b_confirmed=False,
+                        live_exit_cmd_applied=False,
+                        cmd_applied_at=None,
+                        record_source="CMD_IDENTITY",
+                    )
+                )
+    else:
+        by_mid: dict[str, list[dict[str, Any]]] = {}
+        for rec in proj_records:
+            by_mid.setdefault(str(rec["mainline_id"]), []).append(rec)
+        for mid, m_recs in sorted(by_mid.items()):
+            exit_rec = next(
+                (r for r in m_recs
+                 if r.get("record_kind") == "LIVE_EXIT_EVENT"
+                 or "live_exit_event_id" in r),
+                None,
+            )
+            conf_rec = next(
+                (r for r in m_recs
+                 if r.get("record_kind") == "FADE_CONFIRMATION_EVENT"
+                 or "fade_event_id" in r),
+                None,
+            )
+            if exit_rec is not None and conf_rec is not None:
+                cmd_at = _parse_dt(
+                    exit_rec.get("origin_cmd_applied_at")
+                    or exit_rec.get("cmd_applied_at")
+                )
+                entries.append(
+                    C11.MainlineFormalFadeRecordView(
+                        mainline_id=mid,
+                        fade_state=C11.FormalFadeRecordState.EXITED_FORMAL_FADE,
+                        formal_fade_record_ref=str(
+                            exit_rec.get("live_exit_event_id")
+                            or conf_rec.get("fade_event_id")
+                            or "fade-ref"
+                        ),
+                        ap_r11b_confirmed=True,
+                        live_exit_cmd_applied=True,
+                        cmd_applied_at=cmd_at,
+                        record_source=str(exit_rec["record_source"]),
+                    )
+                )
+            else:
+                ref_rec = conf_rec or m_recs[0]
+                entries.append(
+                    C11.MainlineFormalFadeRecordView(
+                        mainline_id=mid,
+                        fade_state=C11.FormalFadeRecordState.LIVE_EXISTING,
+                        formal_fade_record_ref=None,
+                        ap_r11b_confirmed=False,
+                        live_exit_cmd_applied=False,
+                        cmd_applied_at=None,
+                        record_source=str(ref_rec["record_source"]),
+                    )
+                )
+
+    return (
+        C11.PinnedFormalFadeSnapshotReadResult(
+            read_status=eff_status,
+            formal_fade_snapshot_version=fade_gate.snapshot_version,
+            trade_date=trade_date,
+            cutoff_at=row["cutoff_at"],
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            entries=tuple(entries),
+            diagnostics=fade_gate.diagnostics,
+            coverage_items=fade_gate.coverage_items,
+        ),
+        None,
+    )
+
+
 def _verify_m10_prior_role(
     role_gate: FormalReadGateResult,
     *,
@@ -2186,73 +3064,31 @@ def _verify_m10_prior_role(
     run_id: str,
 ) -> ConsumerAdapterVerification:
     row = role_gate.raw_row
-    records = tuple(row["records"] or ())
-    by_mid: dict[str, list[dict[str, Any]]] = {}
-    for rec in records:
-        by_mid.setdefault(str(rec["mainline_id"]), []).append(rec)
-    if not by_mid:
-        by_mid["ml-legal-empty"] = []
+    mids: set[str] = {
+        str(rec["mainline_id"]) for rec in (role_gate.projected_records or ())
+    }
+    for ci in role_gate.coverage_items:
+        if len(ci.object_key.parts) >= 1:
+            mids.add(str(ci.object_key.parts[0]))
+    if not mids:
+        for rec in (row["records"] or ()):
+            mids.add(str(rec["mainline_id"]))
+    if not mids:
+        mids.add("ml-legal-empty")
 
     req_utc = cutoff_at.astimezone(timezone.utc)
     checked = 0
-    for mid, m_recs in sorted(by_mid.items()):
-        leaders: list[C10.FormalRoleRecordView] = []
-        zhongjuns: list[C10.FormalRoleRecordView] = []
-        scope_stocks: set[str] = set()
-        for r in m_recs:
-            eff_from = _parse_date(r.get("valid_from") or r.get("effective_from"))
-            cmd_at = _parse_dt(r.get("origin_cmd_applied_at")
-                               or r.get("cmd_applied_at"))
-            if eff_from is None or cmd_at is None:
-                return ConsumerAdapterVerification(
-                    "M10", "PRIOR_ROLE_T_MINUS_1", "BLOCKED",
-                    f"M10 prior role missing valid_from or cmd_applied_at "
-                    f"for {mid}",
-                )
-            view = C10.FormalRoleRecordView(
-                role_record_id=str(r["role_record_id"]),
-                mainline_id=mid,
-                role_type=C10.FormalRoleType(r["role_type"]),
-                stock_id=str(r["stock_id"]),
-                effective_from=eff_from,
-                cmd_applied_at=cmd_at,
-                is_cmd_effective=r.get("is_cmd_effective"),
-                record_source=str(r["record_source"]),
+    for mid in sorted(mids):
+        snap, eff_l, eff_z, eff_diags, err = project_m10_prior_role_snapshot(
+            role_gate, mainline_id=mid, trade_date=trade_date,
+        )
+        if snap is None or err is not None:
+            return ConsumerAdapterVerification(
+                "M10", "PRIOR_ROLE_T_MINUS_1", "BLOCKED",
+                f"M10 project_m10_prior_role_snapshot rejected: {err}",
+                audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
+                diagnostics=tuple(eff_diags),
             )
-            scope_stocks.add(view.stock_id)
-            if view.role_type is C10.FormalRoleType.FORMAL_LEADER:
-                leaders.append(view)
-            else:
-                zhongjuns.append(view)
-
-        leader_state = (
-            C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
-            if leaders
-            else C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
-        )
-        zhongjun_state = (
-            C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
-            if zhongjuns
-            else C10.PriorRoleAnchorState.LEGALLY_NO_FORMAL_ANCHOR
-        )
-        snap = C10.PinnedPriorRoleSnapshotReadResult(
-            read_status=ArtifactStatus.COMPLETE,
-            role_snapshot_version=role_gate.snapshot_version,
-            mainline_id=mid,
-            trade_date=trade_date,
-            cutoff_at=row["cutoff_at"],
-            read_semantics=READ_SEMANTICS_PHASE1A,
-            snapshot_as_of_basis=row["snapshot_as_of_basis"],
-            contains_same_day_t_cmd_changes=
-                row["contains_same_day_t_cmd_changes"],
-            leader_anchor_state=leader_state,
-            prior_formal_leaders=tuple(leaders),
-            zhongjun_anchor_state=zhongjun_state,
-            prior_formal_zhongjuns=tuple(zhongjuns),
-            candidate_channel_status=None,
-            unconfirmed_candidates=(),
-            diagnostics=(),
-        )
         req = C10.PreCycleRoleFactsRequest(
             trade_date=trade_date,
             cutoff_at=cutoff_at,
@@ -2273,37 +3109,30 @@ def _verify_m10_prior_role(
                 audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
                 diagnostics=tuple(diags),
             )
-        eff_l, eff_z, err = m10_role_research._extract_effective_prior_anchors(
-            snap, mainline_id=mid, scope_member_set=scope_stocks, diags=diags
-        )
-        if err is not None:
-            return ConsumerAdapterVerification(
-                "M10", "PRIOR_ROLE_T_MINUS_1", "BLOCKED",
-                f"M10 _extract_effective_prior_anchors rejected: {err}",
-                audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
-                diagnostics=tuple(diags),
+        if snap.read_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
+            assert snap.leader_anchor_state is not None
+            assert snap.zhongjun_anchor_state is not None
+            err = m10_role_research._verify_anchor_state_cardinality(
+                leader_state=snap.leader_anchor_state,
+                eff_leaders=eff_l,
+                zhongjun_state=snap.zhongjun_anchor_state,
+                eff_zhongjuns=eff_z,
+                mainline_id=mid,
+                diags=diags,
             )
-        err = m10_role_research._verify_anchor_state_cardinality(
-            leader_state=leader_state,
-            eff_leaders=eff_l,
-            zhongjun_state=zhongjun_state,
-            eff_zhongjuns=eff_z,
-            mainline_id=mid,
-            diags=diags,
-        )
-        if err is not None:
-            return ConsumerAdapterVerification(
-                "M10", "PRIOR_ROLE_T_MINUS_1", "BLOCKED",
-                f"M10 _verify_anchor_state_cardinality rejected: {err}",
-                audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
-                diagnostics=tuple(diags),
-            )
+            if err is not None:
+                return ConsumerAdapterVerification(
+                    "M10", "PRIOR_ROLE_T_MINUS_1", "BLOCKED",
+                    f"M10 _verify_anchor_state_cardinality rejected: {err}",
+                    audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
+                    diagnostics=tuple(diags),
+                )
         checked += 1
 
     return ConsumerAdapterVerification(
         "M10", "PRIOR_ROLE_T_MINUS_1", "VERIFIED",
         f"M10 prior-role boundary + anchor extraction + cardinality verified "
-        f"(mainlines={checked})",
+        f"(mainlines={checked}, status={role_gate.read_status})",
         audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
     )
 
@@ -2316,32 +3145,17 @@ def _verify_m11_live_scope(
     cutoff_at: datetime,
     run_id: str,
 ) -> ConsumerAdapterVerification:
-    joined, jdiags = _build_joint_live_scope_views(reg_gate, scope_gate)
-    if jdiags:
+    snap, jdiags = project_m11_live_snapshot(
+        reg_gate, scope_gate, trade_date=trade_date
+    )
+    if snap is None or jdiags:
         return ConsumerAdapterVerification(
             "M11", reg_gate.snapshot_domain, "BLOCKED",
-            f"M11 joint live/scope check failed: {jdiags[0].code}",
+            f"M11 joint live/scope check failed: "
+            f"{jdiags[0].code if jdiags else 'MISSING'}",
             diagnostics=tuple(jdiags),
         )
-    entries = tuple(
-        C11.LiveScopeEntryView(
-            mainline_id=e["mainline_id"],
-            is_live_existing=e["is_live_existing"],
-            scope_version=e["scope_version"],
-            member_stock_ids=e["member_stock_ids"],
-            scope_members_verified=e["scope_members_verified"],
-        )
-        for e in joined
-    )
-    snap = C11.PinnedLiveSnapshotReadResult(
-        read_status=ArtifactStatus.COMPLETE,
-        live_snapshot_version=reg_gate.snapshot_version,
-        trade_date=trade_date,
-        cutoff_at=reg_gate.raw_row["cutoff_at"],
-        read_semantics=READ_SEMANTICS_PHASE1A,
-        live_entries=entries,
-        diagnostics=(),
-    )
+    entries = snap.live_entries
     target_mid = entries[0].mainline_id if entries else "ml-zero-live-check"
     req = C11.MainlinePoolAdmissionRequest(
         trade_date=trade_date,
@@ -2383,91 +3197,16 @@ def _verify_m11_role(
     cutoff_at: datetime,
     run_id: str,
 ) -> ConsumerAdapterVerification:
-    row = role_gate.raw_row
     domain = role_gate.snapshot_domain
     e1 = (domain == "PRIOR_ROLE_T_MINUS_1")
-    active_by_mid: dict[str, list[C11.FormalRoleRecordView]] = {}
-    revoked_by_mid: dict[str, list[C11.FormalRoleRecordView]] = {}
-
-    for rec in (row["records"] or ()):
-        mid = str(rec["mainline_id"])
-        eff_from = _parse_date(rec.get("valid_from") or rec.get("effective_from"))
-        cmd_at = _parse_dt(rec.get("origin_cmd_applied_at")
-                           or rec.get("cmd_applied_at"))
-        if eff_from is None or cmd_at is None:
-            return ConsumerAdapterVerification(
-                "M11", domain, "BLOCKED",
-                f"M11 role active record missing date/time for {mid}",
-            )
-        active_by_mid.setdefault(mid, []).append(C11.FormalRoleRecordView(
-            role_record_id=str(rec["role_record_id"]),
-            mainline_id=mid,
-            stock_id=str(rec["stock_id"]),
-            role_type=str(rec["role_type"]),
-            effective_from=eff_from,
-            cmd_applied_at=cmd_at,
-            is_cmd_effective=rec.get("is_cmd_effective"),
-            revoked_or_replaced_trade_date=None,
-            revoked_cmd_applied_at=None,
-            record_source=str(rec["record_source"]),
-        ))
-
-    for rec in (row["historical_records"] or ()):
-        mid = str(rec["mainline_id"])
-        eff_from = _parse_date(rec.get("valid_from") or rec.get("effective_from"))
-        cmd_at = _parse_dt(rec.get("origin_cmd_applied_at")
-                           or rec.get("cmd_applied_at"))
-        rev_date = _parse_date(rec.get("revoked_or_replaced_trade_date")
-                               or rec.get("valid_to"))
-        rev_at = _parse_dt(rec.get("revoked_cmd_applied_at")
-                           or rec.get("last_change_cmd_applied_at"))
-        if eff_from is None or cmd_at is None or rev_date is None or rev_at is None:
-            return ConsumerAdapterVerification(
-                "M11", domain, "BLOCKED",
-                f"M11 role revoked record missing date/time for {mid}",
-            )
-        revoked_by_mid.setdefault(mid, []).append(C11.FormalRoleRecordView(
-            role_record_id=str(rec["role_record_id"]),
-            mainline_id=mid,
-            stock_id=str(rec["stock_id"]),
-            role_type=str(rec["role_type"]),
-            effective_from=eff_from,
-            cmd_applied_at=cmd_at,
-            is_cmd_effective=rec.get("is_cmd_effective"),
-            revoked_or_replaced_trade_date=rev_date,
-            revoked_cmd_applied_at=rev_at,
-            record_source=str(rec["record_source"]),
-        ))
-
-    all_mids = sorted(set(active_by_mid) | set(revoked_by_mid))
-    entries = []
-    for mid in all_mids:
-        act = tuple(active_by_mid.get(mid, ()))
-        rev = tuple(revoked_by_mid.get(mid, ()))
-        pstate = (
-            C11.FormalRolePresenceState.PRESENT
-            if act else C11.FormalRolePresenceState.LEGALLY_NO_ROLE
+    snap, err = project_m11_role_snapshot(role_gate, trade_date=trade_date)
+    if snap is None or err is not None:
+        return ConsumerAdapterVerification(
+            "M11", domain, "BLOCKED",
+            f"M11 project_m11_role_snapshot rejected: {err}",
+            audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
         )
-        entries.append(C11.MainlineRoleSnapshotEntry(
-            mainline_id=mid,
-            role_presence_state=pstate,
-            active_formal_roles=act,
-            revoked_formal_roles=rev,
-        ))
-
-    snap = C11.PinnedRoleSnapshotReadResult(
-        read_status=ArtifactStatus.COMPLETE,
-        role_snapshot_version=role_gate.snapshot_version,
-        trade_date=trade_date,
-        cutoff_at=row["cutoff_at"],
-        read_semantics=READ_SEMANTICS_PHASE1A,
-        snapshot_as_of_basis=row["snapshot_as_of_basis"],
-        contains_same_day_t_cmd_changes=row["contains_same_day_t_cmd_changes"],
-        same_day_role_cmd_change_refs=tuple(
-            row["same_day_role_cmd_change_refs"] or ()),
-        entries=tuple(entries),
-        diagnostics=(),
-    )
+    all_mids = [e.mainline_id for e in snap.entries]
     req = C11.MainlinePoolAdmissionRequest(
         trade_date=trade_date,
         cutoff_at=cutoff_at,
@@ -2484,7 +3223,14 @@ def _verify_m11_role(
         snap, expected_version=role_gate.snapshot_version,
         request=req, e1=e1,
     )
-    if diag is not None:
+    ok = (
+        diag is None
+        or (
+            snap.read_status is ArtifactStatus.UNKNOWN
+            and diag.code == "M11_ROLE_SNAPSHOT_UNKNOWN"
+        )
+    )
+    if not ok:
         return ConsumerAdapterVerification(
             "M11", domain, "BLOCKED",
             f"M11 _validate_role_snapshot(e1={e1}) rejected: "
@@ -2494,8 +3240,9 @@ def _verify_m11_role(
         )
     return ConsumerAdapterVerification(
         "M11", domain, "VERIFIED",
-        f"M11 _validate_role_snapshot(e1={e1}) PASS (entries={len(entries)}, "
-        f"basis={row['snapshot_as_of_basis']})",
+        f"M11 _validate_role_snapshot(e1={e1}) PASS "
+        f"(status={snap.read_status.value}, entries={len(snap.entries)}, "
+        f"basis={snap.snapshot_as_of_basis})",
         audit_ids=(role_gate.audit_id,) if role_gate.audit_id else (),
     )
 
@@ -2507,60 +3254,14 @@ def _verify_m11_fade(
     cutoff_at: datetime,
     run_id: str,
 ) -> ConsumerAdapterVerification:
-    row = fade_gate.raw_row
-    by_mid: dict[str, list[dict[str, Any]]] = {}
-    for rec in (row["records"] or ()):
-        by_mid.setdefault(str(rec["mainline_id"]), []).append(rec)
-
-    entries: list[C11.MainlineFormalFadeRecordView] = []
-    for mid, m_recs in sorted(by_mid.items()):
-        exit_rec = next(
-            (r for r in m_recs
-             if r.get("record_kind") == "LIVE_EXIT_EVENT"
-             or "live_exit_event_id" in r),
-            None,
+    snap, err = project_m11_fade_snapshot(fade_gate, trade_date=trade_date)
+    if snap is None or err is not None:
+        return ConsumerAdapterVerification(
+            "M11", "FORMAL_FADE_CMD", "BLOCKED",
+            f"M11 project_m11_fade_snapshot rejected: {err}",
+            audit_ids=(fade_gate.audit_id,) if fade_gate.audit_id else (),
         )
-        conf_rec = next(
-            (r for r in m_recs
-             if r.get("record_kind") == "FADE_CONFIRMATION_EVENT"
-             or "fade_event_id" in r),
-            None,
-        )
-        if exit_rec is not None and conf_rec is not None:
-            cmd_at = _parse_dt(exit_rec.get("cmd_applied_at"))
-            entries.append(C11.MainlineFormalFadeRecordView(
-                mainline_id=mid,
-                fade_state=C11.FormalFadeRecordState.EXITED_FORMAL_FADE,
-                formal_fade_record_ref=str(
-                    exit_rec.get("live_exit_event_id")
-                    or conf_rec.get("fade_event_id")
-                    or "fade-ref"),
-                ap_r11b_confirmed=True,
-                live_exit_cmd_applied=True,
-                cmd_applied_at=cmd_at,
-                record_source=str(exit_rec["record_source"]),
-            ))
-        else:
-            ref_rec = conf_rec or m_recs[0]
-            entries.append(C11.MainlineFormalFadeRecordView(
-                mainline_id=mid,
-                fade_state=C11.FormalFadeRecordState.LIVE_EXISTING,
-                formal_fade_record_ref=None,
-                ap_r11b_confirmed=False,
-                live_exit_cmd_applied=False,
-                cmd_applied_at=None,
-                record_source=str(ref_rec["record_source"]),
-            ))
-
-    snap = C11.PinnedFormalFadeSnapshotReadResult(
-        read_status=ArtifactStatus.COMPLETE,
-        formal_fade_snapshot_version=fade_gate.snapshot_version,
-        trade_date=trade_date,
-        cutoff_at=row["cutoff_at"],
-        read_semantics=READ_SEMANTICS_PHASE1A,
-        entries=tuple(entries),
-        diagnostics=(),
-    )
+    entries = snap.entries
     req = C11.MainlinePoolAdmissionRequest(
         trade_date=trade_date,
         cutoff_at=cutoff_at,
@@ -2586,7 +3287,8 @@ def _verify_m11_fade(
         )
     return ConsumerAdapterVerification(
         "M11", "FORMAL_FADE_CMD", "VERIFIED",
-        f"M11 _validate_fade_snapshot PASS (entries={len(entries)})",
+        f"M11 _validate_fade_snapshot PASS "
+        f"(status={snap.read_status.value}, entries={len(entries)})",
         audit_ids=(fade_gate.audit_id,) if fade_gate.audit_id else (),
     )
 
@@ -2598,54 +3300,15 @@ def _verify_m11_pool(
     cutoff_at: datetime,
     run_id: str,
 ) -> ConsumerAdapterVerification:
-    row = pool_gate.raw_row
-    active_views: list[C11.ActivePoolQualificationRecordView] = []
-    for rec in (row["records"] or ()):
-        stock_id, dtype, did, pid = _canonical_pool_key(
-            rec["qualification_key"]
-        )
-        adm_date = _parse_date(
-            rec.get("admitted_trade_date") or rec.get("entry_trade_date")
-        )
-        cmd_at = _parse_dt(
-            rec.get("origin_cmd_applied_at") or rec.get("cmd_applied_at")
-        )
-        if adm_date is None or cmd_at is None:
-            return ConsumerAdapterVerification(
-                "M11", "ACTIVE_POOL_T_MINUS_1", "BLOCKED",
-                "M11 pool record missing admitted_trade_date or cmd_applied_at",
-            )
-        active_views.append(C11.ActivePoolQualificationRecordView(
-            qualification_key=C11.QualificationKey(
-                stock_id=stock_id,
-                domain_type=C11.QualificationDomainType(dtype),
-                domain_id=did,
-                path_id=pid,
-            ),
-            admitted_trade_date=adm_date,
-            cmd_applied_at=cmd_at,
-            is_effective=rec.get("is_effective"),
-            origin_attribution=str(rec["origin_attribution"]),
-            record_source=str(rec["record_source"]),
-        ))
-    active_views.sort(key=lambda v: (
-        v.qualification_key.stock_id,
-        v.qualification_key.domain_type.value,
-        v.qualification_key.domain_id,
-        v.qualification_key.path_id,
-    ))
-    snap = C11.PinnedPoolSnapshotReadResult(
-        read_status=ArtifactStatus.COMPLETE,
-        pool_snapshot_version=pool_gate.snapshot_version,
-        trade_date=trade_date,
-        cutoff_at=row["cutoff_at"],
-        read_semantics=READ_SEMANTICS_PHASE1A,
-        snapshot_as_of_basis=row["snapshot_as_of_basis"],
-        contains_same_day_t_cmd_changes=row["contains_same_day_t_cmd_changes"],
-        active_records=tuple(active_views),
-        rolling_10d_observed_pool_size=None,
-        diagnostics=(),
+    snap, err = project_m11_pool_snapshot(
+        pool_gate, trade_date=trade_date, domain_filter=None
     )
+    if snap is None or err is not None:
+        return ConsumerAdapterVerification(
+            "M11", "ACTIVE_POOL_T_MINUS_1", "BLOCKED",
+            f"M11 project_m11_pool_snapshot rejected: {err}",
+            audit_ids=(pool_gate.audit_id,) if pool_gate.audit_id else (),
+        )
     req = C11.MainlinePoolAdmissionRequest(
         trade_date=trade_date,
         cutoff_at=cutoff_at,
@@ -2662,7 +3325,14 @@ def _verify_m11_pool(
         snap, expected_version=pool_gate.snapshot_version,
         request=req, domain_filter=None,
     )
-    if diag is not None:
+    ok = (
+        diag is None
+        or (
+            snap.read_status is ArtifactStatus.UNKNOWN
+            and diag.code == "M11_POOL_SNAPSHOT_UNKNOWN"
+        )
+    )
+    if not ok:
         return ConsumerAdapterVerification(
             "M11", "ACTIVE_POOL_T_MINUS_1", "BLOCKED",
             f"M11 _validate_pool_snapshot rejected: "
@@ -2672,8 +3342,9 @@ def _verify_m11_pool(
         )
     return ConsumerAdapterVerification(
         "M11", "ACTIVE_POOL_T_MINUS_1", "VERIFIED",
-        f"M11 _validate_pool_snapshot PASS (active_records="
-        f"{len(active_views)})",
+        f"M11 _validate_pool_snapshot PASS "
+        f"(status={snap.read_status.value}, active_records="
+        f"{len(snap.active_records)})",
         audit_ids=(pool_gate.audit_id,) if pool_gate.audit_id else (),
     )
 

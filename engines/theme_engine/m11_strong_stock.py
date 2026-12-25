@@ -632,7 +632,10 @@ def _validate_pool_snapshot(
         or snapshot.read_semantics != READ_SEMANTICS_PHASE1A  # noqa: F405
         or snapshot.snapshot_as_of_basis != POOL_SNAPSHOT_BASIS_T_MINUS_1  # noqa: F405
         or snapshot.contains_same_day_t_cmd_changes is not False
-        or (snapshot.read_status is not ArtifactStatus.COMPLETE and snapshot.active_records)
+        or (
+            snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL}
+            and snapshot.active_records
+        )
     ):
         return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "pool snapshot envelope is invalid")
     cutoff_error = _cutoff_diag(snapshot.cutoff_at, getattr(request, "cutoff_at"), "pool_snapshot.cutoff_at")
@@ -642,7 +645,7 @@ def _validate_pool_snapshot(
         return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "pool snapshot is blocked")
     if snapshot.read_status is ArtifactStatus.UNKNOWN:
         return _diag("M11_POOL_SNAPSHOT_UNKNOWN", "pool snapshot is unknown")
-    if snapshot.read_status is not ArtifactStatus.COMPLETE:
+    if snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL}:
         return _diag("M11_POOL_SNAPSHOT_BOUNDARY_VIOLATION", "invalid pool snapshot status")
     seed_ok = _seed_proof_ok(seed_consumption, request)
     if seed_ok and domain_filter is None:
@@ -938,8 +941,11 @@ def _validate_live_snapshot(snapshot: PinnedLiveSnapshotReadResult, request: Mai
         snapshot.live_snapshot_version != request.live_snapshot_version
         or snapshot.trade_date != request.trade_date
         or snapshot.read_semantics != READ_SEMANTICS_PHASE1A  # noqa: F405
-        or (snapshot.read_status is not ArtifactStatus.COMPLETE and snapshot.live_entries)
-        or snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED}
+        or (
+            snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL}
+            and snapshot.live_entries
+        )
+        or snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL, ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED}
     ):
         return _diag("M11_AP_R7_NOT_LIVE_OR_BLOCKED", "live snapshot envelope is invalid")
     cutoff = _cutoff_diag(snapshot.cutoff_at, request.cutoff_at, "live_snapshot.cutoff_at")
@@ -952,10 +958,30 @@ def _validate_live_snapshot(snapshot: PinnedLiveSnapshotReadResult, request: Mai
     ids = tuple(e.mainline_id for e in snapshot.live_entries)
     if len(ids) != len(set(ids)) or any(_blank(x) for x in ids):
         return _diag("M11_AP_R7_NOT_LIVE_OR_BLOCKED", "duplicate/blank live mainline")
-    if not snapshot.live_entries:  # §3.1: ZERO_LIVE before target-absent
+    if snapshot.read_status is ArtifactStatus.COMPLETE and not snapshot.live_entries:  # §3.1: ZERO_LIVE before target-absent
         return _diag("M11_ZERO_LIVE_DAY", "credible COMPLETE live snapshot is empty")
     entries = [e for e in snapshot.live_entries if e.mainline_id == request.target_mainline_id]
     if len(entries) != 1 or entries[0].is_live_existing is not True:
+        if snapshot.read_status is ArtifactStatus.PARTIAL and len(entries) == 0:
+            target_cov_unknown = (
+                not snapshot.live_entries
+                or any(
+                    (
+                        getattr(ci, "coverage_state", None) == "UNKNOWN"
+                        and getattr(getattr(ci, "object_key", None), "parts", ())
+                        == (request.target_mainline_id,)
+                    )
+                    or (
+                        isinstance(ci, dict)
+                        and ci.get("coverage_state") == "UNKNOWN"
+                        and tuple((ci.get("object_key") or {}).get("components") or ())
+                        == (request.target_mainline_id,)
+                    )
+                    for ci in snapshot.coverage_items
+                )
+            )
+            if target_cov_unknown:
+                return _diag("M11_LIVE_OR_SCOPE_UNKNOWN", "target mainline unknown in PARTIAL live snapshot")
         return _diag("M11_AP_R7_NOT_LIVE_OR_BLOCKED", "target mainline absent or not LIVE_EXISTING")
     entry = entries[0]
     if _implicit(entry.scope_version):
@@ -1291,7 +1317,7 @@ def evaluate_mainline_pool_admission(
         if error:
             return _early_run_output(kind, _early_status_for_code(error.code), error)
     role_entry = next((e for e in role_snapshot.entries if e.mainline_id == request.target_mainline_id), None)
-    if role_entry is None or (role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN  # noqa: F405
+    if role_entry is None or (_entry_has_unknown_role(role_entry)
                               and not _seed_temporary_present(seed_consumption, request)):
         return _early_run_output(kind, ArtifactStatus.UNKNOWN,
                                  _diag("M11_ROLE_SNAPSHOT_UNKNOWN", "target role entry absent or IDENTITY_UNKNOWN (whole batch)"))
@@ -1640,6 +1666,16 @@ def evaluate_independent_two_board_observation(
     )
 
 
+def _entry_has_unknown_role(entry: MainlineRoleSnapshotEntry) -> bool:  # noqa: F405
+    """IF-04 per-slot UNKNOWN check (compatible with legacy single-state entries)."""
+    if entry.leader_presence_state is not None and entry.zhongjun_presence_state is not None:
+        return (
+            entry.leader_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN  # noqa: F405
+            or entry.zhongjun_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN  # noqa: F405
+        )
+    return entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN  # noqa: F405
+
+
 def _validate_role_snapshot(
     snapshot: PinnedRoleSnapshotReadResult,  # noqa: F405
     *,
@@ -1651,6 +1687,7 @@ def _validate_role_snapshot(
         return _diag("M11_RS05_SNAPSHOT_READ_FAILED", "role snapshot read failed")
     allowed_basis = {ROLE_SNAPSHOT_BASIS_T_MINUS_1} if e1 else {ROLE_SNAPSHOT_BASIS_T_MINUS_1, ROLE_SNAPSHOT_BASIS_LIFECYCLE_AS_OF_T}  # noqa: F405
     refs = snapshot.same_day_role_cmd_change_refs
+    data_bearing = snapshot.read_status in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL}
     envelope_bad = (
         snapshot.role_snapshot_version != expected_version
         or snapshot.trade_date != getattr(request, "trade_date")
@@ -1659,13 +1696,13 @@ def _validate_role_snapshot(
         or type(snapshot.contains_same_day_t_cmd_changes) is not bool
         or tuple(sorted(set(refs))) != refs
         or any(_implicit(ref) for ref in refs)
-        or (snapshot.read_status is not ArtifactStatus.COMPLETE and bool(snapshot.entries))
+        or (not data_bearing and bool(snapshot.entries))
     )
     if snapshot.snapshot_as_of_basis == ROLE_SNAPSHOT_BASIS_T_MINUS_1:
         envelope_bad = envelope_bad or snapshot.contains_same_day_t_cmd_changes is not False or bool(refs)
     elif snapshot.snapshot_as_of_basis == ROLE_SNAPSHOT_BASIS_LIFECYCLE_AS_OF_T:
         envelope_bad = envelope_bad or snapshot.contains_same_day_t_cmd_changes != bool(refs)
-    if snapshot.read_status is not ArtifactStatus.COMPLETE:
+    if not data_bearing:
         envelope_bad = envelope_bad or snapshot.contains_same_day_t_cmd_changes is not False or bool(refs)
     if envelope_bad:
         return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "role snapshot envelope is invalid")
@@ -1676,9 +1713,9 @@ def _validate_role_snapshot(
         return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "E1 role snapshot blocked")
     if e1 and snapshot.read_status is ArtifactStatus.UNKNOWN:
         return _diag("M11_ROLE_SNAPSHOT_UNKNOWN", "E1 role snapshot unknown")
-    if snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED}:
+    if snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL, ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED}:
         return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "invalid role status")
-    if snapshot.read_status is not ArtifactStatus.COMPLETE:
+    if not data_bearing:
         return None
     seen_mainlines: set[str] = set()
     seen_records: set[str] = set()
@@ -1687,10 +1724,24 @@ def _validate_role_snapshot(
         if _blank(entry.mainline_id) or entry.mainline_id in seen_mainlines:
             return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "duplicate/blank role mainline")
         seen_mainlines.add(entry.mainline_id)
-        if entry.role_presence_state is FormalRolePresenceState.PRESENT and not entry.active_formal_roles:  # noqa: F405
-            return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "PRESENT requires active role records")
-        if entry.role_presence_state in {FormalRolePresenceState.LEGALLY_NO_ROLE, FormalRolePresenceState.IDENTITY_UNKNOWN} and entry.active_formal_roles:  # noqa: F405
-            return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "role presence contradicts active records")
+        if entry.leader_presence_state is not None and entry.zhongjun_presence_state is not None:
+            # IF-04 per-slot cardinality guard (SS9.6.4 / SS9.6.6): allows mixed
+            # leader/zhongjun slot states (e.g. PRESENT + IDENTITY_UNKNOWN).
+            active_leaders = [r for r in entry.active_formal_roles if r.role_type == "FORMAL_LEADER"]
+            active_zhongjuns = [r for r in entry.active_formal_roles if r.role_type == "FORMAL_ZHONGJUN"]
+            if entry.leader_presence_state is FormalRolePresenceState.PRESENT and len(active_leaders) != 1:  # noqa: F405
+                return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "leader PRESENT requires exactly 1 active formal leader")
+            if entry.leader_presence_state in {FormalRolePresenceState.LEGALLY_NO_ROLE, FormalRolePresenceState.IDENTITY_UNKNOWN} and active_leaders:  # noqa: F405
+                return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "leader non-PRESENT contradicts active leader records")
+            if entry.zhongjun_presence_state is FormalRolePresenceState.PRESENT and not active_zhongjuns:  # noqa: F405
+                return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "zhongjun PRESENT requires >= 1 active formal zhongjun")
+            if entry.zhongjun_presence_state in {FormalRolePresenceState.LEGALLY_NO_ROLE, FormalRolePresenceState.IDENTITY_UNKNOWN} and active_zhongjuns:  # noqa: F405
+                return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "zhongjun non-PRESENT contradicts active zhongjun records")
+        else:
+            if entry.role_presence_state is FormalRolePresenceState.PRESENT and not entry.active_formal_roles:  # noqa: F405
+                return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "PRESENT requires active role records")
+            if entry.role_presence_state in {FormalRolePresenceState.LEGALLY_NO_ROLE, FormalRolePresenceState.IDENTITY_UNKNOWN} and entry.active_formal_roles:  # noqa: F405
+                return _diag("M11_ROLE_SNAPSHOT_CONFLICT_OR_BLOCKED", "role presence contradicts active records")
         leaders = 0
         for record in (*entry.active_formal_roles, *entry.revoked_formal_roles):
             if (
@@ -1746,24 +1797,41 @@ def _validate_fade_snapshot(
 ) -> Diagnostic | None:
     if snapshot is None or snapshot.read_status is ArtifactStatus.FAILED:
         return _diag("M11_RS05_SNAPSHOT_READ_FAILED", "formal fade snapshot failed")
+    data_bearing = snapshot.read_status in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL}
     if (
         snapshot.formal_fade_snapshot_version != expected_version
         or snapshot.trade_date != getattr(request, "trade_date")
         or snapshot.read_semantics != READ_SEMANTICS_PHASE1A  # noqa: F405
-        or (snapshot.read_status is not ArtifactStatus.COMPLETE and bool(snapshot.entries))
+        or (not data_bearing and bool(snapshot.entries))
     ):
         return _diag("M11_FORMAL_FADE_SOURCE_FORBIDDEN_OR_BLOCKED", "formal fade envelope invalid")
     cutoff = _cutoff_diag(snapshot.cutoff_at, getattr(request, "cutoff_at"), "formal_fade_snapshot.cutoff_at")
     if cutoff:
         return cutoff
-    if snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED}:
+    if snapshot.read_status not in {ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL, ArtifactStatus.UNKNOWN, ArtifactStatus.BLOCKED}:
         return _diag("M11_FORMAL_FADE_SOURCE_FORBIDDEN_OR_BLOCKED", "invalid fade status")
     seen: set[str] = set()
+    forbidden_sources = {"M09_FADE_CANDIDATE", "M09_R1", "M09_R2", "CW_OPINION", "AI_OPINION", "LEGACY_CSV", "OLD_REPORT", "UNCONFIRMED_DRAFT"}
     for entry in snapshot.entries:
+        # IF-06 / SS9.6.7: FADE_STATUS_UNKNOWN allows empty record_source=""
+        # (never fabricate CMD source) while forbidding all forbidden sources
+        # and requiring null confirmation/exit flags and timestamps.
+        if entry.fade_state is FormalFadeRecordState.FADE_STATUS_UNKNOWN:  # noqa: F405
+            if (
+                _blank(entry.mainline_id) or entry.mainline_id in seen
+                or entry.record_source in forbidden_sources
+                or entry.formal_fade_record_ref is not None
+                or entry.ap_r11b_confirmed is not None
+                or entry.live_exit_cmd_applied is not None
+                or entry.cmd_applied_at is not None
+            ):
+                return _diag("M11_FORMAL_FADE_SOURCE_FORBIDDEN_OR_BLOCKED", "invalid FADE_STATUS_UNKNOWN row")
+            seen.add(entry.mainline_id)
+            continue
         if (
             _blank(entry.mainline_id) or entry.mainline_id in seen
             or _blank(entry.record_source)
-            or entry.record_source in {"M09_FADE_CANDIDATE", "M09_R1", "M09_R2", "CW_OPINION", "AI_OPINION", "LEGACY_CSV", "OLD_REPORT", "UNCONFIRMED_DRAFT"}
+            or entry.record_source in forbidden_sources
         ):
             return _diag("M11_FORMAL_FADE_SOURCE_FORBIDDEN_OR_BLOCKED", "invalid fade row")
         seen.add(entry.mainline_id)
@@ -1905,7 +1973,14 @@ def evaluate_lifecycle_item(
             other = GeneralLifecycleRuleEvaluation(GeneralLifecycleRuleEvalStatus.NOT_EVALUABLE_TBD, "M11_LIFECYCLE_RULE_TBD")  # noqa: F405
             recommendation, item_status = LifecycleRecommendation.BLOCKED, ArtifactStatus.BLOCKED
             has_ne = True
-        elif authority and (role_source_status is ArtifactStatus.UNKNOWN or role_entry is None or role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN):  # noqa: F405
+        elif authority and (
+            role_source_status is ArtifactStatus.UNKNOWN
+            or role_entry is None
+            or (
+                _entry_has_unknown_role(role_entry)
+                and not any(r.stock_id == key.stock_id for r in role_entry.active_formal_roles)
+            )
+        ):
             obs = Obs10dRuleEvaluation(Obs10dRuleEvalStatus.UNKNOWN, reason_code="M11_ROLE_IDENTITY_UNKNOWN_HOLD")  # noqa: F405
             other = GeneralLifecycleRuleEvaluation(GeneralLifecycleRuleEvalStatus.NOT_EVALUABLE_TBD, "M11_LIFECYCLE_RULE_TBD")  # noqa: F405
             recommendation, item_status = LifecycleRecommendation.UNKNOWN_HOLD_OBSERVE, ArtifactStatus.UNKNOWN
@@ -2372,7 +2447,7 @@ class M11StrongStockServiceImpl:
             if error:
                 return _early_run_output(kind, _early_status_for_code(error.code), error)
             role_entry = next((e for e in role.entries if e.mainline_id == request.target_mainline_id), None)
-            if role_entry is None or (role_entry.role_presence_state is FormalRolePresenceState.IDENTITY_UNKNOWN and not _seed_temporary_present(self._seed, request)):  # noqa: F405
+            if role_entry is None or (_entry_has_unknown_role(role_entry) and not _seed_temporary_present(self._seed, request)):
                 return _early_run_output(kind, ArtifactStatus.UNKNOWN,
                                          _diag("M11_ROLE_SNAPSHOT_UNKNOWN", "target role entry absent or IDENTITY_UNKNOWN (whole batch)"))
             entry = next(e for e in live.live_entries if e.mainline_id == request.target_mainline_id)

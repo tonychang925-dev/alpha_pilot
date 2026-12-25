@@ -3166,10 +3166,19 @@ def project_snapshot(req: FormalHistorySnapshotRequest, h_store: str, s_truth: s
                   cutoff_at=row.get("cutoff_at"),
                   snapshot_as_of_basis=row.get("snapshot_as_of_basis"),
                   contains_same_day_t_cmd_changes=row.get("contains_same_day_t_cmd_changes"),
-                  seed_provenance=row.get("seed_provenance"), diagnostics=diagnostics, **base)
+                  seed_provenance=row.get("seed_provenance"),
+                  diagnostics=diagnostics,
+                  coverage_items=tuple(row.get("coverage_items") or ()),
+                  **base)
     if s_truth == "ST3":
         return FormalHistorySnapshotEnvelope(ArtifactStatus.UNKNOWN,
                                              is_verified_legal_empty=None, **common)
+    if s_truth == "ST_PARTIAL":
+        return FormalHistorySnapshotEnvelope(
+            ArtifactStatus.PARTIAL, is_verified_legal_empty=None,
+            records=tuple(records), empty_kind=None,
+            isolated_unconfirmed_candidates=tuple(row.get("isolated_unconfirmed_candidates") or ()),
+            candidate_channel_status=row.get("candidate_channel_status"), **common)
     empty_kind = (SnapshotEmptyKind.VERIFIED_LEGAL_EMPTY if s_truth == "ST2"
                   else SnapshotEmptyKind.NON_EMPTY if records
                   else SnapshotEmptyKind.FILTERED_EMPTY_NOT_LEGAL_EMPTY)
@@ -3421,6 +3430,18 @@ def check_snapshot_envelope(env: FormalHistorySnapshotEnvelope, e: Rs05SnapshotE
                    or (not env.records and env.is_verified_legal_empty is True))
               and (env.empty_kind is not SnapshotEmptyKind.FILTERED_EMPTY_NOT_LEGAL_EMPTY
                    or (not env.records and env.is_verified_legal_empty is False))
+              and (e.expected_mainline_id is None or all(
+                  isinstance(r, dict) and r.get("mainline_id") == e.expected_mainline_id
+                  for r in env.records))
+              and (e.expected_root_id_filter is None or all(
+                  isinstance(r, dict) and r.get("root_id") == e.expected_root_id_filter
+                  for r in env.records))
+              and (e.expected_domain_filter is None or all(
+                  isinstance(r, dict) and r.get("domain") == e.expected_domain_filter
+                  for r in env.records)))
+    if ok and env.read_status is ArtifactStatus.PARTIAL:
+        ok = (env.is_verified_legal_empty is None
+              and env.empty_kind is None
               and (e.expected_mainline_id is None or all(
                   isinstance(r, dict) and r.get("mainline_id") == e.expected_mainline_id
                   for r in env.records))
