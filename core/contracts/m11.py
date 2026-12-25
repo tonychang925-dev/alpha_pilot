@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Protocol
+from typing import Any, Protocol
 
 from core.contracts.m01 import Diagnostic
 from core.contracts.m05 import (
@@ -430,13 +430,14 @@ class LiveScopeEntryView:
 @dataclass(frozen=True)
 class PinnedLiveSnapshotReadResult:
     """M12 RS-05 显式固定版本 Live/Scope 截面（仅 E1 消费；绝不提供 latest）"""
-    read_status: ArtifactStatus             # COMPLETE / BLOCKED / UNKNOWN / FAILED
+    read_status: ArtifactStatus             # COMPLETE / PARTIAL (IF-03) / BLOCKED / UNKNOWN / FAILED
     live_snapshot_version: str | None
     trade_date: date | None
     cutoff_at: datetime | None
     read_semantics: str
     live_entries: tuple[LiveScopeEntryView, ...] = ()  # read_status==UNKNOWN 时空列表属不可证实，绝不当合法空或非 Live
     diagnostics: tuple[Diagnostic, ...] = ()
+    coverage_items: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -453,16 +454,17 @@ class ActivePoolQualificationRecordView:
 @dataclass(frozen=True)
 class PinnedPoolSnapshotReadResult:
     """M12 RS-05 显式固定版本 T−1 活跃池截面（严格与 T 日同日 CMD 变更物理隔离；绝不提供 latest；信封级时点基线/同日标志校验严格先于 UNKNOWN 分流判 A2 BLOCKED；read_status==BLOCKED 无论是否携带旧行一律 A2 BLOCKED，read_status==UNKNOWN 携带非空旧行或非法基线/标志亦 A2 BLOCKED）"""
-    read_status: ArtifactStatus             # COMPLETE / BLOCKED / UNKNOWN / FAILED
+    read_status: ArtifactStatus             # COMPLETE / PARTIAL (IF-03) / BLOCKED / UNKNOWN / FAILED
     pool_snapshot_version: str | None
     trade_date: date | None                 # 面向交易日 T 的 T−1 基线快照
     cutoff_at: datetime | None
     read_semantics: str
     snapshot_as_of_basis: str | None        # 信封级必填（先于 UNKNOWN 分流校验）：必须精确为 "T_MINUS_1_POOL_BASELINE"，否则 A2 BLOCKED
     contains_same_day_t_cmd_changes: bool | None  # 信封级必填隔离标志（无默认值，先于 UNKNOWN 分流校验）：必须精确为 False，None 或 True 均 A2 BLOCKED
-    active_records: tuple[ActivePoolQualificationRecordView, ...] = ()  # 按 QualificationKey 升序，重复键/域不符/非法行即 A2 BLOCKED；非 COMPLETE 态须为空元组
+    active_records: tuple[ActivePoolQualificationRecordView, ...] = ()  # 按 QualificationKey 升序，重复键/域不符/非法行即 A2 BLOCKED；非 COMPLETE/PARTIAL 态须为空元组
     rolling_10d_observed_pool_size: int | None = None  # 可选 H-14 诊断统计（仅参考，绝不截断）
     diagnostics: tuple[Diagnostic, ...] = ()
+    coverage_items: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -483,9 +485,29 @@ class FormalRoleRecordView:
 @dataclass(frozen=True)
 class MainlineRoleSnapshotEntry:
     mainline_id: str
-    role_presence_state: FormalRolePresenceState  # PRESENT（须 len(active_formal_roles)>=1 且全行合法）/ LEGALLY_NO_ROLE（须 active_formal_roles==()）/ IDENTITY_UNKNOWN（须 active_formal_roles==()）
+    role_presence_state: FormalRolePresenceState | None = None  # 既有单态兼容位；IF-04 逐槽位形态使用 leader_presence_state / zhongjun_presence_state
     active_formal_roles: tuple[FormalRoleRecordView, ...] = ()   # 同主线有效正式龙头 <= 1，>= 2 违背 AP-R13 拒识 A2 BLOCKED；PRESENT 却无合法生效记录严禁当普通股，直接 A2 BLOCKED
     revoked_formal_roles: tuple[FormalRoleRecordView, ...] = ()  # 已由 CMD 生效撤销/替换的历史角色（用于自生效日起算；不要求 active_formal_roles 非空）
+    leader_presence_state: FormalRolePresenceState | None = None    # IF-04 龙头逐槽位状态（PRESENT / LEGALLY_NO_ROLE / IDENTITY_UNKNOWN）
+    zhongjun_presence_state: FormalRolePresenceState | None = None  # IF-04 中军逐槽位状态（PRESENT / LEGALLY_NO_ROLE / IDENTITY_UNKNOWN）
+
+    def __post_init__(self) -> None:
+        if (self.leader_presence_state is None) != (
+            self.zhongjun_presence_state is None
+        ):
+            raise ValueError(
+                "IF-04: leader_presence_state and zhongjun_presence_state "
+                "must both be set or both None"
+            )
+        if (
+            self.leader_presence_state is None
+            and self.role_presence_state is None
+        ):
+            raise ValueError(
+                "MainlineRoleSnapshotEntry requires either per-slot "
+                "(leader_presence_state, zhongjun_presence_state) or "
+                "role_presence_state"
+            )
 
 
 @dataclass(frozen=True)
@@ -493,16 +515,17 @@ class PinnedRoleSnapshotReadResult:
     """M12 RS-05 显式固定版本生效正式角色截面（E1 / E3 消费；绝不以 M10 未生效候选冒充，不引入 PIT，不重开 M10 T−1 先验锚；信封级时点基线/同日标志/refs 形状校验严格先于 UNKNOWN 与 E3 规则源级空表 BLOCKED/UNKNOWN 分流判 A2 BLOCKED）：
     - E1 仅接受 snapshot_as_of_basis == "T_MINUS_1_PRIOR_ANCHOR" 且 contains_same_day_t_cmd_changes is False、same_day_role_cmd_change_refs == ()（即使 read_status==UNKNOWN 空表，非法基线/标志/refs 仍先判 A2 BLOCKED）；
     - E3 支持区分两种明确时点口径（按 OPEN-M11-05/06 登记）：(a) "T_MINUS_1_PRIOR_ANCHOR"（仅反映 T−1 锚，不反映 T 日同日角色 CMD 撤销）；(b) "LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T"（仅限 E3 生命周期当前生效角色事实，须显式绑定 same_day_role_cmd_change_refs 与 aware UTC cutoff_at，绝不污染 T−1 池基线或 E1 / M10 先验锚）"""
-    read_status: ArtifactStatus             # COMPLETE / BLOCKED / UNKNOWN / FAILED（非 COMPLETE 态 entries 须为 ()、contains_same_day_t_cmd_changes 须为 False 且 same_day_role_cmd_change_refs 须为 ()，违背一律先判 A2 BLOCKED）
+    read_status: ArtifactStatus             # COMPLETE / PARTIAL (IF-03) / BLOCKED / UNKNOWN / FAILED（非 COMPLETE/PARTIAL 态 entries 须为 ()、contains_same_day_t_cmd_changes 须为 False 且 same_day_role_cmd_change_refs 须为 ()，违背一律先判 A2 BLOCKED）
     role_snapshot_version: str | None
     trade_date: date | None
     cutoff_at: datetime | None
     read_semantics: str
     snapshot_as_of_basis: str | None        # 信封级先于 UNKNOWN 分流校验：E1 恒 "T_MINUS_1_PRIOR_ANCHOR"；E3 仅允许 "T_MINUS_1_PRIOR_ANCHOR" 或 "LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T"
-    contains_same_day_t_cmd_changes: bool | None  # 信封级必填精确 bool（无默认值，先于 UNKNOWN 分流校验）：T_MINUS_1_PRIOR_ANCHOR 及所有非 COMPLETE 空表恒 False；LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T 恒等于 (len(same_day_role_cmd_change_refs) > 0)
+    contains_same_day_t_cmd_changes: bool | None  # 信封级必填精确 bool（无默认值，先于 UNKNOWN 分流校验）：T_MINUS_1_PRIOR_ANCHOR 及所有非 COMPLETE/PARTIAL 空表恒 False；LIFECYCLE_ROLE_EFFECTIVE_AS_OF_T 恒等于 (len(same_day_role_cmd_change_refs) > 0)
     same_day_role_cmd_change_refs: tuple[str, ...] = ()  # 严格升序去重非空非空白字符串元组（禁 "latest"）；恒满足精确身份等式 same_day_role_cmd_change_refs == tuple(sorted({r.role_record_id for e in entries for r in e.revoked_formal_roles if r.revoked_or_replaced_trade_date == request.trade_date}))，无关引用绝不得满足非空条件；其余情形恒 ()
     entries: tuple[MainlineRoleSnapshotEntry, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    coverage_items: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -514,19 +537,20 @@ class MainlineFormalFadeRecordView:
     ap_r11b_confirmed: bool | None = None   # EXITED_FORMAL_FADE 时须精确为 True；LIVE_EXISTING 时不得为 True
     live_exit_cmd_applied: bool | None = None  # EXITED_FORMAL_FADE 时须精确为 True；LIVE_EXISTING 时不得为 True
     cmd_applied_at: datetime | None = None  # EXITED_FORMAL_FADE 时须为非空 aware datetime 且 UTC <= formal_fade_snapshot.cutoff_at <= request.cutoff_at
-    record_source: str = ""                 # 严禁 "M09_FADE_CANDIDATE" / "M09_R1" / "M09_R2" / "CW_OPINION" / "AI_OPINION" / "LEGACY_CSV" / "OLD_REPORT" / "UNCONFIRMED_DRAFT"
+    record_source: str = ""                 # 严禁 "M09_FADE_CANDIDATE" / "M09_R1" / "M09_R2" / "CW_OPINION" / "AI_OPINION" / "LEGACY_CSV" / "OLD_REPORT" / "UNCONFIRMED_DRAFT"；FADE_STATUS_UNKNOWN 允许 "" 不伪造 CMD 来源
 
 
 @dataclass(frozen=True)
 class PinnedFormalFadeSnapshotReadResult:
-    """M12 RS-05 显式固定版本正式退潮与 Live 退出生效截面（仅 E3 消费；绝不提供 latest；非 COMPLETE 态 entries 须为 ()，携带旧行一律 A2 BLOCKED）"""
-    read_status: ArtifactStatus             # COMPLETE / BLOCKED / UNKNOWN / FAILED
+    """M12 RS-05 显式固定版本正式退潮与 Live 退出生效截面（仅 E3 消费；绝不提供 latest；非 COMPLETE/PARTIAL 态 entries 须为 ()，携带旧行一律 A2 BLOCKED）"""
+    read_status: ArtifactStatus             # COMPLETE / PARTIAL (IF-03/IF-06) / BLOCKED / UNKNOWN / FAILED
     formal_fade_snapshot_version: str | None
     trade_date: date | None
     cutoff_at: datetime | None
     read_semantics: str
     entries: tuple[MainlineFormalFadeRecordView, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    coverage_items: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)

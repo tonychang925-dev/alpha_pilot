@@ -265,14 +265,22 @@ class SectionReductionTest(unittest.TestCase):
                     "role_record_id": "rr-active",
                     "mainline_id": "ml-1",
                     "identity_cycle_id": "cyc-1",
-                    "role_type": "FORMAL_LEADER", "valid_to": None},
+                    "role_type": "FORMAL_LEADER", "valid_to": None,
+                    **_cmd_hdr(
+                        "CMD_ROLE",
+                        datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc)),
+                },
                 "rr-ended": {
                     "record_kind": "ROLE_TENURE",
                     "role_record_id": "rr-ended",
                     "mainline_id": "ml-1",
                     "identity_cycle_id": "cyc-1",
                     "role_type": "FORMAL_LEADER",
-                    "valid_to": "2026-12-17"}},
+                    "valid_to": "2026-12-17",
+                    **_cmd_hdr(
+                        "CMD_ROLE",
+                        datetime(2026, 12, 17, 2, 0, tzinfo=timezone.utc)),
+                }},
             "tenure_versions": [],
             "change_events": [{
                 "record_kind": "ROLE_CHANGE_EVENT",

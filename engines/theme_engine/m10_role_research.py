@@ -1593,7 +1593,11 @@ def _run_shared_admission(
 
     if (
         live.read_status is ArtifactStatus.BLOCKED
-        or live.read_status not in (ArtifactStatus.COMPLETE, ArtifactStatus.UNKNOWN)
+        or live.read_status not in (
+            ArtifactStatus.COMPLETE,
+            ArtifactStatus.PARTIAL,
+            ArtifactStatus.UNKNOWN,
+        )
         or live.read_semantics != READ_SEMANTICS_PHASE1A
         or (
             live.live_snapshot_version is not None
@@ -1604,7 +1608,7 @@ def _run_shared_admission(
             and live.trade_date != request.trade_date
         )
         or (
-            live.read_status is ArtifactStatus.COMPLETE
+            live.read_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL)
             and (
                 live.live_snapshot_version is None
                 or live.trade_date is None
@@ -1642,7 +1646,7 @@ def _run_shared_admission(
             ),
         )
 
-    if live.live_entries == ():
+    if live.read_status is ArtifactStatus.COMPLETE and live.live_entries == ():
         return _AdmissionOutcome(
             kind="EARLY_ARTIFACT",
             artifact_status=ArtifactStatus.NOT_EVALUABLE,
@@ -1657,9 +1661,41 @@ def _run_shared_admission(
             ),
         )
 
-    # P4: Trusted non-empty COMPLETE snapshot AP-R7 target & Scope check
+    # P4: Trusted COMPLETE/PARTIAL snapshot AP-R7 target & Scope check
     matches = [e for e in live.live_entries if e.mainline_id == request.target_mainline_id]
     if len(matches) != 1:
+        if live.read_status is ArtifactStatus.PARTIAL and len(matches) == 0:
+            target_cov_unknown = (
+                live.live_entries == ()
+                or any(
+                    (
+                        getattr(ci, "coverage_state", None) == "UNKNOWN"
+                        and getattr(getattr(ci, "object_key", None), "parts", ())
+                        == (request.target_mainline_id,)
+                    )
+                    or (
+                        isinstance(ci, dict)
+                        and ci.get("coverage_state") == "UNKNOWN"
+                        and tuple((ci.get("object_key") or {}).get("components") or ())
+                        == (request.target_mainline_id,)
+                    )
+                    for ci in live.coverage_items
+                )
+            )
+            if target_cov_unknown:
+                return _AdmissionOutcome(
+                    kind="EARLY_ARTIFACT",
+                    artifact_status=ArtifactStatus.UNKNOWN,
+                    diagnostics=(
+                        Diagnostic(
+                            code=M10_LIVE_OR_SCOPE_UNKNOWN,
+                            field="live_snapshot",
+                            key=(request.target_mainline_id,),
+                            message="Target mainline coverage is UNKNOWN in PARTIAL live snapshot.",
+                        ),
+                        *live.diagnostics,
+                    ),
+                )
         return _AdmissionOutcome(
             kind="PRE_BLOCKED",
             artifact_status=ArtifactStatus.BLOCKED,
@@ -2955,6 +2991,7 @@ def _validate_prior_role_snapshot_boundary(
 ) -> str | None:
     if snap.read_status is ArtifactStatus.BLOCKED or snap.read_status not in (
         ArtifactStatus.COMPLETE,
+        ArtifactStatus.PARTIAL,
         ArtifactStatus.UNKNOWN,
     ):
         diags.append(
@@ -2988,13 +3025,13 @@ def _validate_prior_role_snapshot_boundary(
                 )
             )
             return M10_CUTOFF_ORDER_VIOLATION
-    elif snap.read_status is ArtifactStatus.COMPLETE:
+    elif snap.read_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
         diags.append(
             Diagnostic(
                 code=M10_INVALID_CUTOFF,
                 field="role_snapshot.cutoff_at",
                 key=(request.role_snapshot_version,),
-                message="COMPLETE role_snapshot requires aware cutoff_at.",
+                message="COMPLETE/PARTIAL role_snapshot requires aware cutoff_at.",
             )
         )
         return M10_INVALID_CUTOFF
@@ -3017,14 +3054,14 @@ def _validate_prior_role_snapshot_boundary(
         )
         return M10_PRIOR_ROLE_BOUNDARY_VIOLATION
 
-    if snap.read_status is ArtifactStatus.COMPLETE:
+    if snap.read_status in (ArtifactStatus.COMPLETE, ArtifactStatus.PARTIAL):
         if snap.leader_anchor_state is None or snap.zhongjun_anchor_state is None:
             diags.append(
                 Diagnostic(
                     code=M10_PRIOR_ROLE_BOUNDARY_VIOLATION,
                     field="role_snapshot",
                     key=(request.role_snapshot_version,),
-                    message="COMPLETE prior role snapshot must explicitly populate leader_anchor_state and zhongjun_anchor_state.",
+                    message="COMPLETE/PARTIAL prior role snapshot must explicitly populate leader_anchor_state and zhongjun_anchor_state.",
                 )
             )
             return M10_PRIOR_ROLE_BOUNDARY_VIOLATION

@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Protocol
+from typing import Any, Protocol
 
 from core.contracts.m01 import Diagnostic
 from core.contracts.m05 import (
@@ -365,13 +365,14 @@ class LiveScopeEntryView:
 class PinnedLiveSnapshotReadResult:
     """M12 RS-05 explicit pinned-version Live/Scope snapshot (no implicit latest)."""
 
-    read_status: ArtifactStatus          # COMPLETE / BLOCKED / UNKNOWN / FAILED
+    read_status: ArtifactStatus          # COMPLETE / PARTIAL (IF-02) / BLOCKED / UNKNOWN / FAILED
     live_snapshot_version: str | None
     trade_date: date | None
     cutoff_at: datetime | None
     read_semantics: str
     live_entries: tuple[LiveScopeEntryView, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    coverage_items: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -406,7 +407,7 @@ class UnconfirmedRoleCandidateView:
 class PinnedPriorRoleSnapshotReadResult:
     """M12 RS-05 explicit pinned T-1 prior role snapshot (isolated from T-day CMD changes)."""
 
-    read_status: ArtifactStatus                         # COMPLETE / BLOCKED / UNKNOWN / FAILED
+    read_status: ArtifactStatus                         # COMPLETE / PARTIAL (IF-02) / BLOCKED / UNKNOWN / FAILED
     role_snapshot_version: str | None
     mainline_id: str | None
     trade_date: date | None
@@ -421,6 +422,7 @@ class PinnedPriorRoleSnapshotReadResult:
     candidate_channel_status: CandidateChannelStatus | None = None
     unconfirmed_candidates: tuple[UnconfirmedRoleCandidateView, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
+    coverage_items: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)

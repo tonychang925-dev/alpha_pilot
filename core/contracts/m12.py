@@ -583,26 +583,29 @@ class PinnedAssetReadResult:
 
 @dataclass(frozen=True)
 class FormalHistorySnapshotEnvelope:
-    """RS-05 正式历史截面只读投影（read_status 封闭于 {COMPLETE, BLOCKED, UNKNOWN, FAILED}）"""
-    read_status: ArtifactStatus                              # 仅允许 COMPLETE / BLOCKED / UNKNOWN / FAILED
+    """RS-05 正式历史截面只读投影（read_status 封闭于 {COMPLETE, PARTIAL (IF-09), BLOCKED, UNKNOWN, FAILED}）"""
+    read_status: ArtifactStatus                              # 允许 COMPLETE / PARTIAL (IF-09) / BLOCKED / UNKNOWN / FAILED
     snapshot_domain: SnapshotDomain
-    echoed_snapshot_version: str | None                      # COMPLETE / ST3 UNKNOWN 时原样回显持久化权威快照版本号
+    echoed_snapshot_version: str | None                      # COMPLETE / PARTIAL / ST3 UNKNOWN 时原样回显持久化权威快照版本号
     trade_date: date | None
     cutoff_at: datetime | None                               # 非 None 时必 aware
     read_semantics: str                                      # 恒 "CURRENT_READ"
     snapshot_as_of_basis: str | None                         # 必填权威时点基线，缺失即 BLOCKED，绝不默认回填
     contains_same_day_t_cmd_changes: bool | None             # T-1 基线必填精确 bool (False)，缺失或 True 即 BLOCKED，绝不默认填 False
-    is_verified_legal_empty: bool | None                     # 仅 COMPLETE 区分 ST1(False) vs ST2(True)；非 COMPLETE 恒 None
+    is_verified_legal_empty: bool | None                     # 仅 COMPLETE 区分 ST1(False) vs ST2(True)；PARTIAL/非 COMPLETE 恒 None
     seed_provenance: str | None = None                       # 仅经核证授权 12-04 种子基线标注 "R_A3_20261204_FROZEN_SEED"
-    records: tuple[Any, ...] = ()                            # 非 COMPLETE 态恒为 ()
+    records: tuple[Any, ...] = ()                            # COMPLETE/PARTIAL 可含已核证记录；UNKNOWN/BLOCKED/FAILED 恒为 ()
     isolated_unconfirmed_candidates: tuple[Any, ...] = ()    # PRIOR_ROLE_T_MINUS_1 通道 B 物理隔离未确认候选
     candidate_channel_status: str | None = None              # COMPLETE / PARTIAL / UNKNOWN（独立于通道 A）
     diagnostics: tuple[Diagnostic, ...] = ()
     projection_id: str | None = None                         # 经同进程可信读口通过前置守卫（QHA3）签发并登记的非空唯一投影标识；前置拒识态（QHA1/QHA2）恒 None
     issued_by_read_port_id: str | None = None                # 签发该投影的同进程可信读口实例标识；前置拒识态恒 None
-    empty_kind: SnapshotEmptyKind | None = None              # F-06: COMPLETE only; non-COMPLETE None
+    empty_kind: SnapshotEmptyKind | None = None              # F-06: COMPLETE only; PARTIAL and non-COMPLETE None
+    coverage_items: tuple[Any, ...] = ()                     # IF-09 minimal UB-13 carrier: per-object coverage items
 
     def __post_init__(self) -> None:
+        if self.read_status is ArtifactStatus.PARTIAL and self.is_verified_legal_empty is not None:
+            raise ValueError("IF-09: PARTIAL envelope must carry is_verified_legal_empty=None")
         derived = None
         if self.read_status is ArtifactStatus.COMPLETE and type(self.is_verified_legal_empty) is bool:
             if self.records:

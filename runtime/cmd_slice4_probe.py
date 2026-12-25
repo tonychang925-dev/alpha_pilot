@@ -58,8 +58,12 @@ from psycopg2.extras import Json
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.contracts import m10 as C10  # noqa: E402
+from core.contracts import m11 as C11  # noqa: E402
 from core.contracts.cmd import (  # noqa: E402
+    UB13_BASELINE_REASON_CODE,
     CmdContractError,
+    CoverageItem,
     ObjectKey,
     TypedFormalObject,
     UnifiedFormalRecordHeader,
@@ -69,6 +73,11 @@ from core.contracts.cmd import (  # noqa: E402
     environment_lock_key,
     validate_record_source,
 )
+from core.contracts.m05 import ArtifactStatus  # noqa: E402
+from engines.theme_engine import (  # noqa: E402
+    m10_role_research,
+    m11_strong_stock,
+)
 from runtime import cmd_slice4_seg4_prep as seg4  # noqa: E402
 from source_adapters.market import cmd_ac06_readback_postgres as ac06  # noqa: E402
 from source_adapters.market import cmd_controlled_entry_postgres as entry  # noqa: E402
@@ -77,12 +86,13 @@ from source_adapters.market import cmd_identity_postgres as identity  # noqa: E4
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
 from source_adapters.market.cmd_postgres import build_m01_calendar_port  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 49
+EXPECTED_PROBE_STEPS = 56
 
-# Dedicated isolated delivery DB for record-header hard gate (RH-REG-03):
-# leaves pre-existing alphapilot_cmd_iso_slice4 untouched.
-DELIVERY_DB = "alphapilot_cmd_iso_record_header"
-DELIVERY_RUN_SCOPE = "cmd-record-header-delivery-20261224"
+# Dedicated isolated delivery DB for UB-13 consumption propagation
+# (UB13-REG-03): leaves pre-existing alphapilot_cmd_iso_record_header
+# and alphapilot_cmd_iso_slice4 untouched.
+DELIVERY_DB = "alphapilot_cmd_iso_ub13_consumption"
+DELIVERY_RUN_SCOPE = "cmd-ub13-consumption-delivery-20261225"
 
 _RH_SHA_SRC = hashlib.sha256(b"s4:rh:source:digest").hexdigest()
 _RH_SHA_BASE = hashlib.sha256(b"s4:rh:baseline:digest").hexdigest()
@@ -590,6 +600,10 @@ def _seed_ac06_snapshot_and_registry(
     command_refs: list = None, authorization_refs: list = None,
     run_manifest_ref: str = None, revision: int = 1,
     registry_entry_id: str, tamper_registry_digest: bool = False,
+    coverage_items: list = None, coverage_status: str = "VERIFIED",
+    read_status: str = "COMPLETE",
+    is_verified_legal_empty: bool | None = None,
+    diagnostics: list = None,
 ) -> str:
     """Persist one G01-G14-compliant formal_history_snapshot + matching
     snapshot_version_registry row through CMD_EXECUTOR's own session
@@ -601,9 +615,20 @@ def _seed_ac06_snapshot_and_registry(
     command_refs = command_refs or []
     authorization_refs = authorization_refs or ["oa-iso-0001"]
     basis = ac06.FORMAL_DOMAIN_BASIS[domain_name]
-    is_legal_empty = (len(records) == 0)
-    cov_enum = {"enumeration_status": "VERIFIED", "object_count": len(records)}
-    cov_items = []
+    cov_items = [] if coverage_items is None else list(coverage_items)
+    diags_list = [] if diagnostics is None else list(diagnostics)
+    if read_status == "COMPLETE":
+        is_legal_empty = (
+            (len(records) == 0)
+            if is_verified_legal_empty is None
+            else is_verified_legal_empty
+        )
+    else:
+        is_legal_empty = None
+    cov_enum = {
+        "enumeration_status": "VERIFIED",
+        "object_count": len(cov_items) if cov_items else len(records),
+    }
     snap_fields = {
         "authorization_refs": authorization_refs,
         "candidate_channel_status": None,
@@ -612,9 +637,9 @@ def _seed_ac06_snapshot_and_registry(
         "contains_same_day_t_cmd_changes": contains_same_day,
         "coverage_enumeration": cov_enum,
         "coverage_items": cov_items,
-        "coverage_status": "VERIFIED",
+        "coverage_status": coverage_status,
         "cutoff_at": cutoff_at,
-        "diagnostics": [],
+        "diagnostics": diags_list,
         "digest_schema_version": ac06.DIGEST_SCHEMA_V1,
         "environment_binding": env,
         "historical_records": historical_records,
@@ -645,7 +670,7 @@ def _seed_ac06_snapshot_and_registry(
         "snapshot_as_of_basis": basis,
         "read_semantics": "CURRENT_READ",
         "contains_same_day_t_cmd_changes": contains_same_day,
-        "coverage_status": "VERIFIED",
+        "coverage_status": coverage_status,
         "coverage_enumeration": Json(cov_enum),
         "coverage_items": Json(cov_items),
         "is_verified_legal_empty": is_legal_empty,
@@ -662,10 +687,10 @@ def _seed_ac06_snapshot_and_registry(
         "same_day_role_cmd_change_refs": Json(same_day_refs),
         "isolated_unconfirmed_candidates": Json([]),
         "candidate_channel_status": Json(None),
-        "diagnostics": Json([]),
+        "diagnostics": Json(diags_list),
         "content_digest": content_digest,
         "digest_schema_version": ac06.DIGEST_SCHEMA_V1,
-        "read_status": "COMPLETE",
+        "read_status": read_status,
     }
     if not mfx._exists("cmd_core", "formal_history_snapshot",
                        "snapshot_version", version):
@@ -685,7 +710,7 @@ def _seed_ac06_snapshot_and_registry(
         "snapshot_version": version,
         "ledger_as_of": ledger_as_of,
         "assembled_at": cutoff_at,
-        "coverage_status": "VERIFIED",
+        "coverage_status": coverage_status,
         "is_verified_legal_empty": is_legal_empty,
         "content_digest": reg_digest,
         "companion_refs": Json(companion_refs),
@@ -3512,6 +3537,831 @@ def run_probe(dbname: str = DELIVERY_DB,
         "SS9.11 G10 live DB ST5 negatives (4/4): S01r missing origin key, "
         "S03r cmd_applied_at mismatch, S05r T-1 same-day leakage, S07r "
         "non-exact bool -> all BLOCKED (ST5, envelope=None, DENIED audited)",
+    )
+
+    # =====================================================================
+    # UB-13 Consumption Propagation Live Probe (7 steps, SS2.1 / SS9.5 /
+    # SS9.6 / SS9.12 / IF-02/03/04/06/09, Contract SS4.5 / SS5)
+    # =====================================================================
+    def _ub13_cov_item(dom_n: str, comps: tuple[str, ...], state: str,
+                       ver_ref: str, obs_dt: datetime | None,
+                       reason: str | None = None) -> dict:
+        if state == "UNKNOWN":
+            return CoverageItem(
+                object_key=ObjectKey(dom_n, comps),
+                coverage_state="UNKNOWN",
+                reason_code=reason or UB13_BASELINE_REASON_CODE,
+            ).to_json_dict()
+        return CoverageItem(
+            object_key=ObjectKey(dom_n, comps),
+            coverage_state=state,
+            source_snapshot_ref=ver_ref,
+            source_digest=_RH_SHA_SRC,
+            evidence_refs=(ver_ref,),
+            reason_code=None,
+            observed_at=obs_dt,
+        ).to_json_dict()
+
+    ub13_cmd_leader = {
+        "record_kind": "ROLE_TENURE",
+        "role_record_id": "role-ub13-cmd-l1",
+        "mainline_id": "cmd-test-ub13-001",
+        "identity_cycle_id": "cyc-ub13-001",
+        "role_type": "FORMAL_LEADER",
+        "stock_id": "600519.SH",
+        "valid_from": "2026-12-01",
+        "valid_to": None,
+        "effective_from": "2026-12-01",
+        "revoked_or_replaced_trade_date": None,
+        "revoked_cmd_applied_at": None,
+        "ended_trade_date": None,
+        "ended_cmd_applied_at": None,
+        **_rh_cmd_header("CMD_ROLE", origin_cmd="cmd-ub13-role-l1",
+                         origin_at=t_t1_p1),
+    }
+    ub13_base_zj = {
+        "record_kind": "ROLE_TENURE",
+        "role_record_id": "role-ub13-base-z1",
+        "mainline_id": "cmd-test-ub13-001",
+        "identity_cycle_id": "cyc-ub13-001",
+        "role_type": "FORMAL_ZHONGJUN",
+        "stock_id": "000001.SZ",
+        "valid_from": "2026-12-01",
+        "valid_to": None,
+        "effective_from": "2026-12-01",
+        "revoked_or_replaced_trade_date": None,
+        "revoked_cmd_applied_at": None,
+        "ended_trade_date": None,
+        "ended_cmd_applied_at": None,
+        **_rh_baseline_header("CMD_ROLE"),
+    }
+    ub13_base_leader = {
+        "record_kind": "ROLE_TENURE",
+        "role_record_id": "role-ub13-base-l1",
+        "mainline_id": "cmd-test-ub13-001",
+        "identity_cycle_id": "cyc-ub13-001",
+        "role_type": "FORMAL_LEADER",
+        "stock_id": "600519.SH",
+        "valid_from": "2026-12-01",
+        "valid_to": None,
+        "effective_from": "2026-12-01",
+        "revoked_or_replaced_trade_date": None,
+        "revoked_cmd_applied_at": None,
+        "ended_trade_date": None,
+        "ended_cmd_applied_at": None,
+        **_rh_baseline_header("CMD_ROLE"),
+    }
+
+    # UB13-1: Role domain mixed (CMD leader + baseline zhongjun) -> PARTIAL
+    v_ub13_role_mix = (
+        "cmd:iso:PRIOR_ROLE_T_MINUS_1:2026-12-03:T_MINUS_1_PRIOR_ANCHOR:r70"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="PRIOR_ROLE_T_MINUS_1",
+        version=v_ub13_role_mix, trade_date=t_day, ledger_as_of=t_t1_eod,
+        cutoff_at=t_t1_eod, origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[ub13_cmd_leader, ub13_base_zj],
+        coverage_items=[
+            _ub13_cov_item(
+                "PRIOR_ROLE_T_MINUS_1",
+                ("cmd-test-ub13-001", "cyc-ub13-001", "FORMAL_LEADER"),
+                "VERIFIED_PRESENT", v_ub13_role_mix, t_t1_eod,
+            ),
+            _ub13_cov_item(
+                "PRIOR_ROLE_T_MINUS_1",
+                ("cmd-test-ub13-001", "cyc-ub13-001", "FORMAL_ZHONGJUN"),
+                "VERIFIED_PRESENT", v_ub13_role_mix, t_t1_eod,
+            ),
+        ],
+        command_refs=[], authorization_refs=["ra-mx-0001"],
+        run_manifest_ref="rm-mx-0001", revision=70,
+        registry_entry_id="svr-s4-ub13-role-mix",
+    )
+    ub13_role_mix_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="PRIOR_ROLE_T_MINUS_1",
+        snapshot_version=v_ub13_role_mix, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ub13-role-mix",
+        correlation_id="corr-s4-ub13-role-mix",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m10_mix, m10_eff_l, m10_eff_z, _m10_d, m10_err = (
+        ac06.project_m10_prior_role_snapshot(
+            ub13_role_mix_gate, mainline_id="cmd-test-ub13-001",
+            trade_date=t_day, scope_member_set={"600519.SH", "000001.SZ"},
+        )
+    )
+    m10_mix_req = C10.PreCycleRoleFactsRequest(
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-role-mix",
+        purpose="CMD_UB13_PROBE", target_mainline_id="cmd-test-ub13-001",
+        live_snapshot_version="v-live", role_snapshot_version=v_ub13_role_mix,
+    )
+    m10_vdiags = []
+    m10_bnd_err = m10_role_research._validate_prior_role_snapshot_boundary(
+        m10_mix, request=m10_mix_req,
+        req_utc=t_cut.astimezone(timezone.utc), diags=m10_vdiags,
+    )
+    m10_card_err = m10_role_research._verify_anchor_state_cardinality(
+        leader_state=m10_mix.leader_anchor_state, eff_leaders=m10_eff_l,
+        zhongjun_state=m10_mix.zhongjun_anchor_state, eff_zhongjuns=m10_eff_z,
+        mainline_id="cmd-test-ub13-001", diags=m10_vdiags,
+    )
+    m11_role_mix, m11_role_mix_err = ac06.project_m11_role_snapshot(
+        ub13_role_mix_gate, trade_date=t_day
+    )
+    m11_mix_req = C11.MainlinePoolAdmissionRequest(
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-role-mix",
+        purpose="CMD_UB13_PROBE", target_mainline_id="cmd-test-ub13-001",
+        live_snapshot_version="v-live", pool_snapshot_version="v-pool",
+        role_snapshot_version=v_ub13_role_mix,
+        m09_e1_pinned_version_ref="m09-e1", target_path_ids=("PATH_GENE",),
+    )
+    m11_role_mix_diag = m11_strong_stock._validate_role_snapshot(
+        m11_role_mix, expected_version=v_ub13_role_mix,
+        request=m11_mix_req, e1=True,
+    )
+    step(
+        "ub13_role_mixed_partial_m10_and_m11",
+        ub13_role_mix_gate.read_status == "PARTIAL"
+        and ub13_role_mix_gate.envelope is not None
+        and ub13_role_mix_gate.envelope.read_status is ArtifactStatus.PARTIAL
+        and ub13_role_mix_gate.envelope.is_verified_legal_empty is None
+        and len(ub13_role_mix_gate.envelope.records) == 1
+        and any(d.code == UB13_BASELINE_REASON_CODE
+                for d in ub13_role_mix_gate.envelope.diagnostics)
+        and m10_err is None and m10_bnd_err is None and m10_card_err is None
+        and m10_mix.read_status is ArtifactStatus.PARTIAL
+        and m10_mix.leader_anchor_state is C10.PriorRoleAnchorState.FORMAL_ANCHOR_PRESENT
+        and m10_mix.zhongjun_anchor_state is C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+        and len(m10_mix.prior_formal_leaders) == 1
+        and m10_mix.prior_formal_zhongjuns == ()
+        and len(m10_eff_l) == 1 and m10_eff_z == ()
+        and any(d.code == UB13_BASELINE_REASON_CODE for d in m10_mix.diagnostics)
+        and m11_role_mix_err is None and m11_role_mix_diag is None
+        and m11_role_mix.read_status is ArtifactStatus.PARTIAL
+        and len(m11_role_mix.entries) == 1
+        and m11_role_mix.entries[0].leader_presence_state
+        is C11.FormalRolePresenceState.PRESENT
+        and m11_role_mix.entries[0].zhongjun_presence_state
+        is C11.FormalRolePresenceState.IDENTITY_UNKNOWN
+        and len(m11_role_mix.entries[0].active_formal_roles) == 1
+        and any(d.code == UB13_BASELINE_REASON_CODE
+                for d in m11_role_mix.diagnostics),
+        "UB-13 role mixed (CMD leader + baseline zhongjun) via live DB "
+        "G01-G14 -> IF-09 envelope PARTIAL (is_verified_legal_empty=None) + "
+        "M10 IF-02 PARTIAL (leader PRESENT/1 FormalAnchorIdentityRecord, "
+        "zhongjun IDENTITY_UNKNOWN, baseline excluded) + M11 IF-03/04 "
+        "PARTIAL (leader=PRESENT, zhongjun=IDENTITY_UNKNOWN) + "
+        "BASELINE_CMD_TIME_UNAVAILABLE diagnostics",
+    )
+
+    # UB13-2: Role domain all-baseline -> UNKNOWN (never VERIFIED_ABSENT) +
+    # pure CMD control -> COMPLETE
+    v_ub13_role_all = (
+        "cmd:iso:PRIOR_ROLE_T_MINUS_1:2026-12-03:T_MINUS_1_PRIOR_ANCHOR:r71"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="PRIOR_ROLE_T_MINUS_1",
+        version=v_ub13_role_all, trade_date=t_day, ledger_as_of=t_t1_eod,
+        cutoff_at=t_t1_eod, origin_kind="INITIALIZATION",
+        records=[ub13_base_leader, ub13_base_zj],
+        coverage_items=[
+            _ub13_cov_item(
+                "PRIOR_ROLE_T_MINUS_1",
+                ("cmd-test-ub13-001", "cyc-ub13-001", "FORMAL_LEADER"),
+                "VERIFIED_PRESENT", v_ub13_role_all, t_t1_eod,
+            ),
+            _ub13_cov_item(
+                "PRIOR_ROLE_T_MINUS_1",
+                ("cmd-test-ub13-001", "cyc-ub13-001", "FORMAL_ZHONGJUN"),
+                "VERIFIED_PRESENT", v_ub13_role_all, t_t1_eod,
+            ),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=71,
+        registry_entry_id="svr-s4-ub13-role-all",
+    )
+    ub13_role_all_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="PRIOR_ROLE_T_MINUS_1",
+        snapshot_version=v_ub13_role_all, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ub13-role-all",
+        correlation_id="corr-s4-ub13-role-all",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m10_all, m10_all_l, m10_all_z, _d2, m10_all_err = (
+        ac06.project_m10_prior_role_snapshot(
+            ub13_role_all_gate, mainline_id="cmd-test-ub13-001",
+            trade_date=t_day,
+        )
+    )
+    m11_role_all, m11_role_all_err = ac06.project_m11_role_snapshot(
+        ub13_role_all_gate, trade_date=t_day
+    )
+    v_ub13_role_cmd = (
+        "cmd:iso:PRIOR_ROLE_T_MINUS_1:2026-12-03:T_MINUS_1_PRIOR_ANCHOR:r72"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="PRIOR_ROLE_T_MINUS_1",
+        version=v_ub13_role_cmd, trade_date=t_day, ledger_as_of=t_t1_eod,
+        cutoff_at=t_t1_eod, origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[ub13_cmd_leader],
+        coverage_items=[
+            _ub13_cov_item(
+                "PRIOR_ROLE_T_MINUS_1",
+                ("cmd-test-ub13-001", "cyc-ub13-001", "FORMAL_LEADER"),
+                "VERIFIED_PRESENT", v_ub13_role_cmd, t_t1_eod,
+            ),
+            _ub13_cov_item(
+                "PRIOR_ROLE_T_MINUS_1",
+                ("cmd-test-ub13-001", "cyc-ub13-001", "FORMAL_ZHONGJUN"),
+                "VERIFIED_ABSENT", v_ub13_role_cmd, t_t1_eod,
+            ),
+        ],
+        command_refs=[], authorization_refs=["ra-mx-0001"],
+        run_manifest_ref="rm-mx-0001", revision=72,
+        registry_entry_id="svr-s4-ub13-role-cmd",
+    )
+    ub13_role_cmd_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="PRIOR_ROLE_T_MINUS_1",
+        snapshot_version=v_ub13_role_cmd, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ub13-role-cmd",
+        correlation_id="corr-s4-ub13-role-cmd",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m10_cmd, m10_cmd_l, _m10_cmd_z, _d3, m10_cmd_err = (
+        ac06.project_m10_prior_role_snapshot(
+            ub13_role_cmd_gate, mainline_id="cmd-test-ub13-001",
+            trade_date=t_day,
+        )
+    )
+    m11_role_cmd, m11_role_cmd_err = ac06.project_m11_role_snapshot(
+        ub13_role_cmd_gate, trade_date=t_day
+    )
+    step(
+        "ub13_role_all_baseline_unknown_and_cmd_complete",
+        ub13_role_all_gate.read_status == "UNKNOWN"
+        and ub13_role_all_gate.envelope.records == ()
+        and ub13_role_all_gate.envelope.is_verified_legal_empty is None
+        and all(ci.coverage_state == "UNKNOWN"
+                and ci.reason_code == UB13_BASELINE_REASON_CODE
+                for ci in ub13_role_all_gate.coverage_items)
+        and m10_all_err is None and m10_all.read_status is ArtifactStatus.UNKNOWN
+        and m10_all.leader_anchor_state is C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+        and m10_all.zhongjun_anchor_state is C10.PriorRoleAnchorState.IDENTITY_UNKNOWN
+        and m10_all.prior_formal_leaders == () and m10_all.prior_formal_zhongjuns == ()
+        and m10_all_l == () and m10_all_z == ()
+        and m11_role_all_err is None
+        and m11_role_all.read_status is ArtifactStatus.UNKNOWN
+        and m11_role_all.entries == ()
+        and ub13_role_cmd_gate.read_status == "COMPLETE"
+        and m10_cmd_err is None and m10_cmd.read_status is ArtifactStatus.COMPLETE
+        and len(m10_cmd_l) == 1
+        and m11_role_cmd_err is None
+        and m11_role_cmd.read_status is ArtifactStatus.COMPLETE
+        and not any(d.code == UB13_BASELINE_REASON_CODE
+                    for d in ub13_role_cmd_gate.diagnostics),
+        "UB-13 role all-baseline -> UNKNOWN (envelope records=(), M10 "
+        "IDENTITY_UNKNOWN x2 / 0 anchors, M11 entries=(), never "
+        "VERIFIED_ABSENT) + pure CMD control -> COMPLETE (zero UB-13 diag)",
+    )
+
+    # UB13-3 & UB13-4: Pool domain (ACTIVE_POOL_T_MINUS_1) on real SSE open
+    # day 2026-12-04 (T-1 = 2026-12-03, strictly after AC-06 t_day_11 so
+    # dual-process AC-06 pool assertions stay 100% isolated).
+    tz8 = timezone(timedelta(hours=8))
+    t_day4 = date(2026, 12, 4)
+    t_day4_cut = datetime(2026, 12, 4, 16, 0, tzinfo=tz8)
+    t_ub13_pool_cmd_wm = datetime(2026, 12, 3, 11, 30, tzinfo=tz8)
+    t_ub13_pool_mix_wm = datetime(2026, 12, 3, 14, 30, tzinfo=tz8)
+    t_ub13_pool_all_wm = datetime(2026, 12, 2, 14, 30, tzinfo=tz8)
+
+    ub13_pool_p3 = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "seg-s4-ac06-p3",
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": "000001.SZ",
+            "domain_type": "MAINLINE",
+            "domain_id": "cmd-test-ac06-001",
+            "path_id": "PATH_STRONG_TREND",
+        },
+        "entry_trade_date": "2026-12-03",
+        "admitted_trade_date": "2026-12-03",
+        "origin_attribution": "m11:e1:ac06-p3",
+        "related_observation_ref": None,
+        "scope_version_ref": "scope-ac06-v1",
+        "identity_cycle_id": "cyc-ac06-001",
+        "registry_identity_ref": ac_fx["v_reg"],
+        "is_effective": True,
+        **_rh_cmd_header("CMD_POOL", origin_cmd="cmd-s4-ac06-pool-p3",
+                         origin_at=t_day_10),
+    }
+    ub13_pool_p4 = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "seg-s4-ac06-p4",
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": "600036.SH",
+            "domain_type": "MAINLINE",
+            "domain_id": "cmd-test-ac06-001",
+            "path_id": "PATH_GENE",
+        },
+        "entry_trade_date": "2026-12-03",
+        "admitted_trade_date": "2026-12-03",
+        "origin_attribution": "m11:e1:ac06-p4",
+        "related_observation_ref": None,
+        "scope_version_ref": "scope-ac06-v1",
+        "identity_cycle_id": "cyc-ac06-001",
+        "registry_identity_ref": ac_fx["v_reg"],
+        "is_effective": True,
+        **_rh_cmd_header("CMD_POOL", origin_cmd="cmd-s4-ac06-pool-p4",
+                         origin_at=ac_fx["t_day_11"]),
+    }
+    ub13_pool_base = {
+        "record_kind": "POOL_QUALIFICATION_RECORD",
+        "qualification_segment_id": "seg-ub13-base-001",
+        "previous_qualification_segment_id": None,
+        "qualification_key": {
+            "stock_id": "600519.SH",
+            "domain_type": "MAINLINE",
+            "domain_id": "cmd-test-ub13-001",
+            "path_id": "PATH_GENE",
+        },
+        "entry_trade_date": "2026-12-01",
+        "admitted_trade_date": "2026-12-01",
+        "origin_attribution": "baseline:pool:ub13",
+        "related_observation_ref": None,
+        "scope_version_ref": "scope-ub13-v1",
+        "identity_cycle_id": "cyc-ub13-001",
+        "registry_identity_ref": ac_fx["v_reg"],
+        "is_effective": None,
+        **_rh_baseline_header("CMD_POOL"),
+    }
+    k_p3 = ("000001.SZ", "MAINLINE", "cmd-test-ac06-001", "PATH_STRONG_TREND")
+    k_p4 = ("600036.SH", "MAINLINE", "cmd-test-ac06-001", "PATH_GENE")
+    k_pbase = ("600519.SH", "MAINLINE", "cmd-test-ub13-001", "PATH_GENE")
+
+    # UB13-3: Pool mixed (CMD p3/p4 + baseline seg-ub13-base-001) -> PARTIAL
+    v_ub13_pool_mix = (
+        "cmd:iso:ACTIVE_POOL_T_MINUS_1:2026-12-04:T_MINUS_1_POOL_BASELINE:r73"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="ACTIVE_POOL_T_MINUS_1",
+        version=v_ub13_pool_mix, trade_date=t_day4,
+        ledger_as_of=t_ub13_pool_mix_wm, cutoff_at=t_ub13_pool_mix_wm,
+        origin_kind="INITIALIZATION",
+        records=[ub13_pool_p3, ub13_pool_p4, ub13_pool_base],
+        coverage_items=[
+            _ub13_cov_item("ACTIVE_POOL_T_MINUS_1", k_p3,
+                           "VERIFIED_PRESENT", v_ub13_pool_mix,
+                           t_ub13_pool_mix_wm),
+            _ub13_cov_item("ACTIVE_POOL_T_MINUS_1", k_p4,
+                           "VERIFIED_PRESENT", v_ub13_pool_mix,
+                           t_ub13_pool_mix_wm),
+            _ub13_cov_item("ACTIVE_POOL_T_MINUS_1", k_pbase,
+                           "VERIFIED_PRESENT", v_ub13_pool_mix,
+                           t_ub13_pool_mix_wm),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=73,
+        registry_entry_id="svr-s4-ub13-pool-mix",
+    )
+    ub13_pool_mix_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="ACTIVE_POOL_T_MINUS_1",
+        snapshot_version=v_ub13_pool_mix, trade_date=t_day4,
+        cutoff_at=t_day4_cut, run_id="run-s4-ub13-pool-mix",
+        correlation_id="corr-s4-ub13-pool-mix",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m11_pool_mix, m11_pool_mix_err = ac06.project_m11_pool_snapshot(
+        ub13_pool_mix_gate, trade_date=t_day4
+    )
+    m11_pool_req4 = C11.MainlinePoolAdmissionRequest(
+        trade_date=t_day4, cutoff_at=t_day4_cut, run_id="run-s4-ub13-pool",
+        purpose="CMD_UB13_PROBE", target_mainline_id="cmd-test-ac06-001",
+        live_snapshot_version="v-live", pool_snapshot_version=v_ub13_pool_mix,
+        role_snapshot_version="v-role", m09_e1_pinned_version_ref="m09-e1",
+        target_path_ids=("PATH_GENE",),
+    )
+    m11_pool_mix_diag = m11_strong_stock._validate_pool_snapshot(
+        m11_pool_mix, expected_version=v_ub13_pool_mix,
+        request=m11_pool_req4, domain_filter=None,
+    )
+    pbase_cov = next(
+        (ci for ci in m11_pool_mix.coverage_items
+         if ci.object_key.parts == k_pbase),
+        None,
+    )
+    step(
+        "ub13_pool_mixed_partial_m11",
+        ub13_pool_mix_gate.read_status == "PARTIAL"
+        and ub13_pool_mix_gate.envelope is not None
+        and ub13_pool_mix_gate.envelope.read_status is ArtifactStatus.PARTIAL
+        and ub13_pool_mix_gate.envelope.is_verified_legal_empty is None
+        and m11_pool_mix_err is None and m11_pool_mix_diag is None
+        and m11_pool_mix.read_status is ArtifactStatus.PARTIAL
+        and {r.qualification_key.stock_id
+             for r in m11_pool_mix.active_records} == {"000001.SZ", "600036.SH"}
+        and pbase_cov is not None and pbase_cov.coverage_state == "UNKNOWN"
+        and pbase_cov.reason_code == UB13_BASELINE_REASON_CODE
+        and any(d.code == UB13_BASELINE_REASON_CODE
+                for d in m11_pool_mix.diagnostics),
+        "UB-13 pool mixed (CMD p3/p4 + baseline seg-ub13-base-001) via live "
+        "DB G01-G14 (incl. G11 full ledger reduction) -> PARTIAL, baseline "
+        "excluded from active_records, four-tuple key UNKNOWN (never "
+        "VERIFIED_ABSENT), M11 _validate_pool_snapshot PASS",
+    )
+
+    # UB13-4: Pool all-baseline -> UNKNOWN + pure CMD control -> COMPLETE
+    v_ub13_pool_all = (
+        "cmd:iso:ACTIVE_POOL_T_MINUS_1:2026-12-03:T_MINUS_1_POOL_BASELINE:r74"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="ACTIVE_POOL_T_MINUS_1",
+        version=v_ub13_pool_all, trade_date=t_day,
+        ledger_as_of=t_ub13_pool_all_wm, cutoff_at=t_ub13_pool_all_wm,
+        origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[],
+        coverage_items=[
+            _ub13_cov_item("ACTIVE_POOL_T_MINUS_1", k_pbase,
+                           "UNKNOWN", v_ub13_pool_all, None,
+                           UB13_BASELINE_REASON_CODE),
+        ],
+        coverage_status="UNKNOWN", read_status="UNKNOWN",
+        is_verified_legal_empty=None,
+        diagnostics=[{
+            "code": UB13_BASELINE_REASON_CODE,
+            "message": "UB-13 baseline pool segment lacks CMD time",
+            "field": "coverage_items",
+            "key": ["ACTIVE_POOL_T_MINUS_1", *k_pbase],
+        }],
+        command_refs=[], authorization_refs=["ra-mx-0001"],
+        run_manifest_ref="rm-mx-0001", revision=74,
+        registry_entry_id="svr-s4-ub13-pool-all",
+    )
+    ub13_pool_all_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="ACTIVE_POOL_T_MINUS_1",
+        snapshot_version=v_ub13_pool_all, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ub13-pool-all",
+        correlation_id="corr-s4-ub13-pool-all",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m11_pool_all, m11_pool_all_err = ac06.project_m11_pool_snapshot(
+        ub13_pool_all_gate, trade_date=t_day
+    )
+    v_ub13_pool_cmd = (
+        "cmd:iso:ACTIVE_POOL_T_MINUS_1:2026-12-04:T_MINUS_1_POOL_BASELINE:r75"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="ACTIVE_POOL_T_MINUS_1",
+        version=v_ub13_pool_cmd, trade_date=t_day4,
+        ledger_as_of=t_ub13_pool_cmd_wm, cutoff_at=t_ub13_pool_cmd_wm,
+        origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[ub13_pool_p3, ub13_pool_p4],
+        coverage_items=[
+            _ub13_cov_item("ACTIVE_POOL_T_MINUS_1", k_p3,
+                           "VERIFIED_PRESENT", v_ub13_pool_cmd,
+                           t_ub13_pool_cmd_wm),
+            _ub13_cov_item("ACTIVE_POOL_T_MINUS_1", k_p4,
+                           "VERIFIED_PRESENT", v_ub13_pool_cmd,
+                           t_ub13_pool_cmd_wm),
+        ],
+        command_refs=[], authorization_refs=["ra-mx-0001"],
+        run_manifest_ref="rm-mx-0001", revision=75,
+        registry_entry_id="svr-s4-ub13-pool-cmd",
+    )
+    ub13_pool_cmd_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="ACTIVE_POOL_T_MINUS_1",
+        snapshot_version=v_ub13_pool_cmd, trade_date=t_day4,
+        cutoff_at=t_day4_cut, run_id="run-s4-ub13-pool-cmd",
+        correlation_id="corr-s4-ub13-pool-cmd",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m11_pool_cmd, m11_pool_cmd_err = ac06.project_m11_pool_snapshot(
+        ub13_pool_cmd_gate, trade_date=t_day4
+    )
+    step(
+        "ub13_pool_all_baseline_unknown_and_cmd_complete",
+        ub13_pool_all_gate.read_status == "UNKNOWN"
+        and ub13_pool_all_gate.envelope.records == ()
+        and m11_pool_all_err is None
+        and m11_pool_all.read_status is ArtifactStatus.UNKNOWN
+        and m11_pool_all.active_records == ()
+        and any(d.code == UB13_BASELINE_REASON_CODE
+                for d in m11_pool_all.diagnostics)
+        and ub13_pool_cmd_gate.read_status == "COMPLETE"
+        and m11_pool_cmd_err is None
+        and m11_pool_cmd.read_status is ArtifactStatus.COMPLETE
+        and len(m11_pool_cmd.active_records) == 2
+        and not any(d.code == UB13_BASELINE_REASON_CODE
+                    for d in ub13_pool_cmd_gate.diagnostics),
+        "UB-13 pool all-baseline -> UNKNOWN (active_records=(), "
+        "BASELINE_CMD_TIME_UNAVAILABLE, never VERIFIED_ABSENT) + pure CMD "
+        "control -> COMPLETE (2 active_records, zero UB-13 diag)",
+    )
+
+    # UB13-5 & UB13-6: Fade domain (FORMAL_FADE_CMD)
+    ub13_fade_cmd_conf = {
+        "record_kind": "FADE_CONFIRMATION_EVENT",
+        "fade_event_id": "fade-ub13-cmd-1",
+        "mainline_id": "cmd-test-ub13-a",
+        "identity_cycle_id": "cyc-ub13-a1",
+        "business_effective_date": "2026-12-03",
+        "candidate_asset_ref": "m09:r1:ub13",
+        "candidate_version_ref": "v-m09-r1-ub13",
+        "candidate_digest": _RH_SHA_SRC,
+        "candidate_live_snapshot_version": ac_fx["v_reg"],
+        "candidate_scope_version": "scope-ac06-v1",
+        "evidence_refs": ["ev:fade:ub13:a"],
+        **_rh_cmd_header("CMD_FADE_CONFIRMATION",
+                         origin_cmd="cmd-ub13-fade-a", origin_at=t_day_10),
+    }
+    ub13_fade_cmd_exit = {
+        "record_kind": "LIVE_EXIT_EVENT",
+        "live_exit_event_id": "exit-ub13-cmd-1",
+        "mainline_id": "cmd-test-ub13-a",
+        "identity_cycle_id": "cyc-ub13-a1",
+        "business_effective_date": "2026-12-03",
+        "exit_basis_kind": "CONFIRMED_FORMAL_FADE",
+        "related_fade_event_ref": "fade-ub13-cmd-1",
+        "evidence_refs": ["ev:exit:ub13:a"],
+        **_rh_cmd_header("CMD_LIVE_EXIT",
+                         origin_cmd="cmd-ub13-exit-a", origin_at=t_day_10),
+    }
+    ub13_fade_base_conf = {
+        "record_kind": "FADE_CONFIRMATION_EVENT",
+        "fade_event_id": "fade-ub13-base-1",
+        "mainline_id": "cmd-test-ub13-b",
+        "identity_cycle_id": "cyc-ub13-b1",
+        "business_effective_date": "2026-12-01",
+        "candidate_asset_ref": "m09:r1:ub13:base",
+        "candidate_version_ref": "v-m09-r1-base",
+        "candidate_digest": _RH_SHA_BASE,
+        "candidate_live_snapshot_version": ac_fx["v_reg"],
+        "candidate_scope_version": "scope-ac06-v1",
+        "evidence_refs": ["ev:fade:ub13:b"],
+        **_rh_baseline_header("CMD_FADE_CONFIRMATION"),
+    }
+    ub13_fade_base_exit = {
+        "record_kind": "LIVE_EXIT_EVENT",
+        "live_exit_event_id": "exit-ub13-base-1",
+        "mainline_id": "cmd-test-ub13-c",
+        "identity_cycle_id": "cyc-ub13-c1",
+        "business_effective_date": "2026-12-01",
+        "exit_basis_kind": "OWNER_APPROVED_NON_FADE",
+        "related_fade_event_ref": None,
+        "evidence_refs": ["ev:exit:ub13:c"],
+        **_rh_baseline_header("CMD_LIVE_EXIT"),
+    }
+
+    v_ub13_fade_mix = (
+        "cmd:iso:FORMAL_FADE_CMD:2026-12-03:FORMAL_FADE_LEDGER_AS_OF:r76"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="FORMAL_FADE_CMD",
+        version=v_ub13_fade_mix, trade_date=t_day, ledger_as_of=t_day_10,
+        cutoff_at=t_cut, origin_kind="LEDGER_AS_OF_DERIVATION",
+        records=[
+            ub13_fade_cmd_conf, ub13_fade_cmd_exit,
+            ub13_fade_base_conf, ub13_fade_base_exit,
+        ],
+        coverage_items=[
+            _ub13_cov_item("FORMAL_FADE_CMD",
+                           ("cmd-test-ub13-a", "cyc-ub13-a1"),
+                           "VERIFIED_PRESENT", v_ub13_fade_mix, t_day_10),
+            _ub13_cov_item("FORMAL_FADE_CMD",
+                           ("cmd-test-ub13-b", "cyc-ub13-b1"),
+                           "VERIFIED_PRESENT", v_ub13_fade_mix, t_day_10),
+            _ub13_cov_item("FORMAL_FADE_CMD",
+                           ("cmd-test-ub13-c", "cyc-ub13-c1"),
+                           "VERIFIED_PRESENT", v_ub13_fade_mix, t_day_10),
+        ],
+        command_refs=[], authorization_refs=["ra-mx-0001"],
+        run_manifest_ref="rm-mx-0001", revision=76,
+        registry_entry_id="svr-s4-ub13-fade-mix",
+    )
+    ub13_fade_mix_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="FORMAL_FADE_CMD", snapshot_version=v_ub13_fade_mix,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-fade-mix",
+        correlation_id="corr-s4-ub13-fade-mix",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m11_fade_mix, m11_fade_mix_err = ac06.project_m11_fade_snapshot(
+        ub13_fade_mix_gate, trade_date=t_day
+    )
+    m11_fade_mix_diag = m11_strong_stock._validate_fade_snapshot(
+        m11_fade_mix, expected_version=v_ub13_fade_mix, request=m11_mix_req,
+    )
+    fade_mix_by_mid = {e.mainline_id: e for e in m11_fade_mix.entries}
+    step(
+        "ub13_fade_mixed_partial_if06_m11",
+        ub13_fade_mix_gate.read_status == "PARTIAL"
+        and ub13_fade_mix_gate.envelope.read_status is ArtifactStatus.PARTIAL
+        and ub13_fade_mix_gate.envelope.is_verified_legal_empty is None
+        and m11_fade_mix_err is None and m11_fade_mix_diag is None
+        and m11_fade_mix.read_status is ArtifactStatus.PARTIAL
+        and fade_mix_by_mid["cmd-test-ub13-a"].fade_state
+        is C11.FormalFadeRecordState.EXITED_FORMAL_FADE
+        and fade_mix_by_mid["cmd-test-ub13-b"].fade_state
+        is C11.FormalFadeRecordState.FADE_STATUS_UNKNOWN
+        and fade_mix_by_mid["cmd-test-ub13-b"].record_source == ""
+        and fade_mix_by_mid["cmd-test-ub13-c"].fade_state
+        is C11.FormalFadeRecordState.FADE_STATUS_UNKNOWN
+        and fade_mix_by_mid["cmd-test-ub13-c"].record_source == ""
+        and any(d.code == UB13_BASELINE_REASON_CODE
+                for d in m11_fade_mix.diagnostics),
+        "UB-13 fade mixed (CMD EXITED_FORMAL_FADE + baseline fade_conf + "
+        "baseline live_exit) via live DB G01-G14 -> PARTIAL, IF-06 "
+        "deterministic FADE_STATUS_UNKNOWN (record_source='', never "
+        "LIVE_EXISTING/VERIFIED_ABSENT), M11 _validate_fade_snapshot PASS",
+    )
+
+    v_ub13_fade_all = (
+        "cmd:iso:FORMAL_FADE_CMD:2026-12-03:FORMAL_FADE_LEDGER_AS_OF:r77"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="FORMAL_FADE_CMD",
+        version=v_ub13_fade_all, trade_date=t_day, ledger_as_of=t_day_10,
+        cutoff_at=t_cut, origin_kind="INITIALIZATION",
+        records=[ub13_fade_base_conf],
+        coverage_items=[
+            _ub13_cov_item("FORMAL_FADE_CMD",
+                           ("cmd-test-ub13-b", "cyc-ub13-b1"),
+                           "VERIFIED_PRESENT", v_ub13_fade_all, t_day_10),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=77,
+        registry_entry_id="svr-s4-ub13-fade-all",
+    )
+    ub13_fade_all_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="FORMAL_FADE_CMD", snapshot_version=v_ub13_fade_all,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-fade-all",
+        correlation_id="corr-s4-ub13-fade-all",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m11_fade_all, m11_fade_all_err = ac06.project_m11_fade_snapshot(
+        ub13_fade_all_gate, trade_date=t_day
+    )
+    v_ub13_fade_cmd = (
+        "cmd:iso:FORMAL_FADE_CMD:2026-12-03:FORMAL_FADE_LEDGER_AS_OF:r78"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="FORMAL_FADE_CMD",
+        version=v_ub13_fade_cmd, trade_date=t_day, ledger_as_of=t_day_10,
+        cutoff_at=t_cut, origin_kind="COMMAND",
+        records=[ub13_fade_cmd_conf, ub13_fade_cmd_exit],
+        coverage_items=[
+            _ub13_cov_item("FORMAL_FADE_CMD",
+                           ("cmd-test-ub13-a", "cyc-ub13-a1"),
+                           "VERIFIED_PRESENT", v_ub13_fade_cmd, t_day_10),
+            _ub13_cov_item("FORMAL_FADE_CMD",
+                           ("cmd-test-ub13-live", "cyc-ub13-live1"),
+                           "VERIFIED_ABSENT", v_ub13_fade_cmd, t_day_10),
+        ],
+        command_refs=["cmd-ub13-exit-a"], authorization_refs=["oa-iso-0001"],
+        revision=78, registry_entry_id="svr-s4-ub13-fade-cmd",
+    )
+    ub13_fade_cmd_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="FORMAL_FADE_CMD", snapshot_version=v_ub13_fade_cmd,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-fade-cmd",
+        correlation_id="corr-s4-ub13-fade-cmd",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m11_fade_cmd, m11_fade_cmd_err = ac06.project_m11_fade_snapshot(
+        ub13_fade_cmd_gate, trade_date=t_day
+    )
+    step(
+        "ub13_fade_all_baseline_unknown_and_cmd_complete",
+        ub13_fade_all_gate.read_status == "UNKNOWN"
+        and ub13_fade_all_gate.envelope.records == ()
+        and m11_fade_all_err is None
+        and m11_fade_all.read_status is ArtifactStatus.UNKNOWN
+        and m11_fade_all.entries == ()
+        and any(d.code == UB13_BASELINE_REASON_CODE
+                for d in m11_fade_all.diagnostics)
+        and ub13_fade_cmd_gate.read_status == "COMPLETE"
+        and m11_fade_cmd_err is None
+        and m11_fade_cmd.read_status is ArtifactStatus.COMPLETE
+        and len(m11_fade_cmd.entries) == 2
+        and not any(d.code == UB13_BASELINE_REASON_CODE
+                    for d in ub13_fade_cmd_gate.diagnostics),
+        "UB-13 fade all-baseline -> UNKNOWN (entries=(), "
+        "BASELINE_CMD_TIME_UNAVAILABLE) + pure CMD control -> COMPLETE "
+        "(EXITED_FORMAL_FADE + LIVE_EXISTING, zero UB-13 diag)",
+    )
+
+    # UB13-7: Non-time-field LiveScopeEntryView (M10 & M11) projects
+    # COMPLETE from verified INITIALIZATION_BASELINE registry + scope
+    v_ub13_reg_base = (
+        "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r79"
+    )
+    v_ub13_scope_base = (
+        "cmd:iso:LIVE_SCOPE:2026-12-03:LIVE_SCOPE_LEDGER_AS_OF:r79"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY",
+        version=v_ub13_reg_base, trade_date=t_day, ledger_as_of=t_t1_eod,
+        cutoff_at=t_cut, origin_kind="INITIALIZATION",
+        records=[{
+            "record_kind": "REGISTRY_RECORD",
+            "mainline_id": "cmd-test-ub13-live",
+            "canonical_subject_key": "subj:cmd-test-ub13-live",
+            "identity_cycle_id": "cyc-ub13-live1",
+            "identity_status": None,
+            "is_live": True,
+            "valid_from": "2026-12-01",
+            "valid_to": None,
+            "current_scope_version": "scope-ub13-base-v1",
+            **_rh_baseline_header("CMD_IDENTITY"),
+        }],
+        coverage_items=[
+            _ub13_cov_item("REGISTRY_LIVE_IDENTITY",
+                           ("cmd-test-ub13-live",),
+                           "VERIFIED_PRESENT", v_ub13_reg_base, t_t1_eod),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=79,
+        registry_entry_id="svr-s4-ub13-reg-base",
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="LIVE_SCOPE",
+        version=v_ub13_scope_base, trade_date=t_day, ledger_as_of=t_t1_eod,
+        cutoff_at=t_cut, origin_kind="INITIALIZATION",
+        records=[{
+            "record_kind": "SCOPE_RECORD",
+            "mainline_id": "cmd-test-ub13-live",
+            "identity_cycle_id": "cyc-ub13-live1",
+            "scope_version": "scope-ub13-base-v1",
+            "member_root_ids": ["root-ub13-1"],
+            "member_stock_ids": ["600519.SH"],
+            "scope_members_verified": True,
+            "member_overrides": [],
+            "source_asset_ref": "asset:ub13:scope",
+            "source_version_ref": "v-ub13-scope-src",
+            "source_digest": _RH_SHA_BASE,
+            "source_as_of": t_t1_eod.isoformat(),
+            "source_cutoff_at": t_t1_eod.isoformat(),
+            "root_member_mapping_ref": "map:ub13:1",
+            "valid_from": "2026-12-01",
+            "valid_to": None,
+            **_rh_baseline_header("CMD_SCOPE"),
+        }],
+        coverage_items=[
+            _ub13_cov_item("LIVE_SCOPE", ("cmd-test-ub13-live",),
+                           "VERIFIED_PRESENT", v_ub13_scope_base, t_t1_eod),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=79,
+        registry_entry_id="svr-s4-ub13-scope-base",
+    )
+    ub13_reg_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version=v_ub13_reg_base, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ub13-reg-base",
+        correlation_id="corr-s4-ub13-reg-base",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    ub13_scope_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="LIVE_SCOPE",
+        snapshot_version=v_ub13_scope_base, trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-ub13-scope-base",
+        correlation_id="corr-s4-ub13-scope-base",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    m10_live_v = ac06._verify_m10_live_scope(
+        ub13_reg_gate, ub13_scope_gate,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-live-m10",
+        cal_port=cal_port,
+    )
+    m11_live_v = ac06._verify_m11_live_scope(
+        ub13_reg_gate, ub13_scope_gate,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-ub13-live-m11",
+    )
+    step(
+        "ub13_live_scope_baseline_projects_complete_unharmed",
+        ub13_reg_gate.read_status == "COMPLETE"
+        and ub13_scope_gate.read_status == "COMPLETE"
+        and ub13_reg_gate.ub13_keys == frozenset()
+        and ub13_scope_gate.ub13_keys == frozenset()
+        and not any(d.code == UB13_BASELINE_REASON_CODE
+                    for d in (*ub13_reg_gate.diagnostics,
+                              *ub13_scope_gate.diagnostics))
+        and m10_live_v.status == "VERIFIED"
+        and m11_live_v.status == "VERIFIED",
+        f"UB-13 non-time-field LiveScopeEntryView control: verified "
+        f"INITIALIZATION_BASELINE REGISTRY_LIVE_IDENTITY + LIVE_SCOPE -> "
+        f"COMPLETE (zero UB-13 diag), M10 ({m10_live_v.detail}) & "
+        f"M11 ({m11_live_v.detail}) both VERIFIED",
     )
 
     # -- public terminal check ---------------------------------------------
