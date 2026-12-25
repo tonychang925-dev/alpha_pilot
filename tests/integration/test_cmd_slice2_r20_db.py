@@ -92,6 +92,9 @@ UTC8 = timezone(timedelta(hours=8))
 # Approved-manifest watermark for the T-1 domains: UTC+8 local
 # date 2026-12-16, strictly before the trade date (SS2.3.1).
 T1_WATERMARK = datetime(2026, 12, 16, 23, 59, 59, tzinfo=UTC8)
+# RH-REG-02 Option B (Tony 2026-12-25): baseline original issuance /
+# approved business date <= local_date_utc8(T1_WATERMARK).
+BASELINE_ORIGIN_DATE = "2026-12-16"
 T1_CODE = "T_MINUS_1_LEDGER_AS_OF_NOT_BEFORE_TRADE_DATE"
 
 _ROLE_FOR_DOMAIN = {
@@ -276,7 +279,7 @@ class _Env:
             "is_live": True,
             "identity_status": "confirmed",
             "current_scope_version": SCOPE_V,
-            "valid_from": TRADE_DATE,
+            "valid_from": BASELINE_ORIGIN_DATE,
             "valid_to": None,
         }
         scope_rec = {
@@ -294,7 +297,7 @@ class _Env:
             "source_as_of": "2026-12-17T00:00:00+00:00",
             "source_cutoff_at": "2026-12-17T23:59:59+00:00",
             "root_member_mapping_ref": "asset-scope-r20:mapping",
-            "valid_from": TRADE_DATE,
+            "valid_from": BASELINE_ORIGIN_DATE,
             "valid_to": None,
         }
         tenure = {
@@ -838,6 +841,112 @@ class BaselineCommandRegressionDbTest(unittest.TestCase):
             target_identity_key="cmd-test-ml-r20-b")
         self.assertEqual(out["state"], "BLOCKED", out)
         self.assertIn("SCOPE_SOURCE_ASSET", out["failure_code"])
+
+
+@unittest.skipUnless(
+    os.environ.get("ALPHAPILOT_CMD_SLICE2_PROBE") == "1",
+    "ALPHAPILOT_CMD_SLICE2_PROBE=1 required")
+class RhReg02BaselineValidFromDbTest(unittest.TestCase):
+    """RH-REG-02 Option B (Tony 2026-12-25) real-DB write/read parity:
+    single-watermark initialization enforces valid_from <= local_date_utc8(
+    ledger_as_of) across baseline records carrying valid_from, using the
+    existing Slice2Blocked(SNAPSHOT_COVERAGE_VALIDATION_FAILED) refusal
+    with full transaction rollback; original issuance dates <= watermark
+    pass both write and G10 read validation."""
+
+    def test_baseline_scope_valid_from_after_watermark_blocked_zero_rows(
+            self):
+        from engines.cmd_engine.write_set import Slice2Blocked
+        env = _Env("rhreg02s")
+        specs = env.specs()
+        scope_rec = specs["LIVE_SCOPE"]["records"][0]
+        scope_rec["valid_from"] = TRADE_DATE  # 2026-12-17 > 2026-12-16
+        specs["LIVE_SCOPE"]["source_fact_bodies"] = [
+            _mk_fact("LIVE_SCOPE", (ML,), SCOPE_V, scope_rec)]
+        with self.assertRaises(Slice2Blocked) as caught:
+            env.register(specs=specs)
+        self.assertEqual(
+            caught.exception.failure_code,
+            "SNAPSHOT_COVERAGE_VALIDATION_FAILED")
+        self.assertEqual(
+            env.store.fetch_rows("initialization_baseline", {}), [])
+        self.assertEqual(
+            env.store.fetch_rows("formal_history_snapshot", {}), [])
+        self.assertEqual(
+            env.store.fetch_rows("snapshot_version_registry", {}), [])
+
+    def test_baseline_registry_and_role_valid_from_after_watermark_blocked(
+            self):
+        from engines.cmd_engine.write_set import Slice2Blocked
+        # REGISTRY_RECORD valid_from > watermark date
+        env_reg = _Env("rhreg02r")
+        specs_reg = env_reg.specs()
+        live = specs_reg["REGISTRY_LIVE_IDENTITY"]["records"][0]
+        live["valid_from"] = TRADE_DATE
+        specs_reg["REGISTRY_LIVE_IDENTITY"]["source_fact_bodies"] = [
+            _mk_fact("REGISTRY_LIVE_IDENTITY", (ML,), ML, live)]
+        with self.assertRaises(Slice2Blocked) as caught_reg:
+            env_reg.register(specs=specs_reg)
+        self.assertEqual(
+            caught_reg.exception.failure_code,
+            "SNAPSHOT_COVERAGE_VALIDATION_FAILED")
+        self.assertEqual(
+            env_reg.store.fetch_rows("initialization_baseline", {}), [])
+        self.assertEqual(
+            env_reg.store.fetch_rows("formal_history_snapshot", {}), [])
+
+        # ROLE_TENURE valid_from > watermark date (even though UB-13
+        # strips baseline tenures from snapshot records)
+        env_role = _Env("rhreg02t")
+        specs_role = env_role.specs()
+        tenure = specs_role["SAME_DAY_ROLE_AS_OF_T"]["records"][0]
+        tenure["valid_from"] = TRADE_DATE
+        tenure["effective_from"] = TRADE_DATE
+        specs_role["SAME_DAY_ROLE_AS_OF_T"]["source_fact_bodies"] = [
+            _mk_fact("SAME_DAY_ROLE_AS_OF_T",
+                     (ML, CYCLE, "FORMAL_LEADER"),
+                     "tenure-r20-base", tenure)]
+        with self.assertRaises(Slice2Blocked) as caught_role:
+            env_role.register(specs=specs_role)
+        self.assertEqual(
+            caught_role.exception.failure_code,
+            "SNAPSHOT_COVERAGE_VALIDATION_FAILED")
+        self.assertEqual(
+            env_role.store.fetch_rows("initialization_baseline", {}), [])
+        self.assertEqual(
+            env_role.store.fetch_rows("formal_history_snapshot", {}), [])
+
+    def test_baseline_scope_original_date_le_watermark_write_and_g10_pass(
+            self):
+        from source_adapters.market.cmd_ac06_readback_postgres import (
+            validate_g10_snapshot_records)
+        # Strict earlier original issuance date (< watermark 2026-12-16)
+        env = _Env("rhreg02ok")
+        specs = env.specs()
+        scope_rec = specs["LIVE_SCOPE"]["records"][0]
+        scope_rec["valid_from"] = "2026-12-15"
+        specs["LIVE_SCOPE"]["source_fact_bodies"] = [
+            _mk_fact("LIVE_SCOPE", (ML,), SCOPE_V, scope_rec)]
+        baselines = env.register(specs=specs)
+        self.assertEqual(len(baselines), 7)
+        for dom in ("REGISTRY_LIVE_IDENTITY", "LIVE_SCOPE"):
+            snap = env.envelope(dom)
+            err = validate_g10_snapshot_records(
+                dom,
+                records=tuple(snap["records"]),
+                historical_records=tuple(snap["historical_records"]),
+                same_day_role_changes=tuple(
+                    snap["same_day_role_changes"]),
+                ledger_as_of=T1_WATERMARK,
+                cutoff_at=T1_WATERMARK,
+                req_cutoff_at=datetime(
+                    2026, 12, 17, 15, 30, 0, tzinfo=UTC8),
+                trade_date=date(2026, 12, 17),
+            )
+            self.assertIsNone(err, (dom, err))
+        self.assertEqual(
+            env.envelope("LIVE_SCOPE")["records"][0]["valid_from"],
+            "2026-12-15")
 
 
 if __name__ == "__main__":

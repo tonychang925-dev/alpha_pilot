@@ -966,5 +966,176 @@ class WritePortAndUb13HeaderTest(unittest.TestCase):
                          "RECORD_HEADER_IS_CMD_EFFECTIVE_INVALID")
 
 
+class RhReg02WriteReadParityTest(unittest.TestCase):
+    """RH-REG-02 Option B (Tony 2026-12-25): write-side
+    _validate_snapshot_coverage enforces INITIALIZATION_BASELINE
+    valid_from <= local_date_utc8(ledger_as_of) across all baseline
+    domains carrying valid_from, eliminating write-allow / read-block
+    asymmetry against G10 validate_g10_snapshot_records."""
+
+    def _validate_write(self, domain: str, rec: dict, *,
+                        ledger_as_of: datetime,
+                        trade_date: date = TRADE_DATE) -> None:
+        key = write_set._record_object_key(rec)
+        enum, items, status, is_empty = write_set._build_snapshot_coverage(
+            domain,
+            universe_keys=[key],
+            records=[rec],
+            historical_records=[],
+            snapshot_version=f"v-rhreg02-{domain}",
+            ledger_as_of_iso=ledger_as_of.isoformat(),
+            enumeration_verified=True,
+            enumeration_source_ref=f"enum:rhreg02:{domain}",
+        )
+        write_set._validate_snapshot_coverage(
+            domain,
+            enumeration=enum,
+            items=items,
+            records=[rec],
+            historical_records=[],
+            same_day_role_changes=[],
+            coverage_status=status,
+            is_verified_legal_empty=is_empty,
+            cutoff_at=ledger_as_of.isoformat(),
+            trade_date=trade_date.isoformat(),
+        )
+
+    def test_write_gate_blocks_baseline_valid_from_after_watermark_all_domains(
+            self):
+        # Watermark T2 = 2026-12-02 15:00+08:00 (UTC+8 date 2026-12-02);
+        # valid_from = 2026-12-03 (> watermark date) must be BLOCKED on
+        # both write-side and G10 read-side across every baseline domain
+        # carrying valid_from.
+        cases = (
+            ("LIVE_SCOPE", "SCOPE_RECORD", "CMD_SCOPE"),
+            ("REGISTRY_LIVE_IDENTITY", "REGISTRY_RECORD", "CMD_IDENTITY"),
+            ("PRIOR_ROLE_T_MINUS_1", "ROLE_TENURE", "CMD_ROLE"),
+            ("SAME_DAY_ROLE_AS_OF_T", "ROLE_TENURE", "CMD_ROLE"),
+        )
+        for dom, kind, src in cases:
+            with self.subTest(domain=dom, kind=kind):
+                bad_rec = _full_record(
+                    kind, _base_hdr(src), valid_from="2026-12-03",
+                )
+                with self.assertRaises(write_set.Slice2Blocked) as ctx:
+                    self._validate_write(dom, bad_rec, ledger_as_of=T2)
+                self.assertEqual(
+                    ctx.exception.failure_code,
+                    "SNAPSHOT_COVERAGE_VALIDATION_FAILED",
+                )
+                self.assertIn("valid_from", str(ctx.exception))
+                g10_err = validate_g10_snapshot_records(
+                    dom,
+                    records=(bad_rec,),
+                    historical_records=(),
+                    same_day_role_changes=(),
+                    ledger_as_of=T2,
+                    cutoff_at=T2,
+                    req_cutoff_at=T_DAY_CUT,
+                    trade_date=TRADE_DATE,
+                )
+                self.assertIsNotNone(g10_err)
+                self.assertEqual(g10_err[0], "G10_TEMPORAL_CHAIN_VIOLATION")
+
+    def test_write_gate_rejects_malformed_baseline_valid_from(self):
+        bad_scope = _full_record(
+            "SCOPE_RECORD", _base_hdr("CMD_SCOPE"), valid_from="not-a-date",
+        )
+        with self.assertRaises(write_set.Slice2Blocked) as ctx:
+            self._validate_write("LIVE_SCOPE", bad_scope, ledger_as_of=T2)
+        self.assertEqual(
+            ctx.exception.failure_code,
+            "SNAPSHOT_COVERAGE_VALIDATION_FAILED",
+        )
+
+    def test_baseline_original_date_le_watermark_write_and_read_both_pass(
+            self):
+        # Watermark T2 = 2026-12-02 15:00+08:00; both earlier original
+        # issuance date (2026-12-01 < 2026-12-02) and boundary equality
+        # (2026-12-02 == 2026-12-02) pass write + G10 read cleanly.
+        for dom, kind, src in (
+            ("LIVE_SCOPE", "SCOPE_RECORD", "CMD_SCOPE"),
+            ("REGISTRY_LIVE_IDENTITY", "REGISTRY_RECORD", "CMD_IDENTITY"),
+        ):
+            for vf in ("2026-12-01", "2026-12-02"):
+                with self.subTest(domain=dom, valid_from=vf):
+                    rec = _full_record(kind, _base_hdr(src), valid_from=vf)
+                    self._validate_write(dom, rec, ledger_as_of=T2)
+                    self.assertIsNone(validate_g10_snapshot_records(
+                        dom,
+                        records=(rec,),
+                        historical_records=(),
+                        same_day_role_changes=(),
+                        ledger_as_of=T2,
+                        cutoff_at=T2,
+                        req_cutoff_at=T_DAY_CUT,
+                        trade_date=TRADE_DATE,
+                    ))
+
+        # CMD-provenance ScopeRecord on trade_date passes write + G10 read
+        cmd_scope = _full_record(
+            "SCOPE_RECORD",
+            _cmd_hdr("CMD_SCOPE", origin_at=T_DAY_10, last_at=T_DAY_10),
+            valid_from="2026-12-03",
+        )
+        self._validate_write("LIVE_SCOPE", cmd_scope, ledger_as_of=T_DAY_10)
+        self.assertIsNone(validate_g10_snapshot_records(
+            "LIVE_SCOPE",
+            records=(cmd_scope,),
+            historical_records=(),
+            same_day_role_changes=(),
+            ledger_as_of=T_DAY_10,
+            cutoff_at=T_DAY_CUT,
+            req_cutoff_at=T_DAY_CUT,
+            trade_date=TRADE_DATE,
+        ))
+
+    def test_utc8_watermark_date_boundary_write_read_parity(self):
+        # 2026-12-02T15:30:00+00:00 == 2026-12-02T23:30:00+08:00 (UTC+8 date 12-02)
+        # 2026-12-02T16:30:00+00:00 == 2026-12-03T00:30:00+08:00 (UTC+8 date 12-03)
+        utc_before_midnight = datetime(2026, 12, 2, 15, 30, 0,
+                                       tzinfo=timezone.utc)
+        utc_after_midnight = datetime(2026, 12, 2, 16, 30, 0,
+                                      tzinfo=timezone.utc)
+        scope_1203 = _full_record(
+            "SCOPE_RECORD", _base_hdr("CMD_SCOPE"), valid_from="2026-12-03",
+        )
+        with self.assertRaises(write_set.Slice2Blocked) as ctx:
+            self._validate_write(
+                "LIVE_SCOPE", scope_1203, ledger_as_of=utc_before_midnight,
+            )
+        self.assertEqual(
+            ctx.exception.failure_code,
+            "SNAPSHOT_COVERAGE_VALIDATION_FAILED",
+        )
+        self.assertEqual(
+            validate_g10_snapshot_records(
+                "LIVE_SCOPE",
+                records=(scope_1203,),
+                historical_records=(),
+                same_day_role_changes=(),
+                ledger_as_of=utc_before_midnight,
+                cutoff_at=utc_before_midnight,
+                req_cutoff_at=T_DAY_CUT,
+                trade_date=TRADE_DATE,
+            )[0],
+            "G10_TEMPORAL_CHAIN_VIOLATION",
+        )
+        # After UTC+8 midnight, local date is 2026-12-03 -> both pass
+        self._validate_write(
+            "LIVE_SCOPE", scope_1203, ledger_as_of=utc_after_midnight,
+        )
+        self.assertIsNone(validate_g10_snapshot_records(
+            "LIVE_SCOPE",
+            records=(scope_1203,),
+            historical_records=(),
+            same_day_role_changes=(),
+            ledger_as_of=utc_after_midnight,
+            cutoff_at=utc_after_midnight,
+            req_cutoff_at=T_DAY_CUT,
+            trade_date=TRADE_DATE,
+        ))
+
+
 if __name__ == "__main__":
     unittest.main()

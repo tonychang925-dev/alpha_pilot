@@ -74,6 +74,7 @@ from core.contracts.cmd import (  # noqa: E402
     validate_record_source,
 )
 from core.contracts.m05 import ArtifactStatus  # noqa: E402
+from engines.cmd_engine import write_set  # noqa: E402
 from engines.theme_engine import (  # noqa: E402
     m10_role_research,
     m11_strong_stock,
@@ -86,13 +87,13 @@ from source_adapters.market import cmd_identity_postgres as identity  # noqa: E4
 from source_adapters.market import cmd_matrix_postgres as matrix  # noqa: E402
 from source_adapters.market.cmd_postgres import build_m01_calendar_port  # noqa: E402
 
-EXPECTED_PROBE_STEPS = 56
+EXPECTED_PROBE_STEPS = 58
 
-# Dedicated isolated delivery DB for UB-13 consumption propagation
-# (UB13-REG-03): leaves pre-existing alphapilot_cmd_iso_record_header
-# and alphapilot_cmd_iso_slice4 untouched.
-DELIVERY_DB = "alphapilot_cmd_iso_ub13_consumption"
-DELIVERY_RUN_SCOPE = "cmd-ub13-consumption-delivery-20261225"
+# Dedicated isolated delivery DB for RH-REG-02 Option B parity:
+# leaves pre-existing alphapilot_cmd_iso_ub13_consumption,
+# alphapilot_cmd_iso_record_header and alphapilot_cmd_iso_slice4 untouched.
+DELIVERY_DB = "alphapilot_cmd_iso_rh_reg02"
+DELIVERY_RUN_SCOPE = "cmd-rh-reg02-delivery-20261225"
 
 _RH_SHA_SRC = hashlib.sha256(b"s4:rh:source:digest").hexdigest()
 _RH_SHA_BASE = hashlib.sha256(b"s4:rh:baseline:digest").hexdigest()
@@ -4362,6 +4363,247 @@ def run_probe(dbname: str = DELIVERY_DB,
         f"INITIALIZATION_BASELINE REGISTRY_LIVE_IDENTITY + LIVE_SCOPE -> "
         f"COMPLETE (zero UB-13 diag), M10 ({m10_live_v.detail}) & "
         f"M11 ({m11_live_v.detail}) both VERIFIED",
+    )
+
+    # =====================================================================
+    # RH-REG-02 Option B (Tony 2026-12-25) live 5434 probes:
+    # write-side _validate_snapshot_coverage & read-side G10 parity on
+    # INITIALIZATION_BASELINE valid_from <= local_date_utc8(ledger_as_of)
+    # =====================================================================
+    def _rh_reg02_write_check(dom_name: str, rec: dict) -> str | None:
+        key = write_set._record_object_key(rec)
+        enum_b, items_b, st_b, empty_b = write_set._build_snapshot_coverage(
+            dom_name,
+            universe_keys=[key],
+            records=[rec],
+            historical_records=[],
+            snapshot_version=f"v-rhreg02-probe-{dom_name}",
+            ledger_as_of_iso=t_t1_eod.isoformat(),
+            enumeration_verified=True,
+            enumeration_source_ref=f"enum:rhreg02:probe:{dom_name}",
+        )
+        try:
+            write_set._validate_snapshot_coverage(
+                dom_name,
+                enumeration=enum_b,
+                items=items_b,
+                records=[rec],
+                historical_records=[],
+                same_day_role_changes=[],
+                coverage_status=st_b,
+                is_verified_legal_empty=empty_b,
+                cutoff_at=t_t1_eod.isoformat(),
+                trade_date=t_day.isoformat(),
+            )
+        except write_set.Slice2Blocked as exc:
+            return exc.failure_code
+        return None
+
+    # RH-REG-02 Step 1 (negative): baseline SCOPE / REGISTRY / ROLE with
+    # valid_from == trade_date (2026-12-03 > watermark date 2026-12-02)
+    # -> write-side BLOCKED (SNAPSHOT_COVERAGE_VALIDATION_FAILED) AND
+    # live 5434 DB G01-G14 read-side ST5 (G10_TEMPORAL_CHAIN_VIOLATION)
+    _rh_reg02_bad_scope = {
+        "record_kind": "SCOPE_RECORD",
+        "mainline_id": "cmd-test-rhreg02-bad",
+        "identity_cycle_id": "cyc-rhreg02-bad1",
+        "scope_version": "scope-rhreg02-bad-v1",
+        "member_root_ids": ["root-rhreg02-1"],
+        "member_stock_ids": ["600519.SH"],
+        "scope_members_verified": True,
+        "member_overrides": [],
+        "source_asset_ref": "asset:rhreg02:scope",
+        "source_version_ref": "v-rhreg02-scope-src",
+        "source_digest": _RH_SHA_BASE,
+        "source_as_of": t_t1_eod.isoformat(),
+        "source_cutoff_at": t_t1_eod.isoformat(),
+        "root_member_mapping_ref": "map:rhreg02:1",
+        "valid_from": "2026-12-03",
+        "valid_to": None,
+        **_rh_baseline_header("CMD_SCOPE"),
+    }
+    _rh_reg02_bad_reg = {
+        "record_kind": "REGISTRY_RECORD",
+        "mainline_id": "cmd-test-rhreg02-bad",
+        "canonical_subject_key": "subj:cmd-test-rhreg02-bad",
+        "identity_cycle_id": "cyc-rhreg02-bad1",
+        "identity_status": "confirmed",
+        "is_live": True,
+        "valid_from": "2026-12-03",
+        "valid_to": None,
+        "current_scope_version": "scope-rhreg02-bad-v1",
+        **_rh_baseline_header("CMD_IDENTITY"),
+    }
+    _rh_reg02_bad_role = {
+        "record_kind": "ROLE_TENURE",
+        "role_record_id": "role-rhreg02-bad-01",
+        "mainline_id": "cmd-test-rhreg02-bad",
+        "identity_cycle_id": "cyc-rhreg02-bad1",
+        "role_type": "FORMAL_LEADER",
+        "stock_id": "600519.SH",
+        "valid_from": "2026-12-03",
+        "valid_to": None,
+        "effective_from": "2026-12-03",
+        "revoked_or_replaced_trade_date": None,
+        "revoked_cmd_applied_at": None,
+        "ended_trade_date": None,
+        "ended_cmd_applied_at": None,
+        **_rh_baseline_header("CMD_ROLE"),
+    }
+    _w_bad_scope = _rh_reg02_write_check("LIVE_SCOPE", _rh_reg02_bad_scope)
+    _w_bad_reg = _rh_reg02_write_check(
+        "REGISTRY_LIVE_IDENTITY", _rh_reg02_bad_reg)
+    _w_bad_role = _rh_reg02_write_check(
+        "PRIOR_ROLE_T_MINUS_1", _rh_reg02_bad_role)
+
+    v_rh_reg02_bad_scope = (
+        "cmd:iso:LIVE_SCOPE:2026-12-03:REGISTRY_LEDGER_AS_OF:r80"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="LIVE_SCOPE",
+        version=v_rh_reg02_bad_scope,
+        trade_date=t_day, ledger_as_of=t_t1_eod, cutoff_at=t_cut,
+        origin_kind="INITIALIZATION",
+        records=[_rh_reg02_bad_scope],
+        coverage_items=[
+            _ub13_cov_item("LIVE_SCOPE", ("cmd-test-rhreg02-bad",),
+                           "VERIFIED_PRESENT", v_rh_reg02_bad_scope,
+                           t_t1_eod),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=80,
+        registry_entry_id="svr-s4-rhreg02-bad-scope",
+    )
+    rh_reg02_bad_read = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="LIVE_SCOPE",
+        snapshot_version=v_rh_reg02_bad_scope,
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-rhreg02-bad-scope",
+        correlation_id="corr-s4-rhreg02-bad-scope",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    rh_reg02_bad_audit = ac06.read_audit_access_record(
+        dbname, rh_reg02_bad_read.audit_id)
+    step(
+        "rh_reg02_write_and_read_gates_block_baseline_valid_from_after_watermark",
+        _w_bad_scope == "SNAPSHOT_COVERAGE_VALIDATION_FAILED"
+        and _w_bad_reg == "SNAPSHOT_COVERAGE_VALIDATION_FAILED"
+        and _w_bad_role == "SNAPSHOT_COVERAGE_VALIDATION_FAILED"
+        and rh_reg02_bad_read.truth_code == "ST5"
+        and rh_reg02_bad_read.read_status == "BLOCKED"
+        and rh_reg02_bad_read.envelope is None
+        and any(d.code == "G10_TEMPORAL_CHAIN_VIOLATION"
+                for d in rh_reg02_bad_read.diagnostics)
+        and rh_reg02_bad_audit is not None
+        and rh_reg02_bad_audit["auth_decision"] == "DENIED"
+        and rh_reg02_bad_audit["deny_reason_code"]
+        == "G10_TEMPORAL_CHAIN_VIOLATION",
+        f"RH-REG-02 Option B parity negative: baseline valid_from=2026-12-03 > "
+        f"watermark local date 2026-12-02 -> write gate BLOCKED "
+        f"(SCOPE={_w_bad_scope}, REG={_w_bad_reg}, ROLE={_w_bad_role}) & "
+        f"live 5434 G01-G14 read gate ST5 (G10_TEMPORAL_CHAIN_VIOLATION, "
+        f"audit={rh_reg02_bad_audit['audit_id']} DENIED)",
+    )
+
+    # RH-REG-02 Step 2 (positive): baseline Scope & Registry with original
+    # issuance date valid_from == watermark date (2026-12-02 <= 2026-12-02)
+    # pass both write-side _validate_snapshot_coverage AND live 5434
+    # G01-G14 read gate + real M10/M11 live-scope consumer adapters
+    _rh_reg02_ok_reg = {
+        **_rh_reg02_bad_reg,
+        "mainline_id": "cmd-test-rhreg02-ok",
+        "canonical_subject_key": "subj:cmd-test-rhreg02-ok",
+        "identity_cycle_id": "cyc-rhreg02-ok1",
+        "current_scope_version": "scope-rhreg02-ok-v1",
+        "valid_from": "2026-12-02",
+    }
+    _rh_reg02_ok_scope = {
+        **_rh_reg02_bad_scope,
+        "mainline_id": "cmd-test-rhreg02-ok",
+        "identity_cycle_id": "cyc-rhreg02-ok1",
+        "scope_version": "scope-rhreg02-ok-v1",
+        "valid_from": "2026-12-02",
+    }
+    _w_ok_reg = _rh_reg02_write_check(
+        "REGISTRY_LIVE_IDENTITY", _rh_reg02_ok_reg)
+    _w_ok_scope = _rh_reg02_write_check("LIVE_SCOPE", _rh_reg02_ok_scope)
+
+    v_rh_reg02_ok_reg = (
+        "cmd:iso:REGISTRY_LIVE_IDENTITY:2026-12-03:REGISTRY_LEDGER_AS_OF:r81"
+    )
+    v_rh_reg02_ok_scope = (
+        "cmd:iso:LIVE_SCOPE:2026-12-03:REGISTRY_LEDGER_AS_OF:r81"
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="REGISTRY_LIVE_IDENTITY",
+        version=v_rh_reg02_ok_reg,
+        trade_date=t_day, ledger_as_of=t_t1_eod, cutoff_at=t_cut,
+        origin_kind="INITIALIZATION",
+        records=[_rh_reg02_ok_reg],
+        coverage_items=[
+            _ub13_cov_item("REGISTRY_LIVE_IDENTITY", ("cmd-test-rhreg02-ok",),
+                           "VERIFIED_PRESENT", v_rh_reg02_ok_reg, t_t1_eod),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=81,
+        registry_entry_id="svr-s4-rhreg02-ok-reg",
+    )
+    _seed_ac06_snapshot_and_registry(
+        mfx, env=env, domain_name="LIVE_SCOPE",
+        version=v_rh_reg02_ok_scope,
+        trade_date=t_day, ledger_as_of=t_t1_eod, cutoff_at=t_cut,
+        origin_kind="INITIALIZATION",
+        records=[_rh_reg02_ok_scope],
+        coverage_items=[
+            _ub13_cov_item("LIVE_SCOPE", ("cmd-test-rhreg02-ok",),
+                           "VERIFIED_PRESENT", v_rh_reg02_ok_scope, t_t1_eod),
+        ],
+        command_refs=[], authorization_refs=["ia-mx-0001"],
+        run_manifest_ref="im-mx-0001", revision=81,
+        registry_entry_id="svr-s4-rhreg02-ok-scope",
+    )
+    rh_reg02_ok_reg_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="REGISTRY_LIVE_IDENTITY",
+        snapshot_version=v_rh_reg02_ok_reg,
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-rhreg02-ok-reg",
+        correlation_id="corr-s4-rhreg02-ok-reg",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    rh_reg02_ok_scope_gate = ac06.read_formal_snapshot_g01_g14(
+        dbname, caller_pid=M12, env_kind="ISOLATED",
+        snapshot_domain="LIVE_SCOPE",
+        snapshot_version=v_rh_reg02_ok_scope,
+        trade_date=t_day, cutoff_at=t_cut,
+        run_id="run-s4-rhreg02-ok-scope",
+        correlation_id="corr-s4-rhreg02-ok-scope",
+        run_scope=run_scope, calendar_port=cal_port,
+    )
+    rh_reg02_m10_v = ac06._verify_m10_live_scope(
+        rh_reg02_ok_reg_gate, rh_reg02_ok_scope_gate,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-rhreg02-ok-m10",
+        cal_port=cal_port,
+    )
+    rh_reg02_m11_v = ac06._verify_m11_live_scope(
+        rh_reg02_ok_reg_gate, rh_reg02_ok_scope_gate,
+        trade_date=t_day, cutoff_at=t_cut, run_id="run-s4-rhreg02-ok-m11",
+    )
+    step(
+        "rh_reg02_baseline_scope_valid_from_le_watermark_write_and_read_pass",
+        _w_ok_reg is None
+        and _w_ok_scope is None
+        and rh_reg02_ok_reg_gate.read_status == "COMPLETE"
+        and rh_reg02_ok_reg_gate.truth_code == "ST1"
+        and rh_reg02_ok_scope_gate.read_status == "COMPLETE"
+        and rh_reg02_ok_scope_gate.truth_code == "ST1"
+        and rh_reg02_m10_v.status == "VERIFIED"
+        and rh_reg02_m11_v.status == "VERIFIED",
+        f"RH-REG-02 Option B positive boundary: baseline REGISTRY+SCOPE with "
+        f"valid_from=2026-12-02 == watermark local date 2026-12-02 -> write "
+        f"gate PASS, live 5434 G01-G14 COMPLETE (ST1), M10 ({rh_reg02_m10_v.detail}) "
+        f"& M11 ({rh_reg02_m11_v.detail}) VERIFIED",
     )
 
     # -- public terminal check ---------------------------------------------
