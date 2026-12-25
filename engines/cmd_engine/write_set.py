@@ -4238,15 +4238,25 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
                    "fields are missing or malformed")
 
     # SS2.1 / SS2.1.1 / SS2.3.4 closed key sets + 14-field
-    # UnifiedFormalRecordHeader + SS2.2.3 C8: every body the
-    # write side is about to persist -- current records,
-    # historical records and same-day role changes alike --
-    # must carry EXACTLY its closed business key set PLUS the
-    # 14-field UnifiedFormalRecordHeader PLUS record_kind, and
-    # pass full fractal header, record_source and temporal-chain
-    # validation before persistence.
-    _trade_date_obj = _iso_date_or_none(trade_date) \
-        if trade_date is not None else None
+    # UnifiedFormalRecordHeader + SS2.2.3 C8 + RH-REG-02 Option B
+    # (Tony 2026-12-25): every body the write side is about to
+    # persist -- current records, historical records and same-day
+    # role changes alike -- must carry EXACTLY its closed business
+    # key set PLUS the 14-field UnifiedFormalRecordHeader PLUS
+    # record_kind, and pass full fractal header, record_source and
+    # G10 temporal-chain validation (including INITIALIZATION_BASELINE
+    # valid_from <= local_date_utc8(ledger_as_of) across all domains
+    # carrying valid_from) before persistence.
+    if type(trade_date) is date:
+        _trade_date_obj = trade_date
+    elif trade_date is not None:
+        _trade_date_iso = _iso_date_or_none(trade_date)
+        _trade_date_obj = (
+            date.fromisoformat(_trade_date_iso)
+            if _trade_date_iso is not None else None
+        )
+    else:
+        _trade_date_obj = None
     for _body in list(records) + list(historical_records) + \
             list(same_day_role_changes):
         if not isinstance(_body, dict):
@@ -4272,11 +4282,24 @@ def _validate_snapshot_coverage(domain, *, enumeration, items,
             _hdr = extract_record_header(
                 _body, object_kind=_kind, domain=domain)
             if cutoff_moment is not None:
+                _valid_from_obj = None
+                if "valid_from" in _body and _body["valid_from"] is not None:
+                    _raw_vf = _body["valid_from"]
+                    if type(_raw_vf) is date:
+                        _valid_from_obj = _raw_vf
+                    else:
+                        _vf_iso = _iso_date_or_none(_raw_vf)
+                        if _vf_iso is None:
+                            refuse(
+                                f"{_kind} valid_from {_raw_vf!r} is not "
+                                "a strict ISO date (SS9.11 G10)")
+                        _valid_from_obj = date.fromisoformat(_vf_iso)
                 _hdr.validate_temporal_chain(
                     ledger_as_of=cutoff_moment,
                     cutoff_at=cutoff_moment,
                     domain=domain,
                     trade_date=_trade_date_obj,
+                    valid_from=_valid_from_obj,
                 )
         except CmdContractError as _exc:
             refuse(f"{_kind} UnifiedFormalRecordHeader violation: {_exc}")
@@ -6782,11 +6805,14 @@ def _validate_baseline_body_values(domain, kind, record, *,
                 "<= source_cutoff_at")
         _require_nonblank_str(
             record, "valid_from", domain=domain, kind=kind)
-        # Codex round-2 R2-03: the Scope valid_from is a
-        # strict ISO calendar date and must equal the approved
-        # business date (the initialization manifest
-        # trade_date, SS2.6.1); a Scope effective from any
-        # other day is not the approved baseline Scope.
+        # Codex round-2 R2-03 + RH-REG-02 Option B (Tony 2026-12-25):
+        # baseline Scope valid_from is a strict ISO calendar date.
+        # When an explicit approved business date (the legacy
+        # original's issuance / approved business date) is supplied
+        # via business_date, valid_from must equal it.  During
+        # single-watermark initialization, trade_date is NOT the
+        # legacy Scope's original date; valid_from <= local_date_utc8(
+        # ledger_as_of) is enforced fail-closed at the G10 write gate.
         if _iso_date_or_none(record.get("valid_from")) is None:
             raise CmdContractError(
                 "SS2.6.1:baseline SCOPE valid_from must be a "
@@ -6797,8 +6823,7 @@ def _validate_baseline_body_values(domain, kind, record, *,
             raise CmdContractError(
                 "SS2.6.1:baseline SCOPE valid_from "
                 f"{record.get('valid_from')!r} must equal the "
-                f"approved business date {business_date!r} "
-                "(the initialization manifest trade_date); a "
+                f"approved business date {business_date!r}; a "
                 "Scope effective from another day fails the "
                 "initialization closed (Codex round-2 R2-03)")
         if record.get("valid_to") is not None:
@@ -7141,7 +7166,8 @@ def _baseline_moment(value, domain, field):
 
 
 def _validate_baseline_record_shapes(domain, spec, *,
-                                     business_date=None):
+                                     business_date=None,
+                                     ledger_as_of_date=None):
     """SS2.14 registration-time record shape checks (fix round
     4 item 2).  The round-3 validators keyed several structures
     through folding maps (records_by_key, the reduction's
@@ -7210,8 +7236,34 @@ def _validate_baseline_record_shapes(domain, spec, *,
                 f"{sorted(rec_keys - design_keys, key=repr)}"
                 "; a legacy-shape record is refused, never "
                 "silently carried")
+        # RH-REG-02 Option B (Tony 2026-12-25): during single-watermark
+        # initialization, trade_date is NOT the legacy Scope's original
+        # issuance / approved business date (which must satisfy
+        # valid_from <= local_date_utc8(ledger_as_of) < trade_date);
+        # pass business_date=None for SCOPE_RECORD here while direct
+        # callers of _validate_baseline_body_values continue to enforce
+        # R2-03 equality against an explicit approved business_date.
         _validate_baseline_body_values(
-            domain, kind, record, business_date=business_date)
+            domain, kind, record,
+            business_date=(
+                None if kind == "SCOPE_RECORD" else business_date
+            ))
+        # RH-REG-02 Option B / SS9.11 G10 parity: enforce
+        # valid_from <= local_date_utc8(ledger_as_of) for every
+        # baseline record carrying valid_from (including baseline
+        # ROLE_TENURE slots downgraded by UB-13 and non-selected
+        # historical REGISTRY cycles), using the existing
+        # Slice2Blocked(SNAPSHOT_COVERAGE_VALIDATION_FAILED) refusal.
+        if ledger_as_of_date is not None and \
+                "valid_from" in record and \
+                record["valid_from"] is not None:
+            _vf_iso = _iso_date_or_none(record["valid_from"])
+            if _vf_iso is not None and _vf_iso > ledger_as_of_date:
+                raise Slice2Blocked(
+                    "SNAPSHOT_COVERAGE_VALIDATION_FAILED",
+                    f"SS9.11 G10:{domain} baseline {kind} valid_from "
+                    f"{_vf_iso} must be <= local_date_utc8("
+                    f"ledger_as_of) {ledger_as_of_date}")
         key = _record_shape_key(domain, record)
         if key in seen_keys:
             raise CmdContractError(
@@ -8052,7 +8104,8 @@ def register_initialization_baselines(service, *, actor, run_scope,
             # keys, REGISTRY is_live / single-Live rules,
             # source_asset_refs dedup) for every domain.
             _validate_baseline_record_shapes(
-                domain, spec, business_date=trade_date)
+                domain, spec, business_date=trade_date,
+                ledger_as_of_date=_local_date8(ledger_as_of))
             if domain == "LIVE_SCOPE":
                 # SS2.6.2 (Codex round-2 R2-04 increment;
                 # round-13 fix batch 7): a baseline Scope

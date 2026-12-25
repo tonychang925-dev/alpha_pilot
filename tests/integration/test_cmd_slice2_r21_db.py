@@ -131,6 +131,9 @@ UTC8 = timezone(timedelta(hours=8))
 # Approved-manifest watermark for the T-1 domains: UTC+8 local
 # date 2026-12-16, strictly before the trade date (SS2.3.1).
 T1_WATERMARK = datetime(2026, 12, 16, 23, 59, 59, tzinfo=UTC8)
+# RH-REG-02 Option B (Tony 2026-12-25): baseline original issuance /
+# approved business date <= local_date_utc8(T1_WATERMARK).
+BASELINE_ORIGIN_DATE = "2026-12-16"
 T1_CODE = "T_MINUS_1_LEDGER_AS_OF_NOT_BEFORE_TRADE_DATE"
 
 _ROLE_FOR_DOMAIN = {
@@ -315,7 +318,7 @@ class _Env:
             "is_live": True,
             "identity_status": "confirmed",
             "current_scope_version": SCOPE_V,
-            "valid_from": TRADE_DATE,
+            "valid_from": BASELINE_ORIGIN_DATE,
             "valid_to": None,
         }
         scope_rec = {
@@ -333,7 +336,7 @@ class _Env:
             "source_as_of": "2026-12-17T00:00:00+00:00",
             "source_cutoff_at": "2026-12-17T23:59:59+00:00",
             "root_member_mapping_ref": "asset-scope-r20:mapping",
-            "valid_from": TRADE_DATE,
+            "valid_from": BASELINE_ORIGIN_DATE,
             "valid_to": None,
         }
         tenure = {

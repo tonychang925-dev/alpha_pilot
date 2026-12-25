@@ -367,7 +367,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "identity_cycle_id": "ml-base-live:cycle-1",
         "is_live": True,
         "identity_status": "confirmed",
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
         "current_scope_version":
             "scope:ml-base-live:ml-base-live:cycle-1:v1",
@@ -443,7 +443,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
                 "source_as_of": "2026-12-17T00:00:00+00:00",
                 "source_cutoff_at": "2026-12-17T23:59:59+00:00",
                 "root_member_mapping_ref": "asset-scope-1:mapping",
-                "valid_from": "2026-12-17",
+                "valid_from": "2026-12-16",
                 "valid_to": None,
             }],
             "source_asset_refs": ("asset-scope-1",),
@@ -3096,7 +3096,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "identity_cycle_id": "ml-z:cycle-2",
         "is_live": True,
         "identity_status": "confirmed",
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
         "current_scope_version": "scope:ml-z:ml-z:cycle-2:v1",
     }
@@ -3152,7 +3152,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "source_as_of": "2026-12-17T00:00:00+00:00",
         "source_cutoff_at": "2026-12-17T23:59:59+00:00",
         "root_member_mapping_ref": "asset-scope-3:mapping",
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
     }
     specs3["LIVE_SCOPE"]["records"] = (
@@ -4085,7 +4085,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "is_live": True,
         "identity_status": "confirmed",
         "current_scope_version": _p_scope_version,
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
     }
     _p_scope = {
@@ -4103,7 +4103,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "source_as_of": "2026-12-17T00:00:00+00:00",
         "source_cutoff_at": "2026-12-17T23:59:59+00:00",
         "root_member_mapping_ref": "asset-scope-6:mapping",
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
     }
     _qkey6 = {"stock_id": "000111.SZ", "domain_type": "MAINLINE",
@@ -4614,7 +4614,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "is_live": True,
         "identity_status": "confirmed",
         "current_scope_version": _t_scope_version,
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
     }
     _t_scope = {
@@ -4632,7 +4632,7 @@ def run_probe(schema: str, run_scope: str) -> dict:
         "source_as_of": "2026-12-17T00:00:00+00:00",
         "source_cutoff_at": "2026-12-17T23:59:59+00:00",
         "root_member_mapping_ref": "asset-scope-7:mapping",
-        "valid_from": "2026-12-17",
+        "valid_from": "2026-12-16",
         "valid_to": None,
     }
     _qkey7 = {"stock_id": "000111.SZ", "domain_type": "MAINLINE",
