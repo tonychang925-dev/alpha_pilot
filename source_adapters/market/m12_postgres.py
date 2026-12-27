@@ -830,7 +830,7 @@ class PostgresM12Repository:
         self,
         dsn: str | None = None,
         *,
-        schema: str = "public",
+        schema: str,
         host: str = "127.0.0.1",
         port: int = 5434,
         dbname: str = "alphapilot_m12",
@@ -1485,7 +1485,7 @@ M12PostgresRepository = PostgresM12Repository
 def bootstrap_m12(
     dsn: str | None = None,
     *,
-    schema: str = "public",
+    schema: str,
     host: str = "127.0.0.1",
     port: int = 5434,
     dbname: str = "alphapilot_m12",
@@ -1506,7 +1506,7 @@ def bootstrap_m12(
     immutability triggers are guaranteed present before the first save,
     read, or audit append.  Assembly is then, e.g.::
 
-        service = M12Service(bootstrap_m12())
+        service = M12Service(bootstrap_m12(schema="<explicit_schema>"))
 
     Direct construction without ``ensure_schema`` remains available only
     to tests that manage their own isolated schema.  Any failure --
