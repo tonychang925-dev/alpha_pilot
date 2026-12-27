@@ -83,11 +83,11 @@ from source_adapters.market.m01_postgres import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_DIR = REPO_ROOT / "docs" / "evidence" / "cmd-slice4-seg4"
-A04_SNAPSHOT_DIR = EVIDENCE_DIR / "a04_run_bound_20261203"
+A04_SNAPSHOT_DIR = EVIDENCE_DIR / "a04_run_bound_20261203_r20261227"
 A04_COMPARISON_EVIDENCE_PATH = EVIDENCE_DIR / "a04_dual_path_comparison_evidence.json"
 A12_EVIDENCE_PATH = EVIDENCE_DIR / "a12_fail_closed_evidence.json"
 
-A04_RUN_BOUND_ID = "A04-RUN-BOUND-20261203-20261224"
+A04_RUN_BOUND_ID = "A04-RUN-BOUND-20261203-20261227"
 A04_DATASET_DATE = date(2026, 12, 3)
 A04_ATA_DSN = "dbname=stock_data_test host=127.0.0.1 port=5432"
 A04_PURPOSE = "CMD_SLICE4_SEG4_A04_RUN_BOUND_PREP"
