@@ -253,8 +253,18 @@ def result_set_version_preimage(
     explicit_input_batches: tuple[ExplicitInputBatchBinding, ...],
     filter_rationale_refs: tuple[str, ...],
     parent_result_set_version_ref: str | None,
+    requested_return_unit: str | None = None,
 ) -> dict[str, Any]:
-    """CW 自然键前镜像（§3.2 逐字段；空批次写空列表、parent 写 null）。"""
+    """CW 自然键前镜像（§3.2 逐字段；空批次写空列表、parent 写 null）。
+
+    A12-REG-02（OPEN-M14-03 冻结 2026-12-28）：recipe_parameters 含
+    requested_return_unit 时其枚举值入前镜像，基准（RATIO）与实验
+    （PCT）自然键由此机械区分；不含时前镜像与 stage4 原形逐字一致。
+    """
+    if requested_return_unit is not None \
+            and requested_return_unit not in ("RATIO", "PCT"):
+        raise ValueError(
+            "requested_return_unit must be RATIO or PCT when present")
     _require_moment(trade_date, cutoff_at)
     if type(recipe_kind) is not RecipeKind \
             or type(scope_tag) is not M14ScopeTag:
@@ -296,7 +306,7 @@ def result_set_version_preimage(
     if overlap:
         raise ValueError(
             f"reused and restricted refs overlap on {sorted(overlap)}")
-    return {
+    preimage = {
         "plan_id": _require_text("plan_id", plan_id),
         "plan_version": _require_text("plan_version", plan_version),
         "recipe_kind": recipe_kind.value,
@@ -315,6 +325,9 @@ def result_set_version_preimage(
             for r in filter_rationale_refs],
         "parent_result_set_version_ref": parent_result_set_version_ref,
     }
+    if requested_return_unit is not None:
+        preimage["requested_return_unit"] = requested_return_unit
+    return preimage
 
 
 def derive_result_set_version(
@@ -327,10 +340,11 @@ def derive_result_set_version(
     explicit_input_batches: tuple[ExplicitInputBatchBinding, ...],
     filter_rationale_refs: tuple[str, ...],
     parent_result_set_version_ref: str | None,
+    requested_return_unit: str | None = None,
 ) -> str:
     """``r26-{yyyymmdd}-{sha256}`` 全 64 位；run_id 不在签名内、结构性不入键。"""
     preimage = result_set_version_preimage(
-        plan_id=plan_id, plan_version=plan_version, recipe_kind=recipe_kind, scope_tag=scope_tag, trade_date=trade_date, cutoff_at=cutoff_at, read_semantics=read_semantics, recipe_digest=recipe_digest, rs05_snapshot_versions=rs05_snapshot_versions, reused_refs=reused_refs, restricted_disclosure_refs=restricted_disclosure_refs, explicit_input_batches=explicit_input_batches, filter_rationale_refs=filter_rationale_refs, parent_result_set_version_ref=parent_result_set_version_ref)
+        plan_id=plan_id, plan_version=plan_version, recipe_kind=recipe_kind, scope_tag=scope_tag, trade_date=trade_date, cutoff_at=cutoff_at, read_semantics=read_semantics, recipe_digest=recipe_digest, rs05_snapshot_versions=rs05_snapshot_versions, reused_refs=reused_refs, restricted_disclosure_refs=restricted_disclosure_refs, explicit_input_batches=explicit_input_batches, filter_rationale_refs=filter_rationale_refs, parent_result_set_version_ref=parent_result_set_version_ref, requested_return_unit=requested_return_unit)
     return (f"r26-{trade_date:%Y%m%d}-"
             f"{stage4_digest(preimage)}")
 
@@ -352,9 +366,12 @@ def result_set_version_from_payload(payload: PostMarketReviewResultSet) -> str:
     if problems:
         raise ValueError("; ".join(problems))
     if not isinstance(payload.recipe_parameters, Mapping) \
-            or set(payload.recipe_parameters) != {"recipe_digest"}:
+            or set(payload.recipe_parameters) not in (
+                {"recipe_digest"},
+                {"recipe_digest", "requested_return_unit"}):
         raise ValueError(
-            "recipe_parameters must contain exactly the recipe_digest key")
+            "recipe_parameters must contain exactly the recipe_digest key "
+            "plus optional OPEN-M14-03 requested_return_unit")
     anchors = payload.formal_history_anchors
     rs05 = [(anchors.full_market_live_anchor.snapshot_domain,
              anchors.full_market_live_anchor.requested_snapshot_version)]
@@ -385,7 +402,9 @@ def result_set_version_from_payload(payload: PostMarketReviewResultSet) -> str:
         rs05_snapshot_versions=tuple(rs05), reused_refs=tuple(reused),
         restricted_disclosure_refs=restricted, explicit_input_batches=(),
         filter_rationale_refs=payload.filter_rationale_refs,
-        parent_result_set_version_ref=payload.parent_result_set_version_ref)
+        parent_result_set_version_ref=payload.parent_result_set_version_ref,
+        requested_return_unit=payload.recipe_parameters.get(
+            "requested_return_unit"))
 
 
 def report_version_preimage(

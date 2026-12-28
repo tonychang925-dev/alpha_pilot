@@ -14,9 +14,12 @@ v0.1 C1-C6。纯分类器/摘要/路径解析/清单核验与 M14WorkshopAssembl
   OPEN-M14-01。DEV-M14-01 只开封闭谓词通道 B-②，B-① 保持 False，
   同载荷自报 complete=True 仍不能准入对象全集 U。
 - m13_handoff_ready 只按真实 CW 状态与资格派生，WITHHELD 恒 False。
-- OPEN-M14-03/04/06 与 A12 保持 False：A12 零基准读取、新执行委派
-  零调用、多版本只认显式 result_set_version。OPEN-M14-07 上游未就绪
-  局部隔离 fail-closed。
+- OPEN-M14-03 已由 Tony 2026-12-28 09:20 主聊明文冻结：白名单只放
+  M07 requested_return_unit 枚举 {RATIO, PCT}，A12 正向路径见
+  _assemble_a12（基准 PB1、单参差异、共享全集、零新 RW、隔离 CW、
+  m13_handoff_ready 恒 False）。OPEN-M14-04/06 保持 False：新执行
+  委派零调用、多版本只认显式 result_set_version。OPEN-M14-07 上游
+  未就绪局部隔离 fail-closed。
 
 合同未定/冲突选择（原文未给唯一定义处，fail-closed 并在此登记）：
 1. 文件头争议：设计与 Contract 均自标 DRAFT/NOT_FROZEN「不授权代码
@@ -135,6 +138,7 @@ from core.contracts.m14 import (
     A12ExecutableValueDomainSpec, ApprovedA12ParamRule,
     ApprovedA12ParamWhitelistPolicy, AssemblyEdgeClass, CapabilityVersionSpec,
     ExplicitInputBatchBinding, ExplicitRestrictedDisclosureRefBinding,
+    ParameterComparisonBindingRecord,
     ExplicitReusedPinnedRefBinding, SemanticHandoverEdgeProjection,
     SubjectUniverseFieldCompletenessSpec,
 )
@@ -179,7 +183,19 @@ FIELD_COMPLETENESS_TRUSTED_AUTHORITY_FROZEN = False   # DEV-M14-01 通道 B-①
 CLOSED_PREDICATE_REGISTRY_GOVERNANCE_FROZEN = True   # DEV-M14-01 通道 B-②
 OPEN_M14_01_ALIGNMENT_FROZEN = True
 OPEN_M14_02_SLOT_LIST_FROZEN = True
-OPEN_M14_03_A12_WHITELIST_FROZEN = False
+OPEN_M14_03_A12_WHITELIST_FROZEN = True   # Tony 2026-12-28 09:20 明文冻结
+# OPEN-M14-03 获准白名单唯一真源：只放 M07 requested_return_unit
+# 枚举 {RATIO, PCT}（ReturnUnit 封闭集）。请求 DTO 自标 frozen 或
+# 扩充条目一律与本常量精确相等才放行，零自创参数、零核心覆写。
+A12_APPROVED_PARAM_NAME = "requested_return_unit"
+A12_APPROVED_WHITELIST_POLICY = ApprovedA12ParamWhitelistPolicy(
+    policy_version="OPEN-M14-03-v1", is_frozen=True,
+    allowed_params=(ApprovedA12ParamRule(
+        A12_APPROVED_PARAM_NAME,
+        A12ExecutableValueDomainSpec(
+            domain_kind=A12DomainKind.ENUM_SET,
+            value_type=A12ParamValueType.STR, unit=None,
+            allowed_enum_values=("RATIO", "PCT"))),))
 OPEN_M14_04_DELEGATION_POLICY_FROZEN = False
 OPEN_M14_05_DIGEST_REGISTERED_M12 = True
 OPEN_M14_06_MULTI_VERSION_RULE_FROZEN = False
@@ -1937,8 +1953,26 @@ class M14WorkshopAssemblyService:
                     or (recipe.a12_baseline_plan_id, recipe.a12_baseline_plan_version) \
                     == (recipe.plan_id, recipe.plan_version):
                 return DC.M14_CW_ISOLATION_OR_BOUNDARY_VIOLATION
-            # OPEN-M14-03 结构性硬门：白名单 DTO 即使自标 frozen 亦 AC3
-            return DC.M14_INVALID_A12_PARAM_SPEC
+            # OPEN-M14-03 已冻结（Tony 2026-12-28）：PP 静态守卫零基准
+            # 读取。白名单 DTO 须与获准常量精确相等（自标 frozen、扩充
+            # 条目、改值域一律 AC3）；声明项须为唯一获准参数、存在于
+            # MA1 不可变快照且目标值严格落入枚举域（零隐式强转）。
+            # 非声明参数名只核字段名合法，其与基准全等由 PB1 后差异
+            # 计数严格等于 1 机械保证，不在此自创核心参数清单。
+            declared = req.a12_declared_varied_param_name
+            if OPEN_M14_03_A12_WHITELIST_FROZEN is not True \
+                    or recipe.a12_whitelist_policy \
+                    != A12_APPROVED_WHITELIST_POLICY \
+                    or declared != A12_APPROVED_PARAM_NAME \
+                    or canonical is None or declared not in canonical \
+                    or any(type(k) is not str or not _FIELD_KEY.match(k)
+                           for k in canonical) \
+                    or not a12_value_ok(
+                        A12_APPROVED_WHITELIST_POLICY
+                        .allowed_params[0].value_domain,
+                        canonical[declared]):
+                return DC.M14_INVALID_A12_PARAM_SPEC
+            return None
         if recipe.a12_baseline_plan_id is not None \
                 or recipe.a12_baseline_plan_version is not None:
             return DC.M14_CW_ISOLATION_OR_BOUNDARY_VIOLATION
@@ -2062,6 +2096,193 @@ class M14WorkshopAssemblyService:
             return DC.M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION
         return None
 
+    def _assemble_a12(self, req, recipe, canonical, started, blocked):
+        """A12 单参数对比正向路径（合同附表 A.4 AC4a/AC4b/AC5a/AC5b/AC6）。
+
+        MA1-MA3 已过（含 OPEN-M14-03 冻结白名单 PP 守卫）。此处依次：
+        PB1 基准正面准入（M12 READ_PINNED 读默认盘后 CW SAVED 资产，
+        descriptor 与载荷双面绑定、摘要重算全等）→ PD 单参差异严格
+        等于 1 → PV 共享引用全集与能力版本精确匹配 → 实验结果集
+        （共享 manifest/pinned 原样复用、零新 RW、绑定记录固化）→
+        可选隔离 CW 保存（实验 plan/scope 键空间，m13 恒 False）。
+        任一违约 fail-closed，核心 RW 与基准 CW 零污染。
+        """
+        declared = req.a12_declared_varied_param_name
+        if self._pinned is None:
+            return blocked((DC.M14_A12_BASELINE_READ_FAILED,),
+                           status=AS.FAILED)
+        try:
+            result = self._pinned.read_pinned_asset(PinnedAssetReadRequest(
+                self._context(req), OperationChannel.READ_PINNED,
+                req.baseline_pinned_result_set_ref,
+                AssetCategory.APPLICATION_WORKSHOP,
+                AuthorityClass.WORKSHOP_APPLICATION_STUDY, "M14",
+                M14_CW_ARTIFACT_KIND_AP_R26, recipe.a12_baseline_plan_id,
+                recipe.a12_baseline_plan_version))
+        except Exception:
+            result = None
+        if result is None or result.read_status is AS.FAILED:
+            return blocked((DC.M14_A12_BASELINE_READ_FAILED,),
+                           status=AS.FAILED)
+        d, base = result.descriptor, result.payload_view
+        if result.read_status is not AS.COMPLETE or d is None \
+                or not isinstance(base, PostMarketReviewResultSet) \
+                or d.pinned_version_ref \
+                != req.baseline_pinned_result_set_ref \
+                or d.producer_module != "M14" \
+                or d.artifact_kind != M14_CW_ARTIFACT_KIND_AP_R26 \
+                or d.asset_category is not AssetCategory.APPLICATION_WORKSHOP \
+                or d.authority_class \
+                is not AuthorityClass.WORKSHOP_APPLICATION_STUDY \
+                or d.plan_id != recipe.a12_baseline_plan_id \
+                or d.plan_version != recipe.a12_baseline_plan_version \
+                or d.scope_tag \
+                != M14ScopeTag.DEFAULT_POST_MARKET_RECIPE.value \
+                or d.trade_date != req.trade_date \
+                or base.plan_id != recipe.a12_baseline_plan_id \
+                or base.plan_version != recipe.a12_baseline_plan_version \
+                or base.recipe_kind \
+                is not RecipeKind.DEFAULT_POST_MARKET_RECIPE \
+                or base.scope_tag \
+                is not M14ScopeTag.DEFAULT_POST_MARKET_RECIPE \
+                or base.trade_date != req.trade_date \
+                or base.cutoff_at != req.cutoff_at \
+                or base.a12_comparison_binding is not None \
+                or base.assembly_status is AS.FAILED \
+                or compute_result_set_digest(base) != base.content_digest \
+                or d.content_digest != base.content_digest:
+            # 不存在/未保存/实验资产冒充/归属不符/摘要不符：PB2，
+            # 绝不读旧内部、绝不进入差异与共享核验。
+            return blocked((DC.M14_A12_BASELINE_UNSAVED_OR_INVALID,))
+        try:
+            base_params = freeze_parameters(base.recipe_parameters)
+        except M14DigestError:
+            return blocked((DC.M14_INVALID_A12_PARAM_SPEC,))
+        domain = A12_APPROVED_WHITELIST_POLICY.allowed_params[0].value_domain
+        if declared not in base_params \
+                or not a12_value_ok(domain, base_params[declared]) \
+                or not a12_diff_ok(canonical, base_params, declared):
+            return blocked((DC.M14_INVALID_A12_PARAM_SPEC,))
+        shared = {(x.node_id, x.target_scope_key, x.pinned_version_ref)
+                  for x in base.pinned_module_refs}
+        reused = {(r.node_id, r.target_scope_key, r.pinned_version_ref)
+                  for r in req.reused_pinned_refs}
+        if reused != shared \
+                or tuple(sorted(recipe.declared_capability_versions,
+                                key=lambda c: c.module_id)) \
+                != tuple(sorted(base.capability_versions,
+                                key=lambda c: c.module_id)):
+            return blocked(
+                (DC.M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH,))
+        binding = ParameterComparisonBindingRecord(
+            recipe.a12_baseline_plan_id, recipe.a12_baseline_plan_version,
+            req.baseline_pinned_result_set_ref, d.content_digest,
+            req.plan_id, req.plan_version, declared,
+            base_params[declared], canonical[declared],
+            True, True, True, True)
+        # manifest 原样继承基准处置形（VALID/UNKNOWN_OR_NE/BLOCKED_AUDIT
+        # 均为 reused 真形），不改写状态冒充全 VALID。
+        records = base.result_set_manifest
+        rs = replace(
+            base, plan_id=req.plan_id, plan_version=req.plan_version,
+            recipe_kind=RecipeKind.A12_PARAM_COMPARE,
+            scope_tag=M14ScopeTag.A12_PARAM_COMPARE_EXPERIMENT,
+            result_set_version=req.result_set_version,
+            parent_result_set_version_ref=None,
+            recipe_parameters=canonical,
+            filter_rationale_refs=tuple(req.filter_rationale_refs),
+            result_set_manifest=records, a12_comparison_binding=binding,
+            content_digest="")
+        rs = replace(rs, content_digest=compute_result_set_digest(rs))
+        try:
+            derived_version = result_set_version_from_payload(rs)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            derived_version = None
+        if derived_version != req.result_set_version:
+            # 自然键由载荷派生（A12-REG-02），调用方版本不符即拒，
+            # 与 stage4 build_stage4_result_set 同口径。
+            return blocked(
+                (DC.M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION,))
+        codes = tuple(dict.fromkeys(
+            c for r in rs.result_set_manifest for c in r.diagnostic_codes))
+        if not req.persist_to_cw:
+            cw = classify_cw(
+                "WA0", assembly_status=rs.assembly_status,
+                digest_eligibility=rs.digest_publish_eligibility,
+                recipe_kind=recipe.recipe_kind)
+            return self._response(
+                req, recipe, started, status=rs.assembly_status,
+                save=cw.cw_save_status, outer=cw.publish_eligibility,
+                job=cw.job_status, result_set=rs, codes=codes)
+        save_req = ArtifactSaveRequest(
+            context=self._context(req),
+            operation_channel=OperationChannel.CW_SAVE,
+            target_write_port=WritePortKind.CW,
+            asset_category=AssetCategory.APPLICATION_WORKSHOP,
+            authority_class=AuthorityClass.WORKSHOP_APPLICATION_STUDY,
+            producer_module="M14",
+            artifact_kind=M14_CW_ARTIFACT_KIND_AP_R26,
+            natural_version_key=rs.result_set_version,
+            subject_ref=d.subject_ref, trade_date=req.trade_date,
+            cutoff_at=req.cutoff_at,
+            read_semantics=READ_SEMANTICS_PHASE1A,
+            contract_version=d.contract_version,
+            rule_version=d.rule_version,
+            digest_schema_version=d.digest_schema_version,
+            content_digest=rs.content_digest,
+            artifact_status=rs.assembly_status,
+            digest_publish_eligibility=rs.digest_publish_eligibility,
+            payload_envelope=rs, evidence_refs=tuple(d.evidence_refs),
+            upstream_pinned_refs=tuple(sorted(
+                {*d.upstream_pinned_refs,
+                 req.baseline_pinned_result_set_ref})),
+            handover_edges=(), scope_version=None, parent_version_ref=None,
+            parameter_version=None,
+            limitations_and_open_disclosures=tuple(sorted({
+                *d.limitations_and_open_disclosures,
+                "A12_PARAM_COMPARE_EXPERIMENT",
+                "OPEN_M14_03_WHITELIST_REQUESTED_RETURN_UNIT"})),
+            plan_id=req.plan_id, plan_version=req.plan_version,
+            scope_tag=recipe.scope_tag.value,
+            filter_rationale_refs=tuple(req.filter_rationale_refs),
+            pool_change_refs=(), report_type=None, template_version=None,
+            referenced_pinned_versions=(), approval_state=None,
+            stale_flag=None, human_confirmation_refs=(),
+            target_scope_key=d.target_scope_key,
+            contains_formal_state_mutation_intent=False)
+        try:
+            receipt = self._write.save_artifact(save_req)
+        except Exception:
+            receipt = None
+        if receipt is None or receipt.save_status is not SaveStatus.SAVED \
+                or is_blank(receipt.pinned_version_ref) \
+                or receipt.echoed_content_digest != rs.content_digest \
+                or not is_aware(receipt.persisted_at):
+            error = getattr(receipt, "error_code", None)
+            code = DC(error) if error in {c.value for c in DC} \
+                else DC.M14_CW_SAVE_FAILED
+            return self._response(
+                req, recipe, started, status=rs.assembly_status,
+                save=SaveStatus.SAVE_FAILED, outer=PE.NOT_PUBLISHED,
+                job=AS.FAILED, result_set=rs, codes=(*codes, code),
+                receipt=receipt,
+                save_diags=tuple(getattr(receipt, "diagnostics", ()) or ()))
+        cw = classify_cw(
+            "W-B", assembly_status=rs.assembly_status,
+            digest_eligibility=rs.digest_publish_eligibility,
+            recipe_kind=recipe.recipe_kind, h_store="HS1",
+            k_ver="KV2" if receipt.idempotent_reused else "KV1",
+            r_check="RC1")
+        return self._response(
+            req, recipe, started, status=rs.assembly_status,
+            save=SaveStatus.SAVED, outer=rs.digest_publish_eligibility,
+            job=rs.assembly_status, result_set=rs, codes=codes,
+            pinned_ref=receipt.pinned_version_ref,
+            echoed=receipt.echoed_content_digest, receipt=receipt,
+            idempotent_reused=bool(receipt.idempotent_reused),
+            m13_handoff_ready=cw.m13_handoff_ready,
+            save_diags=tuple(receipt.diagnostics))
+
     def assemble_post_market_review(self, *, request: PostMarketAssemblyRequest,
                                     approved_recipe: ApprovedRecipeDescriptor
                                     ) -> PostMarketAssemblyResponse:
@@ -2095,6 +2316,9 @@ class M14WorkshopAssemblyService:
              DC.M12_DIGEST_VERIFIER_UNFROZEN))
         if not all(ok is True for ok, _c in gates):
             return blocked(tuple(c for ok, c in gates if ok is not True))
+        if recipe.recipe_kind is RecipeKind.A12_PARAM_COMPARE:
+            return self._assemble_a12(req, recipe, canonical, started,
+                                      blocked)
         if self._pinned is None:
             return blocked((DC.M14_REUSED_PINNED_READ_FAILED,))
         code = self._stage4_request_code(req, recipe)

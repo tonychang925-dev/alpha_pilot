@@ -1315,7 +1315,7 @@ def run_a04_dual_path_prep(
 
 
 def run_a12_fail_closed_check() -> dict[str, Any]:
-    """Verify existing M14WorkshopAssemblyService A12 entry is strictly fail-closed before OPEN-M14-03.
+    """Verify M14WorkshopAssemblyService A12 entry after OPEN-M14-03 freeze (2026-12-28).
 
     Passes real ``None`` ports (zero test doubles) to the real production
     ``M14WorkshopAssemblyService``: any attempt to touch baseline read or CW
@@ -1363,7 +1363,9 @@ def run_a12_fail_closed_check() -> dict[str, Any]:
     )
     cap = CapabilityVersionSpec("M05", "M05-v0.1.2", "M05-v0.1")
 
-    def _invoke(policy: ApprovedA12ParamWhitelistPolicy) -> dict[str, Any]:
+    def _invoke(policy: ApprovedA12ParamWhitelistPolicy,
+                declared: str = placeholder_param,
+                params: dict[str, Any] | None = None) -> dict[str, Any]:
         desc = ApprovedRecipeDescriptor(
             plan_id="A12_COMPARE_EXP_SYNTHETIC",
             plan_version="1.0.0",
@@ -1394,8 +1396,9 @@ def run_a12_fail_closed_check() -> dict[str, Any]:
             rs05_snapshot_versions=((SnapshotDomain.REGISTRY_LIVE_IDENTITY, "rs05-v1"),),
             persist_to_cw=False,
             baseline_pinned_result_set_ref="cw:M14:AP_R26_POST_MARKET_RESULT_SET:DEFAULT_POST_MARKET:1.0.0:2026-12-03:r26-20261203-v1",
-            a12_declared_varied_param_name=placeholder_param,
-            recipe_parameters={placeholder_param: 1},
+            a12_declared_varied_param_name=declared,
+            recipe_parameters=params if params is not None
+            else {placeholder_param: 1},
         )
         resp = service.assemble_post_market_review(request=req, approved_recipe=desc)
         return {
@@ -1442,9 +1445,28 @@ def run_a12_fail_closed_check() -> dict[str, Any]:
         )
     )
 
+    # Case 3: OPEN-M14-03 frozen whitelist (Tony 2026-12-28) -- PP gate
+    # passes for requested_return_unit=PCT, then None ports fail closed at
+    # baseline read (AC4a), proving the static gate no longer blocks A12.
+    case_approved_whitelist = _invoke(
+        m14_assembly.A12_APPROVED_WHITELIST_POLICY,
+        declared=m14_assembly.A12_APPROVED_PARAM_NAME,
+        params={m14_assembly.A12_APPROVED_PARAM_NAME: "PCT"},
+    )
+    case_approved_whitelist["pp_gate_passed_baseline_read_failed"] = (
+        case_approved_whitelist["assembly_status"] == "FAILED"
+        and "M14_A12_BASELINE_READ_FAILED"
+        in case_approved_whitelist["error_codes"]
+        and "M14_INVALID_A12_PARAM_SPEC"
+        not in case_approved_whitelist["error_codes"]
+        and case_approved_whitelist["result_set_is_none"]
+        and case_approved_whitelist["m13_handoff_ready"] is False
+    )
+
     public_after = identity.public_counts()
     all_ok = (
-        const_whitelist_frozen is False
+        const_whitelist_frozen is True
+        and case_approved_whitelist["pp_gate_passed_baseline_read_failed"]
         and const_schema_frozen is False
         and case_unfrozen["fail_closed_ok"]
         and case_self_claimed_frozen["fail_closed_ok"]
@@ -1453,7 +1475,8 @@ def run_a12_fail_closed_check() -> dict[str, Any]:
     )
     return {
         "ok": all_ok,
-        "prep_conclusion": "BLOCKED_FAIL_CLOSED_VERIFIED" if all_ok else "FAILED",
+        "prep_conclusion": ("OPEN_M14_03_FROZEN_WHITELIST_GATE_VERIFIED"
+                            if all_ok else "FAILED"),
         "formal_a12_verdict": "NOT_RUN",
         "existing_entry_point": (
             "engines/support_engine/m14_assembly.py::M14WorkshopAssemblyService."
@@ -1472,13 +1495,14 @@ def run_a12_fail_closed_check() -> dict[str, Any]:
             "cross_refs": ["R-a2 Option C", "OPEN-M13-08"],
         },
         "unlock_conditions": [
-            "Owner (Tony) explicitly freezes OPEN-M14-03 approved application-layer parameter whitelist policy and executable value domains (A12ExecutableValueDomainSpec).",
-            "A12 schema validator registry frozen if VERSIONED_SCHEMA parameters are included.",
-            "OPEN-M14-05 CW digest verifier registration completed before persisted A12 CW writes.",
-            "No Layer B core algorithm or threshold override; zero new RW writes; baseline CW SAVED verified.",
+            "OPEN-M14-03 frozen by Tony 2026-12-28 09:20: whitelist only M07 requested_return_unit ENUM_SET {RATIO, PCT}.",
+            "A12 schema validator registry remains unfrozen; VERSIONED_SCHEMA parameters stay fail-closed (not in whitelist).",
+            "OPEN-M14-05 CW digest verifier registered (stage4 gate OPEN_M14_05_DIGEST_REGISTERED_M12=True).",
+            "No Layer B core algorithm or threshold override; zero new RW writes; baseline CW SAVED verified (PB1).",
         ],
         "case_default_unfrozen_policy": case_unfrozen,
         "case_adversarial_self_claimed_frozen_dto": case_self_claimed_frozen,
+        "case_approved_frozen_whitelist": case_approved_whitelist,
         "public_counts_before": public_before,
         "public_counts_after": public_after,
     }
