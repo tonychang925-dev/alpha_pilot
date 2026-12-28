@@ -84,7 +84,17 @@ ADMIN_USER = "alphapilot"
 ADMIN_DB = "alphapilot_m12"
 ADMIN_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass"
 ISO_PGPASSFILE = "/Users/admin/alphapilot-pg/credentials/pgpass-cmd-iso-slice3"
+FORMAL_PGPASSFILE = (
+    "/Users/admin/alphapilot-pg/credentials/pgpass-cmd-formal")
 DELIVERY_DB = "alphapilot_cmd_iso_slice3"
+FORMAL_DB = "alphapilot_m12"
+# Deploy whitelist (narrow first order, Tony 2026-12-28): exactly two
+# environment forms exist.  "iso" deploys only to alphapilot_cmd_iso_*
+# isolated databases with u_cmd_iso_* login roles; "formal" deploys
+# only to the formal database alphapilot_m12 with u_cmd_formal_* login
+# roles and its own credential file.  No other combination is valid.
+ENV_PGPASSFILES = {"iso": ISO_PGPASSFILE, "formal": FORMAL_PGPASSFILE}
+ENV_ROLE_PREFIXES = {"iso": "u_cmd_iso_", "formal": "u_cmd_formal_"}
 DELIVERY_RUN_SCOPE = "cmd-slice3-20261222"
 
 PUBLIC_PREEXISTING = ("m12_assets", "m12_audit_records",
@@ -156,12 +166,20 @@ DESIGN_DOMAINS = tuple(DOMAIN_ORDER)
 OBSERVATION_DOMAIN = "OBSERVATION_POOL_T_MINUS_1"
 
 
-def login_role_for(principal_id: str) -> str:
-    return f"u_cmd_iso_{principal_id}"
+def _check_env_tag(env_tag: str) -> str:
+    if env_tag not in ENV_PGPASSFILES:
+        raise CmdContractError(
+            f"env_tag must be one of {sorted(ENV_PGPASSFILES)}; "
+            f"got {env_tag!r}")
+    return env_tag
 
 
-def registration_id_for(principal_id: str) -> str:
-    return f"tir-iso-{principal_id.replace('_', '-')}"
+def login_role_for(principal_id: str, env_tag: str = "iso") -> str:
+    return f"u_cmd_{_check_env_tag(env_tag)}_{principal_id}"
+
+
+def registration_id_for(principal_id: str, env_tag: str = "iso") -> str:
+    return f"tir-{_check_env_tag(env_tag)}-{principal_id.replace('_', '-')}"
 
 
 def _allowed_domains_for(kind: str) -> tuple:
@@ -222,10 +240,13 @@ def admin_connection(dbname: str = ADMIN_DB):
                     pgpassfile=ADMIN_PGPASSFILE)
 
 
-def role_connection(dbname: str, principal_id: str):
+def role_connection(dbname: str, principal_id: str,
+                    env_tag: str = "iso"):
     """A real login connection as one principal's own DB role."""
-    return _connect(dbname=dbname, user=login_role_for(principal_id),
-                    pgpassfile=ISO_PGPASSFILE)
+    check_deploy_target(dbname, env_tag)
+    return _connect(dbname=dbname,
+                    user=login_role_for(principal_id, env_tag),
+                    pgpassfile=ENV_PGPASSFILES[env_tag])
 
 
 # ---------------------------------------------------------------------------
@@ -560,7 +581,16 @@ class DeployResult:
     binding: EnvironmentBinding
 
 
-def _check_dbname(dbname: str) -> str:
+def check_deploy_target(dbname: str, env_tag: str = "iso") -> str:
+    """Whitelist hard gate: iso -> alphapilot_cmd_iso_* only;
+    formal -> exactly the formal database alphapilot_m12."""
+    _check_env_tag(env_tag)
+    if env_tag == "formal":
+        if dbname != FORMAL_DB:
+            raise CmdContractError(
+                f"formal deploy only targets {FORMAL_DB!r}; "
+                f"got {dbname!r}")
+        return dbname
     if not _IDENT.match(dbname) or not dbname.startswith("alphapilot_cmd_iso_"):
         raise CmdContractError(
             f"slice-3 identity store only deploys to an "
@@ -568,26 +598,59 @@ def _check_dbname(dbname: str) -> str:
     return dbname
 
 
-def _ensure_pgpass(passwords: dict) -> None:
-    """Write (once) the isolated-chain pgpass file.  If the file
+def validate_environment_binding_inputs(
+        *, env_tag: str, dbname: str, role_prefix: str,
+        credential_file: str, run_scope: str | None) -> None:
+    """Cross-check the complete deploy/binding tuple, fail closed.
+
+    The environment label is not authoritative on its own.  Database,
+    login-role namespace, credential file and run-scope shape must all
+    describe the same environment before a binding may be derived.
+    """
+    env_tag = _check_env_tag(env_tag)
+    check_deploy_target(dbname, env_tag)
+    expected_prefix = ENV_ROLE_PREFIXES[env_tag]
+    if role_prefix != expected_prefix:
+        raise CmdContractError(
+            f"{env_tag} role prefix must be {expected_prefix!r}; "
+            f"got {role_prefix!r}")
+    expected_credential = ENV_PGPASSFILES[env_tag]
+    if credential_file != expected_credential:
+        raise CmdContractError(
+            f"{env_tag} credential file must be "
+            f"{expected_credential!r}; got {credential_file!r}")
+    if env_tag == "formal":
+        if run_scope is not None:
+            raise CmdContractError("formal binding requires run_scope=None")
+    elif not isinstance(run_scope, str) or not run_scope.strip():
+        raise CmdContractError("iso binding requires a nonblank run_scope")
+
+
+def _check_dbname(dbname: str) -> str:
+    return check_deploy_target(dbname, "iso")
+
+
+def _ensure_pgpass(passwords: dict, pgpassfile: str = ISO_PGPASSFILE,
+                   env_tag: str = "iso") -> None:
+    """Write (once) the chain pgpass file.  If the file
     already exists it is authoritative: roles are never silently
     re-passworded."""
-    if os.path.exists(ISO_PGPASSFILE):
+    if os.path.exists(pgpassfile):
         return
     lines = []
     for principal_id in sorted(passwords):
         lines.append(
-            f"{HOST}:{PORT}:*:{login_role_for(principal_id)}:"
+            f"{HOST}:{PORT}:*:{login_role_for(principal_id, env_tag)}:"
             f"{passwords[principal_id]}")
-    fd = os.open(ISO_PGPASSFILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+    fd = os.open(pgpassfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                  0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
 
 
-def _read_pgpass_passwords() -> dict:
+def _read_pgpass_passwords(pgpassfile: str = ISO_PGPASSFILE) -> dict:
     passwords = {}
-    with open(ISO_PGPASSFILE, encoding="utf-8") as handle:
+    with open(pgpassfile, encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
             if not line:
@@ -595,17 +658,23 @@ def _read_pgpass_passwords() -> dict:
             parts = line.split(":")
             if len(parts) != 5:
                 raise CmdContractError(
-                    f"malformed pgpass line in {ISO_PGPASSFILE}")
+                    f"malformed pgpass line in {pgpassfile}")
             passwords[parts[3]] = parts[4]
     return passwords
 
 
-def deploy(dbname: str) -> DeployResult:
-    """Create (idempotently) the isolated database, all roles, the
-    two identity tables, verification functions (A)/(B), policies and
-    grants.  Returns the EnvironmentBinding derived from the real
-    connection facts of the new database (SS9.2.1)."""
-    _check_dbname(dbname)
+def deploy(dbname: str, env_tag: str = "iso") -> DeployResult:
+    """Create (idempotently) the target database (iso only), all
+    roles, the two identity tables, verification functions (A)/(B),
+    policies and grants.  env_tag selects the whitelist form: "iso"
+    (alphapilot_cmd_iso_* + u_cmd_iso_*) or "formal" (exactly
+    alphapilot_m12 + u_cmd_formal_* + formal credential file; the
+    revocation fixture role and the PUBLIC connect revoke are
+    isolated-chain-only and are skipped).  Returns the
+    EnvironmentBinding derived from the real connection facts of the
+    database (SS9.2.1)."""
+    check_deploy_target(dbname, env_tag)
+    pgpassfile = ENV_PGPASSFILES[env_tag]
     created_roles: list = []
 
     conn = admin_connection(ADMIN_DB)
@@ -631,32 +700,33 @@ def deploy(dbname: str) -> DeployResult:
             # on a fresh deploy.  On re-deploys the pgpass file is
             # authoritative.
             login_ids = [pid for _, _, pid in PRINCIPALS]
-            login_ids.append(FIXTURE_PRINCIPAL_ID)
+            if env_tag == "iso":
+                login_ids.append(FIXTURE_PRINCIPAL_ID)
             passwords_by_role = {}
-            if os.path.exists(ISO_PGPASSFILE):
-                passwords_by_role = _read_pgpass_passwords()
+            if os.path.exists(pgpassfile):
+                passwords_by_role = _read_pgpass_passwords(pgpassfile)
             fresh_passwords = {}
             for principal_id in login_ids:
-                role = login_role_for(principal_id)
+                role = login_role_for(principal_id, env_tag)
                 if role in passwords_by_role:
                     continue
                 if role in existing:
                     raise CmdContractError(
                         f"login role {role} exists but has no entry "
-                        f"in {ISO_PGPASSFILE}; refusing to reset its "
+                        f"in {pgpassfile}; refusing to reset its "
                         f"password silently")
                 fresh_passwords[principal_id] = secrets.token_urlsafe(24)
             if fresh_passwords:
-                if os.path.exists(ISO_PGPASSFILE):
+                if os.path.exists(pgpassfile):
                     raise CmdContractError(
                         "new login roles need passwords but the "
-                        f"isolated pgpass file {ISO_PGPASSFILE} "
+                        f"pgpass file {pgpassfile} "
                         "already exists; refusing to rewrite a "
                         "credential file")
-                _ensure_pgpass(fresh_passwords)
-                passwords_by_role = _read_pgpass_passwords()
+                _ensure_pgpass(fresh_passwords, pgpassfile, env_tag)
+                passwords_by_role = _read_pgpass_passwords(pgpassfile)
             for kind, group_role, principal_id in PRINCIPALS:
-                role = login_role_for(principal_id)
+                role = login_role_for(principal_id, env_tag)
                 if role not in existing:
                     cur.execute(
                         f'CREATE ROLE "{role}" LOGIN NOBYPASSRLS '
@@ -666,17 +736,18 @@ def deploy(dbname: str) -> DeployResult:
                     created_roles.append(role)
                 cur.execute(
                     f'GRANT "{group_role}" TO "{role}"')
-            fixture_role = login_role_for(FIXTURE_PRINCIPAL_ID)
-            if fixture_role not in existing:
+            fixture_role = login_role_for(FIXTURE_PRINCIPAL_ID, env_tag)
+            if env_tag == "iso" and fixture_role not in existing:
                 cur.execute(
                     f'CREATE ROLE "{fixture_role}" LOGIN NOBYPASSRLS '
                     f"NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %s",
                     (passwords_by_role[fixture_role],))
                 created_roles.append(fixture_role)
-            cur.execute(
-                f'GRANT "{FIXTURE_GROUP_ROLE}" TO "{fixture_role}"')
-            cur.execute(
-                f'REVOKE CONNECT ON DATABASE "{dbname}" FROM PUBLIC')
+            if env_tag == "iso":
+                cur.execute(
+                    f'GRANT "{FIXTURE_GROUP_ROLE}" TO "{fixture_role}"')
+                cur.execute(
+                    f'REVOKE CONNECT ON DATABASE "{dbname}" FROM PUBLIC')
             cur.execute(
                 f'GRANT CONNECT ON DATABASE "{dbname}" TO '
                 + ", ".join(sorted(wanted_groups)))
@@ -696,15 +767,20 @@ def deploy(dbname: str) -> DeployResult:
                     IDENTITY_TABLES):
                 cur.execute(statement)
         conn.commit()
-        binding = derive_binding(conn)
+        binding = derive_binding(
+            conn, env_tag=env_tag,
+            run_scope=None if env_tag == "formal" else DELIVERY_RUN_SCOPE,
+            role_prefix=ENV_ROLE_PREFIXES[env_tag],
+            credential_file=ENV_PGPASSFILES[env_tag])
     finally:
         conn.close()
     return DeployResult(dbname=dbname, created_database=created_database,
                         created_roles=tuple(created_roles), binding=binding)
 
 
-def derive_binding(conn, run_scope: str = DELIVERY_RUN_SCOPE
-                   ) -> EnvironmentBinding:
+def derive_binding(conn, *, run_scope: str | None, env_tag: str,
+                   role_prefix: str,
+                   credential_file: str) -> EnvironmentBinding:
     """SS9.2.1 derivation from the real connection: system identifier
     and database OID from the live cluster, schema identity from the
     cmd_core namespace OID."""
@@ -714,11 +790,20 @@ def derive_binding(conn, run_scope: str = DELIVERY_RUN_SCOPE
         cur.execute(
             "SELECT oid FROM pg_database WHERE datname = current_database()")
         database_oid = int(cur.fetchone()[0])
+        cur.execute("SELECT current_database()")
+        dbname = str(cur.fetchone()[0])
         cur.execute("SELECT oid FROM pg_namespace WHERE nspname = 'cmd_core'")
         row = cur.fetchone()
         if row is None:
             raise CmdContractError("cmd_core schema missing; deploy first")
         namespace_oid = int(row[0])
+    validate_environment_binding_inputs(
+        env_tag=env_tag, dbname=dbname, role_prefix=role_prefix,
+        credential_file=credential_file, run_scope=run_scope)
+    if env_tag == "formal":
+        return EnvironmentBinding.derive(
+            system_identifier, database_oid, namespace_oid, "cmd_core",
+            "FORMAL", None)
     return EnvironmentBinding.derive(
         system_identifier, database_oid, namespace_oid, "cmd_core",
         "ISOLATED", run_scope)
@@ -763,23 +848,44 @@ class Registration:
 
 def build_registration(binding: EnvironmentBinding, kind: str,
                        principal_id: str,
-                       verified_at: datetime) -> Registration:
+                       verified_at: datetime,
+                       env_tag: str = "iso") -> Registration:
+    _validate_binding_environment(binding, env_tag)
     if verified_at.tzinfo is None or verified_at.utcoffset() is None:
         raise CmdContractError("verified_at must be timezone-aware")
     registration = Registration(
-        identity_registration_id=registration_id_for(principal_id),
+        identity_registration_id=registration_id_for(principal_id, env_tag),
         principal_id=principal_id,
         principal_kind=kind,
-        db_role_name=login_role_for(principal_id),
+        db_role_name=login_role_for(principal_id, env_tag),
         allowed_formal_history_domains=_allowed_domains_for(kind),
-        credential_binding_ref=f"cred:iso:{principal_id}",
-        identity_provider_ref="idp:alphapilot-cmd-iso",
+        credential_binding_ref=f"cred:{env_tag}:{principal_id}",
+        identity_provider_ref=f"idp:alphapilot-cmd-{env_tag}",
         verified_at=verified_at.astimezone(timezone.utc),
         environment_scope=binding,
         registration_digest="")
     return Registration(
         **{**registration.__dict__,
            "registration_digest": registration.recompute_digest()})
+
+
+def _validate_binding_environment(binding: EnvironmentBinding,
+                                  env_tag: str) -> None:
+    """Cross-check a registration binding against its selected environment."""
+    env_tag = _check_env_tag(env_tag)
+    if not isinstance(binding, EnvironmentBinding):
+        raise CmdContractError("registration requires EnvironmentBinding")
+    expected_kind = "FORMAL" if env_tag == "formal" else "ISOLATED"
+    if binding.environment_kind != expected_kind:
+        raise CmdContractError(
+            f"{env_tag} registration requires {expected_kind} binding; "
+            f"got {binding.environment_kind!r}")
+    if env_tag == "formal" and binding.run_scope is not None:
+        raise CmdContractError("formal registration requires run_scope=None")
+    if env_tag == "iso" and (not isinstance(binding.run_scope, str)
+                              or not binding.run_scope.strip()):
+        raise CmdContractError(
+            "iso registration requires a nonblank binding run_scope")
 
 
 def _insert_registration(cur, registration: Registration) -> None:
@@ -855,13 +961,44 @@ def read_registration_as(cur, principal_id: str):
 # ---------------------------------------------------------------------------
 
 
+def _verify_existing_bootstrap_registrar(
+        existing: Registration, binding: EnvironmentBinding,
+        env_tag: str, registrar_pid: str) -> None:
+    """Verify an existing registrar bootstrap row matches the requested
+    environment and binding; raise CmdContractError on mismatch instead
+    of reusing."""
+    env_tag = _check_env_tag(env_tag)
+    _validate_binding_environment(binding, env_tag)
+    if existing.recompute_digest() != existing.registration_digest:
+        raise CmdContractError(
+            "bootstrap registrar row digest mismatch on re-verification")
+    _validate_binding_environment(existing.environment_scope, env_tag)
+    if existing.environment_scope != binding:
+        raise CmdContractError(
+            "bootstrap registrar existing row binding mismatch: "
+            f"existing={existing.environment_scope.binding_digest!r}, "
+            f"requested={binding.binding_digest!r}")
+    expected = build_registration(
+        binding, REGISTRAR_KIND, registrar_pid,
+        existing.verified_at, env_tag=env_tag)
+    if existing != expected:
+        raise CmdContractError(
+            "bootstrap registrar existing row does not match requested "
+            f"{env_tag} registrar identity")
+
+
 def bootstrap_registrar(dbname: str, binding: EnvironmentBinding,
-                        verified_at: datetime) -> Registration:
+                        verified_at: datetime,
+                        env_tag: str = "iso") -> Registration:
     """One-time deployment-superuser seed of the first
     CMD_IDENTITY_REGISTRAR registration, outside RLS, with the
     registration_digest recomputed and checked before insert.  If
-    the registrar row already exists, verify it instead of
-    re-seeding.  Any other pre-existing row is a hard error."""
+    the registrar row already exists, verify its digest, environment
+    and binding against the request instead of re-seeding; any
+    mismatch is a hard error.  Any other pre-existing row is a hard
+    error."""
+    check_deploy_target(dbname, env_tag)
+    _validate_binding_environment(binding, env_tag)
     registrar_pid = next(
         pid for kind, _, pid in PRINCIPALS if kind == REGISTRAR_KIND)
     conn = admin_connection(dbname)
@@ -873,18 +1010,16 @@ def bootstrap_registrar(dbname: str, binding: EnvironmentBinding,
             total = int(cur.fetchone()[0])
             existing = read_registration_as(cur, registrar_pid)
             if existing is not None:
-                if existing.recompute_digest() != \
-                        existing.registration_digest:
-                    raise CmdContractError(
-                        "bootstrap registrar row digest mismatch on "
-                        "re-verification")
+                _verify_existing_bootstrap_registrar(
+                    existing, binding, env_tag, registrar_pid)
                 return existing
             if total != 0:
                 raise CmdContractError(
                     "identity table non-empty but registrar seed "
                     "missing; refusing to seed into a partial chain")
             seed = build_registration(binding, REGISTRAR_KIND,
-                                      registrar_pid, verified_at)
+                                      registrar_pid, verified_at,
+                                      env_tag=env_tag)
             if seed.recompute_digest() != seed.registration_digest:
                 raise CmdContractError("seed digest self-check failed")
             _insert_registration(cur, seed)
@@ -899,11 +1034,13 @@ class RegistrarSession:
     through the RLS policies as session_user
     u_cmd_iso_cmd_identity_registrar_01."""
 
-    def __init__(self, dbname: str):
+    def __init__(self, dbname: str, env_tag: str = "iso"):
         self.dbname = dbname
+        self.env_tag = _check_env_tag(env_tag)
         self.principal_id = next(
             pid for kind, _, pid in PRINCIPALS if kind == REGISTRAR_KIND)
-        self.conn = role_connection(dbname, self.principal_id)
+        self.conn = role_connection(dbname, self.principal_id,
+                                    env_tag=env_tag)
 
     def close(self):
         self.conn.close()
@@ -911,8 +1048,10 @@ class RegistrarSession:
     def register(self, binding: EnvironmentBinding, kind: str,
                  principal_id: str, verified_at: datetime
                  ) -> Registration:
+        _validate_binding_environment(binding, self.env_tag)
         registration = build_registration(binding, kind, principal_id,
-                                          verified_at)
+                                          verified_at,
+                                          env_tag=self.env_tag)
         with self.conn.cursor() as cur:
             _insert_registration(cur, registration)
         self.conn.commit()
@@ -932,9 +1071,18 @@ class RegistrarSession:
     def revoke(self, binding: EnvironmentBinding,
                target: Registration, revoked_at: datetime,
                reason_ref: str, revocation_id: str = None) -> dict:
+        _validate_binding_environment(binding, self.env_tag)
+        if not isinstance(target, Registration):
+            raise CmdContractError("revoke target must be Registration")
+        _validate_binding_environment(target.environment_scope, self.env_tag)
+        if target.environment_scope.binding_digest != binding.binding_digest:
+            raise CmdContractError(
+                "revoke target environment_binding_digest does not match "
+                "binding")
         if revocation_id is None:
             revocation_id = (
-                "ire-iso-" + target.principal_id.replace("_", "-"))
+                f"ire-{self.env_tag}-"
+                + target.principal_id.replace("_", "-"))
         fields = {
             "identity_registration_ref":
                 target.identity_registration_id,

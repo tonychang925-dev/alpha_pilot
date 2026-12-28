@@ -66,6 +66,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
@@ -74,6 +75,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator, Mapping
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from core.contracts.m12 import AuditAccessRecord
 from engines.support_engine.m12_collaboration import (
@@ -112,6 +114,38 @@ _DB_STOP_BYTES = 10 * _GIB
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DSN_PASSWORD = re.compile(r"(?i)(?:^|[\s?&])password\s*=|://[^/@\s]+:[^/@\s]+@")
+
+
+def _dbname_from_dsn(dsn: str) -> str:
+    """Extract one explicit database name from supported libpq DSN forms.
+
+    A service-only DSN, an omitted database path, or an ambiguous DSN is
+    rejected here: callers of the M12 seed gates must be able to prove the
+    database identity without opening a connection.
+    """
+    if not isinstance(dsn, str) or not dsn.strip():
+        raise ValueError("DSN must be a nonblank string")
+    if dsn.startswith(("postgresql://", "postgres://")):
+        parsed = urlsplit(dsn)
+        path_name = unquote(parsed.path[1:]) if parsed.path.startswith("/") else ""
+        if not path_name or "/" in path_name:
+            raise ValueError("DSN URI must carry one explicit database name")
+        query_names = [value for key, value in parse_qsl(parsed.query)
+                       if key == "dbname"]
+        if query_names and any(value != path_name for value in query_names):
+            raise ValueError("DSN URI carries conflicting database names")
+        return path_name
+    try:
+        tokens = shlex.split(dsn)
+        if any("=" not in token for token in tokens):
+            raise ValueError("DSN conninfo contains a field without '='")
+        fields = dict(token.split("=", 1) for token in tokens)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("DSN conninfo cannot be parsed") from exc
+    dbname = fields.get("dbname")
+    if not dbname:
+        raise ValueError("DSN conninfo must carry an explicit dbname")
+    return dbname
 
 # Explicit frozen whitelist for the typed JSON codec: exact
 # ``(module, qualname)`` pairs, no module-prefix admission.  Derived by
@@ -812,9 +846,25 @@ _STAGE5B_PROBE_SCHEMA = re.compile(
 
 
 def stage5b_seed_audit_schema(schema: str) -> bool:
-    """D9 DDL gate: 5b formal isolated or 5b probe temporary schema only."""
-    return (schema == STAGE5B_FORMAL_SCHEMA
+    """D9 DDL gate: 5b whitelist schema (isolated or formal public)
+    or 5b probe temporary schema only."""
+    return (schema in (STAGE5B_FORMAL_SCHEMA, "public")
             or _STAGE5B_PROBE_SCHEMA.match(schema) is not None)
+
+
+def stage1_add_column_migrations(schema: str) -> tuple[str, ...]:
+    """Explicit additive migrations for pre-existing public-shape tables."""
+    if not _IDENTIFIER.match(schema) or len(schema) > 63:
+        raise ValueError(f"invalid schema identifier: {schema!r}")
+    snapshots = f'"{schema}"."m12_formal_history_snapshots"'
+    assets = f'"{schema}"."m12_assets"'
+    return (
+        f"ALTER TABLE {assets} ADD COLUMN IF NOT EXISTS "
+        "target_scope_key text NOT NULL "
+        "CHECK (btrim(target_scope_key) <> '')",
+        f"ALTER TABLE {snapshots} "
+        "ADD COLUMN IF NOT EXISTS content_digest text",
+    )
 
 
 class PostgresM12Repository:
@@ -848,6 +898,7 @@ class PostgresM12Repository:
             )
         self._dsn = dsn
         self._schema = schema
+        self._dbname = _dbname_from_dsn(dsn) if dsn is not None else dbname
         self._connect_params = {"host": host, "port": port,
                                 "dbname": dbname, "user": user}
         if shape not in (PUBLIC_SHAPE, STAGE1_SHAPE):
@@ -859,6 +910,10 @@ class PostgresM12Repository:
     @property
     def schema(self) -> str:
         return self._schema
+
+    @property
+    def dbname(self) -> str:
+        return self._dbname
 
     @property
     def shape(self) -> str:
@@ -1070,6 +1125,12 @@ class PostgresM12Repository:
                   (snapshots, "m12_formal_history_snapshots_immutable")]
         if stage1:
             statements += [
+                # CREATE TABLE IF NOT EXISTS never upgrades the pre-existing
+                # PUBLIC_SHAPE tables.  Stage-1 asset reads/writes require
+                # target_scope_key and stage-5b formal seed reads/inserts
+                # require content_digest, so promote both explicitly.
+                # Additive and idempotent; no compatibility fallback.
+                *stage1_add_column_migrations(self._schema),
                 f"""CREATE TABLE IF NOT EXISTS {directory_audit} (
                     run_id text PRIMARY KEY CHECK (btrim(run_id) <> ''),
                     correlation_id text NOT NULL CHECK (btrim(correlation_id) <> ''),

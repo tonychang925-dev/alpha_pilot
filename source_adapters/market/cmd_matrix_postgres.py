@@ -1474,7 +1474,7 @@ _GRANTS = (
 _ISO_GRANTS_READERS = (_TEMP, _M12, _CAR)
 
 
-def _grants_sql() -> list:
+def _grants_sql(env_tag: str = "iso") -> list:
     statements = []
     all_groups = sorted({g for _, g, _ in identity.PRINCIPALS})
     for table in MATRIX_TABLES:
@@ -1498,30 +1498,48 @@ def _grants_sql() -> list:
         f"REVOKE SELECT ON TABLE {revoke_tables} "
         f"FROM cmd_rls_func_owner")
     # TPL-ISOLATED-ONLY schema and table grants (isolated DB only).
-    iso_groups = ", ".join(GROUP_OF_KIND[k] for k in _ISO_GRANTS_READERS)
-    statements.append("REVOKE ALL ON SCHEMA cmd_iso FROM PUBLIC")
-    statements.append(f"GRANT USAGE ON SCHEMA cmd_iso TO {iso_groups}")
-    statements.append(
-        f"REVOKE ALL ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-        f"FROM {', '.join(all_groups)}, PUBLIC")
-    statements.append(
-        f"GRANT SELECT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-        f"TO {iso_groups}")
-    statements.append(
-        f"GRANT INSERT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-        f"TO {GROUP_OF_KIND[_TEMP]}")
+    if env_tag == "iso":
+        iso_groups = ", ".join(
+            GROUP_OF_KIND[k] for k in _ISO_GRANTS_READERS)
+        statements.append("REVOKE ALL ON SCHEMA cmd_iso FROM PUBLIC")
+        statements.append(
+            f"GRANT USAGE ON SCHEMA cmd_iso TO {iso_groups}")
+        statements.append(
+            f"REVOKE ALL ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+            f"FROM {', '.join(all_groups)}, PUBLIC")
+        statements.append(
+            f"GRANT SELECT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+            f"TO {iso_groups}")
+        statements.append(
+            f"GRANT INSERT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+            f"TO {GROUP_OF_KIND[_TEMP]}")
     return statements
 
 
-def deploy_matrix(dbname: str) -> dict:
+def iso_policy_drop_sql(env_tag: str) -> tuple[str, ...]:
+    """Return fixture policy cleanup only for the isolated form."""
+    identity._check_env_tag(env_tag)
+    if env_tag != "iso":
+        return ()
+    return tuple(
+        f"DROP POLICY IF EXISTS {name} ON cmd_iso.{ISO_FIXTURE_TABLE}"
+        for name in _ISO_POLICY_TABLE)
+
+
+def deploy_matrix(dbname: str, env_tag: str = "iso") -> dict:
     """Idempotently deploy the merged-A tables, policies and grants
-    into an isolated database whose batch-1 identity trust root and
-    batch-2 domain store are already deployed."""
+    into a whitelist target database (iso: alphapilot_cmd_iso_*;
+    formal: exactly alphapilot_m12) whose batch-1 identity trust
+    root and batch-2 domain store are already deployed.  The
+    cmd_iso temp-asset fixture is isolated-only and is skipped on
+    the formal form."""
+    identity.check_deploy_target(dbname, env_tag)
     conn = identity.admin_connection(dbname)
     try:
         with conn.cursor() as cur:
-            for statement in _ISO_DDL:
-                cur.execute(statement)
+            if env_tag == "iso":
+                for statement in _ISO_DDL:
+                    cur.execute(statement)
             for statement in _DDL:
                 cur.execute(statement)
             cur.execute(_FAA_FRACTAL_INDEX_SQL)
@@ -1539,28 +1557,28 @@ def deploy_matrix(dbname: str) -> dict:
                 cur.execute(
                     f"ALTER TABLE cmd_core.{table} "
                     f"FORCE ROW LEVEL SECURITY")
-            cur.execute(
-                f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-                f"OWNER TO cmd_table_owner")
-            cur.execute(
-                f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-                f"ENABLE ROW LEVEL SECURITY")
-            cur.execute(
-                f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-                f"FORCE ROW LEVEL SECURITY")
+            if env_tag == "iso":
+                cur.execute(
+                    f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+                    f"OWNER TO cmd_table_owner")
+                cur.execute(
+                    f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+                    f"ENABLE ROW LEVEL SECURITY")
+                cur.execute(
+                    f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+                    f"FORCE ROW LEVEL SECURITY")
             for name, table in _POLICY_TABLE.items():
                 cur.execute(
                     f"DROP POLICY IF EXISTS {name} ON cmd_core.{table}")
-            for name in _ISO_POLICY_TABLE:
-                cur.execute(
-                    f"DROP POLICY IF EXISTS {name} "
-                    f"ON cmd_iso.{ISO_FIXTURE_TABLE}")
+            for statement in iso_policy_drop_sql(env_tag):
+                cur.execute(statement)
             for statement in _EXPLICIT_POLICIES_SQL \
                     + _TEMPLATE_POLICIES_SQL:
                 cur.execute(statement)
-            for statement in _ISO_POLICIES_SQL:
-                cur.execute(statement)
-            for statement in _grants_sql():
+            if env_tag == "iso":
+                for statement in _ISO_POLICIES_SQL:
+                    cur.execute(statement)
+            for statement in _grants_sql(env_tag):
                 cur.execute(statement)
             cur.execute(identity.IMMUTABLE_FUNCTION_SQL)
             for statement in identity.immutable_trigger_statements(
@@ -1571,8 +1589,9 @@ def deploy_matrix(dbname: str) -> dict:
     finally:
         conn.close()
     return {
-        "tables": len(MATRIX_TABLES) + 1,
-        "policies": len(_POLICY_NAMES) + len(_ISO_POLICY_TABLE),
+        "tables": len(MATRIX_TABLES) + (1 if env_tag == "iso" else 0),
+        "policies": len(_POLICY_NAMES)
+        + (len(_ISO_POLICY_TABLE) if env_tag == "iso" else 0),
     }
 
 
@@ -1608,8 +1627,22 @@ class MatrixFixtures:
 
     KIND_OF = KIND_OF_PID
 
-    def __init__(self, dbname: str, binding):
+    def __init__(self, dbname: str, binding, env_tag: str = "iso"):
+        # Fixtures are executable evidence for the isolated chain only.
+        # Reject the complete object before it can open an admin or role
+        # connection; a formal database must never reach fixture/revoke
+        # paths even if a caller supplies a forged binding object.
+        if env_tag != "iso":
+            raise identity.CmdContractError(
+                "matrix fixtures are isolated-only; formal is forbidden")
+        identity.check_deploy_target(dbname, env_tag)
+        if (binding.environment_kind != "ISOLATED"
+                or not isinstance(binding.run_scope, str)
+                or not binding.run_scope.strip()):
+            raise identity.CmdContractError(
+                "matrix fixtures require an isolated binding with run_scope")
         self.dbname = dbname
+        self.env_tag = env_tag
         self.binding = binding
         self.env = binding.binding_digest
         self.rows: dict = {}
@@ -1617,7 +1650,7 @@ class MatrixFixtures:
     # -- plumbing ------------------------------------------------------
 
     def _ref(self, principal_id: str) -> str:
-        return identity.registration_id_for(principal_id)
+        return identity.registration_id_for(principal_id, self.env_tag)
 
     def _triple(self, principal_id: str, prefix: str) -> dict:
         return {
@@ -1642,7 +1675,8 @@ class MatrixFixtures:
                    schema: str = "cmd_core") -> None:
         cols = ", ".join(row)
         marks = ", ".join(["%s"] * len(row))
-        conn = identity.role_connection(self.dbname, principal_id)
+        conn = identity.role_connection(
+            self.dbname, principal_id, env_tag=self.env_tag)
         try:
             with conn.cursor() as cur:
                 cur.execute(
@@ -1881,7 +1915,8 @@ class MatrixFixtures:
             "audit_digest": _fixture_digest("mx:ca-0001"),
         }
         self.rows.setdefault("command_audit_ledger", audit)
-        conn = identity.role_connection(self.dbname, self.CE)
+        conn = identity.role_connection(
+            self.dbname, self.CE, env_tag=self.env_tag)
         try:
             with conn.cursor() as cur:
                 for table, row in (("command_ledger", pair),
@@ -1932,7 +1967,8 @@ class MatrixFixtures:
             admin.close()
         error_code = None
         try:
-            conn = identity.role_connection(self.dbname, self.CE)
+            conn = identity.role_connection(
+                self.dbname, self.CE, env_tag=self.env_tag)
             try:
                 with conn.cursor() as cur:
                     for table, row in (

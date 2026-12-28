@@ -47,6 +47,7 @@ from engines.support_engine.rs05_internal_anchor import member_set_sha256
 from engines.support_engine.rs05_stage5b_seed import (
     APPROVED_DIGESTS, ATTESTATION_ID, AUTHORIZED_DOMAINS_BY_PRINCIPAL,
     BIG_YANG_24, CONFIRMED_DIGEST_REF, DIGEST_SCHEMA, ISOLATED_SCHEMA,
+    SEED_SCHEMA_WHITELIST,
     PACKAGE_ID, REQUEST_CUTOFF_AT, SEED_DATE, SEED_DOMAIN_ORDER,
     SEED_PROVENANCE, SEED_SPECS, SNAPSHOT_CUTOFF_AT, SOURCE_SHA256,
     TARGET_DATE, SeedSnapshot, compute_seed_digest, package_audit_record,
@@ -59,6 +60,8 @@ SEED_COMMIT = "7abb0da958b1698d1e6ecf3af5e5f4e3c6ee200c"
 SOURCE_DSN = "dbname=stock_data_test host=127.0.0.1 port=5432"
 M12_CONNECT_PARAMS = {"host": "127.0.0.1", "port": 5434,
                       "dbname": "alphapilot_m12", "user": "alphapilot"}
+FORMAL_SEED_DATABASE = "alphapilot_m12"
+ISO_SEED_DATABASE_PREFIX = "alphapilot_cmd_iso_"
 _P = "project-control/pan-hou-fu-pan/scripts/"
 # (path, bytes); SHA-256 pins live in SOURCE_SHA256.
 SEED_FILES = {
@@ -84,6 +87,107 @@ class SeedLoadResult:
     formal: bool
     reused: bool
     digests: dict[str, str]
+
+
+def validate_seed_target(*, schema: str, formal: bool,
+                         connect_params: Mapping[str, Any]) -> str:
+    """Bind a seed environment to one database namespace.
+
+    ``public`` is the formal package and can exist only in
+    ``alphapilot_m12``.  Every isolated/probe package must use a
+    dedicated ``alphapilot_cmd_iso_*`` database; an isolated schema
+    inside the formal database is deliberately not accepted.
+    """
+    dbname = connect_params.get("dbname")
+    if not isinstance(dbname, str) or not _IDENTIFIER.fullmatch(dbname):
+        raise SeedBlocked("seed target requires an explicit valid dbname")
+    if formal:
+        if schema not in SEED_SCHEMA_WHITELIST:
+            raise SeedBlocked("formal seed load only into a whitelist schema")
+        if schema == "public":
+            if dbname != FORMAL_SEED_DATABASE:
+                raise SeedBlocked(
+                    "formal public seed is bound to alphapilot_m12")
+        elif not dbname.startswith(ISO_SEED_DATABASE_PREFIX):
+            raise SeedBlocked(
+                "isolated seed is bound to an alphapilot_cmd_iso_* database")
+    else:
+        if dbname == FORMAL_SEED_DATABASE \
+                or not dbname.startswith(ISO_SEED_DATABASE_PREFIX):
+            raise SeedBlocked(
+                "temporary seed is bound to an alphapilot_cmd_iso_* database")
+    return dbname
+
+
+def validate_isolated_seed_database(
+        connect_params: Mapping[str, Any]) -> str:
+    """Reject formal or non-isolated database names before any connection."""
+    dbname = connect_params.get("dbname")
+    if not isinstance(dbname, str) or not _IDENTIFIER.fullmatch(dbname):
+        raise SeedBlocked("isolated seed runner requires an explicit valid dbname")
+    if dbname == FORMAL_SEED_DATABASE \
+            or not dbname.startswith(ISO_SEED_DATABASE_PREFIX):
+        raise SeedBlocked(
+            f"isolated seed runner refuses database {dbname!r}; "
+            f"expected {ISO_SEED_DATABASE_PREFIX}*")
+    return dbname
+
+
+def validate_formal_invariant_target(
+        connect_params: Mapping[str, Any]) -> str:
+    """Require read-only invariant checks to target formal DB alphapilot_m12."""
+    dbname = connect_params.get("dbname")
+    if not isinstance(dbname, str) or not _IDENTIFIER.fullmatch(dbname):
+        raise SeedBlocked("formal invariant check requires an explicit valid dbname")
+    if dbname != FORMAL_SEED_DATABASE:
+        raise SeedBlocked(
+            f"formal invariant check must target {FORMAL_SEED_DATABASE!r}; "
+            f"got {dbname!r}")
+    return dbname
+
+
+def ensure_isolated_seed_database(
+        *, connect_params: Mapping[str, Any],
+        pgpassfile: str | None = None,
+        maintenance_dbname: str = "postgres") -> bool:
+    """Idempotently create an isolated alphapilot_cmd_iso_* database.
+
+    Validates the isolated database whitelist BEFORE importing/connecting,
+    so formal ``alphapilot_m12`` and any non-``alphapilot_cmd_iso_*`` name
+    fail closed without opening any network connection.  Uses a non-formal
+    maintenance database (default ``postgres``) for ``CREATE DATABASE`` so
+    the formal database is never opened for DDL.  Returns ``True`` if the
+    database was created and ``False`` if it already existed.
+    """
+    dbname = validate_isolated_seed_database(connect_params)
+    if not isinstance(maintenance_dbname, str) \
+            or not _IDENTIFIER.fullmatch(maintenance_dbname) \
+            or maintenance_dbname == FORMAL_SEED_DATABASE:
+        raise SeedBlocked(
+            "maintenance_dbname must be a valid non-formal database name")
+
+    import psycopg2
+
+    if pgpassfile:
+        os.environ["PGPASSFILE"] = pgpassfile  # reference only
+    admin_params = {**connect_params, "dbname": maintenance_dbname}
+    connection = psycopg2.connect(
+        options="-c statement_timeout=30000 -c lock_timeout=10000 -c timezone=UTC",
+        **admin_params)
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
+            if cursor.fetchone() is not None:
+                return False
+            try:
+                cursor.execute(f'CREATE DATABASE "{dbname}"')
+                return True
+            except psycopg2.errors.DuplicateDatabase:
+                return False
+    finally:
+        connection.close()
 
 
 def seed_reader_principal(module: str) -> VerifiedCallerPrincipal:
@@ -553,7 +657,8 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
                       pgpassfile: str | None = None) -> SeedLoadResult:
     """One transaction: all absent inserts, all equal reuses, else rollback.
 
-    ``formal=True`` additionally requires the isolated schema, the six
+    ``formal=True`` additionally requires a whitelist schema (the
+    isolated schema or the formal public schema), the six
     Mira-confirmed digest literals in code and the exact confirmation
     reference.  ``formal=False`` is temporary-probe only and refuses
     the formal, public and stage-1..5a schemas outright.
@@ -563,9 +668,9 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
 
     if not _IDENTIFIER.fullmatch(schema):
         raise SeedBlocked(f"invalid schema {schema!r}")
+    expected_dbname = validate_seed_target(
+        schema=schema, formal=formal, connect_params=connect_params)
     if formal:
-        if schema != ISOLATED_SCHEMA:
-            raise SeedBlocked("formal seed load only into the isolated schema")
         if set(APPROVED_DIGESTS) != set(SEED_DOMAIN_ORDER) \
                 or CONFIRMED_DIGEST_REF is None:
             raise SeedBlocked("six digests not Mira-confirmed; formal load refused")
@@ -597,6 +702,12 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
         **connect_params)
     try:
         with connection.cursor() as cursor:
+            cursor.execute("SELECT current_database()")
+            live_dbname = str(cursor.fetchone()[0])
+            if live_dbname != expected_dbname:
+                raise SeedBlocked(
+                    f"seed connection database mismatch: expected "
+                    f"{expected_dbname!r}, got {live_dbname!r}")
             cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
                            (f"{schema}:{PACKAGE_ID}",))
             existing = {}
