@@ -30,8 +30,9 @@ from runtime.e2e_stage5b_adapters import (
     ROLE_VERSION, SCOPE_VERSION, Stage5bBlocked, Stage5bState, TRADE_DATE,
     approved_board_code_table, m03_channel, m11_bindings, obtain_seed)
 from runtime.e2e_stage5b_seed import (
-    M12_CONNECT_PARAMS, build_seed_package, load_seed_package,
-    validate_seed_target,
+    FORMAL_SEED_DATABASE, M12_CONNECT_PARAMS, SeedBlocked, build_seed_package,
+    ensure_isolated_seed_database, load_seed_package,
+    validate_formal_invariant_target, validate_seed_target,
 )
 from runtime.e2e_stage5b_supply import (
     M03_WINDOW_START, PURPOSE, build_stage5b_m02_save_request,
@@ -47,6 +48,10 @@ STAGE5B_RUNNER_CONNECT_PARAMS = {
     **M12_CONNECT_PARAMS,
     "dbname": "alphapilot_cmd_iso_stage5b",
 }
+FORMAL_INVARIANT_CONNECT_PARAMS = {
+    **M12_CONNECT_PARAMS,
+    "dbname": FORMAL_SEED_DATABASE,
+}
 
 
 def _connect(connect_params):
@@ -57,43 +62,81 @@ def _connect(connect_params):
         **connect_params)
 
 
-def database_state(schema: str = ISOLATED_SCHEMA, *,
-                   connect_params=STAGE5B_RUNNER_CONNECT_PARAMS) -> dict[str, Any]:
-    connection = _connect(connect_params)
+def database_state(
+        schema: str = ISOLATED_SCHEMA, *,
+        connect_params=STAGE5B_RUNNER_CONNECT_PARAMS,
+        formal_connect_params=FORMAL_INVARIANT_CONNECT_PARAMS,
+) -> dict[str, Any]:
+    expected_formal = validate_formal_invariant_target(formal_connect_params)
+
+    def _assets(cursor, sch):
+        cursor.execute(
+            "SELECT producer_module,artifact_kind,natural_version_key,"
+            "pinned_version_ref,trade_date,content_digest "
+            f'FROM "{sch}"."m12_assets"')
+        names = [c[0] for c in cursor.description]
+        rows = []
+        for row in cursor.fetchall():
+            item = dict(zip(names, row))
+            item["trade_date"] = item["trade_date"].isoformat()
+            rows.append(item)
+        rows.sort(key=lambda a: tuple(a[k] for k in names))
+        return rows
+
+    def _digest(rows):
+        return hashlib.sha256(json.dumps(
+            rows, sort_keys=True, ensure_ascii=False,
+            separators=(",", ":")).encode()).hexdigest()
+
+    iso_conn = _connect(connect_params)
     try:
-        with connection.cursor() as cursor:
+        with iso_conn.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
-            def assets(sch):
-                cursor.execute("SELECT producer_module,artifact_kind,natural_version_key,"
-                               "pinned_version_ref,trade_date,content_digest "
-                               f'FROM "{sch}"."m12_assets"')
-                names = [c[0] for c in cursor.description]
-                rows = []
-                for row in cursor.fetchall():
-                    item = dict(zip(names, row)); item["trade_date"] = item["trade_date"].isoformat()
-                    rows.append(item)
-                rows.sort(key=lambda a: tuple(a[k] for k in names))
-                return rows
-            mine, prior = assets(schema), assets("e2e_20261203_internal")
-            def digest(rows):
-                return hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False,
-                                                 separators=(",", ":")).encode()).hexdigest()
+            cursor.execute("SELECT current_database()")
+            iso_db = str(cursor.fetchone()[0])
+            mine = _assets(cursor, schema)
             counts = {}
-            for table in ("m12_assets", "m12_audit_records", "m12_formal_history_snapshots",
+            for table in ("m12_assets", "m12_audit_records",
+                          "m12_formal_history_snapshots",
                           "m12_rs05_stage5b_seed_audits"):
                 cursor.execute(f'SELECT count(*) FROM "{schema}"."{table}"')
                 counts[table] = int(cursor.fetchone()[0])
+    finally:
+        iso_conn.rollback()
+        iso_conn.close()
+
+    formal_conn = _connect(formal_connect_params)
+    try:
+        with formal_conn.cursor() as cursor:
+            cursor.execute("SET TRANSACTION READ ONLY")
+            cursor.execute("SELECT current_database()")
+            formal_db = str(cursor.fetchone()[0])
+            if formal_db != expected_formal:
+                raise SeedBlocked(
+                    f"formal invariant connection mismatch: expected "
+                    f"{expected_formal!r}, got {formal_db!r}")
+            cursor.execute("SHOW transaction_read_only")
+            if str(cursor.fetchone()[0]).strip().lower() != "on":
+                raise SeedBlocked(
+                    "formal invariant check requires READ ONLY transaction")
+            prior = _assets(cursor, "e2e_20261203_internal")
             public = {}
-            for table in ("m12_assets", "m12_audit_records", "m12_formal_history_snapshots"):
+            for table in ("m12_assets", "m12_audit_records",
+                          "m12_formal_history_snapshots"):
                 cursor.execute(f'SELECT count(*) FROM "public"."{table}"')
                 public[table] = int(cursor.fetchone()[0])
-            return {"schema": schema, "counts": counts, "assets": mine,
-                    "identity_digest": digest(mine),
-                    "composition": dict(Counter(f"{a['producer_module']}/{a['artifact_kind']}" for a in mine)),
-                    "stage1_5a_assets": len(prior), "stage1_5a_identity": digest(prior),
-                    "public": public}
     finally:
-        connection.rollback(); connection.close()
+        formal_conn.rollback()
+        formal_conn.close()
+
+    return {"dbname": iso_db, "formal_invariant_dbname": formal_db,
+            "schema": schema, "counts": counts, "assets": mine,
+            "identity_digest": _digest(mine),
+            "composition": dict(Counter(
+                f"{a['producer_module']}/{a['artifact_kind']}" for a in mine)),
+            "stage1_5a_assets": len(prior),
+            "stage1_5a_identity": _digest(prior),
+            "public": public}
 
 
 def _out(output: Any) -> dict[str, Any]:
@@ -242,13 +285,20 @@ def run_once(*, service, m01, run_id: str, correlation_id: str, m03_computation,
     return result
 
 
-def run_double(*, schema: str = ISOLATED_SCHEMA,
-               connect_params=STAGE5B_RUNNER_CONNECT_PARAMS) -> dict[str, Any]:
+def run_double(
+        *, schema: str = ISOLATED_SCHEMA,
+        connect_params=STAGE5B_RUNNER_CONNECT_PARAMS,
+        formal_connect_params=FORMAL_INVARIANT_CONNECT_PARAMS,
+) -> dict[str, Any]:
     """D8 same-process adjacent runs; M03 computed once, drift stops."""
     if schema != ISOLATED_SCHEMA:
         raise Stage5bBlocked("formal double run only in isolated schema")
-    validate_seed_target(
+    write_dbname = validate_seed_target(
         schema=schema, formal=True, connect_params=connect_params)
+    formal_dbname = validate_formal_invariant_target(formal_connect_params)
+    if write_dbname == formal_dbname:
+        raise SeedBlocked(
+            "isolated write target and formal invariant target must not match")
     package = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
     violation = validate_seed_package_shape(
         package, require_approved_digest=True)
@@ -259,6 +309,8 @@ def run_double(*, schema: str = ISOLATED_SCHEMA,
     digests = {d: package[d].row["content_digest"] for d in SEED_DOMAIN_ORDER}
     if digests != dict(APPROVED_DIGESTS):
         raise Stage5bBlocked(f"seed digest mismatch, not refreshed: {digests}")
+    ensure_isolated_seed_database(
+        connect_params=connect_params, pgpassfile=DEFAULT_PGPASSFILE)
     service = M12Service(bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
                                        pgpassfile=DEFAULT_PGPASSFILE,
                                        **connect_params))
@@ -270,16 +322,22 @@ def run_double(*, schema: str = ISOLATED_SCHEMA,
     seed_precheck = obtain_seed(precheck_state, run_id="stage5b-20261207-precheck",
                                 correlation_id="stage5b-20261207-precheck")
     m01 = stage5b_m01()
-    before = database_state(schema, connect_params=connect_params)
+    before = database_state(
+        schema, connect_params=connect_params,
+        formal_connect_params=formal_connect_params)
     m03 = compute_stage5b_m03(m01, window_start=M03_WINDOW_START)
     first = run_once(service=service, m01=m01, run_id="stage5b-20261207-run-1",
                      correlation_id="stage5b-20261207-run-1", m03_computation=m03)
-    middle = database_state(schema, connect_params=connect_params)
+    middle = database_state(
+        schema, connect_params=connect_params,
+        formal_connect_params=formal_connect_params)
     second = run_once(service=service, m01=m01, run_id="stage5b-20261207-run-2",
                       correlation_id="stage5b-20261207-run-2", m03_computation=m03,
                       expected_source_hashes=first["source_hashes"],
                       expected_m02_digest=first["m02"]["content_digest"])
-    after = database_state(schema, connect_params=connect_params)
+    after = database_state(
+        schema, connect_params=connect_params,
+        formal_connect_params=formal_connect_params)
     for r in (first, second):
         r.pop("_state", None)
     return {"seed_load_reused": loaded.reused, "seed_precheck": seed_precheck,

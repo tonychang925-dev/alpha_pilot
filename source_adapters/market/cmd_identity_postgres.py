@@ -961,14 +961,42 @@ def read_registration_as(cur, principal_id: str):
 # ---------------------------------------------------------------------------
 
 
+def _verify_existing_bootstrap_registrar(
+        existing: Registration, binding: EnvironmentBinding,
+        env_tag: str, registrar_pid: str) -> None:
+    """Verify an existing registrar bootstrap row matches the requested
+    environment and binding; raise CmdContractError on mismatch instead
+    of reusing."""
+    env_tag = _check_env_tag(env_tag)
+    _validate_binding_environment(binding, env_tag)
+    if existing.recompute_digest() != existing.registration_digest:
+        raise CmdContractError(
+            "bootstrap registrar row digest mismatch on re-verification")
+    _validate_binding_environment(existing.environment_scope, env_tag)
+    if existing.environment_scope != binding:
+        raise CmdContractError(
+            "bootstrap registrar existing row binding mismatch: "
+            f"existing={existing.environment_scope.binding_digest!r}, "
+            f"requested={binding.binding_digest!r}")
+    expected = build_registration(
+        binding, REGISTRAR_KIND, registrar_pid,
+        existing.verified_at, env_tag=env_tag)
+    if existing != expected:
+        raise CmdContractError(
+            "bootstrap registrar existing row does not match requested "
+            f"{env_tag} registrar identity")
+
+
 def bootstrap_registrar(dbname: str, binding: EnvironmentBinding,
                         verified_at: datetime,
                         env_tag: str = "iso") -> Registration:
     """One-time deployment-superuser seed of the first
     CMD_IDENTITY_REGISTRAR registration, outside RLS, with the
     registration_digest recomputed and checked before insert.  If
-    the registrar row already exists, verify it instead of
-    re-seeding.  Any other pre-existing row is a hard error."""
+    the registrar row already exists, verify its digest, environment
+    and binding against the request instead of re-seeding; any
+    mismatch is a hard error.  Any other pre-existing row is a hard
+    error."""
     check_deploy_target(dbname, env_tag)
     _validate_binding_environment(binding, env_tag)
     registrar_pid = next(
@@ -982,11 +1010,8 @@ def bootstrap_registrar(dbname: str, binding: EnvironmentBinding,
             total = int(cur.fetchone()[0])
             existing = read_registration_as(cur, registrar_pid)
             if existing is not None:
-                if existing.recompute_digest() != \
-                        existing.registration_digest:
-                    raise CmdContractError(
-                        "bootstrap registrar row digest mismatch on "
-                        "re-verification")
+                _verify_existing_bootstrap_registrar(
+                    existing, binding, env_tag, registrar_pid)
                 return existing
             if total != 0:
                 raise CmdContractError(
@@ -1046,9 +1071,18 @@ class RegistrarSession:
     def revoke(self, binding: EnvironmentBinding,
                target: Registration, revoked_at: datetime,
                reason_ref: str, revocation_id: str = None) -> dict:
+        _validate_binding_environment(binding, self.env_tag)
+        if not isinstance(target, Registration):
+            raise CmdContractError("revoke target must be Registration")
+        _validate_binding_environment(target.environment_scope, self.env_tag)
+        if target.environment_scope.binding_digest != binding.binding_digest:
+            raise CmdContractError(
+                "revoke target environment_binding_digest does not match "
+                "binding")
         if revocation_id is None:
             revocation_id = (
-                "ire-iso-" + target.principal_id.replace("_", "-"))
+                f"ire-{self.env_tag}-"
+                + target.principal_id.replace("_", "-"))
         fields = {
             "identity_registration_ref":
                 target.identity_registration_id,

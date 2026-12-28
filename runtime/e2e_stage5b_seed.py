@@ -119,6 +119,77 @@ def validate_seed_target(*, schema: str, formal: bool,
     return dbname
 
 
+def validate_isolated_seed_database(
+        connect_params: Mapping[str, Any]) -> str:
+    """Reject formal or non-isolated database names before any connection."""
+    dbname = connect_params.get("dbname")
+    if not isinstance(dbname, str) or not _IDENTIFIER.fullmatch(dbname):
+        raise SeedBlocked("isolated seed runner requires an explicit valid dbname")
+    if dbname == FORMAL_SEED_DATABASE \
+            or not dbname.startswith(ISO_SEED_DATABASE_PREFIX):
+        raise SeedBlocked(
+            f"isolated seed runner refuses database {dbname!r}; "
+            f"expected {ISO_SEED_DATABASE_PREFIX}*")
+    return dbname
+
+
+def validate_formal_invariant_target(
+        connect_params: Mapping[str, Any]) -> str:
+    """Require read-only invariant checks to target formal DB alphapilot_m12."""
+    dbname = connect_params.get("dbname")
+    if not isinstance(dbname, str) or not _IDENTIFIER.fullmatch(dbname):
+        raise SeedBlocked("formal invariant check requires an explicit valid dbname")
+    if dbname != FORMAL_SEED_DATABASE:
+        raise SeedBlocked(
+            f"formal invariant check must target {FORMAL_SEED_DATABASE!r}; "
+            f"got {dbname!r}")
+    return dbname
+
+
+def ensure_isolated_seed_database(
+        *, connect_params: Mapping[str, Any],
+        pgpassfile: str | None = None,
+        maintenance_dbname: str = "postgres") -> bool:
+    """Idempotently create an isolated alphapilot_cmd_iso_* database.
+
+    Validates the isolated database whitelist BEFORE importing/connecting,
+    so formal ``alphapilot_m12`` and any non-``alphapilot_cmd_iso_*`` name
+    fail closed without opening any network connection.  Uses a non-formal
+    maintenance database (default ``postgres``) for ``CREATE DATABASE`` so
+    the formal database is never opened for DDL.  Returns ``True`` if the
+    database was created and ``False`` if it already existed.
+    """
+    dbname = validate_isolated_seed_database(connect_params)
+    if not isinstance(maintenance_dbname, str) \
+            or not _IDENTIFIER.fullmatch(maintenance_dbname) \
+            or maintenance_dbname == FORMAL_SEED_DATABASE:
+        raise SeedBlocked(
+            "maintenance_dbname must be a valid non-formal database name")
+
+    import psycopg2
+
+    if pgpassfile:
+        os.environ["PGPASSFILE"] = pgpassfile  # reference only
+    admin_params = {**connect_params, "dbname": maintenance_dbname}
+    connection = psycopg2.connect(
+        options="-c statement_timeout=30000 -c lock_timeout=10000 -c timezone=UTC",
+        **admin_params)
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
+            if cursor.fetchone() is not None:
+                return False
+            try:
+                cursor.execute(f'CREATE DATABASE "{dbname}"')
+                return True
+            except psycopg2.errors.DuplicateDatabase:
+                return False
+    finally:
+        connection.close()
+
+
 def seed_reader_principal(module: str) -> VerifiedCallerPrincipal:
     """Minimal package-local reader; producers build their own RW one.
 

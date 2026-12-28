@@ -19,8 +19,12 @@ from engines.support_engine.rs05_stage5b_seed import (
 )
 from runtime import e2e_stage5b, e2e_stage5b_seed_probe
 from runtime.e2e_stage5b_seed import (
+    FORMAL_SEED_DATABASE,
     M12_CONNECT_PARAMS,
     SeedBlocked,
+    ensure_isolated_seed_database,
+    validate_formal_invariant_target,
+    validate_isolated_seed_database,
     validate_seed_target,
 )
 from source_adapters.market import cmd_identity_postgres as identity
@@ -106,6 +110,86 @@ class FormalEntryHardGatesTest(unittest.TestCase):
             e2e_stage5b_seed_probe.run_probe(
                 connect_params=unreachable_formal)
 
+    def test_stage5b_seed_probe_invariant_and_write_connections_do_not_cross(self):
+        self.assertEqual(
+            FORMAL_SEED_DATABASE,
+            e2e_stage5b_seed_probe.FORMAL_INVARIANT_CONNECT_PARAMS["dbname"])
+        self.assertEqual(
+            "alphapilot_cmd_iso_stage5b_seed_probe",
+            e2e_stage5b_seed_probe.SEED_PROBE_CONNECT_PARAMS["dbname"])
+        self.assertNotEqual(
+            e2e_stage5b_seed_probe.SEED_PROBE_CONNECT_PARAMS["dbname"],
+            e2e_stage5b_seed_probe.FORMAL_INVARIANT_CONNECT_PARAMS["dbname"])
+        self.assertEqual(
+            FORMAL_SEED_DATABASE,
+            e2e_stage5b.FORMAL_INVARIANT_CONNECT_PARAMS["dbname"])
+        self.assertEqual(
+            "alphapilot_cmd_iso_stage5b",
+            e2e_stage5b.STAGE5B_RUNNER_CONNECT_PARAMS["dbname"])
+
+        unreachable_iso = {
+            **e2e_stage5b_seed_probe.SEED_PROBE_CONNECT_PARAMS, "port": 0}
+        with self.assertRaises(SeedBlocked):
+            e2e_stage5b_seed_probe._stage5a_identity_and_public(
+                connect_params=unreachable_iso)
+        with self.assertRaises(SeedBlocked):
+            e2e_stage5b_seed_probe.run_probe(
+                connect_params=unreachable_iso,
+                formal_connect_params=unreachable_iso)
+        with self.assertRaises(SeedBlocked):
+            e2e_stage5b.database_state(
+                connect_params=unreachable_iso,
+                formal_connect_params=unreachable_iso)
+        with self.assertRaises(SeedBlocked):
+            e2e_stage5b.run_double(
+                connect_params=unreachable_iso,
+                formal_connect_params=unreachable_iso)
+
+        invariant_src = inspect.getsource(
+            e2e_stage5b_seed_probe._stage5a_identity_and_public)
+        self.assertIn("SET TRANSACTION READ ONLY", invariant_src)
+        self.assertIn("validate_formal_invariant_target", invariant_src)
+        self.assertIn('FROM "e2e_20261203_internal"."m12_assets"', invariant_src)
+        self.assertIn('FROM "public"."{table}"', invariant_src)
+
+        probe_src = inspect.getsource(e2e_stage5b_seed_probe.run_probe)
+        self.assertIn(
+            "_stage5a_identity_and_public(\n        connect_params=formal_connect_params)",
+            probe_src)
+
+    def test_ensure_isolated_seed_database_rejects_formal_and_non_iso_before_connection(self):
+        self.assertEqual(
+            "alphapilot_cmd_iso_stage5b",
+            validate_isolated_seed_database(
+                e2e_stage5b.STAGE5B_RUNNER_CONNECT_PARAMS))
+        self.assertEqual(
+            "alphapilot_cmd_iso_stage5b_seed_probe",
+            validate_isolated_seed_database(
+                e2e_stage5b_seed_probe.SEED_PROBE_CONNECT_PARAMS))
+        self.assertEqual(
+            FORMAL_SEED_DATABASE,
+            validate_formal_invariant_target(M12_CONNECT_PARAMS))
+
+        for bad_name in (FORMAL_SEED_DATABASE, "postgres", "other_db",
+                         "", "alphapilot_cmd_iso_bad-name"):
+            with self.subTest(dbname=bad_name), self.assertRaises(SeedBlocked):
+                ensure_isolated_seed_database(
+                    connect_params={**M12_CONNECT_PARAMS,
+                                    "dbname": bad_name, "port": 0})
+        # Maintenance DB must never be the formal database.
+        with self.assertRaises(SeedBlocked):
+            ensure_isolated_seed_database(
+                connect_params={**M12_CONNECT_PARAMS,
+                                "dbname": "alphapilot_cmd_iso_stage5b",
+                                "port": 0},
+                maintenance_dbname=FORMAL_SEED_DATABASE)
+
+        for runner in (e2e_stage5b.run_double, e2e_stage5b_seed_probe.run_probe):
+            src = inspect.getsource(runner)
+            self.assertLess(
+                src.index("validate_seed_target("),
+                src.index("ensure_isolated_seed_database("))
+
     def test_seed_package_is_bound_to_database_environment(self):
         formal = dict(M12_CONNECT_PARAMS)
         isolated = {**formal, "dbname": "alphapilot_cmd_iso_seed_gate"}
@@ -190,6 +274,80 @@ class FormalEntryHardGatesTest(unittest.TestCase):
                     self.assertRaises(CmdContractError):
                 session.register(
                     binding, identity.REGISTRAR_KIND, registrar_pid, now)
+
+    def test_registrar_revoke_and_bootstrap_existing_row_reject_mismatches(self):
+        now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        formal = EnvironmentBinding.derive(
+            1, 2, 3, "cmd_core", "FORMAL", None)
+        isolated = EnvironmentBinding.derive(
+            1, 2, 3, "cmd_core", "ISOLATED", "hard-gate")
+        isolated_other = EnvironmentBinding.derive(
+            1, 2, 3, "cmd_core", "ISOLATED", "other-scope")
+        isolated_other_db = EnvironmentBinding.derive(
+            1, 99, 3, "cmd_core", "ISOLATED", "hard-gate")
+        registrar_pid = next(
+            pid for kind, _, pid in identity.PRINCIPALS
+            if kind == identity.REGISTRAR_KIND)
+
+        iso_reg = identity.build_registration(
+            isolated, identity.REGISTRAR_KIND, registrar_pid, now,
+            env_tag="iso")
+        formal_reg = identity.build_registration(
+            formal, identity.REGISTRAR_KIND, registrar_pid, now,
+            env_tag="formal")
+        iso_other_reg = identity.build_registration(
+            isolated_other, identity.REGISTRAR_KIND, registrar_pid, now,
+            env_tag="iso")
+
+        # RegistrarSession.revoke must validate binding vs session env
+        # via _validate_binding_environment(binding, self.env_tag)
+        # before touching any DB connection.
+        revoke_src = inspect.getsource(identity.RegistrarSession.revoke)
+        self.assertIn(
+            "_validate_binding_environment(binding, self.env_tag)",
+            revoke_src)
+        for env_tag, binding, target in (
+                ("formal", isolated, iso_reg),
+                ("iso", formal, formal_reg),
+                ("iso", isolated, formal_reg),
+                ("iso", isolated, iso_other_reg),
+                ("formal", formal, iso_reg)):
+            session = object.__new__(identity.RegistrarSession)
+            session.env_tag = env_tag
+            session.principal_id = registrar_pid
+            with self.subTest(entry="revoke", env_tag=env_tag,
+                              binding=binding.binding_digest[:8],
+                              target=target.identity_registration_id), \
+                    self.assertRaises(CmdContractError):
+                session.revoke(binding, target, now, "reason:crossed")
+
+        # bootstrap_registrar existing row verification: matching row passes,
+        # any env / binding / identity / digest mismatch raises CmdContractError.
+        identity._verify_existing_bootstrap_registrar(
+            iso_reg, isolated, "iso", registrar_pid)
+        identity._verify_existing_bootstrap_registrar(
+            formal_reg, formal, "formal", registrar_pid)
+
+        tampered_digest = identity.Registration(
+            **{**iso_reg.__dict__, "registration_digest": "0" * 64})
+        wrong_role_base = identity.Registration(
+            **{**iso_reg.__dict__,
+               "db_role_name": identity.login_role_for(
+                   registrar_pid, "formal")})
+        wrong_role = identity.Registration(
+            **{**wrong_role_base.__dict__,
+               "registration_digest": wrong_role_base.recompute_digest()})
+        for label, existing, req_binding, req_env in (
+                ("different_run_scope", iso_reg, isolated_other, "iso"),
+                ("different_db_oid", iso_reg, isolated_other_db, "iso"),
+                ("iso_row_formal_request", iso_reg, formal, "formal"),
+                ("formal_row_iso_request", formal_reg, isolated, "iso"),
+                ("tampered_digest", tampered_digest, isolated, "iso"),
+                ("wrong_env_role_name", wrong_role, isolated, "iso")):
+            with self.subTest(bootstrap_mismatch=label), \
+                    self.assertRaises(CmdContractError):
+                identity._verify_existing_bootstrap_registrar(
+                    existing, req_binding, req_env, registrar_pid)
 
     def test_repository_exposes_proven_database_name_and_dsn_fails_closed(self):
         self.assertEqual("alphapilot_m12", PostgresM12Repository(

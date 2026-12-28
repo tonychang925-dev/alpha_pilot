@@ -36,13 +36,18 @@ from engines.support_engine.rs05_stage5b_seed import (
     validate_seed_row_shape,
 )
 from runtime.e2e_stage5b_seed import (
-    M12_CONNECT_PARAMS, SeedBlocked, build_seed_package, load_seed_package,
-    seed_reader_context, validate_seed_target,
+    FORMAL_SEED_DATABASE, M12_CONNECT_PARAMS, SeedBlocked, build_seed_package,
+    ensure_isolated_seed_database, load_seed_package, seed_reader_context,
+    validate_formal_invariant_target, validate_seed_target,
 )
 
 SEED_PROBE_CONNECT_PARAMS = {
     **M12_CONNECT_PARAMS,
     "dbname": "alphapilot_cmd_iso_stage5b_seed_probe",
+}
+FORMAL_INVARIANT_CONNECT_PARAMS = {
+    **M12_CONNECT_PARAMS,
+    "dbname": FORMAL_SEED_DATABASE,
 }
 
 STAGE5A_ASSET_IDENTITY = (
@@ -235,11 +240,24 @@ def _tamper_cases(package) -> dict[str, str]:
     return out
 
 
-def _stage5a_identity_and_public(*, connect_params) -> dict[str, Any]:
+def _stage5a_identity_and_public(
+        *, connect_params=FORMAL_INVARIANT_CONNECT_PARAMS) -> dict[str, Any]:
+    expected_db = validate_formal_invariant_target(connect_params)
     connection = _connect(connect_params)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
+            cursor.execute("SELECT current_database()")
+            live_db = str(cursor.fetchone()[0])
+            if live_db != expected_db:
+                raise SeedBlocked(
+                    f"formal invariant connection mismatch: expected "
+                    f"{expected_db!r}, got {live_db!r}")
+            cursor.execute("SHOW transaction_read_only")
+            tx_read_only = str(cursor.fetchone()[0]).strip().lower()
+            if tx_read_only != "on":
+                raise SeedBlocked(
+                    "formal invariant check requires READ ONLY transaction")
             cursor.execute(
                 "SELECT producer_module,artifact_kind,natural_version_key,"
                 "pinned_version_ref,trade_date,content_digest "
@@ -262,14 +280,18 @@ def _stage5a_identity_and_public(*, connect_params) -> dict[str, Any]:
             cursor.execute("SELECT count(*) FROM information_schema.schemata "
                            "WHERE schema_name=%s", (ISOLATED_SCHEMA,))
             formal = int(cursor.fetchone()[0])
-            return {"stage5a_assets": len(assets), "stage5a_identity": digest,
+            return {"dbname": live_db, "transaction_read_only": tx_read_only,
+                    "stage5a_assets": len(assets), "stage5a_identity": digest,
                     "public": public, "formal_schema_present": formal}
     finally:
         connection.rollback()
         connection.close()
 
 
-def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
+def run_probe(
+        *, connect_params=SEED_PROBE_CONNECT_PARAMS,
+        formal_connect_params=FORMAL_INVARIANT_CONNECT_PARAMS,
+) -> dict[str, Any]:
     from engines.support_engine.m12_collaboration import (
         M12Service, _determine_snapshot_truth_configured)
     from source_adapters.market.m12_postgres import (
@@ -278,8 +300,12 @@ def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
 
     base = f"e2e_stage5b_seed_test_{os.getpid()}_{int(time.time())}"
     schemas = {name: f"{base}_{name}" for name in ("a", "b", "c", "d")}
-    validate_seed_target(
+    write_dbname = validate_seed_target(
         schema=schemas["a"], formal=False, connect_params=connect_params)
+    formal_dbname = validate_formal_invariant_target(formal_connect_params)
+    if write_dbname == formal_dbname:
+        raise SeedBlocked(
+            "isolated write target and formal invariant target must not match")
     package = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
     again = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
     digests = {d: package[d].row["content_digest"] for d in SEED_DOMAIN_ORDER}
@@ -287,7 +313,12 @@ def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
         package, require_approved_digest=False)
     if package_shape_violation:
         raise SeedBlocked(package_shape_violation)
+    db_created = ensure_isolated_seed_database(
+        connect_params=connect_params, pgpassfile=DEFAULT_PGPASSFILE)
     out: dict[str, Any] = {
+        "write_dbname": write_dbname,
+        "isolated_db_created": db_created,
+        "formal_invariant_dbname": formal_dbname,
         "schemas": schemas, "schemas_retained": True,
         "confirmed_digests": digests,
         "record_counts": {d: len(package[d].row["records"])
@@ -305,6 +336,9 @@ def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
                                         pgpassfile=DEFAULT_PGPASSFILE,
                                         **connect_params)
                     for name, schema in schemas.items()}
+    if any(repo.dbname != write_dbname for repo in repositories.values()):
+        raise SeedBlocked(
+            "isolated probe repository dbname drifted from write target")
     first = load_seed_package(package, schema=schemas["a"], formal=False,
                               connect_params=connect_params,
                               pgpassfile=DEFAULT_PGPASSFILE)
@@ -433,7 +467,7 @@ def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
             proof, principal_id="M11", correlation_id="stage5b-seed-probe",
             target_trade_date=TARGET_DATE)}
     out["invariants"] = _stage5a_identity_and_public(
-        connect_params=connect_params)
+        connect_params=formal_connect_params)
     out["counts_a_final"] = _counts(
         schemas["a"], connect_params=connect_params)
     ok = (out["build_twice_identical"] and out["package_shape_violation"] is None
@@ -444,6 +478,10 @@ def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
                   for v in out["service"].values())
           and out["service"]["N01_outside_set_st4"]["codes"]
           == ["M12_SEED_UNVERIFIED_OR_UNAPPROVED"]
+          and out["write_dbname"] == write_dbname
+          and out["invariants"]["dbname"] == FORMAL_SEED_DATABASE
+          and out["invariants"]["transaction_read_only"] == "on"
+          and out["write_dbname"] != out["invariants"]["dbname"]
           and out["invariants"]["stage5a_identity"] == STAGE5A_ASSET_IDENTITY
           and set(out["invariants"]["public"].values()) == {0}
           and out["r2_same_literals_old_schema"]["truth"] == "ST5"
