@@ -812,8 +812,9 @@ _STAGE5B_PROBE_SCHEMA = re.compile(
 
 
 def stage5b_seed_audit_schema(schema: str) -> bool:
-    """D9 DDL gate: 5b formal isolated or 5b probe temporary schema only."""
-    return (schema == STAGE5B_FORMAL_SCHEMA
+    """D9 DDL gate: 5b whitelist schema (isolated or formal public)
+    or 5b probe temporary schema only."""
+    return (schema in (STAGE5B_FORMAL_SCHEMA, "public")
             or _STAGE5B_PROBE_SCHEMA.match(schema) is not None)
 
 

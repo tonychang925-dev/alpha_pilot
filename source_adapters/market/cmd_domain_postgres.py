@@ -1443,10 +1443,12 @@ def _grants_sql() -> list:
     return statements
 
 
-def deploy_domain(dbname: str) -> dict:
+def deploy_domain(dbname: str, env_tag: str = "iso") -> dict:
     """Idempotently deploy the batch-2 ledgers, functions (C)-(F),
-    policies and grants into an isolated database whose batch-1
-    identity trust root is already deployed."""
+    policies and grants into a whitelist target database (iso:
+    alphapilot_cmd_iso_*; formal: exactly alphapilot_m12) whose
+    batch-1 identity trust root is already deployed."""
+    identity.check_deploy_target(dbname, env_tag)
     conn = identity.admin_connection(dbname)
     try:
         with conn.cursor() as cur:

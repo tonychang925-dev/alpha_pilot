@@ -256,6 +256,7 @@ from engines.support_engine.rs05_stage5b_seed import (
     APPROVED_DIGESTS as _SEED_APPROVED_DIGESTS,
     AUTHORIZED_DOMAINS_BY_PRINCIPAL as _SEED_DOMAINS_BY_PRINCIPAL,
     ISOLATED_SCHEMA as _SEED_ISOLATED_SCHEMA,
+    SEED_SCHEMA_WHITELIST as _SEED_SCHEMA_WHITELIST,
     PACKAGE_ID as _SEED_PACKAGE_ID,
     REQUEST_CUTOFF_AT as _SEED_REQUEST_CUTOFF_AT,
     SEED_DOMAIN_ORDER as _SEED_DOMAIN_ORDER,
@@ -3214,7 +3215,7 @@ def _determine_snapshot_truth_configured(
         if (req.expected_as_of_basis is not None
                 and req.expected_as_of_basis != seed_spec.basis):
             return seed_st5("stage5b seed basis expectation mismatch")
-        if schema != _SEED_ISOLATED_SCHEMA:
+        if schema not in _SEED_SCHEMA_WHITELIST:
             return seed_st5("stage5b seed literals outside the formal "
                             "isolated schema")
         evidence, violation = _seed_audit_evidence(
@@ -4065,7 +4066,7 @@ class M12Service:
                                           snapshot_version=request.snapshot_version)
             schema = getattr(self._repo, "schema", None)
             seed_audit = None
-            if (schema == _SEED_ISOLATED_SCHEMA
+            if (schema in _SEED_SCHEMA_WHITELIST
                     and _seed_spec_for(request.snapshot_domain.value,
                                        request.snapshot_version) is not None):
                 seed_audit = self._repo.get_stage5b_seed_package_audit(
@@ -4105,7 +4106,7 @@ class M12Service:
         """
         principal = context.verified_caller_principal
         schema = getattr(self._repo, "schema", None)
-        if (principal is None or schema != _SEED_ISOLATED_SCHEMA
+        if (principal is None or schema not in _SEED_SCHEMA_WHITELIST
                 or context.trade_date != _SEED_TARGET_DATE
                 or context.cutoff_at != _SEED_REQUEST_CUTOFF_AT
                 or context.read_semantics != "CURRENT_READ"
@@ -4185,7 +4186,7 @@ class M12Service:
             registered == proof
             and proof.package_id == _SEED_PACKAGE_ID
             and proof.schema == getattr(self._repo, "schema", None)
-            and proof.schema == _SEED_ISOLATED_SCHEMA
+            and proof.schema in _SEED_SCHEMA_WHITELIST
             and proof.principal_id == principal_id
             and proof.correlation_id == correlation_id
             and proof.target_trade_date == target_trade_date == _SEED_TARGET_DATE

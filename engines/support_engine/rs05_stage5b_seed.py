@@ -53,6 +53,12 @@ _TZ8 = timezone(timedelta(hours=8))
 SNAPSHOT_CUTOFF_AT = datetime(2026, 12, 4, 23, 59, 59, tzinfo=_TZ8)
 REQUEST_CUTOFF_AT = datetime(2026, 12, 7, 23, 59, 59, tzinfo=_TZ8)
 ISOLATED_SCHEMA = "e2e_20261207_stage5b_seed_internal_r2"
+# Formal seed target: the M12 formal-history tables live in public on
+# alphapilot_m12 (PUBLIC_PREEXISTING).  Whitelist is exactly these two
+# schemas; digest and principal gates are unchanged (narrow first
+# order, Tony 2026-12-28).
+FORMAL_SCHEMA = "public"
+SEED_SCHEMA_WHITELIST = frozenset({ISOLATED_SCHEMA, FORMAL_SCHEMA})
 DIGEST_SCHEMA = "RS05-R-A3-SEED-DIGEST-v1"
 SEED_PROVENANCE = SEED_PROVENANCE_R_A3_20261204
 ATTESTATION_ID = "DB-LIVE-001-20261126153924"
@@ -582,9 +588,9 @@ def validate_seed_row_shape(row: Mapping[str, Any],
 def validate_seed_row(row: Mapping[str, Any],
                       audit_evidence: Mapping[str, Any], *,
                       schema: str, principal_id: str) -> str | None:
-    """Production predicate: isolated schema and principal, no bypass."""
-    if schema != ISOLATED_SCHEMA:
-        return "schema must be the formal isolated seed schema"
+    """Production predicate: whitelist schema and principal, no bypass."""
+    if schema not in SEED_SCHEMA_WHITELIST:
+        return "schema must be a whitelist seed schema"
     spec = seed_spec_for(row.get("snapshot_domain"), row.get("snapshot_version")) \
         if isinstance(row, Mapping) else None
     if spec is None:
@@ -628,9 +634,31 @@ def validate_seed_package_shape(
 
 def validate_seed_package(package: Mapping[str, SeedSnapshot], *,
                           schema: str) -> str | None:
-    if schema != ISOLATED_SCHEMA:
-        return "schema must be the formal isolated seed schema"
+    if schema not in SEED_SCHEMA_WHITELIST:
+        return "schema must be a whitelist seed schema"
     return validate_seed_package_shape(package, require_approved_digest=True)
+
+
+def validate_seed_backup_readback(
+        package: Mapping[str, SeedSnapshot], *, schema: str,
+        audit_record: Any) -> str | None:
+    """Backup readback gate: a restored seed package is accepted only
+    if the whitelist schema, the approved digests and the whole-
+    package audit record all re-validate together."""
+    violation = validate_seed_package(package, schema=schema)
+    if violation is not None:
+        return violation
+    for domain in SEED_DOMAIN_ORDER:
+        evidence, violation = audit_evidence_from_package_audit(
+            audit_record, domain)
+        if violation is not None:
+            return f"{domain}: {violation}"
+        if evidence != package[domain].audit_evidence:
+            return f"{domain}: audit evidence readback mismatch"
+        if (audit_record["domains"][domain]["content_digest"]
+                != package[domain].row["content_digest"]):
+            return f"{domain}: content digest readback mismatch"
+    return None
 
 
 def package_audit_record(package: Mapping[str, SeedSnapshot], *,

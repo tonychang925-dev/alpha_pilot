@@ -1474,7 +1474,7 @@ _GRANTS = (
 _ISO_GRANTS_READERS = (_TEMP, _M12, _CAR)
 
 
-def _grants_sql() -> list:
+def _grants_sql(env_tag: str = "iso") -> list:
     statements = []
     all_groups = sorted({g for _, g, _ in identity.PRINCIPALS})
     for table in MATRIX_TABLES:
@@ -1498,30 +1498,38 @@ def _grants_sql() -> list:
         f"REVOKE SELECT ON TABLE {revoke_tables} "
         f"FROM cmd_rls_func_owner")
     # TPL-ISOLATED-ONLY schema and table grants (isolated DB only).
-    iso_groups = ", ".join(GROUP_OF_KIND[k] for k in _ISO_GRANTS_READERS)
-    statements.append("REVOKE ALL ON SCHEMA cmd_iso FROM PUBLIC")
-    statements.append(f"GRANT USAGE ON SCHEMA cmd_iso TO {iso_groups}")
-    statements.append(
-        f"REVOKE ALL ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-        f"FROM {', '.join(all_groups)}, PUBLIC")
-    statements.append(
-        f"GRANT SELECT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-        f"TO {iso_groups}")
-    statements.append(
-        f"GRANT INSERT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-        f"TO {GROUP_OF_KIND[_TEMP]}")
+    if env_tag == "iso":
+        iso_groups = ", ".join(
+            GROUP_OF_KIND[k] for k in _ISO_GRANTS_READERS)
+        statements.append("REVOKE ALL ON SCHEMA cmd_iso FROM PUBLIC")
+        statements.append(
+            f"GRANT USAGE ON SCHEMA cmd_iso TO {iso_groups}")
+        statements.append(
+            f"REVOKE ALL ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+            f"FROM {', '.join(all_groups)}, PUBLIC")
+        statements.append(
+            f"GRANT SELECT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+            f"TO {iso_groups}")
+        statements.append(
+            f"GRANT INSERT ON TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+            f"TO {GROUP_OF_KIND[_TEMP]}")
     return statements
 
 
-def deploy_matrix(dbname: str) -> dict:
+def deploy_matrix(dbname: str, env_tag: str = "iso") -> dict:
     """Idempotently deploy the merged-A tables, policies and grants
-    into an isolated database whose batch-1 identity trust root and
-    batch-2 domain store are already deployed."""
+    into a whitelist target database (iso: alphapilot_cmd_iso_*;
+    formal: exactly alphapilot_m12) whose batch-1 identity trust
+    root and batch-2 domain store are already deployed.  The
+    cmd_iso temp-asset fixture is isolated-only and is skipped on
+    the formal form."""
+    identity.check_deploy_target(dbname, env_tag)
     conn = identity.admin_connection(dbname)
     try:
         with conn.cursor() as cur:
-            for statement in _ISO_DDL:
-                cur.execute(statement)
+            if env_tag == "iso":
+                for statement in _ISO_DDL:
+                    cur.execute(statement)
             for statement in _DDL:
                 cur.execute(statement)
             cur.execute(_FAA_FRACTAL_INDEX_SQL)
@@ -1539,15 +1547,16 @@ def deploy_matrix(dbname: str) -> dict:
                 cur.execute(
                     f"ALTER TABLE cmd_core.{table} "
                     f"FORCE ROW LEVEL SECURITY")
-            cur.execute(
-                f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-                f"OWNER TO cmd_table_owner")
-            cur.execute(
-                f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-                f"ENABLE ROW LEVEL SECURITY")
-            cur.execute(
-                f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
-                f"FORCE ROW LEVEL SECURITY")
+            if env_tag == "iso":
+                cur.execute(
+                    f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+                    f"OWNER TO cmd_table_owner")
+                cur.execute(
+                    f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+                    f"ENABLE ROW LEVEL SECURITY")
+                cur.execute(
+                    f"ALTER TABLE cmd_iso.{ISO_FIXTURE_TABLE} "
+                    f"FORCE ROW LEVEL SECURITY")
             for name, table in _POLICY_TABLE.items():
                 cur.execute(
                     f"DROP POLICY IF EXISTS {name} ON cmd_core.{table}")
@@ -1558,9 +1567,10 @@ def deploy_matrix(dbname: str) -> dict:
             for statement in _EXPLICIT_POLICIES_SQL \
                     + _TEMPLATE_POLICIES_SQL:
                 cur.execute(statement)
-            for statement in _ISO_POLICIES_SQL:
-                cur.execute(statement)
-            for statement in _grants_sql():
+            if env_tag == "iso":
+                for statement in _ISO_POLICIES_SQL:
+                    cur.execute(statement)
+            for statement in _grants_sql(env_tag):
                 cur.execute(statement)
             cur.execute(identity.IMMUTABLE_FUNCTION_SQL)
             for statement in identity.immutable_trigger_statements(
@@ -1571,8 +1581,9 @@ def deploy_matrix(dbname: str) -> dict:
     finally:
         conn.close()
     return {
-        "tables": len(MATRIX_TABLES) + 1,
-        "policies": len(_POLICY_NAMES) + len(_ISO_POLICY_TABLE),
+        "tables": len(MATRIX_TABLES) + (1 if env_tag == "iso" else 0),
+        "policies": len(_POLICY_NAMES)
+        + (len(_ISO_POLICY_TABLE) if env_tag == "iso" else 0),
     }
 
 

@@ -129,12 +129,18 @@ class Stage5bSeedTest(unittest.TestCase):
 
     def test_production_predicate_schema_and_principal(self):
         row, audit = _fade()
-        for schema in ("public", "e2e_stage5b_seed_test_x", "", "e2e_20261203_internal"):
+        for schema in ("e2e_stage5b_seed_test_x", "", "e2e_20261203_internal"):
             with self.subTest(schema=schema):
                 self.assertIn("schema", validate_seed_row(
                     row, audit, schema=schema, principal_id="M11"))
         self.assertIn("not authorized", validate_seed_row(
             row, audit, schema=ISOLATED_SCHEMA, principal_id="M09"))
+        # Formal public schema is whitelist (narrow first order);
+        # digest and principal gates still apply there.
+        self.assertIsNone(validate_seed_row(
+            row, audit, schema="public", principal_id="M11"))
+        self.assertIn("not authorized", validate_seed_row(
+            row, audit, schema="public", principal_id="M09"))
 
     def test_m12_route_seed_branch_and_outside_set(self):
         row, _ = _fade()

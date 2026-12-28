@@ -47,6 +47,7 @@ from engines.support_engine.rs05_internal_anchor import member_set_sha256
 from engines.support_engine.rs05_stage5b_seed import (
     APPROVED_DIGESTS, ATTESTATION_ID, AUTHORIZED_DOMAINS_BY_PRINCIPAL,
     BIG_YANG_24, CONFIRMED_DIGEST_REF, DIGEST_SCHEMA, ISOLATED_SCHEMA,
+    SEED_SCHEMA_WHITELIST,
     PACKAGE_ID, REQUEST_CUTOFF_AT, SEED_DATE, SEED_DOMAIN_ORDER,
     SEED_PROVENANCE, SEED_SPECS, SNAPSHOT_CUTOFF_AT, SOURCE_SHA256,
     TARGET_DATE, SeedSnapshot, compute_seed_digest, package_audit_record,
@@ -553,7 +554,8 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
                       pgpassfile: str | None = None) -> SeedLoadResult:
     """One transaction: all absent inserts, all equal reuses, else rollback.
 
-    ``formal=True`` additionally requires the isolated schema, the six
+    ``formal=True`` additionally requires a whitelist schema (the
+    isolated schema or the formal public schema), the six
     Mira-confirmed digest literals in code and the exact confirmation
     reference.  ``formal=False`` is temporary-probe only and refuses
     the formal, public and stage-1..5a schemas outright.
@@ -564,8 +566,8 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
     if not _IDENTIFIER.fullmatch(schema):
         raise SeedBlocked(f"invalid schema {schema!r}")
     if formal:
-        if schema != ISOLATED_SCHEMA:
-            raise SeedBlocked("formal seed load only into the isolated schema")
+        if schema not in SEED_SCHEMA_WHITELIST:
+            raise SeedBlocked("formal seed load only into a whitelist schema")
         if set(APPROVED_DIGESTS) != set(SEED_DOMAIN_ORDER) \
                 or CONFIRMED_DIGEST_REF is None:
             raise SeedBlocked("six digests not Mira-confirmed; formal load refused")
