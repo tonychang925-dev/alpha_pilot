@@ -256,7 +256,6 @@ from engines.support_engine.rs05_stage5b_seed import (
     APPROVED_DIGESTS as _SEED_APPROVED_DIGESTS,
     AUTHORIZED_DOMAINS_BY_PRINCIPAL as _SEED_DOMAINS_BY_PRINCIPAL,
     ISOLATED_SCHEMA as _SEED_ISOLATED_SCHEMA,
-    SEED_SCHEMA_WHITELIST as _SEED_SCHEMA_WHITELIST,
     PACKAGE_ID as _SEED_PACKAGE_ID,
     REQUEST_CUTOFF_AT as _SEED_REQUEST_CUTOFF_AT,
     SEED_DOMAIN_ORDER as _SEED_DOMAIN_ORDER,
@@ -268,6 +267,18 @@ from engines.support_engine.rs05_stage5b_seed import (
     validate_seed_package as _validate_seed_package,
     validate_seed_row as _validate_seed_row,
 )
+
+
+def _seed_repository_target_allowed(schema: Any, dbname: Any) -> bool:
+    """Closed seed schema/database pairs; unknown identity is denied."""
+    if schema == "public":
+        return dbname == "alphapilot_m12"
+    return bool(
+        schema == _SEED_ISOLATED_SCHEMA
+        and isinstance(dbname, str)
+        and re.fullmatch(r"alphapilot_cmd_iso_[a-z0-9_]*", dbname))
+
+
 # 阶段4 §3.3：M12 与 M14 必须 import 同一 evaluate 函数对象（探针以
 # ``is`` 证明）；subject_universe 不 import M12/M14 引擎，无环。
 from engines.support_engine.stage4_identity import (
@@ -3144,7 +3155,7 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
 
 def _determine_snapshot_truth_configured(
         req: FormalHistorySnapshotRequest, row: dict | None,
-        schema: Any, seed_package_audit: Any = None
+        schema: Any, seed_package_audit: Any = None, dbname: Any = None
         ) -> tuple[str, str | None, tuple, tuple[Diagnostic, ...]]:
     """Snapshot truth with the stage-5a legal-empty narrow branch.
 
@@ -3215,9 +3226,9 @@ def _determine_snapshot_truth_configured(
         if (req.expected_as_of_basis is not None
                 and req.expected_as_of_basis != seed_spec.basis):
             return seed_st5("stage5b seed basis expectation mismatch")
-        if schema not in _SEED_SCHEMA_WHITELIST:
+        if not _seed_repository_target_allowed(schema, dbname):
             return seed_st5("stage5b seed literals outside the formal "
-                            "isolated schema")
+                            "schema/database environment")
         evidence, violation = _seed_audit_evidence(
             seed_package_audit, seed_spec.domain)
         if violation is not None:
@@ -4065,14 +4076,15 @@ class M12Service:
             row = self._repo.get_snapshot(snapshot_domain=request.snapshot_domain.value,
                                           snapshot_version=request.snapshot_version)
             schema = getattr(self._repo, "schema", None)
+            dbname = getattr(self._repo, "dbname", None)
             seed_audit = None
-            if (schema in _SEED_SCHEMA_WHITELIST
+            if (_seed_repository_target_allowed(schema, dbname)
                     and _seed_spec_for(request.snapshot_domain.value,
                                        request.snapshot_version) is not None):
                 seed_audit = self._repo.get_stage5b_seed_package_audit(
                     package_id=_SEED_PACKAGE_ID)
             truth, code, records, diags = _determine_snapshot_truth_configured(
-                request, row, schema, seed_audit)
+                request, row, schema, seed_audit, dbname)
             result = project_snapshot(request, "HS1", truth, row, records, code, diags)
         except M12CorruptedRecord as exc:
             result = project_snapshot(request, "HS1", "ST6", diagnostics=(
@@ -4106,7 +4118,9 @@ class M12Service:
         """
         principal = context.verified_caller_principal
         schema = getattr(self._repo, "schema", None)
-        if (principal is None or schema not in _SEED_SCHEMA_WHITELIST
+        dbname = getattr(self._repo, "dbname", None)
+        if (principal is None
+                or not _seed_repository_target_allowed(schema, dbname)
                 or context.trade_date != _SEED_TARGET_DATE
                 or context.cutoff_at != _SEED_REQUEST_CUTOFF_AT
                 or context.read_semantics != "CURRENT_READ"
@@ -4186,7 +4200,8 @@ class M12Service:
             registered == proof
             and proof.package_id == _SEED_PACKAGE_ID
             and proof.schema == getattr(self._repo, "schema", None)
-            and proof.schema in _SEED_SCHEMA_WHITELIST
+            and _seed_repository_target_allowed(
+                proof.schema, getattr(self._repo, "dbname", None))
             and proof.principal_id == principal_id
             and proof.correlation_id == correlation_id
             and proof.target_trade_date == target_trade_date == _SEED_TARGET_DATE

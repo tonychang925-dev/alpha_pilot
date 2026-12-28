@@ -850,6 +850,7 @@ def build_registration(binding: EnvironmentBinding, kind: str,
                        principal_id: str,
                        verified_at: datetime,
                        env_tag: str = "iso") -> Registration:
+    _validate_binding_environment(binding, env_tag)
     if verified_at.tzinfo is None or verified_at.utcoffset() is None:
         raise CmdContractError("verified_at must be timezone-aware")
     registration = Registration(
@@ -866,6 +867,25 @@ def build_registration(binding: EnvironmentBinding, kind: str,
     return Registration(
         **{**registration.__dict__,
            "registration_digest": registration.recompute_digest()})
+
+
+def _validate_binding_environment(binding: EnvironmentBinding,
+                                  env_tag: str) -> None:
+    """Cross-check a registration binding against its selected environment."""
+    env_tag = _check_env_tag(env_tag)
+    if not isinstance(binding, EnvironmentBinding):
+        raise CmdContractError("registration requires EnvironmentBinding")
+    expected_kind = "FORMAL" if env_tag == "formal" else "ISOLATED"
+    if binding.environment_kind != expected_kind:
+        raise CmdContractError(
+            f"{env_tag} registration requires {expected_kind} binding; "
+            f"got {binding.environment_kind!r}")
+    if env_tag == "formal" and binding.run_scope is not None:
+        raise CmdContractError("formal registration requires run_scope=None")
+    if env_tag == "iso" and (not isinstance(binding.run_scope, str)
+                              or not binding.run_scope.strip()):
+        raise CmdContractError(
+            "iso registration requires a nonblank binding run_scope")
 
 
 def _insert_registration(cur, registration: Registration) -> None:
@@ -949,6 +969,8 @@ def bootstrap_registrar(dbname: str, binding: EnvironmentBinding,
     registration_digest recomputed and checked before insert.  If
     the registrar row already exists, verify it instead of
     re-seeding.  Any other pre-existing row is a hard error."""
+    check_deploy_target(dbname, env_tag)
+    _validate_binding_environment(binding, env_tag)
     registrar_pid = next(
         pid for kind, _, pid in PRINCIPALS if kind == REGISTRAR_KIND)
     conn = admin_connection(dbname)
@@ -1001,6 +1023,7 @@ class RegistrarSession:
     def register(self, binding: EnvironmentBinding, kind: str,
                  principal_id: str, verified_at: datetime
                  ) -> Registration:
+        _validate_binding_environment(binding, self.env_tag)
         registration = build_registration(binding, kind, principal_id,
                                           verified_at,
                                           env_tag=self.env_tag)

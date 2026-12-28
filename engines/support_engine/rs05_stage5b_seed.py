@@ -645,6 +645,10 @@ def validate_seed_backup_readback(
     """Backup readback gate: a restored seed package is accepted only
     if the whitelist schema, the approved digests and the whole-
     package audit record all re-validate together."""
+    if schema not in SEED_SCHEMA_WHITELIST:
+        return "schema must be a whitelist seed schema"
+    if audit_record is None:
+        return "seed package audit missing or wrong shape"
     violation = validate_seed_package(package, schema=schema)
     if violation is not None:
         return violation
