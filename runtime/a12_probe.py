@@ -361,6 +361,14 @@ def run_a12() -> dict[str, Any]:
              _request(principal, baseline_ref, reused[:-1], exp_params,
                       version="a12-neg-shared-v1"),
              _recipe(), DC.M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH)
+    anchor_mismatch = replace(
+        _request(principal, baseline_ref, reused, exp_params,
+                 version="a12-neg-anchor-v1"),
+        rs05_snapshot_versions=((SnapshotDomain.REGISTRY_LIVE_IDENTITY,
+                                 REG.RS05_SNAPSHOT_VERSION + "-mismatch"),))
+    negative("negative_rs05_anchor_version_mismatch",
+             anchor_mismatch, _recipe(),
+             DC.M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH)
     negative("negative_experiment_as_baseline",
              _request(principal, exp_ref, reused,
                       {**baseline_params}, plan_id=EXP2_PLAN,

@@ -331,6 +331,33 @@ def opt_axis(records: tuple[AssemblyNodeExecutionRecord, ...]) -> str:
     return "NO1"
 
 
+def a12_anchor_versions_match(
+        requested: tuple[tuple[SnapshotDomain, str], ...],
+        anchors: FormalHistoryAnchorBundle) -> bool:
+    """A12 may inherit only the exact RS-05 anchor set named by its request."""
+    inherited = ((anchors.full_market_live_anchor.snapshot_domain,
+                  anchors.full_market_live_anchor.requested_snapshot_version),
+                 *((a.snapshot_domain, a.requested_snapshot_version)
+                   for a in anchors.implicated_rs05_anchors))
+    return len({domain for domain, _version in inherited}) == len(inherited) \
+        and dict(requested) == dict(inherited)
+
+
+def classify_a12_inherited_result(
+        recipe: ApprovedRecipeDescriptor,
+        anchors: FormalHistoryAnchorBundle,
+        records: tuple[AssemblyNodeExecutionRecord, ...]) -> AssemblyCell:
+    """Reclassify inherited A12 material under the experiment recipe guards."""
+    guards_ok = recipe.slot_criticality_list_approved is True and not any(
+        n.declared_role is DeclaredNodeRole.CRITICALITY_UNDECIDED_OPEN
+        for n in recipe.declared_nodes)
+    return classify_assembly(
+        anchor_axis(
+            anchors.full_market_live_anchor.live_anchor_verdict,
+            tuple(a.anchor_verdict for a in anchors.implicated_rs05_anchors)),
+        core_axis(records, guards_ok=guards_ok), opt_axis(records))
+
+
 @dataclass(frozen=True)
 class NodeCell:
     cell: str
@@ -2154,6 +2181,10 @@ class M14WorkshopAssemblyService:
             # 不存在/未保存/实验资产冒充/归属不符/摘要不符：PB2，
             # 绝不读旧内部、绝不进入差异与共享核验。
             return blocked((DC.M14_A12_BASELINE_UNSAVED_OR_INVALID,))
+        if not a12_anchor_versions_match(
+                req.rs05_snapshot_versions, base.formal_history_anchors):
+            return blocked(
+                (DC.M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH,))
         try:
             base_params = freeze_parameters(base.recipe_parameters)
         except M14DigestError:
@@ -2183,6 +2214,8 @@ class M14WorkshopAssemblyService:
         # manifest 原样继承基准处置形（VALID/UNKNOWN_OR_NE/BLOCKED_AUDIT
         # 均为 reused 真形），不改写状态冒充全 VALID。
         records = base.result_set_manifest
+        cell = classify_a12_inherited_result(
+            recipe, base.formal_history_anchors, records)
         rs = replace(
             base, plan_id=req.plan_id, plan_version=req.plan_version,
             recipe_kind=RecipeKind.A12_PARAM_COMPARE,
@@ -2192,6 +2225,9 @@ class M14WorkshopAssemblyService:
             recipe_parameters=canonical,
             filter_rationale_refs=tuple(req.filter_rationale_refs),
             result_set_manifest=records, a12_comparison_binding=binding,
+            assembly_status=cell.assembly_status,
+            has_coexisting_not_evaluable=cell.has_coexisting_not_evaluable,
+            digest_publish_eligibility=cell.digest_publish_eligibility,
             content_digest="")
         rs = replace(rs, content_digest=compute_result_set_digest(rs))
         try:

@@ -6,12 +6,12 @@
       "REPORT": 1
     },
     "before_baseline": {
-      "APPLICATION_WORKSHOP": 2,
+      "APPLICATION_WORKSHOP": 3,
       "CORE_AUTHORITATIVE": 4651,
       "REPORT": 1
     },
     "before_experiment": {
-      "APPLICATION_WORKSHOP": 2,
+      "APPLICATION_WORKSHOP": 3,
       "CORE_AUTHORITATIVE": 4651,
       "REPORT": 1
     }
@@ -72,7 +72,7 @@
     },
     {
       "check": "zero_new_rw",
-      "detail": "counts_before={'APPLICATION_WORKSHOP': 2, 'CORE_AUTHORITATIVE': 4651, 'REPORT': 1} counts_after={'APPLICATION_WORKSHOP': 3, 'CORE_AUTHORITATIVE': 4651, 'REPORT': 1} rw_delta=0 cw_delta=1 idempotent_reused=False",
+      "detail": "counts_before={'APPLICATION_WORKSHOP': 3, 'CORE_AUTHORITATIVE': 4651, 'REPORT': 1} counts_after={'APPLICATION_WORKSHOP': 3, 'CORE_AUTHORITATIVE': 4651, 'REPORT': 1} rw_delta=0 cw_delta=0 idempotent_reused=True",
       "ok": true
     },
     {
@@ -92,6 +92,11 @@
     },
     {
       "check": "negative_shared_omission",
+      "detail": "status=BLOCKED errors=['M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH']",
+      "ok": true
+    },
+    {
+      "check": "negative_rs05_anchor_version_mismatch",
       "detail": "status=BLOCKED errors=['M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH']",
       "ok": true
     },
@@ -129,7 +134,7 @@
     "assembly_status": "BLOCKED",
     "cw_save_status": "SAVED",
     "digest": "4f9d392e1fcf44df0ecdda2adfda98719418b8e2d49ac229073713bb255c7dd3",
-    "idempotent_reused": false,
+    "idempotent_reused": true,
     "m13_handoff_ready": false,
     "params": {
       "recipe_digest": "3bf9eb4a1032c1aa3dfce8b6f13816513b9553c351cbfa8c63eac62a3312dc28",
