@@ -191,8 +191,8 @@
 ## 全仓数字口径对账
 
 <!-- MACHINE-COUNTS-BEGIN
-head: ac67f4ec642d5325b58051229e07a3b9b0841b04
-generated_at: 2026-12-28T11:29:09+08:00
+head: 2906fabae2043b5a68071d1e80dd415eb5e6a6ff
+generated_at: 2026-12-28T13:07:02+08:00
 probe_steps: 169
 probe_applied_commands: 17
 probe_readback_records: 25
