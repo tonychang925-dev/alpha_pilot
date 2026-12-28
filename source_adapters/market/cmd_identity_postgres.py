@@ -94,6 +94,7 @@ FORMAL_DB = "alphapilot_m12"
 # only to the formal database alphapilot_m12 with u_cmd_formal_* login
 # roles and its own credential file.  No other combination is valid.
 ENV_PGPASSFILES = {"iso": ISO_PGPASSFILE, "formal": FORMAL_PGPASSFILE}
+ENV_ROLE_PREFIXES = {"iso": "u_cmd_iso_", "formal": "u_cmd_formal_"}
 DELIVERY_RUN_SCOPE = "cmd-slice3-20261222"
 
 PUBLIC_PREEXISTING = ("m12_assets", "m12_audit_records",
@@ -597,6 +598,34 @@ def check_deploy_target(dbname: str, env_tag: str = "iso") -> str:
     return dbname
 
 
+def validate_environment_binding_inputs(
+        *, env_tag: str, dbname: str, role_prefix: str,
+        credential_file: str, run_scope: str | None) -> None:
+    """Cross-check the complete deploy/binding tuple, fail closed.
+
+    The environment label is not authoritative on its own.  Database,
+    login-role namespace, credential file and run-scope shape must all
+    describe the same environment before a binding may be derived.
+    """
+    env_tag = _check_env_tag(env_tag)
+    check_deploy_target(dbname, env_tag)
+    expected_prefix = ENV_ROLE_PREFIXES[env_tag]
+    if role_prefix != expected_prefix:
+        raise CmdContractError(
+            f"{env_tag} role prefix must be {expected_prefix!r}; "
+            f"got {role_prefix!r}")
+    expected_credential = ENV_PGPASSFILES[env_tag]
+    if credential_file != expected_credential:
+        raise CmdContractError(
+            f"{env_tag} credential file must be "
+            f"{expected_credential!r}; got {credential_file!r}")
+    if env_tag == "formal":
+        if run_scope is not None:
+            raise CmdContractError("formal binding requires run_scope=None")
+    elif not isinstance(run_scope, str) or not run_scope.strip():
+        raise CmdContractError("iso binding requires a nonblank run_scope")
+
+
 def _check_dbname(dbname: str) -> str:
     return check_deploy_target(dbname, "iso")
 
@@ -738,15 +767,20 @@ def deploy(dbname: str, env_tag: str = "iso") -> DeployResult:
                     IDENTITY_TABLES):
                 cur.execute(statement)
         conn.commit()
-        binding = derive_binding(conn, env_tag=env_tag)
+        binding = derive_binding(
+            conn, env_tag=env_tag,
+            run_scope=None if env_tag == "formal" else DELIVERY_RUN_SCOPE,
+            role_prefix=ENV_ROLE_PREFIXES[env_tag],
+            credential_file=ENV_PGPASSFILES[env_tag])
     finally:
         conn.close()
     return DeployResult(dbname=dbname, created_database=created_database,
                         created_roles=tuple(created_roles), binding=binding)
 
 
-def derive_binding(conn, run_scope: str = DELIVERY_RUN_SCOPE,
-                   env_tag: str = "iso") -> EnvironmentBinding:
+def derive_binding(conn, *, run_scope: str | None, env_tag: str,
+                   role_prefix: str,
+                   credential_file: str) -> EnvironmentBinding:
     """SS9.2.1 derivation from the real connection: system identifier
     and database OID from the live cluster, schema identity from the
     cmd_core namespace OID."""
@@ -756,12 +790,17 @@ def derive_binding(conn, run_scope: str = DELIVERY_RUN_SCOPE,
         cur.execute(
             "SELECT oid FROM pg_database WHERE datname = current_database()")
         database_oid = int(cur.fetchone()[0])
+        cur.execute("SELECT current_database()")
+        dbname = str(cur.fetchone()[0])
         cur.execute("SELECT oid FROM pg_namespace WHERE nspname = 'cmd_core'")
         row = cur.fetchone()
         if row is None:
             raise CmdContractError("cmd_core schema missing; deploy first")
         namespace_oid = int(row[0])
-    if _check_env_tag(env_tag) == "formal":
+    validate_environment_binding_inputs(
+        env_tag=env_tag, dbname=dbname, role_prefix=role_prefix,
+        credential_file=credential_file, run_scope=run_scope)
+    if env_tag == "formal":
         return EnvironmentBinding.derive(
             system_identifier, database_oid, namespace_oid, "cmd_core",
             "FORMAL", None)

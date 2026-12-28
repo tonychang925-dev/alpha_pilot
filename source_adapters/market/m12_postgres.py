@@ -818,6 +818,17 @@ def stage5b_seed_audit_schema(schema: str) -> bool:
             or _STAGE5B_PROBE_SCHEMA.match(schema) is not None)
 
 
+def stage1_add_column_migrations(schema: str) -> tuple[str, ...]:
+    """Explicit additive migrations for a pre-existing snapshot table."""
+    if not _IDENTIFIER.match(schema) or len(schema) > 63:
+        raise ValueError(f"invalid schema identifier: {schema!r}")
+    snapshots = f'"{schema}"."m12_formal_history_snapshots"'
+    return (
+        f"ALTER TABLE {snapshots} "
+        "ADD COLUMN IF NOT EXISTS content_digest text",
+    )
+
+
 class PostgresM12Repository:
     """Writable M12 repository on the independent AlphaPilot PG instance.
 
@@ -1071,6 +1082,12 @@ class PostgresM12Repository:
                   (snapshots, "m12_formal_history_snapshots_immutable")]
         if stage1:
             statements += [
+                # CREATE TABLE IF NOT EXISTS never upgrades the pre-existing
+                # PUBLIC_SHAPE table.  Stage-5b formal seed reads and inserts
+                # content_digest, so promote that column explicitly before
+                # the loader is allowed to target public.  Additive and
+                # idempotent; no mock table or compatibility fallback.
+                *stage1_add_column_migrations(self._schema),
                 f"""CREATE TABLE IF NOT EXISTS {directory_audit} (
                     run_id text PRIMARY KEY CHECK (btrim(run_id) <> ''),
                     correlation_id text NOT NULL CHECK (btrim(correlation_id) <> ''),

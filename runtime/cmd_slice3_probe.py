@@ -133,7 +133,10 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
         # built against this binding from an empty table.
         admin = _admin(dbname)
         try:
-            binding = identity.derive_binding(admin, run_scope=run_scope)
+            binding = identity.derive_binding(
+                admin, run_scope=run_scope, env_tag="iso",
+                role_prefix=identity.ENV_ROLE_PREFIXES["iso"],
+                credential_file=identity.ENV_PGPASSFILES["iso"])
         finally:
             admin.close()
 

@@ -29,7 +29,7 @@ from engines.support_engine.rs05_stage5b_seed import (
     stage5b_seed_verifiers, validate_seed_row, validate_seed_row_shape,
 )
 from runtime.e2e_stage5b_seed import (
-    SeedBlocked, load_seed_package, seed_reader_context,
+    M12_CONNECT_PARAMS, SeedBlocked, load_seed_package, seed_reader_context,
     seed_reader_principal,
 )
 from engines.theme_engine import m11_strong_stock
@@ -171,7 +171,10 @@ class Stage5bSeedTest(unittest.TestCase):
 
     def test_formal_load_gate_refuses_before_store(self):
         with self.assertRaisesRegex(SeedBlocked, "confirmed_digest_ref must equal"):
-            load_seed_package({}, schema=ISOLATED_SCHEMA, formal=True)
+            load_seed_package(
+                {}, schema=ISOLATED_SCHEMA, formal=True,
+                connect_params={**M12_CONNECT_PARAMS,
+                                "dbname": "alphapilot_cmd_iso_seed_unit"})
         with self.assertRaises(SeedBlocked):
             load_seed_package({}, schema="public", formal=False)
         with self.assertRaises(SeedBlocked):

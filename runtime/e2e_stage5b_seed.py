@@ -60,6 +60,8 @@ SEED_COMMIT = "7abb0da958b1698d1e6ecf3af5e5f4e3c6ee200c"
 SOURCE_DSN = "dbname=stock_data_test host=127.0.0.1 port=5432"
 M12_CONNECT_PARAMS = {"host": "127.0.0.1", "port": 5434,
                       "dbname": "alphapilot_m12", "user": "alphapilot"}
+FORMAL_SEED_DATABASE = "alphapilot_m12"
+ISO_SEED_DATABASE_PREFIX = "alphapilot_cmd_iso_"
 _P = "project-control/pan-hou-fu-pan/scripts/"
 # (path, bytes); SHA-256 pins live in SOURCE_SHA256.
 SEED_FILES = {
@@ -85,6 +87,36 @@ class SeedLoadResult:
     formal: bool
     reused: bool
     digests: dict[str, str]
+
+
+def validate_seed_target(*, schema: str, formal: bool,
+                         connect_params: Mapping[str, Any]) -> str:
+    """Bind a seed environment to one database namespace.
+
+    ``public`` is the formal package and can exist only in
+    ``alphapilot_m12``.  Every isolated/probe package must use a
+    dedicated ``alphapilot_cmd_iso_*`` database; an isolated schema
+    inside the formal database is deliberately not accepted.
+    """
+    dbname = connect_params.get("dbname")
+    if not isinstance(dbname, str) or not _IDENTIFIER.fullmatch(dbname):
+        raise SeedBlocked("seed target requires an explicit valid dbname")
+    if formal:
+        if schema not in SEED_SCHEMA_WHITELIST:
+            raise SeedBlocked("formal seed load only into a whitelist schema")
+        if schema == "public":
+            if dbname != FORMAL_SEED_DATABASE:
+                raise SeedBlocked(
+                    "formal public seed is bound to alphapilot_m12")
+        elif not dbname.startswith(ISO_SEED_DATABASE_PREFIX):
+            raise SeedBlocked(
+                "isolated seed is bound to an alphapilot_cmd_iso_* database")
+    else:
+        if dbname == FORMAL_SEED_DATABASE \
+                or not dbname.startswith(ISO_SEED_DATABASE_PREFIX):
+            raise SeedBlocked(
+                "temporary seed is bound to an alphapilot_cmd_iso_* database")
+    return dbname
 
 
 def seed_reader_principal(module: str) -> VerifiedCallerPrincipal:
@@ -565,9 +597,9 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
 
     if not _IDENTIFIER.fullmatch(schema):
         raise SeedBlocked(f"invalid schema {schema!r}")
+    expected_dbname = validate_seed_target(
+        schema=schema, formal=formal, connect_params=connect_params)
     if formal:
-        if schema not in SEED_SCHEMA_WHITELIST:
-            raise SeedBlocked("formal seed load only into a whitelist schema")
         if set(APPROVED_DIGESTS) != set(SEED_DOMAIN_ORDER) \
                 or CONFIRMED_DIGEST_REF is None:
             raise SeedBlocked("six digests not Mira-confirmed; formal load refused")
@@ -599,6 +631,12 @@ def load_seed_package(package: Mapping[str, SeedSnapshot], *, schema: str,
         **connect_params)
     try:
         with connection.cursor() as cursor:
+            cursor.execute("SELECT current_database()")
+            live_dbname = str(cursor.fetchone()[0])
+            if live_dbname != expected_dbname:
+                raise SeedBlocked(
+                    f"seed connection database mismatch: expected "
+                    f"{expected_dbname!r}, got {live_dbname!r}")
             cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
                            (f"{schema}:{PACKAGE_ID}",))
             existing = {}

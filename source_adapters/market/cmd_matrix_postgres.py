@@ -1516,6 +1516,16 @@ def _grants_sql(env_tag: str = "iso") -> list:
     return statements
 
 
+def iso_policy_drop_sql(env_tag: str) -> tuple[str, ...]:
+    """Return fixture policy cleanup only for the isolated form."""
+    identity._check_env_tag(env_tag)
+    if env_tag != "iso":
+        return ()
+    return tuple(
+        f"DROP POLICY IF EXISTS {name} ON cmd_iso.{ISO_FIXTURE_TABLE}"
+        for name in _ISO_POLICY_TABLE)
+
+
 def deploy_matrix(dbname: str, env_tag: str = "iso") -> dict:
     """Idempotently deploy the merged-A tables, policies and grants
     into a whitelist target database (iso: alphapilot_cmd_iso_*;
@@ -1560,10 +1570,8 @@ def deploy_matrix(dbname: str, env_tag: str = "iso") -> dict:
             for name, table in _POLICY_TABLE.items():
                 cur.execute(
                     f"DROP POLICY IF EXISTS {name} ON cmd_core.{table}")
-            for name in _ISO_POLICY_TABLE:
-                cur.execute(
-                    f"DROP POLICY IF EXISTS {name} "
-                    f"ON cmd_iso.{ISO_FIXTURE_TABLE}")
+            for statement in iso_policy_drop_sql(env_tag):
+                cur.execute(statement)
             for statement in _EXPLICIT_POLICIES_SQL \
                     + _TEMPLATE_POLICIES_SQL:
                 cur.execute(statement)
@@ -1619,8 +1627,22 @@ class MatrixFixtures:
 
     KIND_OF = KIND_OF_PID
 
-    def __init__(self, dbname: str, binding):
+    def __init__(self, dbname: str, binding, env_tag: str = "iso"):
+        # Fixtures are executable evidence for the isolated chain only.
+        # Reject the complete object before it can open an admin or role
+        # connection; a formal database must never reach fixture/revoke
+        # paths even if a caller supplies a forged binding object.
+        if env_tag != "iso":
+            raise identity.CmdContractError(
+                "matrix fixtures are isolated-only; formal is forbidden")
+        identity.check_deploy_target(dbname, env_tag)
+        if (binding.environment_kind != "ISOLATED"
+                or not isinstance(binding.run_scope, str)
+                or not binding.run_scope.strip()):
+            raise identity.CmdContractError(
+                "matrix fixtures require an isolated binding with run_scope")
         self.dbname = dbname
+        self.env_tag = env_tag
         self.binding = binding
         self.env = binding.binding_digest
         self.rows: dict = {}
@@ -1628,7 +1650,7 @@ class MatrixFixtures:
     # -- plumbing ------------------------------------------------------
 
     def _ref(self, principal_id: str) -> str:
-        return identity.registration_id_for(principal_id)
+        return identity.registration_id_for(principal_id, self.env_tag)
 
     def _triple(self, principal_id: str, prefix: str) -> dict:
         return {
@@ -1653,7 +1675,8 @@ class MatrixFixtures:
                    schema: str = "cmd_core") -> None:
         cols = ", ".join(row)
         marks = ", ".join(["%s"] * len(row))
-        conn = identity.role_connection(self.dbname, principal_id)
+        conn = identity.role_connection(
+            self.dbname, principal_id, env_tag=self.env_tag)
         try:
             with conn.cursor() as cur:
                 cur.execute(
@@ -1892,7 +1915,8 @@ class MatrixFixtures:
             "audit_digest": _fixture_digest("mx:ca-0001"),
         }
         self.rows.setdefault("command_audit_ledger", audit)
-        conn = identity.role_connection(self.dbname, self.CE)
+        conn = identity.role_connection(
+            self.dbname, self.CE, env_tag=self.env_tag)
         try:
             with conn.cursor() as cur:
                 for table, row in (("command_ledger", pair),
@@ -1943,7 +1967,8 @@ class MatrixFixtures:
             admin.close()
         error_code = None
         try:
-            conn = identity.role_connection(self.dbname, self.CE)
+            conn = identity.role_connection(
+                self.dbname, self.CE, env_tag=self.env_tag)
             try:
                 with conn.cursor() as cur:
                     for table, row in (
