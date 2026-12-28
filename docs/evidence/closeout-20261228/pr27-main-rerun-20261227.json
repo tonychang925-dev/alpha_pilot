@@ -1,0 +1,44 @@
+{
+  "item": "PR #27 合并后新 main 切片4探针复跑确认销账",
+  "date": "2026-12-27",
+  "tony_ruling": "2026-12-27 12:53 PR #27 合并，合并后在新 main 复跑确认销账",
+  "pr27": {
+    "branch": "fix/julia-a04-binding-pointer-20261227（Julia 自有，已删本地与远端）",
+    "head": "13528f454d8da66c2702fd2c139d34d51fae96d9",
+    "merge_commit": "3953793887970c0ced7548847baa828034d9484b",
+    "merged_at": "2026-12-27T04:53:34Z",
+    "local_main": "3953793 ff 拉齐"
+  },
+  "rerun_on_new_main": {
+    "db": "alphapilot_cmd_iso_pr27main_20261227",
+    "probe": "runtime/cmd_slice4_probe.py，5434 隔离、真实角色零替身",
+    "ok": true,
+    "steps": "58/58 PASS",
+    "steps_fail": [],
+    "seg4": "a04 双路径、negatives、a11 样本、a12 fail-closed、证据件核对全过",
+    "public_six_before": {
+      "m12_assets": 0,
+      "m12_audit_records": 0,
+      "m12_formal_history_snapshots": 0,
+      "identity_tables_in_public": 0,
+      "extra_tables_in_public": 0,
+      "cmd_schemas_in_formal": 0
+    },
+    "public_six_after": {
+      "m12_assets": 0,
+      "m12_audit_records": 0,
+      "m12_formal_history_snapshots": 0,
+      "identity_tables_in_public": 0,
+      "extra_tables_in_public": 0,
+      "cmd_schemas_in_formal": 0
+    },
+    "binding_constant": "A04-RUN-BOUND-20261203-20261227"
+  },
+  "pending": {
+    "slice4_probe_unfinished": "已销账：新 main 58/58 全程通过",
+    "wr_no_modify_research": "正式结果不存在，首单后复测，未核",
+    "g8_residual": "m12_postgres.py 两处 schema 默认值仍 public，待 Tony 裁定"
+  },
+  "red_lines": "UB-09/18/15 恒 BLOCKED，未冻结未首单，不记正式 PASS，正式判定待 Mira 核验与独立复核",
+  "raw_file": "pr27-main-rerun-raw.json"
+}
