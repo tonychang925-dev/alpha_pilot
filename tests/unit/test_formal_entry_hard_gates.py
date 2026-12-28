@@ -17,6 +17,7 @@ from engines.support_engine.rs05_stage5b_seed import (
     ISOLATED_SCHEMA,
     validate_seed_backup_readback,
 )
+from runtime import e2e_stage5b, e2e_stage5b_seed_probe
 from runtime.e2e_stage5b_seed import (
     M12_CONNECT_PARAMS,
     SeedBlocked,
@@ -80,13 +81,30 @@ class FormalEntryHardGatesTest(unittest.TestCase):
             matrix.MatrixFixtures("alphapilot_cmd_iso_gate", formal,
                                   env_tag="iso")
 
-    def test_public_snapshot_has_explicit_idempotent_column_migration(self):
+    def test_stage1_has_complete_explicit_idempotent_column_migrations(self):
         migrations = stage1_add_column_migrations("public")
-        self.assertEqual(1, len(migrations))
-        self.assertIn('ALTER TABLE "public"."m12_formal_history_snapshots"',
-                      migrations[0])
-        self.assertIn("ADD COLUMN IF NOT EXISTS content_digest text",
-                      migrations[0])
+        self.assertEqual(2, len(migrations))
+        self.assertEqual(
+            'ALTER TABLE "public"."m12_assets" ADD COLUMN IF NOT EXISTS '
+            "target_scope_key text NOT NULL "
+            "CHECK (btrim(target_scope_key) <> '')",
+            migrations[0])
+        self.assertEqual(
+            'ALTER TABLE "public"."m12_formal_history_snapshots" '
+            "ADD COLUMN IF NOT EXISTS content_digest text",
+            migrations[1])
+
+    def test_isolated_runners_reject_formal_db_before_connection(self):
+        self.assertTrue(e2e_stage5b.STAGE5B_RUNNER_CONNECT_PARAMS[
+            "dbname"].startswith("alphapilot_cmd_iso_"))
+        self.assertTrue(e2e_stage5b_seed_probe.SEED_PROBE_CONNECT_PARAMS[
+            "dbname"].startswith("alphapilot_cmd_iso_"))
+        unreachable_formal = {**M12_CONNECT_PARAMS, "port": 0}
+        with self.assertRaises(SeedBlocked):
+            e2e_stage5b.run_double(connect_params=unreachable_formal)
+        with self.assertRaises(SeedBlocked):
+            e2e_stage5b_seed_probe.run_probe(
+                connect_params=unreachable_formal)
 
     def test_seed_package_is_bound_to_database_environment(self):
         formal = dict(M12_CONNECT_PARAMS)

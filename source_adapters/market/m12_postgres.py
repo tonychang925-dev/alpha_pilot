@@ -853,11 +853,15 @@ def stage5b_seed_audit_schema(schema: str) -> bool:
 
 
 def stage1_add_column_migrations(schema: str) -> tuple[str, ...]:
-    """Explicit additive migrations for a pre-existing snapshot table."""
+    """Explicit additive migrations for pre-existing public-shape tables."""
     if not _IDENTIFIER.match(schema) or len(schema) > 63:
         raise ValueError(f"invalid schema identifier: {schema!r}")
     snapshots = f'"{schema}"."m12_formal_history_snapshots"'
+    assets = f'"{schema}"."m12_assets"'
     return (
+        f"ALTER TABLE {assets} ADD COLUMN IF NOT EXISTS "
+        "target_scope_key text NOT NULL "
+        "CHECK (btrim(target_scope_key) <> '')",
         f"ALTER TABLE {snapshots} "
         "ADD COLUMN IF NOT EXISTS content_digest text",
     )
@@ -1122,10 +1126,10 @@ class PostgresM12Repository:
         if stage1:
             statements += [
                 # CREATE TABLE IF NOT EXISTS never upgrades the pre-existing
-                # PUBLIC_SHAPE table.  Stage-5b formal seed reads and inserts
-                # content_digest, so promote that column explicitly before
-                # the loader is allowed to target public.  Additive and
-                # idempotent; no mock table or compatibility fallback.
+                # PUBLIC_SHAPE tables.  Stage-1 asset reads/writes require
+                # target_scope_key and stage-5b formal seed reads/inserts
+                # require content_digest, so promote both explicitly.
+                # Additive and idempotent; no compatibility fallback.
                 *stage1_add_column_migrations(self._schema),
                 f"""CREATE TABLE IF NOT EXISTS {directory_audit} (
                     run_id text PRIMARY KEY CHECK (btrim(run_id) <> ''),

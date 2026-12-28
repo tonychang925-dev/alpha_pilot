@@ -16,7 +16,8 @@ from core.contracts import m11 as C11
 from core.contracts.m05 import SaveStatus
 from engines.support_engine.m12_collaboration import M12Service
 from engines.support_engine.rs05_stage5b_seed import (
-    APPROVED_DIGESTS, CONFIRMED_DIGEST_REF, ISOLATED_SCHEMA, SEED_DOMAIN_ORDER)
+    APPROVED_DIGESTS, CONFIRMED_DIGEST_REF, ISOLATED_SCHEMA,
+    SEED_DOMAIN_ORDER, validate_seed_package_shape)
 from engines.theme_engine.m09_mainline_cycle import (
     run_fade_r1_structural, run_fade_r2_sentiment, run_single_mainline_cycle)
 from engines.theme_engine.m10_role_research import run_pre_cycle_role_facts
@@ -28,7 +29,10 @@ from runtime.e2e_stage5b_adapters import (
     CUTOFF_AT, FADE_VERSION, M09Ports, M10Ports, M11Ports, POOL_VERSION,
     ROLE_VERSION, SCOPE_VERSION, Stage5bBlocked, Stage5bState, TRADE_DATE,
     approved_board_code_table, m03_channel, m11_bindings, obtain_seed)
-from runtime.e2e_stage5b_seed import M12_CONNECT_PARAMS, build_seed_package, load_seed_package
+from runtime.e2e_stage5b_seed import (
+    M12_CONNECT_PARAMS, build_seed_package, load_seed_package,
+    validate_seed_target,
+)
 from runtime.e2e_stage5b_supply import (
     M03_WINDOW_START, PURPOSE, build_stage5b_m02_save_request,
     compute_stage5b_m03, m02_supply_summary, read_stage5b_stock_supply,
@@ -39,16 +43,23 @@ NOT_RUN = ("M09 E2_CROSS_COMPARISON", "M09 E5_PERSISTENCE",
            "M10 E2_POST_CYCLE_ROLE_STUDY", "M11 E2_INDEPENDENT_TWO_BOARD_OBSERVATION",
            "M02 EQUITY_DAILY_ANCHOR (D7)", "CMD", "FORMAL_HISTORY", "PUBLISH",
            "MERGE", "FREEZE", "OTHER_DATES", "DF06B_NO_SUPPLY")
+STAGE5B_RUNNER_CONNECT_PARAMS = {
+    **M12_CONNECT_PARAMS,
+    "dbname": "alphapilot_cmd_iso_stage5b",
+}
 
 
-def _connect():
+def _connect(connect_params):
     import psycopg2
     os.environ.setdefault("PGPASSFILE", DEFAULT_PGPASSFILE)
-    return psycopg2.connect(options="-c statement_timeout=60000 -c timezone=UTC", **M12_CONNECT_PARAMS)
+    return psycopg2.connect(
+        options="-c statement_timeout=60000 -c timezone=UTC",
+        **connect_params)
 
 
-def database_state(schema: str = ISOLATED_SCHEMA) -> dict[str, Any]:
-    connection = _connect()
+def database_state(schema: str = ISOLATED_SCHEMA, *,
+                   connect_params=STAGE5B_RUNNER_CONNECT_PARAMS) -> dict[str, Any]:
+    connection = _connect(connect_params)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
@@ -231,33 +242,44 @@ def run_once(*, service, m01, run_id: str, correlation_id: str, m03_computation,
     return result
 
 
-def run_double(*, schema: str = ISOLATED_SCHEMA) -> dict[str, Any]:
+def run_double(*, schema: str = ISOLATED_SCHEMA,
+               connect_params=STAGE5B_RUNNER_CONNECT_PARAMS) -> dict[str, Any]:
     """D8 same-process adjacent runs; M03 computed once, drift stops."""
     if schema != ISOLATED_SCHEMA:
         raise Stage5bBlocked("formal double run only in isolated schema")
-    service = M12Service(bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
-                                       pgpassfile=DEFAULT_PGPASSFILE, **M12_CONNECT_PARAMS))
+    validate_seed_target(
+        schema=schema, formal=True, connect_params=connect_params)
     package = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
+    violation = validate_seed_package_shape(
+        package, require_approved_digest=True)
+    if violation:
+        raise Stage5bBlocked(violation)
+    if CONFIRMED_DIGEST_REF is None:
+        raise Stage5bBlocked("seed digest confirmation reference is absent")
     digests = {d: package[d].row["content_digest"] for d in SEED_DOMAIN_ORDER}
     if digests != dict(APPROVED_DIGESTS):
         raise Stage5bBlocked(f"seed digest mismatch, not refreshed: {digests}")
+    service = M12Service(bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
+                                       pgpassfile=DEFAULT_PGPASSFILE,
+                                       **connect_params))
     loaded = load_seed_package(package, schema=schema, formal=True,
                                confirmed_digest_ref=CONFIRMED_DIGEST_REF,
+                               connect_params=connect_params,
                                pgpassfile=DEFAULT_PGPASSFILE)
     precheck_state = Stage5bState(service=service)
     seed_precheck = obtain_seed(precheck_state, run_id="stage5b-20261207-precheck",
                                 correlation_id="stage5b-20261207-precheck")
     m01 = stage5b_m01()
-    before = database_state(schema)
+    before = database_state(schema, connect_params=connect_params)
     m03 = compute_stage5b_m03(m01, window_start=M03_WINDOW_START)
     first = run_once(service=service, m01=m01, run_id="stage5b-20261207-run-1",
                      correlation_id="stage5b-20261207-run-1", m03_computation=m03)
-    middle = database_state(schema)
+    middle = database_state(schema, connect_params=connect_params)
     second = run_once(service=service, m01=m01, run_id="stage5b-20261207-run-2",
                       correlation_id="stage5b-20261207-run-2", m03_computation=m03,
                       expected_source_hashes=first["source_hashes"],
                       expected_m02_digest=first["m02"]["content_digest"])
-    after = database_state(schema)
+    after = database_state(schema, connect_params=connect_params)
     for r in (first, second):
         r.pop("_state", None)
     return {"seed_load_reused": loaded.reused, "seed_precheck": seed_precheck,

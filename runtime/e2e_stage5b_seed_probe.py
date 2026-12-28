@@ -37,8 +37,13 @@ from engines.support_engine.rs05_stage5b_seed import (
 )
 from runtime.e2e_stage5b_seed import (
     M12_CONNECT_PARAMS, SeedBlocked, build_seed_package, load_seed_package,
-    seed_reader_context,
+    seed_reader_context, validate_seed_target,
 )
+
+SEED_PROBE_CONNECT_PARAMS = {
+    **M12_CONNECT_PARAMS,
+    "dbname": "alphapilot_cmd_iso_stage5b_seed_probe",
+}
 
 STAGE5A_ASSET_IDENTITY = (
     "862ff5ee72683bba5e69d037235b48c8945662c7c988ad3e9b40e7dd9c400a9a")
@@ -49,17 +54,18 @@ _COLUMNS = ("snapshot_domain,snapshot_version,trade_date,cutoff_at,"
             "content_digest")
 
 
-def _connect():
+def _connect(connect_params):
     import psycopg2
     from source_adapters.market.m12_postgres import DEFAULT_PGPASSFILE
     os.environ.setdefault("PGPASSFILE", DEFAULT_PGPASSFILE)
     return psycopg2.connect(options="-c statement_timeout=30000 -c timezone=UTC",
-                            **M12_CONNECT_PARAMS)
+                            **connect_params)
 
 
-def _insert_rows(schema: str, rows, audit=None) -> None:
+def _insert_rows(schema: str, rows, audit=None, *,
+                 connect_params=SEED_PROBE_CONNECT_PARAMS) -> None:
     from source_adapters.market.m12_postgres import SEED_PACKAGE_AUDIT_TABLE
-    connection = _connect()
+    connection = _connect(connect_params)
     try:
         with connection.cursor() as cursor:
             for row in rows:
@@ -87,9 +93,10 @@ def _insert_rows(schema: str, rows, audit=None) -> None:
         connection.close()
 
 
-def _counts(schema: str) -> dict[str, int]:
+def _counts(schema: str, *,
+            connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, int]:
     from source_adapters.market.m12_postgres import SEED_PACKAGE_AUDIT_TABLE
-    connection = _connect()
+    connection = _connect(connect_params)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
@@ -104,10 +111,11 @@ def _counts(schema: str) -> dict[str, int]:
         connection.close()
 
 
-def _blocked_load(package, schema) -> str:
+def _blocked_load(package, schema, *, connect_params) -> str:
     from source_adapters.market.m12_postgres import DEFAULT_PGPASSFILE
     try:
         load_seed_package(package, schema=schema, formal=False,
+                          connect_params=connect_params,
                           pgpassfile=DEFAULT_PGPASSFILE)
     except SeedBlocked as exc:
         return str(exc)
@@ -227,8 +235,8 @@ def _tamper_cases(package) -> dict[str, str]:
     return out
 
 
-def _stage5a_identity_and_public() -> dict[str, Any]:
-    connection = _connect()
+def _stage5a_identity_and_public(*, connect_params) -> dict[str, Any]:
+    connection = _connect(connect_params)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION READ ONLY")
@@ -261,7 +269,7 @@ def _stage5a_identity_and_public() -> dict[str, Any]:
         connection.close()
 
 
-def run_probe() -> dict[str, Any]:
+def run_probe(*, connect_params=SEED_PROBE_CONNECT_PARAMS) -> dict[str, Any]:
     from engines.support_engine.m12_collaboration import (
         M12Service, _determine_snapshot_truth_configured)
     from source_adapters.market.m12_postgres import (
@@ -270,9 +278,15 @@ def run_probe() -> dict[str, Any]:
 
     base = f"e2e_stage5b_seed_test_{os.getpid()}_{int(time.time())}"
     schemas = {name: f"{base}_{name}" for name in ("a", "b", "c", "d")}
+    validate_seed_target(
+        schema=schemas["a"], formal=False, connect_params=connect_params)
     package = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
     again = build_seed_package(pgpassfile=DEFAULT_PGPASSFILE)
     digests = {d: package[d].row["content_digest"] for d in SEED_DOMAIN_ORDER}
+    package_shape_violation = validate_seed_package_shape(
+        package, require_approved_digest=False)
+    if package_shape_violation:
+        raise SeedBlocked(package_shape_violation)
     out: dict[str, Any] = {
         "schemas": schemas, "schemas_retained": True,
         "confirmed_digests": digests,
@@ -284,20 +298,21 @@ def run_probe() -> dict[str, Any]:
             and all(package[d].row["records"] == again[d].row["records"]
                     and package[d].audit_evidence == again[d].audit_evidence
                     for d in SEED_DOMAIN_ORDER)),
-        "package_shape_violation": validate_seed_package_shape(
-            package, require_approved_digest=False),
+        "package_shape_violation": package_shape_violation,
         "tamper": _tamper_cases(package),
     }
     repositories = {name: bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
                                         pgpassfile=DEFAULT_PGPASSFILE,
-                                        **M12_CONNECT_PARAMS)
+                                        **connect_params)
                     for name, schema in schemas.items()}
     first = load_seed_package(package, schema=schemas["a"], formal=False,
+                              connect_params=connect_params,
                               pgpassfile=DEFAULT_PGPASSFILE)
     second = load_seed_package(package, schema=schemas["a"], formal=False,
+                               connect_params=connect_params,
                                pgpassfile=DEFAULT_PGPASSFILE)
     out["load"] = {"first_reused": first.reused, "second_reused": second.reused,
-                   "counts": _counts(schemas["a"])}
+                   "counts": _counts(schemas["a"], connect_params=connect_params)}
     # JSONB readback: recompute every digest from stored row + audit.
     repository = repositories["a"]
     audit = repository.get_stage5b_seed_package_audit(package_id=PACKAGE_ID)
@@ -327,7 +342,7 @@ def run_probe() -> dict[str, Any]:
     # N01: existing seed-provenance row outside the closed set.
     outside = {**copy.deepcopy(package["FORMAL_FADE_CMD"].row),
                "snapshot_version": "rs05-unregistered-seed-v1"}
-    _insert_rows(schemas["a"], [outside])
+    _insert_rows(schemas["a"], [outside], connect_params=connect_params)
     out["service"] = {
         "N01_outside_set_st4": _envelope(service, _request(
             "M11", "FORMAL_FADE_CMD", version="rs05-unregistered-seed-v1")),
@@ -352,24 +367,32 @@ def run_probe() -> dict[str, Any]:
         "truth": _truth, "code": _code, "records": len(_records),
         "messages": [d.message for d in _diags]}
     # N02: seed identity missing in the partial schema (before its load).
-    _insert_rows(schemas["b"], [package["REGISTRY_LIVE_IDENTITY"].row])
+    _insert_rows(schemas["b"], [package["REGISTRY_LIVE_IDENTITY"].row],
+                 connect_params=connect_params)
     out["service"]["N02_missing"] = _envelope(
         M12Service(repositories["b"]), _request("M11", "LIVE_SCOPE"))
     # N30: partial / audit missing / same key different digest.
     _insert_rows(schemas["c"],
-                 [package[d].row for d in SEED_DOMAIN_ORDER])
+                 [package[d].row for d in SEED_DOMAIN_ORDER],
+                 connect_params=connect_params)
     tampered = [copy.deepcopy(package[d].row) for d in SEED_DOMAIN_ORDER]
     tampered[1]["content_digest"] = "0" * 64
     _insert_rows(schemas["d"], tampered,
-                 audit=package_audit_record(package, confirmed_digest_ref=None))
+                 audit=package_audit_record(package, confirmed_digest_ref=None),
+                 connect_params=connect_params)
     out["N30"] = {
-        "partial": _blocked_load(package, schemas["b"]),
-        "audit_missing": _blocked_load(package, schemas["c"]),
-        "different_digest": _blocked_load(package, schemas["d"]),
-        "counts_after": {n: _counts(schemas[n]) for n in ("b", "c", "d")}}
+        "partial": _blocked_load(package, schemas["b"],
+                                 connect_params=connect_params),
+        "audit_missing": _blocked_load(package, schemas["c"],
+                                       connect_params=connect_params),
+        "different_digest": _blocked_load(package, schemas["d"],
+                                           connect_params=connect_params),
+        "counts_after": {n: _counts(schemas[n], connect_params=connect_params)
+                         for n in ("b", "c", "d")}}
     # Formal gate: refused without the exact confirmation reference.
     try:
         load_seed_package(package, schema=ISOLATED_SCHEMA, formal=True,
+                          connect_params=connect_params,
                           pgpassfile=DEFAULT_PGPASSFILE)
         raise AssertionError("formal load was not refused")
     except SeedBlocked as exc:
@@ -382,7 +405,7 @@ def run_probe() -> dict[str, Any]:
                        "SET coverage_status='VERIFIED'"),
             ("delete", f'DELETE FROM "{schemas["a"]}"."{SEED_PACKAGE_AUDIT_TABLE}"'),
             ("truncate", f'TRUNCATE "{schemas["a"]}"."{SEED_PACKAGE_AUDIT_TABLE}"')):
-        connection = _connect()
+        connection = _connect(connect_params)
         try:
             with connection.cursor() as cursor:
                 cursor.execute(sql)
@@ -409,8 +432,10 @@ def run_probe() -> dict[str, Any]:
         "self_made_verified": service.verify_stage5b_seed_proof(
             proof, principal_id="M11", correlation_id="stage5b-seed-probe",
             target_trade_date=TARGET_DATE)}
-    out["invariants"] = _stage5a_identity_and_public()
-    out["counts_a_final"] = _counts(schemas["a"])
+    out["invariants"] = _stage5a_identity_and_public(
+        connect_params=connect_params)
+    out["counts_a_final"] = _counts(
+        schemas["a"], connect_params=connect_params)
     ok = (out["build_twice_identical"] and out["package_shape_violation"] is None
           and not first.reused and second.reused
           and all(out["jsonb_readback"]["digests_equal"].values())
