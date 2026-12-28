@@ -1,0 +1,182 @@
+{
+  "asset_counts": {
+    "after_experiment": {
+      "APPLICATION_WORKSHOP": 3,
+      "CORE_AUTHORITATIVE": 4651,
+      "REPORT": 1
+    },
+    "before_baseline": {
+      "APPLICATION_WORKSHOP": 3,
+      "CORE_AUTHORITATIVE": 4651,
+      "REPORT": 1
+    },
+    "before_experiment": {
+      "APPLICATION_WORKSHOP": 3,
+      "CORE_AUTHORITATIVE": 4651,
+      "REPORT": 1
+    }
+  },
+  "baseline": {
+    "assembly_status": "BLOCKED",
+    "digest": "671d348058f6c822f6c60ac1763f18a1ed84431ed7f02ea03dc14c9f3993ad79",
+    "digest_publish_eligibility": "WITHHELD",
+    "fresh_build": "stage4 CW 共享面 + requested_return_unit=RATIO 显式声明，新自然键落隔离 CW",
+    "idempotent_reused": true,
+    "params": {
+      "recipe_digest": "3bf9eb4a1032c1aa3dfce8b6f13816513b9553c351cbfa8c63eac62a3312dc28",
+      "requested_return_unit": "RATIO"
+    },
+    "ref": "m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-757483834d0cd64c891bc17c4defc0e6c883973204de57dc395ee34880a6cdc8",
+    "version": "r26-20261203-757483834d0cd64c891bc17c4defc0e6c883973204de57dc395ee34880a6cdc8"
+  },
+  "checks": [
+    {
+      "check": "public_six_zero_before",
+      "detail": "{'m12_assets': 0, 'm12_audit_records': 0, 'm12_formal_history_snapshots': 0, 'identity_tables_in_public': 0, 'extra_tables_in_public': 0, 'cmd_schemas_in_formal': 0}",
+      "ok": true
+    },
+    {
+      "check": "open_m14_03_frozen",
+      "detail": "whitelist only requested_return_unit {RATIO,PCT}",
+      "ok": true
+    },
+    {
+      "check": "stage4_cw_readback",
+      "detail": "ref=m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-d4d21ad0e5079b73a8d191d2fdd3d0e684d2744c7d4ce2bfa9b3e55b4d4632eb status=ArtifactStatus.COMPLETE",
+      "ok": true
+    },
+    {
+      "check": "baseline_fresh_build_saved",
+      "detail": "ref=m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-757483834d0cd64c891bc17c4defc0e6c883973204de57dc395ee34880a6cdc8 idempotent_reused=True assembly=BLOCKED eligibility=WITHHELD",
+      "ok": true
+    },
+    {
+      "check": "baseline_readback_params",
+      "detail": "params={'recipe_digest': '3bf9eb4a1032c1aa3dfce8b6f13816513b9553c351cbfa8c63eac62a3312dc28', 'requested_return_unit': 'RATIO'} diag=[]",
+      "ok": true
+    },
+    {
+      "check": "experiment_saved_isolated_cw",
+      "detail": "ref=m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-9a6c5257bbe3294152af0fc064ac8d8d6454a7af0fa1080583e45fe19a024c61 assembly=BLOCKED eligibility=WITHHELD errors=['M14_REUSED_PINNED_VALID', 'M14_REUSED_PINNED_UNKNOWN_OR_NE', 'M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE', 'M14_REUSED_PINNED_BLOCKED_AUDIT'] save_diags=[] save_diag_count=0",
+      "ok": true
+    },
+    {
+      "check": "binding_single_param_ratio_to_pct",
+      "detail": "binding=ParameterComparisonBindingRecord(baseline_plan_id='DEFAULT_POST_MARKET', baseline_plan_version='v0.1', baseline_pinned_result_set_ref='m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-757483834d0cd64c891bc17c4defc0e6c883973204de57dc395ee34880a6cdc8', baseline_verified_saved_digest='671d348058f6c822f6c60ac1763f18a1ed84431ed7f02ea03dc14c9f3993ad79', experiment_plan_id='A12_PARAM_COMPARE_EXP', experiment_plan_version='v0.1', single_varied_param_name='requested_return_unit', baseline_param_value='RATIO', experiment_param_value='PCT', shared_capability_versions_verified=True, shared_pinned_refs_exact_match_verified=True, zero_new_rw_execution_verified=True, core_and_baseline_unmutated_verified=True)",
+      "ok": true
+    },
+    {
+      "check": "experiment_digest_and_shared_manifest",
+      "detail": "manifest=1547 pinned=1538",
+      "ok": true
+    },
+    {
+      "check": "zero_new_rw",
+      "detail": "counts_before={'APPLICATION_WORKSHOP': 3, 'CORE_AUTHORITATIVE': 4651, 'REPORT': 1} counts_after={'APPLICATION_WORKSHOP': 3, 'CORE_AUTHORITATIVE': 4651, 'REPORT': 1} rw_delta=0 cw_delta=0 idempotent_reused=True",
+      "ok": true
+    },
+    {
+      "check": "experiment_readback",
+      "detail": "scope_tag=A12_PARAM_COMPARE_EXPERIMENT diag=[] resp_errors=['M14_REUSED_PINNED_VALID', 'M14_REUSED_PINNED_UNKNOWN_OR_NE', 'M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE', 'M14_REUSED_PINNED_BLOCKED_AUDIT']",
+      "ok": true
+    },
+    {
+      "check": "negative_diff_zero",
+      "detail": "status=BLOCKED errors=['M14_INVALID_A12_PARAM_SPEC']",
+      "ok": true
+    },
+    {
+      "check": "negative_diff_two",
+      "detail": "status=BLOCKED errors=['M14_INVALID_A12_PARAM_SPEC']",
+      "ok": true
+    },
+    {
+      "check": "negative_shared_omission",
+      "detail": "status=BLOCKED errors=['M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH']",
+      "ok": true
+    },
+    {
+      "check": "negative_rs05_anchor_version_mismatch",
+      "detail": "status=BLOCKED errors=['M14_A12_SHARED_REUSE_OR_VERSION_MISMATCH']",
+      "ok": true
+    },
+    {
+      "check": "negative_experiment_as_baseline",
+      "detail": "status=BLOCKED errors=['M14_A12_BASELINE_UNSAVED_OR_INVALID']",
+      "ok": true
+    },
+    {
+      "check": "negative_baseline_not_found",
+      "detail": "status=BLOCKED errors=['M14_A12_BASELINE_UNSAVED_OR_INVALID']",
+      "ok": true
+    },
+    {
+      "check": "negative_unfrozen_policy",
+      "detail": "status=BLOCKED errors=['M14_INVALID_A12_PARAM_SPEC']",
+      "ok": true
+    },
+    {
+      "check": "negative_value_outside_enum",
+      "detail": "status=BLOCKED errors=['M14_INVALID_A12_PARAM_SPEC']",
+      "ok": true
+    },
+    {
+      "check": "public_six_zero_after",
+      "detail": "{'m12_assets': 0, 'm12_audit_records': 0, 'm12_formal_history_snapshots': 0, 'identity_tables_in_public': 0, 'extra_tables_in_public': 0, 'cmd_schemas_in_formal': 0}",
+      "ok": true
+    }
+  ],
+  "disclosures": [
+    "基准 assembly_status=BLOCKED/WITHHELD 系 stage4 真实状态（M08 阻断）如实继承，实验同态；A12 判定对象为单参对比机制（差异/共享/零新RW/隔离落盘/绑定），不冒充业务完整。",
+    "未冻结整体、未首单；UB-09/18/15 恒 BLOCKED。"
+  ],
+  "experiment": {
+    "assembly_status": "BLOCKED",
+    "cw_save_status": "SAVED",
+    "digest": "4f9d392e1fcf44df0ecdda2adfda98719418b8e2d49ac229073713bb255c7dd3",
+    "idempotent_reused": true,
+    "m13_handoff_ready": false,
+    "params": {
+      "recipe_digest": "3bf9eb4a1032c1aa3dfce8b6f13816513b9553c351cbfa8c63eac62a3312dc28",
+      "requested_return_unit": "PCT"
+    },
+    "publish_eligibility": "WITHHELD",
+    "ref": "m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-9a6c5257bbe3294152af0fc064ac8d8d6454a7af0fa1080583e45fe19a024c61",
+    "version": "r26-20261203-9a6c5257bbe3294152af0fc064ac8d8d6454a7af0fa1080583e45fe19a024c61"
+  },
+  "formal_verdict": "EXECUTION_COMPLETE_PENDING_MIRA_AND_INDEPENDENT_REVIEW",
+  "frozen_by": "Tony 2026-12-28 09:20 主聊明文",
+  "ok": true,
+  "open_id": "OPEN-M14-03",
+  "probe": "runtime/a12_probe.py",
+  "public_counts_after": {
+    "cmd_schemas_in_formal": 0,
+    "extra_tables_in_public": 0,
+    "identity_tables_in_public": 0,
+    "m12_assets": 0,
+    "m12_audit_records": 0,
+    "m12_formal_history_snapshots": 0
+  },
+  "public_counts_before": {
+    "cmd_schemas_in_formal": 0,
+    "extra_tables_in_public": 0,
+    "identity_tables_in_public": 0,
+    "m12_assets": 0,
+    "m12_audit_records": 0,
+    "m12_formal_history_snapshots": 0
+  },
+  "schema": "e2e_20261203_internal",
+  "stage4_cw_ref": "m12:APPLICATION_WORKSHOP:M14:AP_R26_POST_MARKET_RESULT_SET:r26-20261203-d4d21ad0e5079b73a8d191d2fdd3d0e684d2744c7d4ce2bfa9b3e55b4d4632eb",
+  "ub_blocked": [
+    "UB-09",
+    "UB-18",
+    "UB-15"
+  ],
+  "whitelist": {
+    "enum": [
+      "RATIO",
+      "PCT"
+    ],
+    "param": "requested_return_unit"
+  }
+}

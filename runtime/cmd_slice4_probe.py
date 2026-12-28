@@ -3085,14 +3085,16 @@ def run_probe(dbname: str = DELIVERY_DB,
         a12_res["ok"] is True
         and a12_res["new_entry_invented"] is False
         and a12_res["self_selected_business_params"] is False
-        and a12_res["hard_gate_constants"]["OPEN_M14_03_A12_WHITELIST_FROZEN"] is False
+        and a12_res["hard_gate_constants"]["OPEN_M14_03_A12_WHITELIST_FROZEN"] is True
+        and a12_res["case_approved_frozen_whitelist"]["pp_gate_passed_baseline_read_failed"] is True
         and a12_res["case_default_unfrozen_policy"]["fail_closed_ok"] is True
         and a12_res["case_adversarial_self_claimed_frozen_dto"]["fail_closed_ok"] is True
         and a12_res["formal_a12_verdict"] == "NOT_RUN",
-        "A12 existing M14WorkshopAssemblyService entry fail-closed verified "
-        "(OPEN-M14-03 unfrozen & adversarial self-claimed frozen both BLOCKED "
-        "M14_INVALID_A12_PARAM_SPEC, zero port calls, zero side effects; "
-        "formal A12=NOT_RUN)",
+        "A12 M14WorkshopAssemblyService entry verified after OPEN-M14-03 "
+        "freeze 2026-12-28 (unfrozen & adversarial self-claimed policies "
+        "BLOCKED M14_INVALID_A12_PARAM_SPEC; approved requested_return_unit "
+        "whitelist passes PP then None ports fail closed at baseline read; "
+        "formal A12 verdict from runtime/a12_probe.py, prep formal=NOT_RUN)",
     )
 
     ev_a04 = _json.loads(

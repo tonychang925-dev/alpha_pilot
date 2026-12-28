@@ -1706,13 +1706,36 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
     check("artifact_status", req.artifact_status, p.assembly_status)
     check("digest_publish_eligibility", req.digest_publish_eligibility,
           p.digest_publish_eligibility)
-    # plan 三方：请求、context、payload 全等登记 plan（Tony 裁定字面）。
-    check("plan_id", (req.plan_id, p.plan_id), (R.PLAN_ID, R.PLAN_ID))
-    check("plan_version", (req.plan_version, p.plan_version),
-          (R.PLAN_VERSION, R.PLAN_VERSION))
-    check("scope_tag", req.scope_tag, R.SCOPE_TAG.value)
-    check("filter_rationale_refs", req.filter_rationale_refs,
-          R.FILTER_RATIONALE_REFS)
+    # A12-REG-01（OPEN-M14-03 冻结 2026-12-28）：CW 校验器双封闭形。
+    # DEFAULT 形与 stage4 原核逐字不变，仅 recipe_parameters 另许
+    # A12 基准声明形 {recipe_digest, requested_return_unit=RATIO}；
+    # A12 形（recipe_kind=A12_PARAM_COMPARE）独立核 plan/scope/绑定/
+    # 白名单参数，共享 manifest/pinned/audit/gaps/锚/证据全核不变。
+    from core.contracts.m14 import M14ScopeTag as _ScopeTag
+    from core.contracts.m14 import RecipeKind as _RecipeKind
+    is_a12 = p.recipe_kind is _RecipeKind.A12_PARAM_COMPARE
+    params = dict(p.recipe_parameters) \
+        if isinstance(p.recipe_parameters, _Mapping) else {}
+    is_a12_baseline = (not is_a12
+                       and params.get("requested_return_unit") == "RATIO")
+    if is_a12:
+        check("plan_id", req.plan_id, p.plan_id)
+        check("plan_version", req.plan_version, p.plan_version)
+        check("scope_tag", req.scope_tag,
+              _ScopeTag.A12_PARAM_COMPARE_EXPERIMENT.value)
+        check("filter_rationale_refs", req.filter_rationale_refs,
+              p.filter_rationale_refs)
+        if is_blank(p.plan_id) or is_blank(p.plan_version) \
+                or p.plan_id == R.PLAN_ID:
+            out.append(("plan_id", "A12 实验 plan 必须非空且异于基准 plan"))
+    else:
+        # plan 三方：请求、context、payload 全等登记 plan（Tony 裁定字面）。
+        check("plan_id", (req.plan_id, p.plan_id), (R.PLAN_ID, R.PLAN_ID))
+        check("plan_version", (req.plan_version, p.plan_version),
+              (R.PLAN_VERSION, R.PLAN_VERSION))
+        check("scope_tag", req.scope_tag, R.SCOPE_TAG.value)
+        check("filter_rationale_refs", req.filter_rationale_refs,
+              R.FILTER_RATIONALE_REFS)
     check("scope_version", req.scope_version, None)
     check("parent_version_ref", req.parent_version_ref, None)
     check("parameter_version", req.parameter_version, None)
@@ -1725,23 +1748,81 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
         out.append(("extensions", "CW 请求 WR 扩展必须恒空"))
     if type(p.trade_date) is not date or not is_aware(p.cutoff_at):
         out.append(("cutoff_at", "payload trade_date/cutoff_at 形不符"))
-    _s4_context_problems(out, req, principal=R.M14_M12_PRINCIPAL,
-                         trade_date=p.trade_date, cutoff_at=p.cutoff_at,
-                         plan_id=R.PLAN_ID, plan_version=R.PLAN_VERSION)
+    if is_a12 or is_a12_baseline:
+        # A12/基准形主体：不认登记主体逐字相等，改核封闭配给面——
+        # M14 工坊主体、CW 写口、M14 生产者与 CW kind、双类读权、
+        # allowed_plan_ids 覆盖 payload plan（A12 另覆盖基准 plan）。
+        ctx = req.context
+        pr = ctx.verified_caller_principal
+        binding0 = p.a12_comparison_binding
+        need_plans = {p.plan_id} | (
+            {binding0.baseline_plan_id} if is_a12 and binding0 else set())
+        if pr is None or pr.principal_id != "M14" \
+                or pr.caller_kind is not CallerKind.APP_WORKSHOP_RUNNER \
+                or pr.execution_mode_bound is not ctx.execution_mode \
+                or set(pr.allowed_write_ports) != {WritePortKind.CW} \
+                or set(pr.allowed_producer_modules) != {"M14"} \
+                or dict(pr.allowed_artifact_kinds_by_module) != {
+                    "M14": frozenset({R.CW_ARTIFACT_KIND})} \
+                or not {AssetCategory.CORE_AUTHORITATIVE,
+                        AssetCategory.APPLICATION_WORKSHOP} \
+                <= set(pr.allowed_read_asset_categories) \
+                or not need_plans <= set(pr.allowed_plan_ids):
+            out.append(("context.verified_caller_principal",
+                        "A12/基准形主体配给面不符封闭集"))
+        check("context.caller_id", ctx.caller_id, "M14")
+        check("context.trade_date", ctx.trade_date, p.trade_date)
+        check("context.cutoff_at", ctx.cutoff_at, p.cutoff_at)
+        check("context.read_semantics", ctx.read_semantics, "CURRENT_READ")
+        check("context.plan_id", ctx.plan_id, p.plan_id)
+        check("context.plan_version", ctx.plan_version, p.plan_version)
+        if is_blank(ctx.run_id) or is_blank(ctx.correlation_id) \
+                or is_blank(ctx.purpose):
+            out.append(("context", "run_id/correlation_id/purpose 不得为空"))
+    else:
+        _s4_context_problems(out, req, principal=R.M14_M12_PRINCIPAL,
+                             trade_date=p.trade_date, cutoff_at=p.cutoff_at,
+                             plan_id=R.PLAN_ID, plan_version=R.PLAN_VERSION)
     check("payload.asset_category", p.asset_category,
           AssetCategory.APPLICATION_WORKSHOP)
     check("payload.authority_class", p.authority_class,
           AuthorityClass.WORKSHOP_APPLICATION_STUDY)
     check("read_semantics", p.read_semantics, "CURRENT_READ")
-    check("recipe_kind", p.recipe_kind, R.RECIPE_KIND)
-    check("payload.scope_tag", p.scope_tag, R.SCOPE_TAG)
+    if is_a12:
+        check("payload.scope_tag", p.scope_tag,
+              _ScopeTag.A12_PARAM_COMPARE_EXPERIMENT)
+    else:
+        check("recipe_kind", p.recipe_kind, R.RECIPE_KIND)
+        check("payload.scope_tag", p.scope_tag, R.SCOPE_TAG)
     check("parent_result_set_version_ref", p.parent_result_set_version_ref, None)
     check("capability_versions", p.capability_versions, R.CAPABILITY_VERSIONS)
-    check("payload.filter_rationale_refs", p.filter_rationale_refs,
-          R.FILTER_RATIONALE_REFS)
+    if not is_a12:
+        check("payload.filter_rationale_refs", p.filter_rationale_refs,
+              R.FILTER_RATIONALE_REFS)
     check("payload.digest_schema_version", p.digest_schema_version,
           R.CW_DIGEST_SCHEMA_VERSION)
-    check("a12_comparison_binding", p.a12_comparison_binding, None)
+    if is_a12:
+        b = p.a12_comparison_binding
+        if b is None \
+                or b.single_varied_param_name != "requested_return_unit" \
+                or {b.baseline_param_value, b.experiment_param_value} \
+                != {"RATIO", "PCT"} \
+                or b.experiment_param_value \
+                != params.get("requested_return_unit") \
+                or b.baseline_plan_id != R.PLAN_ID \
+                or b.baseline_plan_version != R.PLAN_VERSION \
+                or b.experiment_plan_id != p.plan_id \
+                or b.experiment_plan_version != p.plan_version \
+                or is_implicit_ref(b.baseline_pinned_result_set_ref) \
+                or not _s4_sha(b.baseline_verified_saved_digest) \
+                or not all((b.shared_capability_versions_verified,
+                            b.shared_pinned_refs_exact_match_verified,
+                            b.zero_new_rw_execution_verified,
+                            b.core_and_baseline_unmutated_verified)):
+            out.append(("a12_comparison_binding",
+                        "A12 绑定记录不符 OPEN-M14-03 封闭形"))
+    else:
+        check("a12_comparison_binding", p.a12_comparison_binding, None)
     if p.digest_publish_eligibility is PublishEligibility.NOT_PUBLISHED:
         out.append(("digest_publish_eligibility",
                     "保存前资格不得 NOT_PUBLISHED"))
@@ -1757,9 +1838,21 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
         out.append(("recipe_parameters", problem))
     if not isinstance(p.recipe_parameters, _Mapping):
         out.append(("recipe_parameters", "必须 Mapping"))
-    elif dict(p.recipe_parameters) != {"recipe_digest": R.RECIPE_DIGEST}:
+    elif is_a12:
+        if params != {"recipe_digest": R.RECIPE_DIGEST,
+                      "requested_return_unit":
+                      params.get("requested_return_unit")} \
+                or params.get("requested_return_unit") not in ("RATIO", "PCT"):
+            out.append(("recipe_parameters",
+                        "A12 只许 recipe_digest + requested_return_unit"
+                        "枚举 {RATIO,PCT}"))
+    elif dict(p.recipe_parameters) not in (
+            {"recipe_digest": R.RECIPE_DIGEST},
+            {"recipe_digest": R.RECIPE_DIGEST,
+             "requested_return_unit": "RATIO"}):
         out.append(("recipe_parameters",
-                    "本阶段只许 recipe_digest 一键且等于登记摘要"))
+                    "本阶段只许 recipe_digest 一键（A12 基准另许 "
+                    "requested_return_unit=RATIO 声明形）"))
     if not _s4_exact_tuple(req.limitations_and_open_disclosures, str):
         out.append(("limitations_and_open_disclosures", "必须 tuple[str]"))
     # 自然键由 payload 本身重算（audit 硬锚在前镜像内，7686719373 第 6 项）。
@@ -2041,7 +2134,10 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
         if key in true_edges:
             out.append(("handover_edges", f"真边重复 {key}"))
         true_edges[key] = e
-    if set(true_edges) != set(expected_edges):
+    if set(true_edges) != set(expected_edges) and not (
+            (is_a12 or is_a12_baseline) and not true_edges):
+        # A12-REG-03：A12 实验/基准形共享边为继承语义边，真边恒空
+        # （不冒充本次重核）；stage4 DEFAULT 原形真边全集不变。
         out.append(("handover_edges", "真边必须恰为 RS-05+已保存核心+硬锚"))
     for key, e in semantic.items():
         t = true_edges.get(key)
@@ -2095,8 +2191,12 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
            p.digest_publish_eligibility),
           (cell.assembly_status, cell.has_coexisting_not_evaluable,
            cell.digest_publish_eligibility))
+    expected_upstream = {*refs, h.pinned_version_ref, rs05_key}
+    if is_a12 and p.a12_comparison_binding is not None:
+        expected_upstream.add(
+            p.a12_comparison_binding.baseline_pinned_result_set_ref)
     check("upstream_pinned_refs", req.upstream_pinned_refs,
-          tuple(sorted({*refs, h.pinned_version_ref, rs05_key})))
+          tuple(sorted(expected_upstream)))
     evidence = {e.evidence_id: e for e in req.evidence_refs}
     asset_evidence = {r.pinned_version_ref: (r.upstream_content_digest,
                                              r.upstream_artifact_status.value)

@@ -204,6 +204,37 @@ def rec_record(status=AS.COMPLETE, role=DeclaredNodeRole.REQUIRED_IN_RECIPE,
     return AssemblyNodeExecutionRecord(**{**base, **kw})
 
 
+class A12InheritanceCounterexamples(unittest.TestCase):
+    """PR #29: inherited anchors and eligibility remain fail-closed."""
+
+    def test_a12_rs05_request_must_exactly_match_inherited_anchors(self):
+        baseline = rs_from_preimage(json.loads(GV_RAW[0]))
+        anchors = baseline.formal_history_anchors
+        exact = tuple(
+            (a.snapshot_domain, a.requested_snapshot_version)
+            for a in (anchors.full_market_live_anchor,
+                      *anchors.implicated_rs05_anchors))
+        mismatch = tuple(
+            (domain, version + "-mismatch" if index == 0 else version)
+            for index, (domain, version) in enumerate(exact))
+        self.assertTrue(a12_anchor_versions_match(exact, anchors))
+        self.assertFalse(a12_anchor_versions_match(mismatch, anchors))
+
+    def test_a12_unapproved_slot_list_cannot_inherit_complete_publishable(self):
+        baseline = rs_from_preimage(json.loads(GV_RAW[0]))
+        records = (rec_record(),)
+        approved = recipe(slot_criticality_list_approved=True)
+        unapproved = replace(approved, slot_criticality_list_approved=False)
+        approved_cell = classify_a12_inherited_result(
+            approved, baseline.formal_history_anchors, records)
+        unapproved_cell = classify_a12_inherited_result(
+            unapproved, baseline.formal_history_anchors, records)
+        self.assertIs(approved_cell.assembly_status, AS.COMPLETE)
+        self.assertIs(approved_cell.digest_publish_eligibility, PE.PUBLISHABLE)
+        self.assertIs(unapproved_cell.assembly_status, AS.BLOCKED)
+        self.assertIs(unapproved_cell.digest_publish_eligibility, PE.WITHHELD)
+
+
 class StateSpace(unittest.TestCase):
     def test_a1_99_cells(self):
         self.assertEqual(["MA1", "MA2", "MA3", "MA4"],
