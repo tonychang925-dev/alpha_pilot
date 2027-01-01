@@ -40,6 +40,13 @@ from runtime.e2e_stage4_adapters import (
     read_pinned_checked,
 )
 from apps.postmarket_recap.charts import OhlcBar
+from apps.postmarket_recap.rulings import (
+    DEFAULT_MAINLINE_RULINGS_PATH,
+    MainlineRulingRecord,
+    MainlineRulingsRegistry,
+    load_mainline_rulings,
+    select_active_ruling,
+)
 
 INDEX_DISPLAY_NAMES: Mapping[str, tuple[str, str]] = {
     "1:000001": ("000001", "上证指数"),
@@ -167,6 +174,7 @@ class M14RecapViewModel:
     themes_by_return: tuple[ThemeSummaryRow, ...]
     live_mainlines: tuple[LiveMainlineRow, ...]
     candidate_overview: CandidateOverview
+    active_mainline_ruling: MainlineRulingRecord | None = None
 
 
 def _compute_ma(bars: Sequence[OhlcBar], window: int) -> Decimal | None:
@@ -197,6 +205,8 @@ def build_view_model_from_assets(
     m08: MainlineAdjudicationBatchResult,
     rs05_live_records: Sequence[Mapping[str, Any]],
     index_kline_series: Mapping[str, Any] | None = None,
+    mainline_rulings: MainlineRulingsRegistry | None = None,
+    mainline_rulings_path: Path | None = None,
 ) -> M14RecapViewModel:
     """Pure transformation from M14 + pinned slot DTOs into customer ViewModel."""
     if type(result_set) is not PostMarketReviewResultSet:
@@ -259,8 +269,8 @@ def build_view_model_from_assets(
                             f"{bar_val} != M02 {m02_val}"
                         )
         elif has_t_day and None not in (t_open, t_high, t_low, t_close):
-            # Pure M14-only fallback when no multi-day series JSON is supplied:
-            # 1-bar T-day candlestick directly from M02 (zero synthetic bars).
+            # M02-only mode when no optional multi-day series JSON is supplied:
+            # render the exact T-day 1-bar OHLC from M02 (zero synthetic bars).
             bars_list.append(
                 OhlcBar(trade_date.isoformat(), t_open, t_high, t_low, t_close)
             )
@@ -421,6 +431,14 @@ def build_view_model_from_assets(
         adjudication_decision_count=len(m08.decisions),
     )
 
+    # 7. Versioned mainline rulings (kept strictly separate from RS-05 live records)
+    rulings_registry = (
+        mainline_rulings
+        if mainline_rulings is not None
+        else load_mainline_rulings(mainline_rulings_path or DEFAULT_MAINLINE_RULINGS_PATH)
+    )
+    active_ruling = select_active_ruling(rulings_registry, trade_date)
+
     return M14RecapViewModel(
         trade_date=trade_date,
         indices=tuple(index_rows),
@@ -430,6 +448,7 @@ def build_view_model_from_assets(
         themes_by_return=themes_by_return,
         live_mainlines=tuple(live_rows),
         candidate_overview=overview,
+        active_mainline_ruling=active_ruling,
     )
 
 
@@ -443,6 +462,7 @@ def load_view_model_from_m14(
     correlation_id: str,
     purpose: str,
     index_kline_series_path: Path | None = None,
+    mainline_rulings_path: Path = DEFAULT_MAINLINE_RULINGS_PATH,
 ) -> tuple[M14RecapViewModel, dict[str, Any]]:
     """Read M14 CW + its manifest pinned slots + RS-05 via M12Service only."""
     ctx = make_context(
@@ -523,6 +543,8 @@ def load_view_model_from_m14(
             raise Stage4Blocked(f"pinned index K-line series missing: {index_kline_series_path}")
         series_doc = json.loads(index_kline_series_path.read_text(encoding="utf-8"))
 
+    rulings_registry = load_mainline_rulings(mainline_rulings_path)
+
     vm = build_view_model_from_assets(
         result_set=rs,
         m02=m02_payload,
@@ -531,12 +553,24 @@ def load_view_model_from_m14(
         m08=m08_payload,
         rs05_live_records=rs05_env.records,
         index_kline_series=series_doc,
+        mainline_rulings=rulings_registry,
     )
+    active_ruling = vm.active_mainline_ruling
     provenance = {
         "cw_ref": cw_ref,
         "cw_digest": cw_read.descriptor.content_digest,
         "m07_consumed_count": len(m07_by_scope),
         "rs05_snapshot_version": rs05_proj.requested_snapshot_version,
         "index_kline_series_used": series_doc is not None,
+        "mainline_rulings_path": str(rulings_registry.source_path) if rulings_registry.source_path else None,
+        "mainline_rulings_sha256": rulings_registry.content_sha256,
+        "active_mainline_ruling_id": active_ruling.ruling_id if active_ruling else None,
+        "active_mainline_ruling_effective_date": (
+            active_ruling.effective_date.isoformat() if active_ruling else None
+        ),
+        "active_mainline_ruling_source": active_ruling.source if active_ruling else None,
+        "active_mainline_live_recorded": (
+            active_ruling.mainline_live_recorded if active_ruling else None
+        ),
     }
     return vm, provenance

@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 
 from apps.postmarket_recap.consumer import load_view_model_from_m14
 from apps.postmarket_recap.renderer import render_client_recap_html
+from apps.postmarket_recap.rulings import DEFAULT_MAINLINE_RULINGS_PATH
 from engines.support_engine.m12_collaboration import M12Service
 from runtime.e2e_stage1 import M12_CONNECT_PARAMS
 from runtime.e2e_stage4 import CUTOFF_AT, TRADE_DATE, run_stage4
@@ -50,6 +51,7 @@ def run_postmarket_recap(
     pgpassfile: str | None = DEFAULT_PGPASSFILE,
     top_n_themes: int = 15,
     extra_redaction_terms: Sequence[str] = (),
+    mainline_rulings_path: Path = DEFAULT_MAINLINE_RULINGS_PATH,
 ) -> dict[str, Any]:
     """Run M14 assembly (or consume explicit cw_ref) and render client visual HTML.
 
@@ -124,6 +126,7 @@ def run_postmarket_recap(
         correlation_id=correlation_id,
         purpose=purpose,
         index_kline_series_path=index_kline_path,
+        mainline_rulings_path=mainline_rulings_path,
     )
     rendered = render_client_recap_html(
         vm,
@@ -209,6 +212,30 @@ def run_postmarket_recap(
             "candidate_count": vm.candidate_overview.candidate_root_count,
             "evaluated_count": vm.candidate_overview.evaluated_root_count,
             "live_mainlines": [ml.mainline_name for ml in vm.live_mainlines],
+            "active_mainline_ruling": (
+                {
+                    "ruling_id": vm.active_mainline_ruling.ruling_id,
+                    "effective_date": vm.active_mainline_ruling.effective_date.isoformat(),
+                    "source": vm.active_mainline_ruling.source,
+                    "ruling_text": vm.active_mainline_ruling.ruling_text,
+                    "active_mainlines": [
+                        {
+                            "mainline_name": am.mainline_name,
+                            "status": am.status,
+                            "anchors": [
+                                {"name": a.name, "stock_code": a.stock_code}
+                                for a in am.anchors
+                            ],
+                        }
+                        for am in vm.active_mainline_ruling.active_mainlines
+                    ],
+                    "other_mainlines_state": vm.active_mainline_ruling.other_mainlines_state,
+                    "other_mainlines_statement": vm.active_mainline_ruling.other_mainlines_statement,
+                    "mainline_live_recorded": vm.active_mainline_ruling.mainline_live_recorded,
+                }
+                if vm.active_mainline_ruling is not None
+                else None
+            ),
         },
     }
     output_meta.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +263,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--stage4-output", type=Path)
     parser.add_argument("--top-n-themes", type=int, default=15)
     parser.add_argument("--extra-redaction-term", action="append", default=[])
+    parser.add_argument(
+        "--mainline-rulings",
+        type=Path,
+        default=DEFAULT_MAINLINE_RULINGS_PATH,
+        help="版本化主线裁定记录 JSON（默认 apps/postmarket_recap/mainline_rulings.json）",
+    )
     args = parser.parse_args(argv)
     meta = run_postmarket_recap(
         run_id=args.run_id,
@@ -248,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage4_output=args.stage4_output,
         top_n_themes=args.top_n_themes,
         extra_redaction_terms=tuple(args.extra_redaction_term),
+        mainline_rulings_path=args.mainline_rulings,
     )
     print(json.dumps({
         "app": meta["app"],

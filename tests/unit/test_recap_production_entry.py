@@ -29,6 +29,14 @@ from apps.postmarket_recap.redaction import (
     audit_client_html,
 )
 from apps.postmarket_recap.renderer import render_client_recap_html
+from apps.postmarket_recap.rulings import (
+    DEFAULT_MAINLINE_RULINGS_PATH,
+    MAINLINE_RULINGS_SCHEMA_VERSION,
+    MainlineRulingValidationError,
+    load_mainline_rulings,
+    parse_mainline_rulings,
+    select_active_ruling,
+)
 from core.contracts import m02 as c02
 from core.contracts import m07 as c07
 from core.contracts import m08 as c08
@@ -625,6 +633,7 @@ class ClientRecapRendererTest(unittest.TestCase):
             clean_base.replace("</p>", " WITHHELD</p>"),
             clean_base.replace("</p>", " M14</p>"),
             clean_base.replace("</p>", " 主力净流入</p>"),
+            clean_base.replace("</p>", " 唯一主线</p>"),
             clean_base.replace("</p>", " T3_INTERNAL_ONLY</p>"),
             clean_base.replace("</p>", "</p><pre>{}</pre>"),
             clean_base.replace("</p>", ' <script src="https://x.test/a.js"></script></p>'),
@@ -640,6 +649,292 @@ class ClientRecapRendererTest(unittest.TestCase):
             extra_redaction_terms=("SECRET_RAW_TOKEN",),
         )
         self.assertFalse(res_extra.passed)
+
+
+def _valid_ruling_dict(**overrides):
+    base = {
+        "ruling_id": "mainline-ruling-2026-12-31-cybersecurity",
+        "effective_date": "2026-12-31",
+        "superseded_date": None,
+        "source": "Tony 2026-12-31 裁定",
+        "ruling_text": "网络安全升级为正式主线，而且是唯一活跃的主线；其他主线没有退潮，但是都不活跃。双锚天融信/电科网安。",
+        "active_mainlines": [
+            {
+                "mainline_name": "网络安全",
+                "status": "formal_sole_active",
+                "anchors": [
+                    {"name": "天融信", "stock_code": "002212"},
+                    {"name": "电科网安", "stock_code": "002268"},
+                ],
+            }
+        ],
+        "other_mainlines_state": "not_faded_inactive",
+        "other_mainlines_statement": "其他主线没有退潮，但是都不活跃",
+        "mainline_live_recorded": False,
+        "mainline_live_note": "5432 mainline_live 尚未录入网络安全",
+    }
+    base.update(overrides)
+    return base
+
+
+class MainlineRulingIntegrationTest(unittest.TestCase):
+    def test_default_versioned_rulings_file_loads_strictly(self):
+        registry = load_mainline_rulings(DEFAULT_MAINLINE_RULINGS_PATH)
+        self.assertEqual(registry.schema_version, MAINLINE_RULINGS_SCHEMA_VERSION)
+        self.assertEqual(len(registry.content_sha256), 64)
+        ruling = select_active_ruling(registry, DAY_1231)
+        self.assertIsNotNone(ruling)
+        self.assertEqual(ruling.effective_date, date(2026, 12, 31))
+        self.assertEqual(ruling.source, "Tony 2026-12-31 裁定")
+        self.assertEqual(
+            ruling.ruling_text,
+            "网络安全升级为正式主线，而且是唯一活跃的主线；其他主线没有退潮，但是都不活跃。双锚天融信/电科网安。",
+        )
+        self.assertEqual(len(ruling.active_mainlines), 1)
+        am = ruling.active_mainlines[0]
+        self.assertEqual(am.mainline_name, "网络安全")
+        self.assertEqual(am.status, "formal_sole_active")
+        self.assertEqual(
+            [(a.name, a.stock_code) for a in am.anchors],
+            [("天融信", "002212"), ("电科网安", "002268")],
+        )
+        self.assertEqual(ruling.other_mainlines_state, "not_faded_inactive")
+        self.assertFalse(ruling.mainline_live_recorded)
+
+    def test_effective_date_boundary_and_separate_rs05_presentation(self):
+        rs05_four = [
+            {"mainline_id": "ml_1", "root_id": "9014001", "mainline_name": "人工智能硬件",
+             "is_live": True, "valid_from": "2026-06-18"},
+            {"mainline_id": "ml_2", "root_id": "9014636", "mainline_name": "机器人",
+             "is_live": True, "valid_from": "2026-07-01"},
+            {"mainline_id": "ml_3", "root_id": "9014888", "mainline_name": "存储芯片",
+             "is_live": True, "valid_from": "2026-08-12"},
+            {"mainline_id": "ml_4", "root_id": "9014999", "mainline_name": "国产算力",
+             "is_live": True, "valid_from": "2026-09-05"},
+        ]
+
+        # 1. trade_date < effective_date (2026-12-30): ruling MUST NOT appear
+        day_before = date(2026, 12, 30)
+        cutoff_before = datetime(2026, 12, 30, 23, 59, 59, tzinfo=CST)
+        cw_before = stage4_cw_payload(trade_date=day_before, cutoff_at=cutoff_before)
+        vm_before = build_view_model_from_assets(
+            result_set=cw_before,
+            m02=replace(_sample_m02(), trade_date=day_before, cutoff_at=cutoff_before),
+            m05=replace(_sample_m05(), trade_date=day_before, cutoff_at=cutoff_before),
+            m07_by_scope={},
+            m08=replace(_sample_m08(), trade_date=day_before, cutoff_at=cutoff_before),
+            rs05_live_records=rs05_four,
+        )
+        self.assertIsNone(vm_before.active_mainline_ruling)
+        self.assertEqual([ml.mainline_name for ml in vm_before.live_mainlines],
+                         ["人工智能硬件", "机器人", "存储芯片", "国产算力"])
+        rendered_before = render_client_recap_html(vm_before)
+        self.assertTrue(rendered_before.audit.passed, rendered_before.audit.violations)
+        for absent in ("网络安全", "天融信", "电科网安", "002212", "002268", "正式主线最新裁定口径"):
+            self.assertNotIn(absent, rendered_before.html_text)
+        self.assertNotIn("唯一主线", rendered_before.html_text)
+
+        # 2. trade_date == effective_date (2026-12-31) AND trade_date > effective_date (2027-01-04)
+        for td in (date(2026, 12, 31), date(2027, 1, 4)):
+            co = datetime(td.year, td.month, td.day, 23, 59, 59, tzinfo=CST)
+            cw = stage4_cw_payload(trade_date=td, cutoff_at=co)
+            vm = build_view_model_from_assets(
+                result_set=cw,
+                m02=replace(_sample_m02(), trade_date=td, cutoff_at=co),
+                m05=replace(_sample_m05(), trade_date=td, cutoff_at=co),
+                m07_by_scope={},
+                m08=replace(_sample_m08(), trade_date=td, cutoff_at=co),
+                rs05_live_records=rs05_four,
+            )
+            self.assertIsNotNone(vm.active_mainline_ruling)
+            # RS-05 live records MUST NOT have 网络安全 injected/forged into them
+            live_names = [ml.mainline_name for ml in vm.live_mainlines]
+            self.assertEqual(live_names, ["人工智能硬件", "机器人", "存储芯片", "国产算力"])
+            self.assertNotIn("网络安全", live_names)
+
+            rendered = render_client_recap_html(vm)
+            self.assertTrue(rendered.audit.passed, rendered.audit.violations)
+            html = rendered.html_text
+            # Full ruling wording + dual anchors present
+            for required in (
+                "网络安全",
+                "正式主线",
+                "唯一活跃",
+                "其他主线没有退潮，但是都不活跃",
+                "双锚天融信/电科网安",
+                "天融信（002212）/电科网安（002268）",
+                "未退潮，当前不活跃（既有在位主线）",
+                "既有已确认在位主线列表（与上方最新裁定分开标注）",
+                "人工智能硬件",
+                "机器人",
+                "存储芯片",
+                "国产算力",
+            ):
+                self.assertIn(required, html)
+            # Forbidden abbreviation and internal terms strictly absent
+            for forbidden in ("唯一主线", "Tony", "RS-05", "mainline_live", "5432"):
+                self.assertNotIn(forbidden, html)
+
+    def test_extensible_multi_ruling_selection_and_superseded_date(self):
+        doc = {
+            "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+            "rulings": [
+                _valid_ruling_dict(superseded_date="2027-01-10"),
+                _valid_ruling_dict(
+                    ruling_id="mainline-ruling-2027-01-10-ai",
+                    effective_date="2027-01-10",
+                    superseded_date=None,
+                    source="Tony 2027-01-10 裁定",
+                    ruling_text="算力基础设施恢复活跃，与网络安全并行活跃；其他主线没有退潮但不活跃。",
+                    active_mainlines=[
+                        {
+                            "mainline_name": "网络安全",
+                            "status": "formal_active",
+                            "anchors": [
+                                {"name": "天融信", "stock_code": "002212"},
+                                {"name": "电科网安", "stock_code": "002268"},
+                            ],
+                        },
+                        {
+                            "mainline_name": "算力基础设施",
+                            "status": "formal_active",
+                            "anchors": [
+                                {"name": "中科曙光", "stock_code": "603019"},
+                            ],
+                        },
+                    ],
+                ),
+            ],
+        }
+        reg = parse_mainline_rulings(doc)
+        self.assertIsNone(select_active_ruling(reg, date(2026, 12, 30)))
+        self.assertEqual(
+            select_active_ruling(reg, date(2026, 12, 31)).ruling_id,
+            "mainline-ruling-2026-12-31-cybersecurity",
+        )
+        self.assertEqual(
+            select_active_ruling(reg, date(2027, 1, 9)).ruling_id,
+            "mainline-ruling-2026-12-31-cybersecurity",
+        )
+        self.assertEqual(
+            select_active_ruling(reg, date(2027, 1, 10)).ruling_id,
+            "mainline-ruling-2027-01-10-ai",
+        )
+
+    def test_ruling_loader_strict_validation_failure_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Missing file
+            with self.assertRaises(MainlineRulingValidationError):
+                load_mainline_rulings(root / "does-not-exist.json")
+
+            # Invalid JSON syntax
+            bad_json = root / "bad.json"
+            bad_json.write_text("{invalid json", encoding="utf-8")
+            with self.assertRaises(MainlineRulingValidationError):
+                load_mainline_rulings(bad_json)
+
+        invalid_payloads = [
+            # Wrong schema version
+            {"schema_version": "WRONG-v0", "rulings": [_valid_ruling_dict()]},
+            # Non-list rulings
+            {"schema_version": MAINLINE_RULINGS_SCHEMA_VERSION, "rulings": {}},
+            # Missing required field: effective_date
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [{k: v for k, v in _valid_ruling_dict().items() if k != "effective_date"}],
+            },
+            # Missing required field: source
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [{k: v for k, v in _valid_ruling_dict().items() if k != "source"}],
+            },
+            # Unexpected typo field
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(extra_unknown="x")],
+            },
+            # Illegal calendar date
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(effective_date="2026-02-30")],
+            },
+            # Non-ISO date format
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(effective_date="2026/12/31")],
+            },
+            # superseded_date <= effective_date
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(superseded_date="2026-12-31")],
+            },
+            # Forbidden abbreviation 唯一主线 in ruling_text
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(ruling_text="网络安全是唯一主线。")],
+            },
+            # Invalid anchor stock_code
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(active_mainlines=[{
+                    "mainline_name": "网络安全",
+                    "status": "formal_sole_active",
+                    "anchors": [{"name": "天融信", "stock_code": "002212.SZ"}],
+                }])],
+            },
+            # Empty anchors
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(active_mainlines=[{
+                    "mainline_name": "网络安全",
+                    "status": "formal_sole_active",
+                    "anchors": [],
+                }])],
+            },
+            # formal_sole_active with 2 active mainlines
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(active_mainlines=[
+                    {
+                        "mainline_name": "网络安全",
+                        "status": "formal_sole_active",
+                        "anchors": [{"name": "天融信", "stock_code": "002212"}],
+                    },
+                    {
+                        "mainline_name": "机器人",
+                        "status": "formal_active",
+                        "anchors": [{"name": "埃斯顿", "stock_code": "002747"}],
+                    },
+                ])],
+            },
+            # Non-boolean mainline_live_recorded
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [_valid_ruling_dict(mainline_live_recorded="false")],
+            },
+            # Duplicate effective_date
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [
+                    _valid_ruling_dict(ruling_id="r1"),
+                    _valid_ruling_dict(ruling_id="r2"),
+                ],
+            },
+            # Duplicate ruling_id
+            {
+                "schema_version": MAINLINE_RULINGS_SCHEMA_VERSION,
+                "rulings": [
+                    _valid_ruling_dict(ruling_id="dup", effective_date="2026-12-30"),
+                    _valid_ruling_dict(ruling_id="dup", effective_date="2026-12-31"),
+                ],
+            },
+        ]
+        for idx, payload in enumerate(invalid_payloads):
+            with self.subTest(case=idx):
+                with self.assertRaises(MainlineRulingValidationError):
+                    parse_mainline_rulings(payload)
 
 
 if __name__ == "__main__":

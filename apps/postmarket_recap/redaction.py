@@ -82,6 +82,8 @@ INTERNAL_EXACT_SUBSTRINGS: tuple[str, ...] = (
     "禁栏目",
     # Tony closed ruling: never call Tushare large-order net flow 主力净流入
     "主力净流入",
+    # Tony closed ruling (2026-12-31): never abbreviate 唯一活跃主线 as 唯一主线
+    "唯一主线",
 )
 
 # Word-boundary internal identifiers (module IDs, ports, DB terms, PIT/CW/WR/PA4).

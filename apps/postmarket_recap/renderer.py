@@ -122,6 +122,16 @@ table.data th{font-size:12.5px;color:var(--ink2);font-weight:600;background:var(
 table.data td:first-child,table.data th:first-child{text-align:left;font-weight:600}
 table.data tr:last-child td{border-bottom:0}
 .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:var(--gold-soft);color:var(--gold)}
+.pill-active{background:var(--up-soft);color:var(--up)}
+.pill-inactive{background:var(--surface2);color:var(--ink2)}
+.ruling-card{margin-top:12px;padding:16px 18px;border-radius:10px;background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--accent);box-shadow:var(--shadow)}
+.ruling-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.ruling-title{font-weight:800;font-size:16px;color:var(--ink)}
+.ruling-quote{margin:0;font-size:15px;font-weight:600;color:var(--ink)}
+.ruling-meta{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:10px;font-size:13.5px;color:var(--ink2)}
+.ruling-meta b{color:var(--ink)}
+.ruling-sep{margin-top:10px;padding-top:8px;border-top:1px dashed var(--line);font-size:12.5px;color:var(--ink2)}
+.sub-head{margin:18px 0 4px;font-size:15px;font-weight:700;color:var(--ink)}
 .note-box{margin-top:12px;padding:10px 14px;border-radius:8px;background:var(--surface2);font-size:13px;color:var(--ink2)}
 footer{margin-top:42px;border-top:1px solid var(--line);padding-top:14px;font-size:12.5px;color:var(--ink2)}
 """
@@ -157,6 +167,21 @@ def render_client_recap_html(
         f"跌幅达到 {abs(b.big_loss_threshold_pct):g}% 以上 {b.big_loss_count:,} 只；"
         f"全市场 Tushare 大单资金净额 {cap_yi_str}（覆盖 {cap.valid_stock_count:,} 只）。"
     )
+    active_ruling = vm.active_mainline_ruling
+    if active_ruling is not None:
+        ruling_parts: list[str] = []
+        for am in active_ruling.active_mainlines:
+            anchors_fmt = "/".join(f"{a.name}（{a.stock_code}）" for a in am.anchors)
+            role_label = (
+                "正式主线且为唯一活跃主线"
+                if am.status == "formal_sole_active"
+                else "正式活跃主线"
+            )
+            ruling_parts.append(f"{am.mainline_name}为{role_label}（双锚：{anchors_fmt}）")
+        lede += (
+            f"主线口径（{active_ruling.effective_date.isoformat()} 起生效）："
+            f"{'、'.join(ruling_parts)}；{active_ruling.other_mainlines_statement}。"
+        )
 
     # Index table rows + K-line SVGs
     index_tr: list[str] = []
@@ -249,33 +274,110 @@ def render_client_recap_html(
         or ml.mean_pct_chg is not None
         for ml in vm.live_mainlines
     )
+    active_ruling_names = (
+        {am.mainline_name for am in active_ruling.active_mainlines}
+        if active_ruling is not None
+        else set()
+    )
+
+    def _live_status_label(mainline_name: str) -> str:
+        if active_ruling is None:
+            return "在位主线（沿用已确认状态）"
+        if mainline_name in active_ruling_names:
+            return "正式主线 · 当前活跃"
+        if active_ruling.other_mainlines_state == "not_faded_inactive":
+            return "未退潮，当前不活跃（既有在位主线）"
+        if active_ruling.other_mainlines_state == "faded":
+            return "已退潮（既有在位主线）"
+        return "在位主线（沿用已确认状态）"
+
+    ruling_card_html = ""
+    if active_ruling is not None:
+        am_blocks: list[str] = []
+        for am in active_ruling.active_mainlines:
+            anchors_fmt = "/".join(f"{a.name}（{a.stock_code}）" for a in am.anchors)
+            badge = (
+                "正式主线 · 唯一活跃主线"
+                if am.status == "formal_sole_active"
+                else "正式活跃主线"
+            )
+            am_blocks.append(
+                f'<span><b>主线：</b>{_esc(am.mainline_name)} '
+                f'<span class="pill pill-active">{_esc(badge)}</span></span>'
+                f'<span><b>双锚：</b>{_esc(anchors_fmt)}</span>'
+            )
+        sep_note = (
+            "口径分离说明：本裁定为投研负责人最新正式主线口径，独立于下方既有在位主线列表单独标注，"
+            "不混写进下方既有在位主线记录，亦不表示已完成底层主线登记库同步。"
+            if not active_ruling.mainline_live_recorded
+            else "口径说明：本裁定为投研负责人最新正式主线口径，独立标注于既有在位主线列表上方。"
+        )
+        ruling_card_html = (
+            '<div class="ruling-card">'
+            '<div class="ruling-head">'
+            '<span class="ruling-title">正式主线最新裁定口径</span>'
+            f'<span class="pill">{_esc(active_ruling.effective_date.isoformat())} 起生效 · 投研负责人裁定</span>'
+            "</div>"
+            f'<p class="ruling-quote">{_esc(active_ruling.ruling_text)}</p>'
+            '<div class="ruling-meta">'
+            f"{''.join(am_blocks)}"
+            f'<span><b>其余主线口径：</b>{_esc(active_ruling.other_mainlines_statement)}</span>'
+            "</div>"
+            f'<div class="ruling-sep">{_esc(sep_note)}</div>'
+            "</div>\n"
+            '<h3 class="sub-head">既有已确认在位主线列表（与上方最新裁定分开标注）</h3>\n'
+        )
+
     live_rows_html: list[str] = []
     for ml in vm.live_mainlines:
+        status_label = _live_status_label(ml.mainline_name)
+        status_pill_cls = (
+            "pill pill-active"
+            if ml.mainline_name in active_ruling_names
+            else ("pill pill-inactive" if active_ruling is not None else "")
+        )
+        status_cell = (
+            f'<span class="{status_pill_cls}">{_esc(status_label)}</span>'
+            if status_pill_cls
+            else _esc(status_label)
+        )
         if has_live_metrics:
             c_cls = _cls_sign(ml.tushare_large_net_yi)
             r_cls = _cls_sign(ml.mean_pct_chg)
+            status_td = f"<td>{status_cell}</td>" if active_ruling is not None else ""
             live_rows_html.append(
                 f"<tr><td>{_esc(ml.mainline_name)}</td>"
                 f"<td class='num'>{_esc(ml.valid_from)}</td>"
                 f"<td class='num {c_cls}'>{_fmt_dec(ml.tushare_large_net_yi, 2, signed=True, suffix=' 亿') if ml.tushare_large_net_yi is not None else '—'}</td>"
                 f"<td class='num'>{_fmt_dec(ml.adv_ratio_pct, 1, suffix='%') if ml.adv_ratio_pct is not None else '—'}</td>"
-                f"<td class='num {r_cls}'>{_fmt_dec(ml.mean_pct_chg, 2, signed=True, suffix='%') if ml.mean_pct_chg is not None else '—'}</td></tr>"
+                f"<td class='num {r_cls}'>{_fmt_dec(ml.mean_pct_chg, 2, signed=True, suffix='%') if ml.mean_pct_chg is not None else '—'}</td>"
+                f"{status_td}</tr>"
             )
         else:
             live_rows_html.append(
                 f"<tr><td>{_esc(ml.mainline_name)}</td>"
                 f"<td class='num'>{_esc(ml.valid_from)}</td>"
-                f"<td>在位主线（沿用已确认状态）</td></tr>"
+                f"<td>{status_cell}</td></tr>"
             )
     if not live_rows_html:
-        colspan = 5 if has_live_metrics else 3
+        colspan = (6 if active_ruling is not None else 5) if has_live_metrics else 3
         live_rows_html.append(
             f"<tr><td colspan='{colspan}' style='text-align:center;color:var(--ink2)'>当前无在位主线记录</td></tr>"
         )
-    live_thead = (
-        "<th>主线名称</th><th>确认生效日</th><th>Tushare 大单资金净额</th><th>成员上涨比</th><th>当日均涨幅</th>"
-        if has_live_metrics
-        else "<th>主线名称</th><th>确认生效日</th><th>当前状态</th>"
+    if has_live_metrics:
+        live_thead = (
+            "<th>主线名称</th><th>确认生效日</th><th>Tushare 大单资金净额</th><th>成员上涨比</th><th>当日均涨幅</th>"
+            + ("<th>当前状态</th>" if active_ruling is not None else "")
+        )
+    else:
+        live_thead = "<th>主线名称</th><th>确认生效日</th><th>当前状态</th>"
+
+    mainlines_toc_label = "主线口径与在位主线" if active_ruling is not None else "在位主线"
+    mainlines_sec_title = "主线口径与在位主线一览" if active_ruling is not None else "在位主线一览"
+    mainlines_sec_note = (
+        "最新正式主线裁定与既有已确认在位主线列表分开呈现"
+        if active_ruling is not None
+        else "当前已确认在位主线列表"
     )
 
     html_text = (
@@ -304,7 +406,7 @@ def render_client_recap_html(
         '<a href="#breadth">市场宽度</a>\n'
         '<a href="#capital">题材资金排行</a>\n'
         '<a href="#themes">题材宽度与涨幅</a>\n'
-        '<a href="#mainlines">在位主线</a>\n'
+        f'<a href="#mainlines">{_esc(mainlines_toc_label)}</a>\n'
         "</nav>\n"
         '<section id="indices">\n'
         '<div class="sec-head"><span class="sec-no">01</span><h2>主要指数与日线 K 线形态</h2>'
@@ -334,8 +436,9 @@ def render_client_recap_html(
         f'<div class="chart-box">{ret_svg}</div>\n'
         "</section>\n"
         '<section id="mainlines">\n'
-        '<div class="sec-head"><span class="sec-no">05</span><h2>在位主线一览</h2>'
-        '<span class="sec-note">当前已确认在位主线列表</span></div>\n'
+        f'<div class="sec-head"><span class="sec-no">05</span><h2>{_esc(mainlines_sec_title)}</h2>'
+        f'<span class="sec-note">{_esc(mainlines_sec_note)}</span></div>\n'
+        f"{ruling_card_html}"
         '<div class="table-scroll"><table class="data"><thead><tr>'
         f"{live_thead}"
         f"</tr></thead><tbody>{''.join(live_rows_html)}</tbody></table></div>\n"
