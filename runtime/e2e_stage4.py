@@ -58,12 +58,14 @@ from engines.support_engine.m14_assembly import M14WorkshopAssemblyService
 from runtime import e2e_stage4_registry as REG
 from runtime.e2e_stage1 import M12_CONNECT_PARAMS
 from runtime.e2e_stage4_adapters import (
-    FORMAL_SCHEMA, PURPOSE, Stage4Blocked, check_side_effects,
-    derive_cw_request_version, derive_wr_request_version,
+    FORMAL_SCHEMA, PURPOSE, SideEffectCheckFailed, Stage4Blocked,
+    check_side_effects, derive_cw_request_version, derive_wr_request_version,
+    load_daily_manifest_document, load_daily_stage4_bindings_with_state,
     load_stage4_bindings_with_state, make_context, read_pinned_checked,
     readback_cw, readback_wr, reused_bindings, side_effect_snapshot,
     three_place_consistency,
 )
+from runtime.formal_db_invariants import FORMAL_DBNAME
 from source_adapters.market.m12_postgres import (
     DEFAULT_PGPASSFILE, STAGE1_SHAPE, bootstrap_m12,
 )
@@ -138,23 +140,48 @@ def run_stage4(*, run_id: str, output_path: Path,
                schema: str = FORMAL_SCHEMA, trade_date: date = TRADE_DATE,
                cutoff_at: datetime = CUTOFF_AT, persist_to_wr: bool = True,
                pgpassfile: str | None = DEFAULT_PGPASSFILE,
-               html_path: Path | None = None) -> dict[str, Any]:
-    """阶段4唯一装配入口；无手填版本、无注入端口、无绕门参数。"""
+               html_path: Path | None = None,
+               daily_manifest_path: Path | None = None,
+               expected_manifest_sha256: str | None = None,
+               purpose: str | None = None,
+               connect_params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """阶段4唯一装配入口；支持旧 12-03 验收链与按日钉版 daily manifest。"""
     if not run_id.strip():
         raise Stage4Blocked("run_id 必须非空")
-    if schema == "public" or not schema.strip():
-        raise Stage4Blocked("阶段4拒绝 public/空 schema")
-    if trade_date != TRADE_DATE or cutoff_at != CUTOFF_AT:
-        raise Stage4Blocked("阶段4只跑 2026-12-03 全链 cutoff 字面")
     if type(persist_to_wr) is not bool:
         raise Stage4Blocked("persist_to_wr 须 exact bool")
+
+    active_connect = dict(connect_params or M12_CONNECT_PARAMS)
+    active_purpose = purpose or PURPOSE
+    if daily_manifest_path is not None:
+        manifest_doc, _m_size, _m_sha = load_daily_manifest_document(
+            daily_manifest_path,
+            expected_manifest_sha256=expected_manifest_sha256,
+        )
+        trade_date = date.fromisoformat(manifest_doc["trade_date"])
+        cutoff_at = datetime.fromisoformat(manifest_doc["cutoff_at"])
+        schema = manifest_doc["schema"]
+        active_purpose = manifest_doc["purpose"]
+        active_connect["dbname"] = manifest_doc["dbname"]
+        if trade_date != TRADE_DATE and active_connect["dbname"] == FORMAL_DBNAME:
+            raise Stage4Blocked(
+                f"非 12-03 交易日 {trade_date.isoformat()} 禁止写正式库 {FORMAL_DBNAME}；"
+                "必须绑定独立隔离库 alphapilot_cmd_iso_*"
+            )
+    else:
+        if trade_date != TRADE_DATE or cutoff_at != CUTOFF_AT:
+            raise Stage4Blocked("未提供 daily manifest 时，阶段4只跑 2026-12-03 全链 cutoff 字面")
+
+    if schema == "public" or not schema.strip():
+        raise Stage4Blocked("阶段4拒绝 public/空 schema")
     correlation_id = correlation_id or run_id
     started = time.monotonic()
     base: dict[str, Any] = {
         "stage": "e2e-stage4", "run_id": run_id,
         "correlation_id": correlation_id, "trade_date": trade_date.isoformat(),
-        "cutoff_at": cutoff_at.isoformat(), "schema": schema,
-        "read_semantics": REG.READ_SEMANTICS, "purpose": PURPOSE,
+        "cutoff_at": cutoff_at.isoformat(), "dbname": active_connect["dbname"],
+        "schema": schema,
+        "read_semantics": REG.READ_SEMANTICS, "purpose": active_purpose,
         "plan_id": REG.PLAN_ID, "plan_version": REG.PLAN_VERSION,
         "audience_view": AudienceView.INTERNAL_PREVIEW.value,
         "persist_to_wr": persist_to_wr, "hard_gates": hard_gate_state(),
@@ -164,7 +191,7 @@ def run_stage4(*, run_id: str, output_path: Path,
             "正式 S 腿 NOT_ENABLED；龙虎榜无供应口披露缺失",
             "RS-05 内部验收锚，非 AlphaPilot 正式历史",
             "stale 恒 STALE_CHECK_UNKNOWN，不发明保留期规则",
-            "public 只只读核行数，装配根不对 public bootstrap/ensure",
+            "正式库只只读核不变量，装配根不对 public bootstrap/ensure",
             "单 SELECT 隐式事务行快照 + 不可变触发器；不宣称 REPEATABLE READ",
         ],
     }
@@ -188,14 +215,19 @@ def run_stage4(*, run_id: str, output_path: Path,
             "timings_seconds": {"total": time.monotonic() - started}})
 
     repository = bootstrap_m12(schema=schema, shape=STAGE1_SHAPE,
-                               pgpassfile=pgpassfile, **M12_CONNECT_PARAMS)
+                               pgpassfile=pgpassfile, **active_connect)
     service = M12Service(repository)
-    before = side_effect_snapshot(repository)
+    before = side_effect_snapshot(repository, pgpassfile=pgpassfile)
     ctx14 = make_context(REG.M14_M12_PRINCIPAL, run_id=run_id,
                          correlation_id=correlation_id, trade_date=trade_date,
-                         cutoff_at=cutoff_at)
-    bindings, source_state = load_stage4_bindings_with_state(
-        service, context=ctx14)
+                         cutoff_at=cutoff_at, purpose=active_purpose)
+    if daily_manifest_path is not None:
+        bindings, source_state = load_daily_stage4_bindings_with_state(
+            service, context=ctx14, manifest_path=daily_manifest_path,
+            expected_manifest_sha256=expected_manifest_sha256)
+    else:
+        bindings, source_state = load_stage4_bindings_with_state(
+            service, context=ctx14)
     cw_version = derive_cw_request_version(
         service, bindings=bindings, trade_date=trade_date,
         cutoff_at=cutoff_at, context=ctx14)
@@ -204,7 +236,7 @@ def run_stage4(*, run_id: str, output_path: Path,
         verified_caller_principal=REG.M14_PRINCIPAL, declared_caller_id="M14",
         execution_mode=REG.EXECUTION_MODE, trade_date=trade_date,
         cutoff_at=cutoff_at, read_semantics=REG.READ_SEMANTICS,
-        purpose=PURPOSE, plan_id=REG.PLAN_ID, plan_version=REG.PLAN_VERSION,
+        purpose=active_purpose, plan_id=REG.PLAN_ID, plan_version=REG.PLAN_VERSION,
         result_set_version=cw_version,
         rs05_snapshot_versions=((SnapshotDomain.REGISTRY_LIVE_IDENTITY,
                                  bindings.rs05_snapshot_version),),
@@ -243,7 +275,7 @@ def run_stage4(*, run_id: str, output_path: Path,
         return _write(output_path, {**document, "status": "BLOCKED",
             "failures": failures,
             "row_counts_and_budget": {"before": _jsonable(before),
-                "after": _jsonable(side_effect_snapshot(repository))},
+                "after": _jsonable(side_effect_snapshot(repository, pgpassfile=pgpassfile))},
             "timings_seconds": {"total": time.monotonic() - started}})
 
     cw = readback_cw(service, ctx14, cw_ref,
@@ -258,7 +290,7 @@ def run_stage4(*, run_id: str, output_path: Path,
         "readback": "逐字段全等"}
     ctx13 = make_context(REG.M13_M12_PRINCIPAL, run_id=run_id,
                          correlation_id=correlation_id, trade_date=trade_date,
-                         cutoff_at=cutoff_at)
+                         cutoff_at=cutoff_at, purpose=active_purpose)
     wr_version = derive_wr_request_version(
         service, cw_ref=cw_ref, trade_date=trade_date, cutoff_at=cutoff_at,
         context=ctx13)
@@ -303,11 +335,12 @@ def run_stage4(*, run_id: str, output_path: Path,
         # 不冒充 WR 正向（B4-14）。
         if artifact is None:
             failures.append("RENDER_NOT_EMITTED")
-        after = side_effect_snapshot(repository)
+        after = side_effect_snapshot(repository, pgpassfile=pgpassfile)
         document["side_effects"] = check_side_effects(
             before, after, schema=schema,
             expected_new_assets=0 if assembled.execution_metadata
-            .idempotent_reused else 1)
+            .idempotent_reused else 1,
+            forbid_wr_writes=True)
         document["not_run"] = [{"item": "formal_wr", "state": "NOT_RUN",
             "reason": "persist_to_wr=False 只测算，不保存 WR"}]
     elif generated.wr_save_status is SaveStatus.SAVED \
@@ -332,7 +365,7 @@ def run_stage4(*, run_id: str, output_path: Path,
                 service, ctx14, bindings.m05_ref, **core, producer="M05",
                 kind="FIXED_CANDIDATE_SET"),
             cw=cw, wr_payload=wr.payload_view)
-        after = side_effect_snapshot(repository)
+        after = side_effect_snapshot(repository, pgpassfile=pgpassfile)
         new = sum(not reused for reused in (
             assembled.execution_metadata.idempotent_reused,
             bool(generated.wr_receipt
@@ -350,7 +383,7 @@ def run_stage4(*, run_id: str, output_path: Path,
                 generated.wr_receipt and generated.wr_receipt.idempotent_reused)}
     else:
         failures.append("WR_NOT_SAVED")
-        after = side_effect_snapshot(repository)
+        after = side_effect_snapshot(repository, pgpassfile=pgpassfile)
     document.update(status="BLOCKED" if failures else "COMPLETE",
                     failures=failures,
                     row_counts_and_budget={"before": _jsonable(before),
@@ -367,13 +400,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--html-output", type=Path)
     parser.add_argument("--schema", default=FORMAL_SCHEMA)
+    parser.add_argument("--daily-manifest", type=Path,
+                        help="按日钉版 manifest (AP-RECAP-DAILY-MANIFEST-v1)")
+    parser.add_argument("--expected-manifest-sha256",
+                        help="可选：核验 daily manifest 自身 SHA-256")
     parser.add_argument("--no-persist-wr", action="store_true",
                         help="翻门后真实 bytes 测算；硬门 False 时不绕门")
     args = parser.parse_args(argv)
     result = run_stage4(
         run_id=args.run_id, correlation_id=args.correlation_id,
         output_path=args.output, schema=args.schema,
-        persist_to_wr=not args.no_persist_wr, html_path=args.html_output)
+        persist_to_wr=not args.no_persist_wr, html_path=args.html_output,
+        daily_manifest_path=args.daily_manifest,
+        expected_manifest_sha256=args.expected_manifest_sha256)
     print(json.dumps({k: result.get(k) for k in (
         "stage", "run_id", "status", "failures", "hard_gates")},
         ensure_ascii=False, sort_keys=True))

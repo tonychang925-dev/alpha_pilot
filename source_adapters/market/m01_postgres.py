@@ -1333,11 +1333,27 @@ class PostgresM01Adapter:
                    ORDER BY heat DESC NULLS LAST, subject_key ASC NULLS FIRST""", (trade_date,))
         except Exception as error:
             return HotspotBatchReadResult(ArtifactStatus.FAILED, None, "snapshot_agg", (), diagnostics=(Diagnostic("FAILED_SOURCE", f"hotspot read failed: {type(error).__name__}"),))
-        if len(runs) != 1:
-            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"expected exactly one build run, got {len(runs)}")
-        run = runs[0]
-        if run["provider"] != "snapshot_agg" or run["status"] != "ok":
-            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"build run provider/status is {run['provider']!r}/{run['status']!r}")
+        if not runs:
+            return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", "expected exactly one build run, got 0")
+        if len(runs) == 1:
+            run = runs[0]
+            if run["provider"] != "snapshot_agg" or run["status"] != "ok":
+                return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"build run provider/status is {run['provider']!r}/{run['status']!r}")
+        else:
+            # Allow idempotent no-op skip re-invocations (status='ok_existing')
+            # strictly after a single authoritative status='ok' build run under
+            # the same snapshot_agg provider and identical affected_rows; any
+            # duplicate 'ok' run, failed run, wrong provider, or row mismatch
+            # stays fail-closed BLOCKED.
+            ok_runs = [r for r in runs if r["status"] == "ok"]
+            noop_runs = [r for r in runs if r["status"] == "ok_existing"]
+            if (len(ok_runs) != 1
+                    or len(ok_runs) + len(noop_runs) != len(runs)
+                    or any(r["provider"] != "snapshot_agg" for r in runs)
+                    or any(r["affected_rows"] != len(raw) for r in runs)
+                    or any(r["id"] <= ok_runs[0]["id"] for r in noop_runs)):
+                return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"expected exactly one build run, got {len(runs)}")
+            run = ok_runs[0]
         if run["affected_rows"] != len(raw):
             return blocked("M01_HOTSPOT_CREDENTIAL_BLOCKED", f"affected_rows={run['affected_rows']} != row_count={len(raw)}")
         if any(r["source_system"] != "snapshot_agg" for r in raw):

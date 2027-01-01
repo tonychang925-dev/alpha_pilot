@@ -469,3 +469,29 @@ def report_version_from_payload(
         audience_view=payload.audience_view, trade_date=payload.trade_date,
         cutoff_at=payload.cutoff_at,
         anchors=payload.referenced_pinned_version_digests)
+
+
+# ---------------------------------------------- 按交易日钉定的 RS-05 版本名
+
+LEGACY_RS05_TRADE_DATE = date(2026, 12, 3)
+LEGACY_RS05_SNAPSHOT_VERSION = "rs05-registry-live-20261203-dblive001-internal-v1"
+
+
+def rs05_snapshot_version_for_date(trade_date: date) -> str:
+    """返回指定交易日唯一登记的 RS-05 REGISTRY_LIVE_IDENTITY 快照版本名。
+
+    2026-12-03 严格保留旧验收钉死字面 ``rs05-registry-live-20261203-dblive001-internal-v1``，
+    绝不静默改动；其余交易日确定性绑定 ``rs05-registry-live-{YYYYMMDD}-internal-v1``。
+    """
+    if type(trade_date) is not date:
+        raise TypeError("trade_date must be exact date")
+    if trade_date == LEGACY_RS05_TRADE_DATE:
+        return LEGACY_RS05_SNAPSHOT_VERSION
+    return f"rs05-registry-live-{trade_date:%Y%m%d}-internal-v1"
+
+
+def is_registered_rs05_snapshot_version(version: Any, trade_date: date) -> bool:
+    """严格判定快照版本是否等于该交易日唯一登记的 RS-05 版本名。"""
+    if type(version) is not str or type(trade_date) is not date:
+        return False
+    return version == rs05_snapshot_version_for_date(trade_date)

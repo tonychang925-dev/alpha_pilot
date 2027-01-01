@@ -53,10 +53,19 @@ class CmdSlice3IdentityDbTest(unittest.TestCase):
         self.assertTrue(all(s["ok"] for s in result["steps"]))
         self.assertEqual(result["registrations"],
                          EXPECTED_REGISTRATIONS)
-        self.assertEqual(result["public"]["m12_assets"], 0)
-        self.assertEqual(result["public"]["m12_audit_records"], 0)
+        from runtime.formal_db_invariants import FORMAL_DB_BASELINE_20261228
         self.assertEqual(
-            result["public"]["m12_formal_history_snapshots"], 0)
+            result["public"]["m12_assets"],
+            FORMAL_DB_BASELINE_20261228.public_m12_assets,
+        )
+        self.assertEqual(
+            result["public"]["m12_audit_records"],
+            FORMAL_DB_BASELINE_20261228.public_m12_audit_records,
+        )
+        self.assertEqual(
+            result["public"]["m12_formal_history_snapshots"],
+            FORMAL_DB_BASELINE_20261228.public_m12_formal_history_snapshots,
+        )
         self.assertEqual(
             result["public"]["identity_tables_in_public"], 0)
 

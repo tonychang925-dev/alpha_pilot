@@ -56,8 +56,17 @@ from core.contracts.m13 import AudienceView, PinnedRefDigestAnchor
 from core.contracts.m14 import DeclaredNodeRole, PostMarketReviewResultSet
 from engines.support_engine.stage4_identity import (
     derive_report_version, derive_result_set_version,
+    rs05_snapshot_version_for_date,
 )
 from runtime import e2e_stage4_registry as REG
+from runtime.formal_db_invariants import (
+    FORMAL_DB_BASELINE_20261228,
+    FormalDbBaseline,
+    SideEffectFailureKind,
+    evaluate_side_effects,
+    read_formal_db_state,
+    read_wr_asset_count,
+)
 
 KB = Path("/Users/admin/Documents/ai-theme-knowledge/project-control")
 M01_MANIFEST_PATH = KB / "alphapilot-stage2-fix/m01-manifest-20261213.json"
@@ -74,6 +83,7 @@ STAGE3_MANIFEST_SHA256 = (
     "b9a15ded268543980a3c3ea75c6ecc1fae9ffdcc68f2422230066ef83de984e0")
 PURPOSE = "E2E_STAGE4_20261203_INTERNAL"
 FORMAL_SCHEMA = "e2e_20261203_internal"
+DAILY_MANIFEST_SCHEMA = "AP-RECAP-DAILY-MANIFEST-v1"
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _CORE = (AssetCategory.CORE_AUTHORITATIVE,
@@ -88,6 +98,25 @@ _UPSTREAM_KINDS = {
 
 class Stage4Blocked(RuntimeError):
     """装配前置/回读 fail-closed：原件、绑定、集合或回读不符，不猜版。"""
+
+
+class SideEffectCheckFailed(Stage4Blocked):
+    """副作用检查失败，明确区分口径过期（BASELINE_STALE）与真副作用（REAL_SIDE_EFFECT）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_kind: SideEffectFailureKind,
+        stale_diffs: tuple[str, ...] = (),
+        side_effect_diffs: tuple[str, ...] = (),
+        baseline_tag: str = FORMAL_DB_BASELINE_20261228.baseline_tag,
+    ) -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
+        self.stale_diffs = stale_diffs
+        self.side_effect_diffs = side_effect_diffs
+        self.baseline_tag = baseline_tag
 
 
 @dataclass(frozen=True)
@@ -335,6 +364,184 @@ def load_stage4_bindings_with_state(
         "m07_count": len(bindings.m07_refs_by_scope),
         "rs05_snapshot_version": bindings.rs05_snapshot_version,
         "selection": "原件链 + M08 upstream 绑定集；禁扫库/latest/current",
+    }
+    return bindings, state
+
+
+def load_daily_manifest_document(
+    manifest_path: Path,
+    *,
+    expected_manifest_sha256: str | None = None,
+) -> tuple[dict[str, Any], int, str]:
+    """Read and validate a daily pinned manifest file without touching any DB."""
+    _require(manifest_path.is_file(), f"daily manifest 不存在: {manifest_path}")
+    size, sha = _sha256_file(manifest_path)
+    if expected_manifest_sha256 is not None:
+        _require(
+            _DIGEST_RE.fullmatch(expected_manifest_sha256) is not None
+            and sha == expected_manifest_sha256,
+            f"daily manifest SHA-256 不符: actual={sha} expected={expected_manifest_sha256}",
+        )
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Stage4Blocked(f"daily manifest 不可解析: {exc}") from exc
+    _require(
+        isinstance(doc, dict) and doc.get("schema_version") == DAILY_MANIFEST_SCHEMA,
+        f"daily manifest schema_version 须为 {DAILY_MANIFEST_SCHEMA}",
+    )
+    _require(
+        doc.get("read_semantics") == REG.READ_SEMANTICS,
+        f"daily manifest read_semantics 须为 {REG.READ_SEMANTICS}",
+    )
+    for field_name in ("trade_date", "cutoff_at", "dbname", "schema", "purpose",
+                       "rs05_snapshot_version"):
+        val = doc.get(field_name)
+        _require(
+            isinstance(val, str) and bool(val.strip()),
+            f"daily manifest 缺非空字段 {field_name}",
+        )
+    try:
+        td = date.fromisoformat(doc["trade_date"])
+        cutoff = datetime.fromisoformat(doc["cutoff_at"])
+    except ValueError as exc:
+        raise Stage4Blocked(f"daily manifest 日期/cutoff 非法: {exc}") from exc
+    _require(cutoff.tzinfo is not None and cutoff.utcoffset() is not None,
+             "daily manifest cutoff_at 须 aware")
+    expected_rs05 = rs05_snapshot_version_for_date(td)
+    _require(
+        doc["rs05_snapshot_version"] == expected_rs05,
+        f"daily manifest rs05_snapshot_version={doc['rs05_snapshot_version']!r} "
+        f"!= 登记值 {expected_rs05!r}",
+    )
+    # Verify every pinned artifact file bytes + SHA-256 if listed.
+    artifacts = doc.get("artifacts")
+    _require(isinstance(artifacts, dict), "daily manifest artifacts 须为 dict")
+    base_dir = manifest_path.parent
+    for name, entry in artifacts.items():
+        _require(isinstance(entry, dict), f"daily manifest artifact {name} 非 dict")
+        rel_or_abs = Path(entry.get("path", name))
+        target_path = rel_or_abs if rel_or_abs.is_absolute() else (base_dir / rel_or_abs)
+        _require(target_path.is_file(), f"daily manifest 引用产物不存在: {target_path}")
+        actual_size, actual_sha = _sha256_file(target_path)
+        _require(
+            (actual_size, actual_sha) == (entry.get("bytes"), entry.get("sha256")),
+            f"daily manifest 产物 {name} 字节/SHA 不符: "
+            f"{(actual_size, actual_sha)} != {(entry.get('bytes'), entry.get('sha256'))}",
+        )
+    return doc, size, sha
+
+
+def load_daily_stage4_bindings_with_state(
+    service: Any,
+    *,
+    context: ExecutionContext,
+    manifest_path: Path,
+    expected_manifest_sha256: str | None = None,
+) -> tuple[Stage4Bindings, dict[str, Any]]:
+    """Load Stage4Bindings from a daily pinned manifest + M08 upstream_pinned_refs."""
+    _require(context.verified_caller_principal == REG.M14_M12_PRINCIPAL,
+             "取版主体须为登记 M14 主体")
+    doc, m_size, m_sha = load_daily_manifest_document(
+        manifest_path, expected_manifest_sha256=expected_manifest_sha256
+    )
+    trade_date = date.fromisoformat(doc["trade_date"])
+    cutoff_at = datetime.fromisoformat(doc["cutoff_at"])
+    _require(
+        (context.trade_date, context.cutoff_at) == (trade_date, cutoff_at),
+        "daily manifest 交易日/cutoff 与执行上下文不符",
+    )
+    _require(
+        context.purpose == doc["purpose"],
+        f"daily manifest purpose={doc['purpose']!r} != context.purpose={context.purpose!r}",
+    )
+
+    def _pinned_pair(section_key: str) -> tuple[str, str]:
+        sec = doc.get(section_key)
+        _require(isinstance(sec, dict), f"daily manifest 缺 {section_key}")
+        ref, digest = sec.get("pinned_version_ref"), sec.get("content_digest")
+        _require(
+            isinstance(ref, str) and bool(ref.strip())
+            and isinstance(digest, str) and _DIGEST_RE.fullmatch(digest) is not None,
+            f"daily manifest {section_key} ref/digest 非法",
+        )
+        return ref, digest
+
+    composite_ref, composite_digest = _pinned_pair("m02_composite")
+    hard_ref, hard_digest = _pinned_pair("hard_anchor")
+    m05_ref_manifest, m05_digest_manifest = _pinned_pair("m05")
+    m08_ref, m08_digest = _pinned_pair("m08")
+
+    for ref, digest, kind, target in (
+            (composite_ref, composite_digest, "MARKET_ENVIRONMENT_COMPOSITE", "MARKET_WIDE"),
+            (hard_ref, hard_digest, "EQUITY_DAILY_ANCHOR_SNAPSHOT", REG.HARD_ANCHOR_STOCK_ID)):
+        d = read_pinned_checked(
+            service, context, ref, category=_CORE[0], authority=_CORE[1],
+            producer="M02", kind=kind, expected_digest=digest).descriptor
+        _require(d.target_scope_key == target, f"M02 target 不符: {ref}")
+        _upstream_plan_none(d)
+
+    m08 = read_pinned_checked(
+        service, context, m08_ref, category=_CORE[0], authority=_CORE[1],
+        producer="M08", kind="MAINLINE_ESTABLISHMENT_ADJUDICATION",
+        expected_digest=m08_digest)
+    _upstream_plan_none(m08.descriptor)
+    upstream = tuple(m08.descriptor.upstream_pinned_refs)
+    _require(bool(upstream) and len(set(upstream)) == len(upstream),
+             "M08 upstream_pinned_refs 空或重复")
+    by_node: dict[str, dict[str, str]] = {n: {} for n in _UPSTREAM_KINDS.values()}
+    for ref in upstream:
+        parts = ref.split(":", 4)
+        _require(len(parts) == 5 and parts[0] == "m12"
+                 and parts[1] == "CORE_AUTHORITATIVE"
+                 and (parts[2], parts[3]) in _UPSTREAM_KINDS,
+                 f"M08 绑定集外/研究/未知 ref，整集停: {ref}")
+        node = _UPSTREAM_KINDS[(parts[2], parts[3])]
+        d = read_pinned_checked(
+            service, context, ref, category=_CORE[0], authority=_CORE[1],
+            producer=parts[2], kind=parts[3]).descriptor
+        _upstream_plan_none(d)
+        _require(d.target_scope_key not in by_node[node],
+                 f"{node} target 重复/多版: {d.target_scope_key}")
+        by_node[node][d.target_scope_key] = ref
+    _require(set(by_node["M05_FIXED_CANDIDATES"]) == {"MARKET_WIDE"},
+             "M08 绑定集 M05 须恰 MARKET_WIDE 一件")
+    _require(by_node["M05_FIXED_CANDIDATES"]["MARKET_WIDE"] == m05_ref_manifest,
+             "M08 绑定集 M05 ref 与 daily manifest m05 ref 不符")
+    read_pinned_checked(
+        service, context, m05_ref_manifest, category=_CORE[0], authority=_CORE[1],
+        producer="M05", kind="FIXED_CANDIDATE_SET", expected_digest=m05_digest_manifest)
+    m06_f5_all_unsaved = (
+        doc.get("m06_count") == 0
+        and doc.get("m06_f5_reason") == "M06_M04_ALL_TRACKS_BLOCKED"
+        and not by_node["M06_INDUSTRY_LOGIC"]
+        and bool(by_node["M07_MARKET_RECOGNITION"])
+    )
+    _require(
+        m06_f5_all_unsaved
+        or (bool(by_node["M06_INDUSTRY_LOGIC"])
+            and set(by_node["M06_INDUSTRY_LOGIC"])
+            == set(by_node["M07_MARKET_RECOGNITION"])),
+        "M06 正式与 M07 最终 target 集不 1-1（且非全集 F5 未保存）",
+    )
+    rs05_version = doc["rs05_snapshot_version"]
+    bindings = Stage4Bindings(
+        composite_ref, hard_ref, m08_ref, m05_ref_manifest,
+        tuple(sorted(by_node["M06_INDUSTRY_LOGIC"].items())),
+        tuple(sorted(by_node["M07_MARKET_RECOGNITION"].items())),
+        rs05_version)
+    state = {
+        "daily_manifest": {"path": str(manifest_path), "bytes": m_size, "sha256": m_sha,
+                           "schema_version": DAILY_MANIFEST_SCHEMA},
+        "trade_date": trade_date.isoformat(),
+        "dbname": doc["dbname"],
+        "schema": doc["schema"],
+        "purpose": doc["purpose"],
+        "m08_upstream_count": len(upstream),
+        "m06_count": len(bindings.m06_refs_by_scope),
+        "m07_count": len(bindings.m07_refs_by_scope),
+        "rs05_snapshot_version": rs05_version,
+        "selection": "daily pinned manifest + M08 upstream 绑定集；禁扫库/latest/current",
     }
     return bindings, state
 
@@ -647,33 +854,77 @@ def readback_wr(service: Any, context: ExecutionContext, wr_ref: str, *,
 
 # ---------------------------------------------------------- 副作用/双跑/三处
 
-def side_effect_snapshot(repository: Any) -> dict[str, Any]:
-    """只读行数+预算；public 只 SELECT，绝不 bootstrap/ensure。"""
+def side_effect_snapshot(
+    repository: Any,
+    *,
+    formal_connect_params: Mapping[str, Any] | None = None,
+    pgpassfile: str | None = None,
+    include_formal_db: bool = True,
+) -> dict[str, Any]:
+    """只读行数+预算+正式库不变量快照；public/cmd_core 只 SELECT，绝不写。"""
     counts = repository.acceptance_row_counts()
     budget = repository.check_budget()
-    return {"row_counts": counts,
-            "budget": {f.name: getattr(budget, f.name)
-                       for f in fields(budget)} if is_dataclass(budget)
-            else str(budget)}
+    snap: dict[str, Any] = {
+        "row_counts": counts,
+        "budget": {f.name: getattr(budget, f.name)
+                   for f in fields(budget)} if is_dataclass(budget)
+        else str(budget),
+    }
+    if hasattr(repository, "list_assets"):
+        snap["wr_asset_count"] = read_wr_asset_count(repository)
+    if include_formal_db:
+        from runtime.e2e_stage1 import M12_CONNECT_PARAMS
+        from source_adapters.market.m12_postgres import DEFAULT_PGPASSFILE
+        snap["formal_db"] = read_formal_db_state(
+            connect_params=formal_connect_params or M12_CONNECT_PARAMS,
+            pgpassfile=pgpassfile if pgpassfile is not None else DEFAULT_PGPASSFILE,
+        )
+    return snap
 
 
-def check_side_effects(before: Mapping[str, Any], after: Mapping[str, Any], *,
-                       schema: str, expected_new_assets: int) -> dict[str, Any]:
-    """public 三表恒 0、自有资产增量恰期望、历史快照不增不减。"""
-    for label, snap in (("before", before), ("after", after)):
-        public = snap["row_counts"]["public"]
-        _require(all(v == 0 for v in public.values()),
-                 f"{label} public 三表非全 0: {public}")
+def check_side_effects(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    schema: str,
+    expected_new_assets: int,
+    forbid_wr_writes: bool = False,
+    baseline: FormalDbBaseline = FORMAL_DB_BASELINE_20261228,
+) -> dict[str, Any]:
+    """核验正式库基线(47表/94 policies/17 login roles/6 seed snapshots)与零真副作用。
+
+    检查失败抛出 ``SideEffectCheckFailed``，明确区分 ``BASELINE_STALE``（口径过期）
+    与 ``REAL_SIDE_EFFECT``（真副作用）。
+    """
+    verdict = evaluate_side_effects(
+        before, after, schema=schema, expected_new_assets=expected_new_assets,
+        forbid_wr_writes=forbid_wr_writes, baseline=baseline,
+    )
+    if verdict.kind is not SideEffectFailureKind.OK:
+        parts = [f"side_effect_check={verdict.kind.value} (baseline={verdict.baseline_tag})"]
+        if verdict.stale_diffs:
+            parts.append("口径过期(BASELINE_STALE): " + "; ".join(verdict.stale_diffs))
+        if verdict.side_effect_diffs:
+            parts.append("真副作用(REAL_SIDE_EFFECT): " + "; ".join(verdict.side_effect_diffs))
+        raise SideEffectCheckFailed(
+            " | ".join(parts),
+            failure_kind=verdict.kind,
+            stale_diffs=verdict.stale_diffs,
+            side_effect_diffs=verdict.side_effect_diffs,
+            baseline_tag=verdict.baseline_tag,
+        )
     a, b = before["row_counts"][schema], after["row_counts"][schema]
-    delta = b["m12_assets"] - a["m12_assets"]
-    _require(delta == expected_new_assets,
-             f"资产增量 {delta} != 期望 {expected_new_assets}")
-    _require(a["m12_formal_history_snapshots"]
-             == b["m12_formal_history_snapshots"], "RS-05 历史快照行数变化")
-    return {"asset_delta": delta,
-            "audit_delta": b["m12_audit_records"] - a["m12_audit_records"],
-            "public": after["row_counts"]["public"],
-            "assets_before": a["m12_assets"], "assets_after": b["m12_assets"]}
+    return {
+        "status": verdict.kind.value,
+        "baseline_tag": verdict.baseline_tag,
+        "asset_delta": verdict.asset_delta,
+        "audit_delta": verdict.audit_delta,
+        "wr_asset_delta": verdict.wr_asset_delta,
+        "public": after["row_counts"]["public"],
+        "formal_db": verdict.formal_after,
+        "assets_before": a["m12_assets"],
+        "assets_after": b["m12_assets"],
+    }
 
 
 def check_double_run(first: Mapping[str, Any],
@@ -776,8 +1027,9 @@ def three_place_consistency(*, m02: Any, hard: Any, m05: Any, cw: Any,
 
     proj = rs.formal_history_anchors.full_market_live_anchor
     block = _section(wr_payload, REG.RS05_SLOT_ID)
+    expected_rs05 = rs05_snapshot_version_for_date(rs.trade_date)
     _require(block["snapshot_version"] == proj.echoed_snapshot_version
-             == REG.RS05_SNAPSHOT_VERSION
+             == expected_rs05
              and block["live_count"] == len(proj.verified_live_mainline_ids)
              and block["record_count"]
              == block["live_count"] + block["non_live_count"],

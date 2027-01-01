@@ -52,7 +52,8 @@ def _cross(diags) -> tuple[Diagnostic, ...]:
     return tuple(out)
 
 
-def make_m07_context(*, run_id: str, correlation_id: str, trade_date: date, purpose: str) -> ExecutionContext:
+def make_m07_context(*, run_id: str, correlation_id: str, trade_date: date,
+                     purpose: str, cutoff_at: datetime = ANCHOR_CUTOFF_AT) -> ExecutionContext:
     principal = VerifiedCallerPrincipal(
         principal_id="M07", caller_kind=CallerKind.CORE_PRODUCER,
         execution_mode_bound=ExecutionMode.PRODUCTION_LOCAL,
@@ -64,7 +65,7 @@ def make_m07_context(*, run_id: str, correlation_id: str, trade_date: date, purp
         run_id=run_id, correlation_id=correlation_id, verified_caller_principal=principal,
         caller_id="M07", caller_kind=CallerKind.CORE_PRODUCER,
         execution_mode=ExecutionMode.PRODUCTION_LOCAL, trade_date=trade_date,
-        cutoff_at=ANCHOR_CUTOFF_AT, read_semantics="CURRENT_READ", purpose=purpose)
+        cutoff_at=cutoff_at, read_semantics="CURRENT_READ", purpose=purpose)
 
 
 class M12M07ReadAdapter:
@@ -360,12 +361,12 @@ def build_m07_request_for_candidate(
     candidate: CandidateCluster, *, candidate_set_version: str, trade_date: date,
     run_id: str, purpose: str, m05_pinned_version_ref: str,
     m04_official_scope_pinned_ref: str, jiuyan_batch_id: str,
-    jiuyan_source_sha256: str,
+    jiuyan_source_sha256: str, cutoff_at: datetime = ANCHOR_CUTOFF_AT,
 ) -> MarketRecognitionRunRequest:
     members = tuple(sorted(set(candidate.member_root_ids)))
     rep = candidate.representative_root_id
     return MarketRecognitionRunRequest(
-        trade_date=trade_date, cutoff_at=ANCHOR_CUTOFF_AT, run_id=run_id, purpose=purpose,
+        trade_date=trade_date, cutoff_at=cutoff_at, run_id=run_id, purpose=purpose,
         target_scope_ref=TargetScopeRef(
             scope_source_kind=ScopeSourceKind.M05_CANDIDATE,
             scope_id=f"m05-candidate:{rep}:{'-'.join(members)}",
@@ -403,7 +404,8 @@ def run_m07_for_candidates(
             trade_date=context.trade_date, run_id=context.run_id, purpose=context.purpose,
             m05_pinned_version_ref=m05_pinned_version_ref,
             m04_official_scope_pinned_ref=m04_official_scope_pinned_ref,
-            jiuyan_batch_id=jiuyan_batch_id, jiuyan_source_sha256=jiuyan_source_sha256)
+            jiuyan_batch_id=jiuyan_batch_id, jiuyan_source_sha256=jiuyan_source_sha256,
+            cutoff_at=context.cutoff_at)
         saver = M12M07SaveAdapter(service, context=context, request=request)
         output = run_m07_market_recognition(
             request, m01_port=facts, m12_read_port=read_adapter,

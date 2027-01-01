@@ -1,0 +1,32 @@
+{
+  "schema_version": "AP-RECAP-MAINLINE-RULINGS-v1",
+  "rulings": [
+    {
+      "ruling_id": "mainline-ruling-2026-12-31-cybersecurity",
+      "effective_date": "2026-12-31",
+      "superseded_date": null,
+      "source": "Tony 2026-12-31 裁定",
+      "ruling_text": "网络安全升级为正式主线，而且是唯一活跃的主线；其他主线没有退潮，但是都不活跃。双锚天融信/电科网安。",
+      "active_mainlines": [
+        {
+          "mainline_name": "网络安全",
+          "status": "formal_sole_active",
+          "anchors": [
+            {
+              "name": "天融信",
+              "stock_code": "002212"
+            },
+            {
+              "name": "电科网安",
+              "stock_code": "002268"
+            }
+          ]
+        }
+      ],
+      "other_mainlines_state": "not_faded_inactive",
+      "other_mainlines_statement": "其他主线没有退潮，但是都不活跃",
+      "mainline_live_recorded": false,
+      "mainline_live_note": "5432 mainline_live 尚未录入网络安全；本裁定记录独立于 RS-05 在位列表呈现，不伪造 RS-05 live 记录"
+    }
+  ]
+}
