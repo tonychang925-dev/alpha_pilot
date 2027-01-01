@@ -102,7 +102,13 @@ CH4_DESIGN_SHA256 = "82f4fb8f7528f24e52c85d782e569ed66614843abb3144c8b3b4b7f1653
 MAPPING_DRAFT_SHA256 = "69e956e8ca76e3384423148c583a796e2d316226dbf6abf64e1afcf13b5e290f"
 MAPPING_CONFIG_SHA256 = "920cd477050ea8d6caff5861ab018ebe97eb94c51008bb81a14aa5470e19cce6"
 RESEARCH_CLAIMS_SCHEMA = "M04_RESEARCH_CLAIMS_V1"
+CLAIMS_MANIFEST_SCHEMA = "M04-RESEARCH-CLAIMS-MANIFEST-v1"
+_CLAIMS_LEGS = frozenset({"EVENT", "INDUSTRY_LOGIC"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ClaimsManifestError(RuntimeError):
+    """Fail-closed error when a claims directory or manifest is invalid."""
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +425,83 @@ class M12M04SaveAdapter:
 class ResearchClaimsAssetRef:
     path: Path
     sha256: str
+
+
+def load_claims_assets(
+    claims_dir: Path | None,
+    *,
+    require_present: bool = False,
+    verify_files: bool = False,
+) -> tuple[dict[tuple[date, str], ResearchClaimsAssetRef], dict[str, Any]]:
+    """claims 目录只认预先固定的 manifest SHA；现场不把自算 SHA 冒充 pin。
+
+    - 未给目录（``claims_dir is None``）时返回空表与 ``ABSENT_PARAMETER``。
+    - ``require_present=False``（阶段2既有默认）：目录或 manifest 缺席返回如实
+      无资产；manifest 一旦存在但形状无效则在写库前抛出 ``ClaimsManifestError``。
+    - ``require_present=True``（日常供数显式启用）：目录/manifest 缺席或资产为空
+      均 fail-closed 阻断，杜绝静默降级混口径。
+    - ``verify_files=True``：进一步在写库前核验每份登记文件在场且字节 SHA 与
+      manifest 预固定值一致。
+    """
+    if claims_dir is None:
+        return {}, {"state": "ABSENT_PARAMETER", "assets": []}
+    if not claims_dir.is_dir():
+        if require_present:
+            raise ClaimsManifestError(f"claims 目录不存在: {claims_dir}")
+        return {}, {"state": "ABSENT_DIRECTORY", "directory": str(claims_dir), "assets": []}
+    manifest_path = claims_dir / "manifest.json"
+    if not manifest_path.is_file():
+        if require_present:
+            raise ClaimsManifestError(f"claims manifest 缺失: {manifest_path}")
+        return {}, {"state": "ABSENT_MANIFEST", "directory": str(claims_dir), "assets": []}
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        doc = json.loads(manifest_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ClaimsManifestError(f"claims manifest 不可读: {exc}") from exc
+    if not isinstance(doc, dict) or set(doc) != {"schema", "assets"} \
+            or doc["schema"] != CLAIMS_MANIFEST_SCHEMA or not isinstance(doc["assets"], list):
+        raise ClaimsManifestError("claims manifest 形状/schema 无效")
+    if require_present and not doc["assets"]:
+        raise ClaimsManifestError("claims manifest assets 不能为空")
+    assets: dict[tuple[date, str], ResearchClaimsAssetRef] = {}
+    rows = []
+    root = claims_dir.resolve()
+    for item in doc["assets"]:
+        if not isinstance(item, dict) or set(item) != {"trade_date", "leg", "path", "sha256"}:
+            raise ClaimsManifestError("claims manifest asset 键集无效")
+        try:
+            day = date.fromisoformat(item["trade_date"])
+        except (TypeError, ValueError) as exc:
+            raise ClaimsManifestError("claims manifest trade_date 无效") from exc
+        leg, rel, sha = item["leg"], item["path"], item["sha256"]
+        if leg not in _CLAIMS_LEGS or not isinstance(rel, str) or not rel \
+                or Path(rel).is_absolute() or not isinstance(sha, str) \
+                or _SHA256.fullmatch(sha) is None:
+            raise ClaimsManifestError("claims manifest leg/path/sha256 无效")
+        path = (root / rel).resolve()
+        if root not in path.parents:
+            raise ClaimsManifestError("claims asset 路径越出 claims 目录")
+        if verify_files:
+            if not path.is_file():
+                raise ClaimsManifestError(f"claims asset 文件缺失: {rel}")
+            actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            if actual_sha != sha:
+                raise ClaimsManifestError(
+                    f"claims asset SHA-256 不符: {rel} actual={actual_sha} expected={sha}"
+                )
+        key = (day, leg)
+        if key in assets:
+            raise ClaimsManifestError(f"claims manifest 重复键 {day} {leg}")
+        assets[key] = ResearchClaimsAssetRef(path, sha)
+        rows.append({"trade_date": day.isoformat(), "leg": leg,
+                     "path": str(path), "sha256": sha})
+    return assets, {
+        "state": "MANIFEST_LOADED", "directory": str(claims_dir),
+        "manifest": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "assets": rows,
+    }
 
 
 _CLAIMS_KEYS = {"schema", "trade_date", "leg", "batch_id", "source_sha256",

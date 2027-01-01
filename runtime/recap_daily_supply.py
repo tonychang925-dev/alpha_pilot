@@ -94,7 +94,11 @@ from runtime.e2e_stage1 import (
 )
 from runtime.e2e_stage1_adapters import M12M05HistoryAdapter, M12M05SaveAdapter
 from runtime.e2e_stage2_m02m04 import (
+    ClaimsManifestError,
+    FixedResearchClaimsPort,
     M02_INDEX_IDS,
+    ResearchClaimsAssetRef,
+    load_claims_assets,
     run_equity_daily_anchor,
     run_m02_day,
     run_m04_window,
@@ -999,6 +1003,124 @@ def build_pinned_theme_fund_snapshot(
     )
 
 
+RESEARCH_CLAIMS_BOUNDARY_DISCLOSURE = (
+    "RESEARCH_AGENT capped (ATTRIBUTED forbidden, confirmed queues empty); "
+    "OPEN-M04-06/07 and GOLD_PENDING remain open; formal S-leg NOT_ENABLED"
+)
+
+
+def load_daily_claims_inputs(
+    claims_dir: Path | None,
+) -> tuple[dict[tuple[date, str], ResearchClaimsAssetRef], dict[str, Any]]:
+    """Load pre-pinned research claims assets fail-closed before any DB access.
+
+    - ``claims_dir is None``: honest NOT_ENABLED (empty asset map, no silent fallback).
+    - ``claims_dir`` provided: directory, ``manifest.json``, manifest schema/keys/paths,
+      and every referenced asset file's existence + SHA-256 are verified up front via
+      the shared ``load_claims_assets`` loader; any error raises ``DailySupplyBlocked``
+      before opening or writing any database.
+    """
+    if claims_dir is None:
+        return {}, {
+            "enabled": False,
+            "state": "ABSENT_PARAMETER",
+            "claims_dir": None,
+            "manifest_path": None,
+            "manifest_sha256": None,
+            "asset_count": 0,
+            "authority_kind": "NOT_ENABLED",
+            "authorities": [],
+            "assets": [],
+        }
+    try:
+        assets, state = load_claims_assets(
+            Path(claims_dir),
+            require_present=True,
+            verify_files=True,
+        )
+    except ClaimsManifestError as exc:
+        raise DailySupplyBlocked(f"claims directory invalid (fail-closed): {exc}") from exc
+    return assets, {
+        "enabled": True,
+        "state": state["state"],
+        "claims_dir": state["directory"],
+        "manifest_path": state["manifest"],
+        "manifest_sha256": state["manifest_sha256"],
+        "asset_count": len(assets),
+        "authority_kind": "RESEARCH_AGENT",
+        "authorities": [],
+        "assets": state["assets"],
+        "boundary_disclosure": RESEARCH_CLAIMS_BOUNDARY_DISCLOSURE,
+    }
+
+
+def summarize_m04_claims_provenance(
+    *,
+    claims_state: Mapping[str, Any],
+    m04_days: Sequence[Any],
+    claims_assets: Mapping[tuple[date, str], ResearchClaimsAssetRef],
+) -> dict[str, Any]:
+    """Build manifest/summary provenance for research claims and M04 window tracks."""
+    track_statuses_by_date: dict[str, dict[str, str]] = {}
+    observed_authorities: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
+    window_matched_count = 0
+    for day_result in m04_days:
+        out = day_result.output
+        td_iso = out.trade_date.isoformat()
+        track_statuses_by_date[td_iso] = {
+            "JYHF_EVENT_EVIDENCE": out.jyhf_event_evidence.artifact_status.value,
+            "JIUYAN_EVENT_EVIDENCE": out.jiuyan_event_evidence.artifact_status.value,
+            "JIUYAN_INDUSTRY_LOGIC_EVIDENCE": out.jiuyan_industry_logic_evidence.artifact_status.value,
+        }
+        for leg, art in (
+            ("EVENT", out.jiuyan_event_evidence),
+            ("INDUSTRY_LOGIC", out.jiuyan_industry_logic_evidence),
+        ):
+            if (out.trade_date, leg) in claims_assets:
+                window_matched_count += 1
+            pa = getattr(art, "producer_authority", None)
+            if pa is not None:
+                kind_val = getattr(pa.authority_kind, "value", str(pa.authority_kind))
+                key = (kind_val, pa.authority_id, pa.authority_version)
+                observed_authorities[key] = {
+                    "authority_kind": kind_val,
+                    "authority_id": pa.authority_id,
+                    "authority_version": pa.authority_version,
+                }
+
+    authority_list = [
+        observed_authorities[k]
+        for k in sorted(observed_authorities, key=lambda x: (x[0], x[1] or "", x[2] or ""))
+    ]
+    enabled_kinds = sorted(
+        {a["authority_kind"] for a in authority_list if a["authority_kind"] != "NOT_ENABLED"}
+    )
+    if not claims_state.get("enabled"):
+        authority_kind = "NOT_ENABLED"
+    elif len(enabled_kinds) == 1:
+        authority_kind = enabled_kinds[0]
+    elif len(enabled_kinds) > 1:
+        authority_kind = ",".join(enabled_kinds)
+    else:
+        authority_kind = "NOT_ENABLED"
+
+    prov: dict[str, Any] = {
+        "enabled": bool(claims_state.get("enabled")),
+        "state": claims_state.get("state"),
+        "claims_dir": claims_state.get("claims_dir"),
+        "manifest_path": claims_state.get("manifest_path"),
+        "manifest_sha256": claims_state.get("manifest_sha256"),
+        "asset_count": int(claims_state.get("asset_count", 0)),
+        "window_matched_asset_count": window_matched_count,
+        "authority_kind": authority_kind,
+        "authorities": authority_list,
+        "m04_track_statuses_by_date": track_statuses_by_date,
+    }
+    if claims_state.get("enabled"):
+        prov["boundary_disclosure"] = RESEARCH_CLAIMS_BOUNDARY_DISCLOSURE
+    return prov
+
+
 def run_daily_supply(
     *,
     trade_date: date,
@@ -1009,6 +1131,7 @@ def run_daily_supply(
     dbname: str | None = None,
     schema: str | None = None,
     purpose: str | None = None,
+    claims_dir: Path | None = None,
     pgpassfile: str | None = DEFAULT_PGPASSFILE,
 ) -> dict[str, Any]:
     """Run full daily supply chain into isolated DB and emit SHA-pinned daily manifest."""
@@ -1018,6 +1141,8 @@ def run_daily_supply(
     spec = build_daily_supply_spec(
         trade_date, dbname=dbname, schema=schema, purpose=purpose,
     )
+    # Fail-closed claims validation BEFORE touching formal or isolated DBs.
+    claims_assets, claims_state = load_daily_claims_inputs(claims_dir)
     started = time.monotonic()
 
     # Read-only pre-check of formal DB alphapilot_m12 (NEVER written!)
@@ -1181,11 +1306,21 @@ def run_daily_supply(
     )
     eligible, _live, _other = split_candidates(candidate_set)
 
+    semantic_port = (
+        FixedResearchClaimsPort(m01=m01, purpose=spec.purpose, assets=claims_assets)
+        if claims_dir is not None
+        else None
+    )
     m04_days, headers = run_m04_window(
         service=service, m01=m01, catalog=catalog, taxonomy=taxonomy,
         directory_view=view, trade_dates=window.trading_dates,
         run_id=run_id, correlation_id=correlation_id,
-        semantic_port=None, cutoff_at=spec.cutoff_at, purpose=spec.purpose,
+        semantic_port=semantic_port, cutoff_at=spec.cutoff_at, purpose=spec.purpose,
+    )
+    claims_provenance = summarize_m04_claims_provenance(
+        claims_state=claims_state,
+        m04_days=m04_days,
+        claims_assets=claims_assets,
     )
     refs_by_date: list[DailyM04PinnedRefs] = []
     for day_result in m04_days:
@@ -1213,9 +1348,12 @@ def run_daily_supply(
     )
     m06_bound: dict[str, BoundPinnedAsset] = {}
     m06_f5_unsaved_roots: list[str] = []
+    m06_usable_track_counts: Counter[int] = Counter()
     for rec in m06_records:
         out_m06 = rec.output
         res_m06 = out_m06.result if out_m06 is not None else None
+        if res_m06 is not None and res_m06.evidence_coverage_audit is not None:
+            m06_usable_track_counts[res_m06.evidence_coverage_audit.usable_track_count] += 1
         save_val = getattr(out_m06.save_status, "value", out_m06.save_status) if out_m06 else None
         if save_val == "SAVED" and res_m06 is not None and out_m06.pinned_version_ref:
             m06_bound[rec.representative_root_id] = BoundPinnedAsset(
@@ -1364,6 +1502,11 @@ def run_daily_supply(
         "m06_count": len(m06_bound),
         "m06_f5_unsaved_count": len(m06_f5_unsaved_roots),
         "m06_f5_reason": m06_f5_reason,
+        "m06_usable_track_counts": {
+            str(k): v for k, v in sorted(m06_usable_track_counts.items())
+        },
+        "m04_window_dates": [d.isoformat() for d in window.trading_dates],
+        "research_claims": claims_provenance,
         "m07_count": len(m07_bound),
         "m08": {
             "pinned_version_ref": m08_ref,
@@ -1441,7 +1584,26 @@ def run_daily_supply(
         "m06_count": len(m06_bound),
         "m06_f5_unsaved_count": len(m06_f5_unsaved_roots),
         "m06_f5_reason": m06_f5_reason,
+        "m06_usable_track_counts": {
+            str(k): v for k, v in sorted(m06_usable_track_counts.items())
+        },
         "m07_count": len(m07_bound),
+        "research_claims": {
+            "enabled": claims_provenance["enabled"],
+            "state": claims_provenance["state"],
+            "claims_dir": claims_provenance["claims_dir"],
+            "manifest_path": claims_provenance["manifest_path"],
+            "manifest_sha256": claims_provenance["manifest_sha256"],
+            "asset_count": claims_provenance["asset_count"],
+            "window_matched_asset_count": claims_provenance["window_matched_asset_count"],
+            "authority_kind": claims_provenance["authority_kind"],
+            "authorities": claims_provenance["authorities"],
+            **(
+                {"boundary_disclosure": claims_provenance["boundary_disclosure"]}
+                if "boundary_disclosure" in claims_provenance
+                else {}
+            ),
+        },
         "artifacts": {
             kline_name: {"path": kline_name, "bytes": kline_bytes, "sha256": kline_sha},
             theme_fund_name: {
@@ -1482,7 +1644,15 @@ def run_daily_supply(
         "m06_count": len(m06_bound),
         "m06_f5_unsaved_count": len(m06_f5_unsaved_roots),
         "m06_f5_reason": m06_f5_reason,
+        "m06_usable_track_counts": {
+            str(k): v for k, v in sorted(m06_usable_track_counts.items())
+        },
         "m07_count": len(m07_bound),
+        "research_claims_enabled": claims_provenance["enabled"],
+        "research_claims_manifest_sha256": claims_provenance["manifest_sha256"],
+        "research_claims_asset_count": claims_provenance["asset_count"],
+        "research_claims_window_matched_asset_count": claims_provenance["window_matched_asset_count"],
+        "research_claims_authority_kind": claims_provenance["authority_kind"],
         "theme_fund_snapshot_artifact": theme_fund_name,
         "theme_fund_snapshot_sha256": theme_fund_sha,
         "theme_fund_scope": THEME_FUND_SCOPE_ID,
@@ -1505,6 +1675,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dbname", help="可选：隔离库名（必须 alphapilot_cmd_iso_*）")
     parser.add_argument("--schema", help="可选：schema 名（默认 recap_{YYYYMMDD}_internal）")
     parser.add_argument("--purpose", help="可选：purpose（默认 AP_RECAP_{YYYYMMDD}_INTERNAL）")
+    parser.add_argument(
+        "--claims-dir",
+        type=Path,
+        default=None,
+        help="可选：预固定 SHA 的研究态韭研 claims 目录（含 manifest.json）；未给时如实 NOT_ENABLED",
+    )
     args = parser.parse_args(argv)
     result = run_daily_supply(
         trade_date=date.fromisoformat(args.trade_date),
@@ -1514,6 +1690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dbname=args.dbname,
         schema=args.schema,
         purpose=args.purpose,
+        claims_dir=args.claims_dir,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0

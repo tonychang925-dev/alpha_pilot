@@ -1,0 +1,113 @@
+{
+ "schema": "M04-RESEARCH-CLAIMS-MANIFEST-v1",
+ "assets": [
+  {
+   "trade_date": "2026-12-18",
+   "leg": "EVENT",
+   "path": "2026-12-18-EVENT.json",
+   "sha256": "23afad01830b325f4c2074c7fd72c9095849dce37e58258db6e22a35aff59965"
+  },
+  {
+   "trade_date": "2026-12-18",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-18-INDUSTRY_LOGIC.json",
+   "sha256": "9ef5bdae1346ee6c025a2b87f50c97dff001580491affb57d435f086281163f2"
+  },
+  {
+   "trade_date": "2026-12-21",
+   "leg": "EVENT",
+   "path": "2026-12-21-EVENT.json",
+   "sha256": "0a4b9cae55a26c296f74621fbaa7101bb47030db8cf8d8232625bde6ce958afc"
+  },
+  {
+   "trade_date": "2026-12-21",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-21-INDUSTRY_LOGIC.json",
+   "sha256": "d3c696a25f9606cbff2b0fac56f45df8aa4687267807840e5334704b9c129504"
+  },
+  {
+   "trade_date": "2026-12-22",
+   "leg": "EVENT",
+   "path": "2026-12-22-EVENT.json",
+   "sha256": "85de77ebc230a6223e940b94b6fb4004889cbe8aa69f620d31c7de2495cd4063"
+  },
+  {
+   "trade_date": "2026-12-22",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-22-INDUSTRY_LOGIC.json",
+   "sha256": "869f0981c3dce13c2e945466efa3fb52df9908abb34166256a8acf4a6e2ff3d0"
+  },
+  {
+   "trade_date": "2026-12-23",
+   "leg": "EVENT",
+   "path": "2026-12-23-EVENT.json",
+   "sha256": "47ec107f451d6046900673b2e7a0ee99257df7f54d0c6592343725cc1aed3e1e"
+  },
+  {
+   "trade_date": "2026-12-23",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-23-INDUSTRY_LOGIC.json",
+   "sha256": "dd2be50775e83898ef44275c4a6dab5ea3aff861eff009cf1866f79c4c1379cf"
+  },
+  {
+   "trade_date": "2026-12-25",
+   "leg": "EVENT",
+   "path": "2026-12-25-EVENT.json",
+   "sha256": "26121da786c2e72981b63165e16d49794201cac9f6777897f3e981e4995bcb20"
+  },
+  {
+   "trade_date": "2026-12-25",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-25-INDUSTRY_LOGIC.json",
+   "sha256": "b4a7642a0d14362dda121c8467c3a587e651fcfebce4f951c11d581ceac81d7a"
+  },
+  {
+   "trade_date": "2026-12-28",
+   "leg": "EVENT",
+   "path": "2026-12-28-EVENT.json",
+   "sha256": "b63ca4dbd4b9a9f5f73db0d9e70e7a48896b597a318293f0de028dc1229589b7"
+  },
+  {
+   "trade_date": "2026-12-28",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-28-INDUSTRY_LOGIC.json",
+   "sha256": "95b410c6f85d6dd48e002fa0dff134052028de5ba87a59ebd1b50e0fe75f7dc3"
+  },
+  {
+   "trade_date": "2026-12-29",
+   "leg": "EVENT",
+   "path": "2026-12-29-EVENT.json",
+   "sha256": "19bba0da481b0edad622711a2fe36a676d943cb0102b7ef04f5443534f5ba50a"
+  },
+  {
+   "trade_date": "2026-12-29",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-29-INDUSTRY_LOGIC.json",
+   "sha256": "d05936aa937ddf69d9dd675039836be79c7ed0811e21556fdf91ea9a0b3bfb0a"
+  },
+  {
+   "trade_date": "2026-12-30",
+   "leg": "EVENT",
+   "path": "2026-12-30-EVENT.json",
+   "sha256": "38a8abf0fe82b1b3a4539bbed76fea62497758aae35c9c792ddfec0cc26b8350"
+  },
+  {
+   "trade_date": "2026-12-30",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-30-INDUSTRY_LOGIC.json",
+   "sha256": "375dcd93719fe30bed9aa2ffe296445b95669939af3e47490bb35c87aa20df73"
+  },
+  {
+   "trade_date": "2026-12-31",
+   "leg": "EVENT",
+   "path": "2026-12-31-EVENT.json",
+   "sha256": "3cb283164400ce884166fb5791954d0354f28695edfa9a6caf3b0b588c6d3ff8"
+  },
+  {
+   "trade_date": "2026-12-31",
+   "leg": "INDUSTRY_LOGIC",
+   "path": "2026-12-31-INDUSTRY_LOGIC.json",
+   "sha256": "d592bd3a56bafdc1c5031ecd9151af395c490b583e35f9ad930d2612535fc0c6"
+  }
+ ]
+}

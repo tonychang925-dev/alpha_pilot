@@ -1,0 +1,615 @@
+{
+ "schema": "M04_RESEARCH_CLAIMS_V1",
+ "trade_date": "2026-12-25",
+ "leg": "INDUSTRY_LOGIC",
+ "batch_id": "7c345516-3282-4665-8fce-01dfa01f2809",
+ "source_sha256": "7cc7c347491418d07ffb8a9ddfe5cac3a294fbae92591b1dd6c2d7844dcd75e9",
+ "directory_scope_version": "dir:3bdd68071357876a7d6dc7f7cabdd8bd44613e1253ed73a2b406fb354a0c8fe9",
+ "ch4_design_sha256": "82f4fb8f7528f24e52c85d782e569ed66614843abb3144c8b3b4b7f1653668fb",
+ "mapping_draft_sha256": "69e956e8ca76e3384423148c583a796e2d316226dbf6abf64e1afcf13b5e290f",
+ "mapping_config_sha256": "920cd477050ea8d6caff5861ab018ebe97eb94c51008bb81a14aa5470e19cce6",
+ "authority_id": "Antigravity（AP-RECAP-03）",
+ "authority_version": "CH4-M01-U01-3.2/3.3/3.5+FIELD-ROOT-MAPPING-v0.9-RESEARCH_ONLY-D1-D14-UNRULED;tony-2027-01-01-jiuyan-sleg-approved;expound-reviewed;GOLD_PENDING",
+ "status": "PARTIAL",
+ "claims": [
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g1-m0",
+   "group_index": 1,
+   "member_index": 0,
+   "stock_id": "603221.SH",
+   "claim_text": "拟收购欧康诺(存储)+存储测试+PVC弹性地板+出海",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 26,
+    "quoted_text": "拟收购欧康诺(存储)+存储测试+PVC弹性地板+出海"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g1-m1",
+   "group_index": 1,
+   "member_index": 1,
+   "stock_id": "600293.SH",
+   "claim_text": "重组方案调整+光伏玻璃+玻璃基板+浮法玻璃",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "重组方案调整+光伏玻璃+玻璃基板+浮法玻璃"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g1-m2",
+   "group_index": 1,
+   "member_index": 2,
+   "stock_id": "600868.SH",
+   "claim_text": "锑银矿开采过审+水力发电+银锑矿资源+氢能",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "锑银矿开采过审+水力发电+银锑矿资源+氢能"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g2-m0",
+   "group_index": 2,
+   "member_index": 0,
+   "stock_id": "002212.SZ",
+   "claim_text": "量子科技+AI安全+交换机+华为昇腾",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 18,
+    "quoted_text": "量子科技+AI安全+交换机+华为昇腾"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g2-m1",
+   "group_index": 2,
+   "member_index": 1,
+   "stock_id": "002104.SZ",
+   "claim_text": "抗量子密码+数字人民币+微信支付+金融科技安全",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 23,
+    "quoted_text": "抗量子密码+数字人民币+微信支付+金融科技安全"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g2-m2",
+   "group_index": 2,
+   "member_index": 2,
+   "stock_id": "002439.SZ",
+   "claim_text": "AI安全+数据安全+AI智能体+央企+车联网",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 22,
+    "quoted_text": "AI安全+数据安全+AI智能体+央企+车联网"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g2-m3",
+   "group_index": 2,
+   "member_index": 3,
+   "stock_id": "603232.SH",
+   "claim_text": "抗量子密码+AI安全+海光信息+CPU密码",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "抗量子密码+AI安全+海光信息+CPU密码"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g2-m4",
+   "group_index": 2,
+   "member_index": 4,
+   "stock_id": "600120.SH",
+   "claim_text": "量子科技+参股中芯（宁波）+信托",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 16,
+    "quoted_text": "量子科技+参股中芯（宁波）+信托"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g3-m0",
+   "group_index": 3,
+   "member_index": 0,
+   "stock_id": "603138.SH",
+   "claim_text": "AI向量数据库+AI安全+华为",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "AI向量数据库+AI安全+华为"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g3-m1",
+   "group_index": 3,
+   "member_index": 1,
+   "stock_id": "002474.SZ",
+   "claim_text": "数据要素+AI政务+华为昇腾",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "数据要素+AI政务+华为昇腾"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g3-m2",
+   "group_index": 3,
+   "member_index": 2,
+   "stock_id": "002235.SZ",
+   "claim_text": "数据确权+数据要素+AI版权+实控人拟变更+彩票",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "数据确权+数据要素+AI版权+实控人拟变更+彩票"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g3-m3",
+   "group_index": 3,
+   "member_index": 3,
+   "stock_id": "000032.SZ",
+   "claim_text": "AI可信数据空间（央企）+半导体洁净室+战略合作海光信息",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 28,
+    "quoted_text": "AI可信数据空间（央企）+半导体洁净室+战略合作海光信息"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g3-m4",
+   "group_index": 3,
+   "member_index": 4,
+   "stock_id": "601858.SH",
+   "claim_text": "数据要素+AI出版+人工智能大模型+在线教育",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 22,
+    "quoted_text": "数据要素+AI出版+人工智能大模型+在线教育"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g4-m0",
+   "group_index": 4,
+   "member_index": 0,
+   "stock_id": "600392.SH",
+   "claim_text": "稀土+股权转让+MLCC高纯氧化镝+持股MP公司",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "稀土+股权转让+MLCC高纯氧化镝+持股MP公司"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g4-m1",
+   "group_index": 4,
+   "member_index": 1,
+   "stock_id": "600058.SH",
+   "claim_text": "有色金属+并购重组+铁矿+煤炭",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "有色金属+并购重组+铁矿+煤炭"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g4-m2",
+   "group_index": 4,
+   "member_index": 2,
+   "stock_id": "002645.SZ",
+   "claim_text": "稀土磁材+氧化镝+工业机器人电机+固废处理",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "稀土磁材+氧化镝+工业机器人电机+固废处理"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g4-m3",
+   "group_index": 4,
+   "member_index": 3,
+   "stock_id": "000795.SZ",
+   "claim_text": "稀土永磁+人形机器人+服务器电源+消费电子",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "稀土永磁+人形机器人+服务器电源+消费电子"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g4-m4",
+   "group_index": 4,
+   "member_index": 4,
+   "stock_id": "000831.SZ",
+   "claim_text": "稀土永磁+拟购买中稀凉山51%股权+小金属+央企",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "稀土永磁+拟购买中稀凉山51%股权+小金属+央企"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g5-m0",
+   "group_index": 5,
+   "member_index": 0,
+   "stock_id": "603906.SH",
+   "claim_text": "固态电池前驱体+磷酸铁锂+液冷",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "固态电池前驱体+磷酸铁锂+液冷"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9010168",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g5-m1",
+   "group_index": 5,
+   "member_index": 1,
+   "stock_id": "002882.SZ",
+   "claim_text": "固态电池+飞行汽车+核电",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 12,
+    "quoted_text": "固态电池+飞行汽车+核电"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9012747",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g5-m2",
+   "group_index": 5,
+   "member_index": 2,
+   "stock_id": "300340.SZ",
+   "claim_text": "固态电池+人形机器人+稀土永磁+钙钛矿设备",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "固态电池+人形机器人+稀土永磁+钙钛矿设备"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9012747",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g5-m3",
+   "group_index": 5,
+   "member_index": 3,
+   "stock_id": "600152.SH",
+   "claim_text": "钠电池+消费锂电+机器人电池+投资电池项目+储能",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "钠电池+消费锂电+机器人电池+投资电池项目+储能"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9010168",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g6-m0",
+   "group_index": 6,
+   "member_index": 0,
+   "stock_id": "002101.SZ",
+   "claim_text": "具身智能机器人+特斯拉+一体化压铸+低空经济",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 22,
+    "quoted_text": "具身智能机器人+特斯拉+一体化压铸+低空经济"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g6-m1",
+   "group_index": 6,
+   "member_index": 1,
+   "stock_id": "600579.SH",
+   "claim_text": "机器人+化工装备+中字头+拟资产重组+3D打印",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 23,
+    "quoted_text": "机器人+化工装备+中字头+拟资产重组+3D打印"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g6-m2",
+   "group_index": 6,
+   "member_index": 2,
+   "stock_id": "001326.SZ",
+   "claim_text": "机器人+光通信+植物照明+储能+LED照明",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "机器人+光通信+植物照明+储能+LED照明"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g6-m3",
+   "group_index": 6,
+   "member_index": 3,
+   "stock_id": "000837.SZ",
+   "claim_text": "丝杠磨床+智元机器人+RV减速器",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 16,
+    "quoted_text": "丝杠磨床+智元机器人+RV减速器"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g7-m0",
+   "group_index": 7,
+   "member_index": 0,
+   "stock_id": "002702.SZ",
+   "claim_text": "速冻食品（福建）+休闲零食+高端预制菜",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 19,
+    "quoted_text": "速冻食品（福建）+休闲零食+高端预制菜"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g7-m1",
+   "group_index": 7,
+   "member_index": 1,
+   "stock_id": "000888.SZ",
+   "claim_text": "旅游+乐山机场通航+综艺IP赋能+乐山国投+大数据",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 25,
+    "quoted_text": "旅游+乐山机场通航+综艺IP赋能+乐山国投+大数据"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g8-m0",
+   "group_index": 8,
+   "member_index": 0,
+   "stock_id": "000985.SZ",
+   "claim_text": "传言重组+聚丙烯+石油化工+国企改革",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 18,
+    "quoted_text": "传言重组+聚丙烯+石油化工+国企改革"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g8-m1",
+   "group_index": 8,
+   "member_index": 1,
+   "stock_id": "002889.SZ",
+   "claim_text": "光刻机寄售维修+机器人+东方系+APEC峰会+物流",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 25,
+    "quoted_text": "光刻机寄售维修+机器人+东方系+APEC峰会+物流"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g8-m2",
+   "group_index": 8,
+   "member_index": 2,
+   "stock_id": "002012.SZ",
+   "claim_text": "造纸+超级电容+烟用接装纸原纸+食品包装纸+参股储能/锂电池",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 30,
+    "quoted_text": "造纸+超级电容+烟用接装纸原纸+食品包装纸+参股储能/锂电池"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g8-m3",
+   "group_index": 8,
+   "member_index": 3,
+   "stock_id": "600714.SH",
+   "claim_text": "金属锶+玻璃基板+天青石+量子材料+实控人变更",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 23,
+    "quoted_text": "金属锶+玻璃基板+天青石+量子材料+实控人变更"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g8-m4",
+   "group_index": 8,
+   "member_index": 4,
+   "stock_id": "603159.SH",
+   "claim_text": "要约收购超额+实控人拟变更+汽车零部件+SMT贴片+特斯拉",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 29,
+    "quoted_text": "要约收购超额+实控人拟变更+汽车零部件+SMT贴片+特斯拉"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g9-m0",
+   "group_index": 9,
+   "member_index": 0,
+   "stock_id": "688815.SH",
+   "claim_text": "硅光集成芯片+AI算力+CPO",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "硅光集成芯片+AI算力+CPO"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g10-m0",
+   "group_index": 10,
+   "member_index": 0,
+   "stock_id": "002193.SZ",
+   "claim_text": "摘帽预期+纺织服装+外销+业绩减亏+电商+宇航服材料",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 26,
+    "quoted_text": "摘帽预期+纺织服装+外销+业绩减亏+电商+宇航服材料"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g10-m1",
+   "group_index": 10,
+   "member_index": 1,
+   "stock_id": "000078.SZ",
+   "claim_text": "资金占用偿付+创新药+保健食品+医药商业",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 20,
+    "quoted_text": "资金占用偿付+创新药+保健食品+医药商业"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g10-m2",
+   "group_index": 10,
+   "member_index": 2,
+   "stock_id": "600265.SH",
+   "claim_text": "算力租赁+股份转让+退市风险+拟转让汇银木业+人造板+松节油",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 30,
+    "quoted_text": "算力租赁+股份转让+退市风险+拟转让汇银木业+人造板+松节油"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g10-m3",
+   "group_index": 10,
+   "member_index": 3,
+   "stock_id": "002514.SZ",
+   "claim_text": "机器人+司法拍卖流拍+退市博弈+光伏+拟设立半导体公司",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 27,
+    "quoted_text": "机器人+司法拍卖流拍+退市博弈+光伏+拟设立半导体公司"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-25-INDUSTRY_LOGIC-g10-m4",
+   "group_index": 10,
+   "member_index": 4,
+   "stock_id": "300338.SZ",
+   "claim_text": "退市风险+预重整+职业教育+元宇宙系列课程",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "退市风险+预重整+职业教育+元宇宙系列课程"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  }
+ ],
+ "diagnostics": [
+  {
+   "code": "M04_RESEARCH_ISOLATION",
+   "message": "研究隔离（Tony 2027-01-01 15:12 CST 批准韭研S腿研究态接线）：翻译表v0.9 RESEARCH_ONLY待Owner冻结、D1-D14未终裁、GOLD_PENDING、OPEN-M04-06/07未关闭；RESEARCH_AGENT封顶UNIQUE_CANDIDATE，正式S腿/ATTRIBUTED/confirmed恒NOT_ENABLED。"
+  },
+  {
+   "code": "M04_RESEARCH_EVIDENCE_LIMIT",
+   "message": "判定者亲读全部组名/reason与v0.9覆盖板块全部成员expound（Span为expound首行精确字符切片）；未覆盖板块按CH4 §3.2(8)整簇未拆分待核定，杂项桶按CH4 §3.2(7)不映射，多子线竞争或未证本体者为AMBIGUOUS_ROOT/UNMAPPED。组级reason无Span槽，只作EVENT腿claim_text上下文。成员一致性三方绑定由M04引擎确定性校验，UNIQUE_CANDIDATE不宣称MEMBER_MATCH。"
+  },
+  {
+   "code": "M04_RESEARCH_COVERAGE",
+   "message": "2026-12-25 INDUSTRY_LOGIC 覆盖全批次成员 39/39，分布={'AMBIGUOUS_ROOT': 4, 'UNIQUE_CANDIDATE': 4, 'UNMAPPED': 31}；2026-12-24 窗口缺批无资产（如实 gap）。"
+  }
+ ]
+}
