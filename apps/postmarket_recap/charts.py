@@ -290,6 +290,7 @@ def render_theme_capital_bar_svg(
     items: Sequence[ThemeBarItem],
     *,
     title: str = "活跃题材 Tushare 大单资金净额排行（亿元）",
+    footer_note: str = "口径：Tushare 大单资金净额（元折亿元，保留两位小数）",
     width: int = 960,
 ) -> str:
     """Horizontal bar chart of top themes by Tushare large-order net flow (亿元)."""
@@ -357,7 +358,7 @@ def render_theme_capital_bar_svg(
 
     parts.append(
         f'<text x="20" y="{height - 12}" font-size="11" fill="{_INK2}">'
-        f'口径：Tushare 大单资金净额（元折亿元，保留两位小数）</text></svg>'
+        f'{_esc(footer_note)}</text></svg>'
     )
     return "".join(parts)
 

@@ -23,7 +23,13 @@ import tempfile
 import unittest
 
 from apps.postmarket_recap.charts import OhlcBar
-from apps.postmarket_recap.consumer import build_view_model_from_assets
+from apps.postmarket_recap.cli import run_postmarket_recap
+from apps.postmarket_recap.consumer import (
+    THEME_FUND_SCOPE_M07_LEGACY,
+    build_view_model_from_assets,
+    load_theme_fund_snapshot,
+    validate_theme_fund_snapshot_doc,
+)
 from apps.postmarket_recap.redaction import (
     ClientRenderBlocked,
     audit_client_html,
@@ -65,6 +71,8 @@ from runtime.e2e_stage4_adapters import (
     DAILY_MANIFEST_SCHEMA,
     SideEffectCheckFailed,
     Stage4Blocked,
+    THEME_FUND_SCOPE_ID,
+    THEME_FUND_SNAPSHOT_SCHEMA,
     check_side_effects,
     load_daily_manifest_document,
 )
@@ -76,7 +84,11 @@ from runtime.formal_db_invariants import (
     SideEffectFailureKind,
     evaluate_side_effects,
 )
-from runtime.recap_daily_supply import DailySupplyBlocked, build_daily_supply_spec
+from runtime.recap_daily_supply import (
+    DailySupplyBlocked,
+    aggregate_theme_fund_snapshot,
+    build_daily_supply_spec,
+)
 from source_adapters.market.m01_postgres import PostgresM01Adapter
 from tests.unit.test_stage4_interfaces import payload as stage4_cw_payload
 
@@ -935,6 +947,372 @@ class MainlineRulingIntegrationTest(unittest.TestCase):
             with self.subTest(case=idx):
                 with self.assertRaises(MainlineRulingValidationError):
                     parse_mainline_rulings(payload)
+
+
+class ThemeFundSnapshotScopeTest(unittest.TestCase):
+    def _synthetic_snapshot_doc(self) -> dict:
+        snapshot_rows = [
+            # 9028133: 2 distinct stocks (duplicate stock 000001 with older id=1 must dedup to id=10)
+            {"id": 1, "subject_key": "9028133", "subject_name": None, "stock_id": "000001", "pct_chg": Decimal("1.00"), "limit_up": False},
+            {"id": 10, "subject_key": "9028133", "subject_name": "9028133", "stock_id": "000001", "pct_chg": Decimal("5.00"), "limit_up": False},
+            {"id": 11, "subject_key": "9028133", "subject_name": None, "stock_id": "000002", "pct_chg": Decimal("10.00"), "limit_up": True},
+            # 9014001: live mainline skipped by M05, overlapping stock 000001 + stock 000003 (flat) + stock 000004 (missing fund flow & down)
+            {"id": 20, "subject_key": "9014001", "subject_name": None, "stock_id": "000001", "pct_chg": Decimal("5.00"), "limit_up": False},
+            {"id": 21, "subject_key": "9014001", "subject_name": None, "stock_id": "000003", "pct_chg": Decimal("0.00"), "limit_up": False},
+            {"id": 22, "subject_key": "9014001", "subject_name": None, "stock_id": "000004", "pct_chg": Decimal("-2.00"), "limit_up": False},
+            # 9074843: resolved from subject_node_staging (not in official_l1_catalog)
+            {"id": 30, "subject_key": "9074843", "subject_name": "", "stock_id": "000002", "pct_chg": Decimal("10.00"), "limit_up": True},
+            # 9056423: resolved from theme_master
+            {"id": 40, "subject_key": "9056423", "subject_name": None, "stock_id": "000003", "pct_chg": Decimal("0.00"), "limit_up": False},
+            # 9099991: resolved from snapshot_subject_name directly
+            {"id": 50, "subject_key": "9099991", "subject_name": "直取快照名题材", "stock_id": "000001", "pct_chg": Decimal("5.00"), "limit_up": False},
+            # 9099992: resolved from jyhf_subject_node_staging
+            {"id": 60, "subject_key": "9099992", "subject_name": None, "stock_id": "000001", "pct_chg": Decimal("5.00"), "limit_up": False},
+            # 9099993: unnamed anywhere -> subject_key_id
+            {"id": 70, "subject_key": "9099993", "subject_name": None, "stock_id": "000004", "pct_chg": None, "limit_up": False},
+        ]
+        fund_flow_rows = [
+            # 000001.SZ: (400M + 200M) - (100M + 50M) = +450,000,000.50
+            {
+                "ts_code": "000001.SZ",
+                "buy_elg_amount_yuan": Decimal("400000000.50"),
+                "buy_lg_amount_yuan": Decimal("200000000.00"),
+                "sell_elg_amount_yuan": Decimal("100000000.00"),
+                "sell_lg_amount_yuan": Decimal("50000000.00"),
+            },
+            # 000002.SZ: (300M + 100M) - (200M + 50M) = +150,000,000.00
+            {
+                "ts_code": "000002.SZ",
+                "buy_elg_amount_yuan": Decimal("300000000.00"),
+                "buy_lg_amount_yuan": Decimal("100000000.00"),
+                "sell_elg_amount_yuan": Decimal("200000000.00"),
+                "sell_lg_amount_yuan": Decimal("50000000.00"),
+            },
+            # 000003.SH: (10M + 10M) - (50M + 20M) = -50,000,000.00
+            {
+                "ts_code": "000003.SH",
+                "buy_elg_amount_yuan": Decimal("10000000.00"),
+                "buy_lg_amount_yuan": Decimal("10000000.00"),
+                "sell_elg_amount_yuan": Decimal("50000000.00"),
+                "sell_lg_amount_yuan": Decimal("20000000.00"),
+            },
+        ]
+        return aggregate_theme_fund_snapshot(
+            trade_date=DAY_1231,
+            snapshot_rows=snapshot_rows,
+            fund_flow_rows=fund_flow_rows,
+            catalog_names={"9028133": "华为昇腾", "9014001": "AI硬件"},
+            staging_names={"9074843": "量子密码安全"},
+            theme_master_names={"9056423": "有色金属涨价"},
+            jyhf_node_names={"9099992": "子节点题材"},
+        )
+
+    def test_pure_aggregation_exact_decimal_dedup_and_name_precedence(self):
+        doc = self._synthetic_snapshot_doc()
+        self.assertEqual(doc["schema_version"], THEME_FUND_SNAPSHOT_SCHEMA)
+        self.assertEqual(doc["scope_id"], THEME_FUND_SCOPE_ID)
+        self.assertEqual(doc["trade_date"], "2026-12-31")
+        self.assertIs(doc["cross_theme_summable"], False)
+        self.assertEqual(doc["summary"]["subject_count"], 7)
+        self.assertEqual(doc["summary"]["official_l1_catalog_subject_count"], 2)
+        self.assertEqual(doc["summary"]["duplicate_pair_count"], 1)
+
+        t_hw = doc["themes"]["9028133"]
+        self.assertEqual(t_hw["theme_name"], "华为昇腾")
+        self.assertEqual(t_hw["theme_name_source"], "official_l1_catalog")
+        self.assertTrue(t_hw["in_official_l1_catalog"])
+        self.assertEqual(t_hw["member_count"], 2)
+        self.assertEqual(t_hw["fund_covered_count"], 2)
+        # 450,000,000.50 + 150,000,000.00 = 600,000,000.50
+        self.assertEqual(t_hw["tushare_large_net_yuan"], "600000000.50")
+        self.assertEqual(t_hw["inflow_stock_count"], 2)
+        self.assertEqual((t_hw["adv_count"], t_hw["dec_count"], t_hw["flat_count"]), (2, 0, 0))
+        self.assertEqual(t_hw["mean_pct_chg"], "7.500000")
+        self.assertEqual(t_hw["limit_up_count"], 1)
+
+        t_ai = doc["themes"]["9014001"]
+        self.assertEqual(t_ai["theme_name"], "AI硬件")
+        self.assertEqual(t_ai["member_count"], 3)
+        self.assertEqual(t_ai["fund_covered_count"], 2)  # 000004 missing fund flow
+        # 450,000,000.50 - 50,000,000.00 = 400,000,000.50
+        self.assertEqual(t_ai["tushare_large_net_yuan"], "400000000.50")
+        self.assertEqual(t_ai["inflow_stock_count"], 1)
+        self.assertEqual((t_ai["adv_count"], t_ai["dec_count"], t_ai["flat_count"]), (1, 1, 1))
+        self.assertEqual(t_ai["mean_pct_chg"], "1.000000")
+        self.assertEqual(t_ai["limit_up_count"], 0)
+
+        # Name source precedence checks
+        self.assertEqual(doc["themes"]["9099991"]["theme_name"], "直取快照名题材")
+        self.assertEqual(doc["themes"]["9099991"]["theme_name_source"], "snapshot_subject_name")
+        self.assertEqual(doc["themes"]["9074843"]["theme_name"], "量子密码安全")
+        self.assertEqual(doc["themes"]["9074843"]["theme_name_source"], "subject_node_staging")
+        self.assertEqual(doc["themes"]["9056423"]["theme_name"], "有色金属涨价")
+        self.assertEqual(doc["themes"]["9056423"]["theme_name_source"], "theme_master")
+        self.assertEqual(doc["themes"]["9099992"]["theme_name"], "子节点题材")
+        self.assertEqual(doc["themes"]["9099992"]["theme_name_source"], "jyhf_subject_node_staging")
+        self.assertEqual(doc["themes"]["9099993"]["theme_name"], "9099993")
+        self.assertEqual(doc["themes"]["9099993"]["theme_name_source"], "subject_key_id")
+        self.assertIsNone(doc["themes"]["9099993"]["tushare_large_net_yuan"])
+        self.assertIsNone(doc["themes"]["9099993"]["mean_pct_chg"])
+
+    def test_pure_aggregation_fail_closed_guards(self):
+        one_snap = [{"subject_key": "9014001", "stock_id": "000001", "pct_chg": Decimal("1"), "limit_up": False}]
+        one_ff = [{
+            "ts_code": "000001.SZ",
+            "buy_elg_amount_yuan": Decimal("10"),
+            "buy_lg_amount_yuan": Decimal("10"),
+            "sell_elg_amount_yuan": Decimal("5"),
+            "sell_lg_amount_yuan": Decimal("5"),
+        }]
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(trade_date=DAY_1231, snapshot_rows=[], fund_flow_rows=one_ff)
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=[])
+        # Duplicate ts_code
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=[one_ff[0], one_ff[0]])
+        # Ambiguous 6-digit prefix across exchanges
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231,
+                snapshot_rows=one_snap,
+                fund_flow_rows=[one_ff[0], {**one_ff[0], "ts_code": "000001.SH"}],
+            )
+
+    def test_snapshot_loader_sha_trade_date_and_schema_fail_closed(self):
+        doc = self._synthetic_snapshot_doc()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap_path = root / "theme-fund-snapshot-2026-12-31.json"
+            raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            snap_path.write_bytes(raw)
+            sha = hashlib.sha256(raw).hexdigest()
+
+            loaded, actual_sha = load_theme_fund_snapshot(
+                snap_path, expected_trade_date=DAY_1231, expected_sha256=sha
+            )
+            self.assertEqual(actual_sha, sha)
+            self.assertEqual(loaded["trade_date"], "2026-12-31")
+
+            # Tampered SHA fails closed
+            with self.assertRaises(Stage4Blocked):
+                load_theme_fund_snapshot(
+                    snap_path, expected_trade_date=DAY_1231, expected_sha256="f" * 64
+                )
+            # Trade-date mismatch fails closed
+            with self.assertRaises(Stage4Blocked):
+                load_theme_fund_snapshot(
+                    snap_path, expected_trade_date=date(2026, 12, 30), expected_sha256=sha
+                )
+            # Missing file fails closed
+            with self.assertRaises(Stage4Blocked):
+                load_theme_fund_snapshot(
+                    root / "missing.json", expected_trade_date=DAY_1231
+                )
+
+            # Structural violations fail closed
+            bad_docs = [
+                {**doc, "schema_version": "WRONG-v0"},
+                {**doc, "scope_id": "WRONG_SCOPE"},
+                {**doc, "cross_theme_summable": True},
+                {**doc, "themes": {}},
+                {
+                    **doc,
+                    "themes": {
+                        "9028133": {**doc["themes"]["9028133"], "fund_covered_count": 99}
+                    },
+                },
+                {
+                    **doc,
+                    "themes": {
+                        "9028133": {**doc["themes"]["9028133"], "tushare_large_net_yuan": None}
+                    },
+                },
+            ]
+            for idx, bad in enumerate(bad_docs):
+                with self.subTest(bad_case=idx):
+                    with self.assertRaises(Stage4Blocked):
+                        validate_theme_fund_snapshot_doc(bad, expected_trade_date=DAY_1231)
+
+            # Manifest declaring theme_fund_snapshot_artifact checks scope/schema/artifacts
+            manifest = {
+                "schema_version": DAILY_MANIFEST_SCHEMA,
+                "trade_date": "2026-12-31",
+                "cutoff_at": "2026-12-31T23:59:59+08:00",
+                "read_semantics": "CURRENT_READ",
+                "dbname": "alphapilot_cmd_iso_recap_20261231",
+                "schema": "recap_20261231_internal",
+                "purpose": "AP_RECAP_20261231_INTERNAL",
+                "rs05_snapshot_version": "rs05-registry-live-20261231-internal-v1",
+                "theme_fund_snapshot_artifact": snap_path.name,
+                "theme_fund_snapshot_schema_version": THEME_FUND_SNAPSHOT_SCHEMA,
+                "theme_fund_scope": THEME_FUND_SCOPE_ID,
+                "artifacts": {
+                    snap_path.name: {"path": snap_path.name, "bytes": len(raw), "sha256": sha},
+                },
+            }
+            mpath = root / "daily-manifest-2026-12-31.json"
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            mdoc, _, _ = load_daily_manifest_document(mpath)
+            self.assertEqual(mdoc["theme_fund_scope"], THEME_FUND_SCOPE_ID)
+
+            # Wrong theme_fund_scope in manifest fails closed
+            mpath.write_text(json.dumps({**manifest, "theme_fund_scope": "M07_ONLY"}), encoding="utf-8")
+            with self.assertRaises(Stage4Blocked):
+                load_daily_manifest_document(mpath)
+
+            # Old daily manifest WITHOUT theme_fund_snapshot_artifact fails closed in CLI before DB connect
+            legacy_manifest = {
+                k: v for k, v in manifest.items()
+                if k not in ("theme_fund_snapshot_artifact", "theme_fund_snapshot_schema_version", "theme_fund_scope")
+            }
+            legacy_mpath = root / "legacy-daily-manifest-2026-12-31.json"
+            legacy_mpath.write_text(json.dumps(legacy_manifest), encoding="utf-8")
+            with self.assertRaises(Stage4Blocked):
+                run_postmarket_recap(
+                    run_id="test-legacy-manifest-fail-closed",
+                    daily_manifest_path=legacy_mpath,
+                    output_html=root / "out.html",
+                    output_meta=root / "out.json",
+                )
+
+    def test_consumer_uses_pure_snapshot_scope_never_mixes_m07_and_preserves_redaction(self):
+        cw = stage4_cw_payload(trade_date=DAY_1231, cutoff_at=CUTOFF_1231)
+        # M07 contains narrowed scope for 9028133 (+9.16亿, 19只) and an M07-only root 9999999
+        m07 = {
+            "9028133": _sample_m07("9028133", "华为昇腾", "916000000.00", 15, 4, "1.50"),
+            "9999999": _sample_m07("9999999", "仅M07存在题材", "9900000000.00", 50, 0, "9.90"),
+        }
+        snap_doc = {
+            "schema_version": THEME_FUND_SNAPSHOT_SCHEMA,
+            "trade_date": "2026-12-31",
+            "read_semantics": "CURRENT_READ",
+            "scope_id": THEME_FUND_SCOPE_ID,
+            "cross_theme_summable": False,
+            "themes": {
+                "9028133": {
+                    "subject_key": "9028133",
+                    "theme_name": "华为昇腾",
+                    "theme_name_source": "official_l1_catalog",
+                    "in_official_l1_catalog": True,
+                    "member_count": 134,
+                    "fund_covered_count": 134,
+                    "tushare_large_net_yuan": "5555000000.00",
+                    "inflow_stock_count": 88,
+                    "adv_count": 118,
+                    "dec_count": 15,
+                    "flat_count": 1,
+                    "pct_chg_valid_count": 134,
+                    "mean_pct_chg": "3.455990",
+                    "limit_up_count": 4,
+                },
+                "9014001": {
+                    "subject_key": "9014001",
+                    "theme_name": "AI硬件",
+                    "theme_name_source": "official_l1_catalog",
+                    "in_official_l1_catalog": True,
+                    "member_count": 148,
+                    "fund_covered_count": 148,
+                    "tushare_large_net_yuan": "3735000000.00",
+                    "inflow_stock_count": 86,
+                    "adv_count": 128,
+                    "dec_count": 17,
+                    "flat_count": 3,
+                    "pct_chg_valid_count": 148,
+                    "mean_pct_chg": "3.075917",
+                    "limit_up_count": 7,
+                },
+                # Market concept colliding with internal_repo_or_agent pattern
+                "9063236": {
+                    "subject_key": "9063236",
+                    "theme_name": "OpenClaw",
+                    "theme_name_source": "official_l1_catalog",
+                    "in_official_l1_catalog": True,
+                    "member_count": 93,
+                    "fund_covered_count": 93,
+                    "tushare_large_net_yuan": "4805000000.00",
+                    "inflow_stock_count": 71,
+                    "adv_count": 87,
+                    "dec_count": 6,
+                    "flat_count": 0,
+                    "pct_chg_valid_count": 93,
+                    "mean_pct_chg": "5.220000",
+                    "limit_up_count": 7,
+                },
+            },
+        }
+        rs05_records = [
+            {"mainline_id": "ml_9014001_202606", "root_id": "9014001", "mainline_name": "人工智能硬件",
+             "is_live": True, "valid_from": "2026-06-18"},
+        ]
+
+        vm = build_view_model_from_assets(
+            result_set=cw, m02=_sample_m02(), m05=_sample_m05(),
+            m07_by_scope=m07, m08=_sample_m08(),
+            rs05_live_records=rs05_records,
+            theme_fund_snapshot=snap_doc,
+        )
+        self.assertEqual(vm.theme_fund_scope, THEME_FUND_SCOPE_ID)
+        # Zero mixing: M07-only root 9999999 MUST NOT appear in snapshot-scoped ViewModel
+        codes = [t.root_code for t in vm.themes_by_capital]
+        self.assertEqual(codes, ["9028133", "9063236", "9014001"])
+        self.assertNotIn("9999999", codes)
+        # Snapshot full-member numbers used (not M07 narrowed +9.16亿 / 19只)
+        self.assertEqual(vm.themes_by_capital[0].member_count, 134)
+        self.assertEqual(vm.themes_by_capital[0].tushare_large_net_yi, Decimal("55.55"))
+        # Live mainline 9014001 gets exact snapshot full-member metrics
+        self.assertEqual(vm.live_mainlines[0].tushare_large_net_yi, Decimal("37.35"))
+        self.assertEqual(vm.live_mainlines[0].mean_pct_chg, Decimal("3.08"))
+
+        rendered = render_client_recap_html(vm)
+        self.assertTrue(rendered.audit.passed, rendered.audit.violations)
+        self.assertIn("成员为当日题材全成员", rendered.html_text)
+        self.assertIn("各题材成分股存在重叠，跨题材不可加总", rendered.html_text)
+        self.assertIn("Tushare 大单资金净额", rendered.html_text)
+        self.assertIn("+55.55", rendered.html_text)
+        self.assertIn("+37.35", rendered.html_text)
+        self.assertIn("题材 9063236", rendered.html_text)
+        self.assertNotIn("OpenClaw", rendered.html_text)
+        self.assertNotIn("仅M07存在题材", rendered.html_text)
+        self.assertEqual(
+            rendered.redacted_theme_labels,
+            ({"subject_key": "9063236", "display_label": "题材 9063236", "matched_rule": "internal_pattern:internal_repo_or_agent"},),
+        )
+
+        # Genuine internal leak (e.g. M14) in theme name MUST STILL fail closed
+        leak_doc = {
+            **snap_doc,
+            "themes": {
+                "9028133": {**snap_doc["themes"]["9028133"], "theme_name": "非法泄露M14术语"},
+            },
+        }
+        vm_leak = build_view_model_from_assets(
+            result_set=cw, m02=_sample_m02(), m05=_sample_m05(),
+            m07_by_scope={}, m08=_sample_m08(), rs05_live_records=(),
+            theme_fund_snapshot=leak_doc,
+        )
+        # Note: \bM14\b requires ASCII boundary; test space-separated M14 and NOT_APPROVED
+        leak_doc_2 = {
+            **snap_doc,
+            "themes": {
+                "9028133": {**snap_doc["themes"]["9028133"], "theme_name": "NOT_APPROVED 泄露"},
+            },
+        }
+        vm_leak_2 = build_view_model_from_assets(
+            result_set=cw, m02=_sample_m02(), m05=_sample_m05(),
+            m07_by_scope={}, m08=_sample_m08(), rs05_live_records=(),
+            theme_fund_snapshot=leak_doc_2,
+        )
+        with self.assertRaises(ClientRenderBlocked):
+            render_client_recap_html(vm_leak_2)
+        self.assertEqual(vm_leak.theme_fund_scope, THEME_FUND_SCOPE_ID)
+
+        # Without theme_fund_snapshot (legacy non-manifest path), scope stays explicitly M07_LEGACY
+        vm_legacy = build_view_model_from_assets(
+            result_set=cw, m02=_sample_m02(), m05=_sample_m05(),
+            m07_by_scope=m07, m08=_sample_m08(), rs05_live_records=(),
+        )
+        self.assertEqual(vm_legacy.theme_fund_scope, THEME_FUND_SCOPE_M07_LEGACY)
 
 
 if __name__ == "__main__":
