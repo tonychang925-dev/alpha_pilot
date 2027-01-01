@@ -36,8 +36,9 @@ from runtime.e2e_stage1 import (
 )
 from runtime.e2e_stage2_common import PURPOSE, SCHEMA
 from runtime.e2e_stage2_m02m04 import (
-    FixedResearchClaimsPort, ResearchClaimsAssetRef, run_equity_daily_anchor,
-    run_m02_day, run_m04_window,
+    CLAIMS_MANIFEST_SCHEMA, ClaimsManifestError, FixedResearchClaimsPort,
+    ResearchClaimsAssetRef, load_claims_assets as _shared_load_claims_assets,
+    run_equity_daily_anchor, run_m02_day, run_m04_window,
 )
 from runtime.e2e_stage2_m06 import (
     M12M06SaveAdapter, M12M06UpstreamAdapter, Stage2M06Blocked,
@@ -54,10 +55,8 @@ M05_PINNED_REF = (
     "m12:CORE_AUTHORITATIVE:M05:FIXED_CANDIDATE_SET:"
     "m05-20261203-v1-9946ab9c0fffca16"
 )
-CLAIMS_MANIFEST_SCHEMA = "M04-RESEARCH-CLAIMS-MANIFEST-v1"
 DRAFT_REGISTRATION_SCHEMA = "M06-RESEARCH-DRAFT-BINDING-REGISTRATION-v1"
 DRAFT_REGISTRATION_NAME = "binding-registration.json"
-_CLAIMS_LEGS = {"EVENT", "INDUSTRY_LOGIC"}
 _M04_FIELDS = (
     "membership_manifest", "official_root_funding_scope", "jyhf_event_evidence",
     "jiuyan_event_evidence", "jiuyan_industry_logic_evidence",
@@ -145,55 +144,11 @@ def _asset_row(*, module: str, kind: str, trade_date: date, payload: Any,
 
 
 def load_claims_assets(claims_dir: Path | None) -> tuple[dict[tuple[date, str], ResearchClaimsAssetRef], dict[str, Any]]:
-    """claims 目录只认预先固定的 manifest SHA；现场不把自算 SHA 冒充 pin。
-
-    目录/manifest 缺席是如实无资产；manifest 一旦存在但形状无效，则在
-    任何写库前阻断，避免把损坏固定资产静默降成缺席。
-    """
-    if claims_dir is None:
-        return {}, {"state": "ABSENT_PARAMETER", "assets": []}
-    if not claims_dir.is_dir():
-        return {}, {"state": "ABSENT_DIRECTORY", "directory": str(claims_dir), "assets": []}
-    manifest_path = claims_dir / "manifest.json"
-    if not manifest_path.is_file():
-        return {}, {"state": "ABSENT_MANIFEST", "directory": str(claims_dir), "assets": []}
+    """复用共享 loader；阶段2既有缺席宽容、无效阻断（Stage2Blocked）语义不变。"""
     try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise Stage2Blocked(f"claims manifest 不可读: {exc}") from exc
-    if not isinstance(doc, dict) or set(doc) != {"schema", "assets"} \
-            or doc["schema"] != CLAIMS_MANIFEST_SCHEMA or not isinstance(doc["assets"], list):
-        raise Stage2Blocked("claims manifest 形状/schema 无效")
-    assets: dict[tuple[date, str], ResearchClaimsAssetRef] = {}
-    rows = []
-    root = claims_dir.resolve()
-    for item in doc["assets"]:
-        if not isinstance(item, dict) or set(item) != {"trade_date", "leg", "path", "sha256"}:
-            raise Stage2Blocked("claims manifest asset 键集无效")
-        try:
-            day = date.fromisoformat(item["trade_date"])
-        except (TypeError, ValueError) as exc:
-            raise Stage2Blocked("claims manifest trade_date 无效") from exc
-        leg, rel, sha = item["leg"], item["path"], item["sha256"]
-        if leg not in _CLAIMS_LEGS or not isinstance(rel, str) or not rel \
-                or Path(rel).is_absolute() or not isinstance(sha, str) \
-                or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
-            raise Stage2Blocked("claims manifest leg/path/sha256 无效")
-        path = (root / rel).resolve()
-        if root not in path.parents:
-            raise Stage2Blocked("claims asset 路径越出 claims 目录")
-        key = (day, leg)
-        if key in assets:
-            raise Stage2Blocked(f"claims manifest 重复键 {day} {leg}")
-        assets[key] = ResearchClaimsAssetRef(path, sha)
-        rows.append({"trade_date": day.isoformat(), "leg": leg,
-                     "path": str(path), "sha256": sha})
-    return assets, {
-        "state": "MANIFEST_LOADED", "directory": str(claims_dir),
-        "manifest": str(manifest_path),
-        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
-        "assets": rows,
-    }
+        return _shared_load_claims_assets(claims_dir, require_present=False, verify_files=False)
+    except ClaimsManifestError as exc:
+        raise Stage2Blocked(str(exc)) from exc
 
 
 def load_draft_registration(draft_dir: Path | None) -> tuple[dict[str, str], dict[str, Any]]:

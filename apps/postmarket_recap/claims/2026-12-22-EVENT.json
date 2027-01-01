@@ -1,0 +1,840 @@
+{
+ "schema": "M04_RESEARCH_CLAIMS_V1",
+ "trade_date": "2026-12-22",
+ "leg": "EVENT",
+ "batch_id": "98bbf6b5-b413-4bf0-80ca-475700411890",
+ "source_sha256": "d099f54fa9ecbbd4e6cf48729535331418e2bac37a1ccc44398024134bf9909e",
+ "directory_scope_version": "dir:3bdd68071357876a7d6dc7f7cabdd8bd44613e1253ed73a2b406fb354a0c8fe9",
+ "ch4_design_sha256": "82f4fb8f7528f24e52c85d782e569ed66614843abb3144c8b3b4b7f1653668fb",
+ "mapping_draft_sha256": "69e956e8ca76e3384423148c583a796e2d316226dbf6abf64e1afcf13b5e290f",
+ "mapping_config_sha256": "920cd477050ea8d6caff5861ab018ebe97eb94c51008bb81a14aa5470e19cce6",
+ "authority_id": "Antigravity（AP-RECAP-03）",
+ "authority_version": "CH4-M01-U01-3.2/3.3/3.5+FIELD-ROOT-MAPPING-v0.9-RESEARCH_ONLY-D1-D14-UNRULED;tony-2027-01-01-jiuyan-sleg-approved;expound-reviewed;GOLD_PENDING",
+ "status": "PARTIAL",
+ "claims": [
+  {
+   "claim_id": "2026-12-22-EVENT-g1-m0",
+   "group_index": 1,
+   "member_index": 0,
+   "stock_id": "002482.SZ",
+   "claim_text": "无组级催化原文（公告）；成员业务证据：控股股东增持+深圳国资+重组预期+装饰设计",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "控股股东增持+深圳国资+重组预期+装饰设计"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m0",
+   "group_index": 2,
+   "member_index": 0,
+   "stock_id": "000573.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 16,
+    "quoted_text": "机器人+股权收购+房地产+金属铅"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m1",
+   "group_index": 2,
+   "member_index": 1,
+   "stock_id": "603080.SH",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 11,
+    "quoted_text": "滚珠丝杠+天然气+新疆"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9039325",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m2",
+   "group_index": 2,
+   "member_index": 2,
+   "stock_id": "603178.SH",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 17,
+    "quoted_text": "机器人+液冷+供货赛力斯+飞行汽车"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m3",
+   "group_index": 2,
+   "member_index": 3,
+   "stock_id": "301268.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 20,
+    "quoted_text": "机器人+液冷+新能源车+光伏逆变器结构件"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m4",
+   "group_index": 2,
+   "member_index": 4,
+   "stock_id": "603677.SH",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 19,
+    "quoted_text": "机器人+宁波国资+家电零部件+冷锻工艺"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m5",
+   "group_index": 2,
+   "member_index": 5,
+   "stock_id": "002101.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 22,
+    "quoted_text": "具身智能机器人+特斯拉+一体化压铸+低空经济"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m6",
+   "group_index": 2,
+   "member_index": 6,
+   "stock_id": "603352.SH",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "机器人+汽车零部件+新能源汽车"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m7",
+   "group_index": 2,
+   "member_index": 7,
+   "stock_id": "002406.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "机器人+华为昇腾+参股黄河信产+新能源汽车"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m8",
+   "group_index": 2,
+   "member_index": 8,
+   "stock_id": "301368.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 28,
+    "quoted_text": "机器人+合作星动纪元+合作英博尔+谐波减速器+小模数齿轮"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9014636",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m9",
+   "group_index": 2,
+   "member_index": 9,
+   "stock_id": "603955.SH",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "羽毛球机器人+宠物经济+苏州步步高控股+城市更新"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m10",
+   "group_index": 2,
+   "member_index": 10,
+   "stock_id": "000700.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 20,
+    "quoted_text": "人形机器人+特斯拉+汽车保险杠+小米汽车"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m11",
+   "group_index": 2,
+   "member_index": 11,
+   "stock_id": "002931.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "机器人+优必选入主+园林机械"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9014636",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m12",
+   "group_index": 2,
+   "member_index": 12,
+   "stock_id": "000678.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 19,
+    "quoted_text": "机器人轴承+“阳”字辈+军工+汽车轴承"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m13",
+   "group_index": 2,
+   "member_index": 13,
+   "stock_id": "002559.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "机床+机器人+HBM 测试设备+海力士+光刻胶+"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9027744",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m14",
+   "group_index": 2,
+   "member_index": 14,
+   "stock_id": "000837.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 16,
+    "quoted_text": "丝杠磨床+智元机器人+RV减速器"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m15",
+   "group_index": 2,
+   "member_index": 15,
+   "stock_id": "003021.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 10,
+    "quoted_text": "机器人灵巧手+减速器"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9014636",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g2-m16",
+   "group_index": 2,
+   "member_index": 16,
+   "stock_id": "002021.SZ",
+   "claim_text": "OpenAI推出Voyager计划，GPT-Ada的机器人控制能力再进化。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 7,
+    "quoted_text": "机器人+缝纫机"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g3-m0",
+   "group_index": 3,
+   "member_index": 0,
+   "stock_id": "000796.SZ",
+   "claim_text": "中央经济工作会议提出，要整体优化扩大内需政策，推动消费扩容提质，促进投资止跌回稳。\n元旦“请4休9”火热，第三方平台相关搜索热度月环比涨近3倍。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "旅游（海南）+免税+跨境支付"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g3-m1",
+   "group_index": 3,
+   "member_index": 1,
+   "stock_id": "603777.SH",
+   "claim_text": "中央经济工作会议提出，要整体优化扩大内需政策，推动消费扩容提质，促进投资止跌回稳。\n元旦“请4休9”火热，第三方平台相关搜索热度月环比涨近3倍。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 19,
+    "quoted_text": "休闲食品+成立两家智能科技公司+威士忌"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g3-m2",
+   "group_index": 3,
+   "member_index": 2,
+   "stock_id": "603069.SH",
+   "claim_text": "中央经济工作会议提出，要整体优化扩大内需政策，推动消费扩容提质，促进投资止跌回稳。\n元旦“请4休9”火热，第三方平台相关搜索热度月环比涨近3倍。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 18,
+    "quoted_text": "免税重组(海南)+跨境电商+汽车客运"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g3-m3",
+   "group_index": 3,
+   "member_index": 3,
+   "stock_id": "603719.SH",
+   "claim_text": "中央经济工作会议提出，要整体优化扩大内需政策，推动消费扩容提质，促进投资止跌回稳。\n元旦“请4休9”火热，第三方平台相关搜索热度月环比涨近3倍。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "休闲食品+微信小店+儿童食品"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g3-m4",
+   "group_index": 3,
+   "member_index": 4,
+   "stock_id": "603696.SH",
+   "claim_text": "中央经济工作会议提出，要整体优化扩大内需政策，推动消费扩容提质，促进投资止跌回稳。\n元旦“请4休9”火热，第三方平台相关搜索热度月环比涨近3倍。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "调味品+沙县小吃+海峡两岸+互联网金融+健康食品"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g3-m5",
+   "group_index": 3,
+   "member_index": 5,
+   "stock_id": "603755.SH",
+   "claim_text": "中央经济工作会议提出，要整体优化扩大内需政策，推动消费扩容提质，促进投资止跌回稳。\n元旦“请4休9”火热，第三方平台相关搜索热度月环比涨近3倍。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "复合调味品+壳资产+食品添加剂"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_KEEP_UNSPLIT_UNVERIFIED_SUBLINE_PENDING"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g4-m0",
+   "group_index": 4,
+   "member_index": 0,
+   "stock_id": "000525.SZ",
+   "claim_text": "2026年12月21日机构观点，预计AI制药模型训练湿实验验证需求中国供应链有望充分参与，建议关注海外收入占比较高的中国生命科学服务商。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 22,
+    "quoted_text": "合成生物+农药（百草枯）+氯虫苯甲酰胺+摘帽"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "BUSINESS_EVIDENCE_NOT_ONTOLOGY_REVIEW"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g4-m1",
+   "group_index": 4,
+   "member_index": 1,
+   "stock_id": "000908.SZ",
+   "claim_text": "2026年12月21日机构观点，预计AI制药模型训练湿实验验证需求中国供应链有望充分参与，建议关注海外收入占比较高的中国生命科学服务商。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "创新药+股份回购+石药控股入主"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "1",
+   "reason_code": "V09_DIRECT_BOARD_MAPPING_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g4-m2",
+   "group_index": 4,
+   "member_index": 2,
+   "stock_id": "002693.SZ",
+   "claim_text": "2026年12月21日机构观点，预计AI制药模型训练湿实验验证需求中国供应链有望充分参与，建议关注海外收入占比较高的中国生命科学服务商。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 26,
+    "quoted_text": "医药（海南）+注射用环磷酰胺+注射用紫杉醇+辅助生殖"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "1",
+   "reason_code": "V09_DIRECT_BOARD_MAPPING_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g5-m0",
+   "group_index": 5,
+   "member_index": 0,
+   "stock_id": "603196.SH",
+   "claim_text": "津巴布韦内阁成立部际委员会，按现行安排，2026年12月31日前锂精矿可按配额过渡出口，自2027年1月1日起只允许出口硫酸锂。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 23,
+    "quoted_text": "锂电池粘结剂+固态电池+服装（童装）+电子商务"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9010168",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g5-m1",
+   "group_index": 5,
+   "member_index": 1,
+   "stock_id": "002662.SZ",
+   "claim_text": "津巴布韦内阁成立部际委员会，按现行安排，2026年12月31日前锂精矿可按配额过渡出口，自2027年1月1日起只允许出口硫酸锂。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 17,
+    "quoted_text": "锂电池+汽车零部件+参股氢能源公司"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9010168",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g5-m2",
+   "group_index": 5,
+   "member_index": 2,
+   "stock_id": "603906.SH",
+   "claim_text": "津巴布韦内阁成立部际委员会，按现行安排，2026年12月31日前锂精矿可按配额过渡出口，自2027年1月1日起只允许出口硫酸锂。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 15,
+    "quoted_text": "固态电池前驱体+磷酸铁锂+液冷"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9010168",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g6-m0",
+   "group_index": 6,
+   "member_index": 0,
+   "stock_id": "002368.SZ",
+   "claim_text": "国家安全部12月20日披露，攻击者利用网站优化平台Optimizely漏洞，向BBC、CNN、汇丰银行等178家机构官网注入恶意代码，网站安全防护需求受关注。\n工商银行：拟向中国互联网投资基金出资100亿元。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 22,
+    "quoted_text": "网络安全+中电科系+算力+华为+可信数据空间"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g6-m1",
+   "group_index": 6,
+   "member_index": 1,
+   "stock_id": "003029.SZ",
+   "claim_text": "国家安全部12月20日披露，攻击者利用网站优化平台Optimizely漏洞，向BBC、CNN、汇丰银行等178家机构官网注入恶意代码，网站安全防护需求受关注。\n工商银行：拟向中国互联网投资基金出资100亿元。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 29,
+    "quoted_text": "抗量子密码+AI安全+低空安全+商业航天+蚂蚁科技间接持股"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g6-m2",
+   "group_index": 6,
+   "member_index": 2,
+   "stock_id": "002583.SZ",
+   "claim_text": "国家安全部12月20日披露，攻击者利用网站优化平台Optimizely漏洞，向BBC、CNN、汇丰银行等178家机构官网注入恶意代码，网站安全防护需求受关注。\n工商银行：拟向中国互联网投资基金出资100亿元。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "量子加密对讲机+端侧AI+卫星导航+机器狗+北斗"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MAPPING_TABLE_V09_UNCOVERED_WHOLE_CLUSTER_PENDING_CH4_3_2_8"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g7-m0",
+   "group_index": 7,
+   "member_index": 0,
+   "stock_id": "003026.SZ",
+   "claim_text": "特朗普表示，美国愿向中国出口更多芯片，双方同意在芯片领域开展合作。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 13,
+    "quoted_text": "半导体硅片+半导体功率芯片"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9013944",
+   "reason_code": "V09_DIRECT_BOARD_MAPPING_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g7-m1",
+   "group_index": 7,
+   "member_index": 1,
+   "stock_id": "002338.SZ",
+   "claim_text": "特朗普表示，美国愿向中国出口更多芯片，双方同意在芯片领域开展合作。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 27,
+    "quoted_text": "半导体设备+光刻机+7亿建高端装备智能制造园区+新凯来"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9013944",
+   "reason_code": "V09_DIRECT_BOARD_MAPPING_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g7-m2",
+   "group_index": 7,
+   "member_index": 2,
+   "stock_id": "002077.SZ",
+   "claim_text": "特朗普表示，美国愿向中国出口更多芯片，双方同意在芯片领域开展合作。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 29,
+    "quoted_text": "半导体封测+扩产先进测试产能+存储芯片+FPGA+汽车芯片"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9013944",
+   "reason_code": "V09_DIRECT_BOARD_MAPPING_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g8-m0",
+   "group_index": 8,
+   "member_index": 0,
+   "stock_id": "002642.SZ",
+   "claim_text": "12月16日，中国移动2026-2027年第二批新一代人工智能超节点设备合计52160卡集采的评审结果出炉，7家候选人全部是华为昇腾整机伙伴。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 23,
+    "quoted_text": "算力服务+华为+存储设备集采+合作阿里云+腾讯"
+   },
+   "attribution_state": "AMBIGUOUS_ROOT",
+   "candidate_l1_root_id": null,
+   "reason_code": "CLUSTER_SUBLINE_NOT_DETERMINED_CRITERIA_PENDING_RULING_D1_D14"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g8-m1",
+   "group_index": 8,
+   "member_index": 1,
+   "stock_id": "600234.SH",
+   "claim_text": "12月16日，中国移动2026-2027年第二批新一代人工智能超节点设备合计52160卡集采的评审结果出炉，7家候选人全部是华为昇腾整机伙伴。",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 13,
+    "quoted_text": "算力租赁+拟定增+抖音概念"
+   },
+   "attribution_state": "UNIQUE_CANDIDATE",
+   "candidate_l1_root_id": "9017846",
+   "reason_code": "V09_CLUSTER_SUBLINE_REVIEW_RESEARCH_ONLY"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m0",
+   "group_index": 9,
+   "member_index": 0,
+   "stock_id": "000736.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：物业服务+扭亏为盈+数据中心",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "物业服务+扭亏为盈+数据中心"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m1",
+   "group_index": 9,
+   "member_index": 1,
+   "stock_id": "603712.SH",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：军工+商业航天+收购方州科技",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "军工+商业航天+收购方州科技"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m2",
+   "group_index": 9,
+   "member_index": 2,
+   "stock_id": "001325.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：橡胶履带+农用机械+工程机械",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 14,
+    "quoted_text": "橡胶履带+农用机械+工程机械"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m3",
+   "group_index": 9,
+   "member_index": 3,
+   "stock_id": "603293.SH",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：智能驾驶+汽车电子+奇瑞合资+车身域控制+小米参股",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 25,
+    "quoted_text": "智能驾驶+汽车电子+奇瑞合资+车身域控制+小米参股"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m4",
+   "group_index": 9,
+   "member_index": 4,
+   "stock_id": "605118.SH",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：OpenAI+物理AI（数据采集）+拟回购+光学镜头",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 26,
+    "quoted_text": "OpenAI+物理AI（数据采集）+拟回购+光学镜头"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m5",
+   "group_index": 9,
+   "member_index": 5,
+   "stock_id": "000985.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：传言重组+聚丙烯+石油化工+国企改革",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 18,
+    "quoted_text": "传言重组+聚丙烯+石油化工+国企改革"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m6",
+   "group_index": 9,
+   "member_index": 6,
+   "stock_id": "002918.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：陶瓷基板+回购进展+筑陶瓷+中报扭亏",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 18,
+    "quoted_text": "陶瓷基板+回购进展+筑陶瓷+中报扭亏"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m7",
+   "group_index": 9,
+   "member_index": 7,
+   "stock_id": "603395.SH",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：复合肥+尿素+央企",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 9,
+    "quoted_text": "复合肥+尿素+央企"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m8",
+   "group_index": 9,
+   "member_index": 8,
+   "stock_id": "000795.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：稀土永磁+人形机器人+服务器电源+消费电子",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "稀土永磁+人形机器人+服务器电源+消费电子"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m9",
+   "group_index": 9,
+   "member_index": 9,
+   "stock_id": "002366.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：核电主管道+可控核聚变+核岛设备+石化装备+军工",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 24,
+    "quoted_text": "核电主管道+可控核聚变+核岛设备+石化装备+军工"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g9-m10",
+   "group_index": 9,
+   "member_index": 10,
+   "stock_id": "002238.SZ",
+   "claim_text": "无组级催化原文（其他）；成员业务证据：短剧（河马剧场）+数据要素+网络安全+AI应用+数据中心",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 28,
+    "quoted_text": "短剧（河马剧场）+数据要素+网络安全+AI应用+数据中心"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g10-m0",
+   "group_index": 10,
+   "member_index": 0,
+   "stock_id": "000010.SZ",
+   "claim_text": "无组级催化原文（ST板块）；成员业务证据：债务和解+增持计划+庭外重组+算力运营",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 19,
+    "quoted_text": "债务和解+增持计划+庭外重组+算力运营"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g10-m1",
+   "group_index": 10,
+   "member_index": 1,
+   "stock_id": "002547.SZ",
+   "claim_text": "无组级催化原文（ST板块）；成员业务证据：债务豁免+重整投资人+机器人+储能+特斯拉",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 21,
+    "quoted_text": "债务豁免+重整投资人+机器人+储能+特斯拉"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g10-m2",
+   "group_index": 10,
+   "member_index": 2,
+   "stock_id": "002501.SZ",
+   "claim_text": "无组级催化原文（ST板块）；成员业务证据：股东增持+重大资产重组+步步高纾困+光伏边框+参股巨星传奇",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 29,
+    "quoted_text": "股东增持+重大资产重组+步步高纾困+光伏边框+参股巨星传奇"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g10-m3",
+   "group_index": 10,
+   "member_index": 3,
+   "stock_id": "300068.SZ",
+   "claim_text": "无组级催化原文（ST板块）；成员业务证据：数据中心（合作阿里）+锂电池及回收+固态电池+电动自行车铅蓄电池",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 32,
+    "quoted_text": "数据中心（合作阿里）+锂电池及回收+固态电池+电动自行车铅蓄电池"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  },
+  {
+   "claim_id": "2026-12-22-EVENT-g10-m4",
+   "group_index": 10,
+   "member_index": 4,
+   "stock_id": "600530.SH",
+   "claim_text": "无组级催化原文（ST板块）；成员业务证据：股东增持+聘任会计师事务所+养老+益生菌+宠物经济",
+   "span": {
+    "start_offset": 0,
+    "end_offset": 25,
+    "quoted_text": "股东增持+聘任会计师事务所+养老+益生菌+宠物经济"
+   },
+   "attribution_state": "UNMAPPED",
+   "candidate_l1_root_id": null,
+   "reason_code": "MISC_BUCKET_NOT_MAPPED_CH4_3_2_7"
+  }
+ ],
+ "diagnostics": [
+  {
+   "code": "M04_RESEARCH_ISOLATION",
+   "message": "研究隔离（Tony 2027-01-01 15:12 CST 批准韭研S腿研究态接线）：翻译表v0.9 RESEARCH_ONLY待Owner冻结、D1-D14未终裁、GOLD_PENDING、OPEN-M04-06/07未关闭；RESEARCH_AGENT封顶UNIQUE_CANDIDATE，正式S腿/ATTRIBUTED/confirmed恒NOT_ENABLED。"
+  },
+  {
+   "code": "M04_RESEARCH_EVIDENCE_LIMIT",
+   "message": "判定者亲读全部组名/reason与v0.9覆盖板块全部成员expound（Span为expound首行精确字符切片）；未覆盖板块按CH4 §3.2(8)整簇未拆分待核定，杂项桶按CH4 §3.2(7)不映射，多子线竞争或未证本体者为AMBIGUOUS_ROOT/UNMAPPED。组级reason无Span槽，只作EVENT腿claim_text上下文。成员一致性三方绑定由M04引擎确定性校验，UNIQUE_CANDIDATE不宣称MEMBER_MATCH。"
+  },
+  {
+   "code": "M04_RESEARCH_COVERAGE",
+   "message": "2026-12-22 EVENT 覆盖全批次成员 54/54，分布={'AMBIGUOUS_ROOT': 13, 'UNIQUE_CANDIDATE': 14, 'UNMAPPED': 27}；2026-12-24 窗口缺批无资产（如实 gap）。"
+  }
+ ]
+}

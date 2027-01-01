@@ -44,6 +44,7 @@ from apps.postmarket_recap.rulings import (
     select_active_ruling,
 )
 from core.contracts import m02 as c02
+from core.contracts import m04 as c04
 from core.contracts import m07 as c07
 from core.contracts import m08 as c08
 from core.contracts.m01 import (
@@ -66,6 +67,16 @@ from engines.support_engine.stage4_identity import (
     is_registered_rs05_snapshot_version,
     rs05_snapshot_version_for_date,
 )
+from runtime.e2e_stage2 import (
+    Stage2Blocked,
+    load_claims_assets as stage2_load_claims_assets,
+)
+from runtime.e2e_stage2_m02m04 import (
+    CLAIMS_MANIFEST_SCHEMA,
+    ClaimsManifestError,
+    RESEARCH_CLAIMS_SCHEMA,
+    load_claims_assets as shared_load_claims_assets,
+)
 from runtime.e2e_stage4 import run_stage4
 from runtime.e2e_stage4_adapters import (
     DAILY_MANIFEST_SCHEMA,
@@ -87,8 +98,12 @@ from runtime.formal_db_invariants import (
 )
 from runtime.recap_daily_supply import (
     DailySupplyBlocked,
+    RESEARCH_CLAIMS_BOUNDARY_DISCLOSURE,
     aggregate_theme_fund_snapshot,
     build_daily_supply_spec,
+    load_daily_claims_inputs,
+    run_daily_supply,
+    summarize_m04_claims_provenance,
 )
 from source_adapters.market.m01_postgres import PostgresM01Adapter
 from tests.unit.test_stage4_interfaces import payload as stage4_cw_payload
@@ -1518,6 +1533,305 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             m07_by_scope=m07, m08=_sample_m08(), rs05_live_records=(),
         )
         self.assertEqual(vm_legacy.theme_fund_scope, THEME_FUND_SCOPE_M07_LEGACY)
+
+
+class DailySupplyClaimsWiringTest(unittest.TestCase):
+    """AP-RECAP-03 unit tests for Jiuyan research claims wiring (zero mocks/stubs)."""
+
+    @staticmethod
+    def _write_valid_claims_dir(root: Path) -> tuple[str, str]:
+        asset_path = root / "2026-12-31-EVENT.json"
+        asset_bytes = json.dumps({"schema": RESEARCH_CLAIMS_SCHEMA}, sort_keys=True).encode("utf-8")
+        asset_path.write_bytes(asset_bytes)
+        asset_sha = hashlib.sha256(asset_bytes).hexdigest()
+        manifest = {
+            "schema": CLAIMS_MANIFEST_SCHEMA,
+            "assets": [
+                {
+                    "trade_date": "2026-12-31",
+                    "leg": "EVENT",
+                    "path": "2026-12-31-EVENT.json",
+                    "sha256": asset_sha,
+                }
+            ],
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
+        manifest_path = root / "manifest.json"
+        manifest_path.write_bytes(manifest_bytes)
+        return hashlib.sha256(manifest_bytes).hexdigest(), asset_sha
+
+    def test_absent_claims_dir_preserves_not_enabled_behavior(self):
+        assets, state = load_daily_claims_inputs(None)
+        self.assertEqual(assets, {})
+        self.assertFalse(state["enabled"])
+        self.assertEqual(state["state"], "ABSENT_PARAMETER")
+        self.assertIsNone(state["manifest_sha256"])
+        self.assertEqual(state["asset_count"], 0)
+        self.assertEqual(state["authority_kind"], "NOT_ENABLED")
+
+        # Shared loader & stage2 wrapper preserve exact absent behavior
+        s2_assets, s2_state = stage2_load_claims_assets(None)
+        self.assertEqual(s2_assets, {})
+        self.assertEqual(s2_state["state"], "ABSENT_PARAMETER")
+
+    def test_valid_claims_dir_loads_manifest_sha_and_asset_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_sha, asset_sha = self._write_valid_claims_dir(root)
+            assets, state = load_daily_claims_inputs(root)
+            self.assertEqual(len(assets), 1)
+            ref = assets[(DAY_1231, "EVENT")]
+            self.assertEqual(ref.sha256, asset_sha)
+            self.assertEqual(ref.path, (root / "2026-12-31-EVENT.json").resolve())
+            self.assertTrue(state["enabled"])
+            self.assertEqual(state["state"], "MANIFEST_LOADED")
+            self.assertEqual(state["manifest_sha256"], manifest_sha)
+            self.assertEqual(state["asset_count"], 1)
+            self.assertEqual(state["authority_kind"], "RESEARCH_AGENT")
+            self.assertEqual(state["boundary_disclosure"], RESEARCH_CLAIMS_BOUNDARY_DISCLOSURE)
+
+            # Stage-2 wrapper reuses the exact same loader and returns matching SHA
+            s2_assets, s2_state = stage2_load_claims_assets(root)
+            self.assertEqual(s2_assets, assets)
+            self.assertEqual(s2_state["manifest_sha256"], manifest_sha)
+
+    def test_invalid_claims_dir_fails_closed_before_db_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Missing directory
+            missing_dir = root / "does-not-exist"
+            with self.assertRaises(DailySupplyBlocked):
+                load_daily_claims_inputs(missing_dir)
+            # Stage-2 non-strict mode keeps ABSENT_DIRECTORY
+            self.assertEqual(stage2_load_claims_assets(missing_dir)[1]["state"], "ABSENT_DIRECTORY")
+
+            # 2. Missing manifest.json
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            with self.assertRaises(DailySupplyBlocked):
+                load_daily_claims_inputs(empty_dir)
+            self.assertEqual(stage2_load_claims_assets(empty_dir)[1]["state"], "ABSENT_MANIFEST")
+
+            # 3. Invalid JSON / wrong schema / empty assets / bad keys / path traversal / SHA mismatch
+            cases = [
+                ("bad_json", "{not-json"),
+                ("bad_schema", json.dumps({"schema": "WRONG-v1", "assets": []})),
+                ("empty_assets", json.dumps({"schema": CLAIMS_MANIFEST_SCHEMA, "assets": []})),
+                ("extra_top_key", json.dumps({"schema": CLAIMS_MANIFEST_SCHEMA, "assets": [], "extra": 1})),
+                (
+                    "bad_leg",
+                    json.dumps({
+                        "schema": CLAIMS_MANIFEST_SCHEMA,
+                        "assets": [{"trade_date": "2026-12-31", "leg": "BAD", "path": "a.json", "sha256": "a" * 64}],
+                    }),
+                ),
+                (
+                    "path_traversal",
+                    json.dumps({
+                        "schema": CLAIMS_MANIFEST_SCHEMA,
+                        "assets": [{"trade_date": "2026-12-31", "leg": "EVENT", "path": "../escape.json", "sha256": "a" * 64}],
+                    }),
+                ),
+                (
+                    "missing_file",
+                    json.dumps({
+                        "schema": CLAIMS_MANIFEST_SCHEMA,
+                        "assets": [{"trade_date": "2026-12-31", "leg": "EVENT", "path": "missing.json", "sha256": "a" * 64}],
+                    }),
+                ),
+            ]
+            for name, raw_manifest in cases:
+                with self.subTest(case=name):
+                    cdir = root / name
+                    cdir.mkdir()
+                    (cdir / "manifest.json").write_text(raw_manifest, encoding="utf-8")
+                    with self.assertRaises(DailySupplyBlocked):
+                        load_daily_claims_inputs(cdir)
+                    # Verify run_daily_supply fails closed BEFORE touching any DB
+                    # (passing an unreachable DSN proves zero DB connection attempt)
+                    with self.assertRaises(DailySupplyBlocked):
+                        run_daily_supply(
+                            trade_date=DAY_1231,
+                            output_dir=root / f"out-{name}",
+                            run_id=f"test-failclosed-{name}",
+                            source_dsn="dbname=unreachable host=127.0.0.1 port=1",
+                            claims_dir=cdir,
+                        )
+                    if name not in ("empty_assets", "missing_file"):
+                        with self.assertRaises(Stage2Blocked):
+                            stage2_load_claims_assets(cdir)
+                        with self.assertRaises(ClaimsManifestError):
+                            shared_load_claims_assets(cdir)
+
+            # 4. Tampered asset file SHA-256 fails closed before DB writes
+            tampered_dir = root / "tampered"
+            tampered_dir.mkdir()
+            self._write_valid_claims_dir(tampered_dir)
+            (tampered_dir / "2026-12-31-EVENT.json").write_text('{"tampered": true}\n', encoding="utf-8")
+            with self.assertRaises(DailySupplyBlocked):
+                load_daily_claims_inputs(tampered_dir)
+            with self.assertRaises(DailySupplyBlocked):
+                run_daily_supply(
+                    trade_date=DAY_1231,
+                    output_dir=root / "out-tampered",
+                    run_id="test-failclosed-tampered",
+                    source_dsn="dbname=unreachable host=127.0.0.1 port=1",
+                    claims_dir=tampered_dir,
+                )
+
+    def test_summarize_m04_claims_provenance_records_manifest_sha_authority_and_tracks(self):
+        cat_id = SnapshotContentIdentity(
+            "official_root_catalog_v1", "cat:1", "sha256", 778, "1" * 64, "db", "CURRENT_READ", None
+        )
+        tax_id = SnapshotContentIdentity(
+            "taxonomy_v1", "tax:1", "sha256", 8838, "2" * 64, "db", "CURRENT_READ",
+            RUN_BOUND_SNAPSHOT_NOT_PUBLICATION,
+        )
+        dview = DirectorySnapshotView(cat_id, tax_id)
+        unknown_ts = c04.TimeFieldValue(None, c04.FieldStatus.UNKNOWN, "M04_TIME_SOURCE_UNAVAILABLE")
+        prep = c04.JiuyanPrepRecord(
+            DAY_1231, "b-1", "a" * 64,
+            c04.TripartiteTimestamps(unknown_ts, unknown_ts, c04.TimeFieldValue(CUTOFF_1231, c04.FieldStatus.VALID)),
+            1, 1, c04.CoverageScope.DIRECTORY_ENUMERABLE_ONLY, c04.ArtifactStatus.PARTIAL,
+        )
+        pa_research = c04.ProducerAuthorityRef(
+            c04.ProducerAuthorityKind.RESEARCH_AGENT,
+            "Antigravity（AP-RECAP-03）",
+            "v1-tony-2027-01-01",
+        )
+        jyhf = c04.JyhfEventEvidenceArtifact(
+            "JYHF_EVENT_EVIDENCE", DAY_1231, CUTOFF_1231, dview, "CURRENT_READ", "M04-v0.1",
+            c04.ArtifactStatus.BLOCKED, c04.PublishEligibility.WITHHELD,
+            c04.PublishEligibility.WITHHELD, (), "b" * 64,
+        )
+        ev = c04.JiuyanEventEvidenceArtifact(
+            artifact_kind="JIUYAN_EVENT_EVIDENCE",
+            trade_date=DAY_1231,
+            cutoff_at=CUTOFF_1231,
+            batch_id="b-1",
+            directory_view=dview,
+            read_semantics="CURRENT_READ",
+            contract_version="M04-v0.1",
+            producer_authority=pa_research,
+            artifact_status=c04.ArtifactStatus.PARTIAL,
+            digest_publish_eligibility=c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            publish_eligibility=c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            confirmed_queue=(),
+            candidate_queue=(),
+            rejected_diagnostics=(),
+            content_digest="c" * 64,
+        )
+        lg = c04.JiuyanIndustryLogicEvidenceArtifact(
+            artifact_kind="JIUYAN_INDUSTRY_LOGIC_EVIDENCE",
+            claim_domain=c04.INDUSTRY_LOGIC_CLAIM_DOMAIN,
+            candidate_eligible_for_formal_mainline=False,
+            trade_date=DAY_1231,
+            cutoff_at=CUTOFF_1231,
+            batch_id="b-1",
+            directory_view=dview,
+            read_semantics="CURRENT_READ",
+            contract_version="M04-v0.1",
+            producer_authority=pa_research,
+            artifact_status=c04.ArtifactStatus.PARTIAL,
+            digest_publish_eligibility=c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            publish_eligibility=c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            confirmed_dataset=(),
+            candidate_dataset=(),
+            rejected_diagnostics=(),
+            content_digest="d" * 64,
+        )
+        manifest_art = c04.SubjectMembershipCoverageManifest(
+            "SUBJECT_MEMBERSHIP_COVERAGE_MANIFEST", DAY_1231, CUTOFF_1231, dview, "CURRENT_READ",
+            "M04-v0.1", c04.ArtifactStatus.PARTIAL, c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS, 1, 1, 0, c04.FieldStatus.UNKNOWN,
+            c04.CoverageScope.DIRECTORY_ENUMERABLE_ONLY, "1", c04.FieldStatus.UNKNOWN, (), "e" * 64,
+        )
+        funding_art = c04.OfficialRootFundingScope(
+            artifact_kind="OFFICIAL_ROOT_FUNDING_SCOPE",
+            trade_date=DAY_1231,
+            cutoff_at=CUTOFF_1231,
+            directory_view=dview,
+            read_semantics="CURRENT_READ",
+            contract_version="M04-v0.1",
+            artifact_status=c04.ArtifactStatus.PARTIAL,
+            digest_publish_eligibility=c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            publish_eligibility=c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+            verified_root_scopes=(
+                c04.VerifiedRootMemberScope("9014001", ("9014001",), ("000001.SZ",)),
+            ),
+            cross_root_union_rule=c04.CROSS_ROOT_UNION_RULE,
+            content_digest="f" * 64,
+        )
+        out = c04.M04EvidenceRunOutput(
+            run_id="u-prov",
+            trade_date=DAY_1231,
+            cutoff_at=CUTOFF_1231,
+            job_status=c04.ArtifactStatus.BLOCKED,
+            jiuyan_prep=prep,
+            membership_manifest=manifest_art,
+            official_root_funding_scope=funding_art,
+            jyhf_event_evidence=jyhf,
+            jiuyan_event_evidence=ev,
+            jiuyan_industry_logic_evidence=lg,
+            handover_results=tuple(
+                c04.ArtifactHandoverResult(
+                    kind, c04.SaveStatus.SAVED, f"m12:CORE_AUTHORITATIVE:M04:{kind}:v1",
+                    c04.PublishEligibility.PUBLISHABLE_WITH_LIMITS,
+                )
+                for kind in c04.CANONICAL_ARTIFACT_ORDER
+            ),
+        )
+
+        class _DayWrap:
+            def __init__(self, output):
+                self.output = output
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_sha, _ = self._write_valid_claims_dir(root)
+            assets, state = load_daily_claims_inputs(root)
+            prov = summarize_m04_claims_provenance(
+                claims_state=state,
+                m04_days=(_DayWrap(out),),
+                claims_assets=assets,
+            )
+            self.assertTrue(prov["enabled"])
+            self.assertEqual(prov["manifest_sha256"], manifest_sha)
+            self.assertEqual(prov["asset_count"], 1)
+            self.assertEqual(prov["window_matched_asset_count"], 1)
+            self.assertEqual(prov["authority_kind"], "RESEARCH_AGENT")
+            self.assertEqual(len(prov["authorities"]), 1)
+            self.assertEqual(prov["authorities"][0]["authority_id"], "Antigravity（AP-RECAP-03）")
+            self.assertEqual(
+                prov["m04_track_statuses_by_date"]["2026-12-31"],
+                {
+                    "JYHF_EVENT_EVIDENCE": "BLOCKED",
+                    "JIUYAN_EVENT_EVIDENCE": "PARTIAL",
+                    "JIUYAN_INDUSTRY_LOGIC_EVIDENCE": "PARTIAL",
+                },
+            )
+            self.assertEqual(prov["boundary_disclosure"], RESEARCH_CLAIMS_BOUNDARY_DISCLOSURE)
+
+    def test_versioned_repo_claims_directory_is_valid_and_strictly_capped(self):
+        claims_dir = Path(__file__).resolve().parents[2] / "apps" / "postmarket_recap" / "claims"
+        assets, state = load_daily_claims_inputs(claims_dir)
+        self.assertTrue(state["enabled"])
+        self.assertEqual(len(assets), 18)  # 9 committed trading days in 2026-12-31 window x 2 legs
+        self.assertNotIn((date(2026, 12, 24), "EVENT"), assets)
+        self.assertNotIn((date(2026, 12, 24), "INDUSTRY_LOGIC"), assets)
+        for (td, leg), ref in assets.items():
+            doc = json.loads(ref.path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["schema"], RESEARCH_CLAIMS_SCHEMA)
+            self.assertEqual(doc["trade_date"], td.isoformat())
+            self.assertEqual(doc["leg"], leg)
+            self.assertIn(doc["status"], ("COMPLETE", "PARTIAL"))
+            self.assertTrue(doc["claims"], f"empty claims not allowed for {td} {leg}")
+            self.assertIn("tony-2027-01-01", doc["authority_version"])
+            for claim in doc["claims"]:
+                self.assertNotEqual(claim["attribution_state"], "ATTRIBUTED")
+                if claim["attribution_state"] == "UNIQUE_CANDIDATE":
+                    self.assertTrue(claim["candidate_l1_root_id"])
 
 
 if __name__ == "__main__":
