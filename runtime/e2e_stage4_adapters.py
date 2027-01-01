@@ -84,6 +84,9 @@ STAGE3_MANIFEST_SHA256 = (
 PURPOSE = "E2E_STAGE4_20261203_INTERNAL"
 FORMAL_SCHEMA = "e2e_20261203_internal"
 DAILY_MANIFEST_SCHEMA = "AP-RECAP-DAILY-MANIFEST-v1"
+THEME_FUND_SNAPSHOT_SCHEMA = "AP-RECAP-THEME-FUND-SNAPSHOT-v1"
+THEME_FUND_SCOPE_ID = "SUBJECT_STOCK_DAILY_SNAPSHOT_FULL_MEMBERS"
+THEME_FUND_RANKING_UNIVERSE_ID = "OFFICIAL_L1_CATALOG_SNAPSHOT_FULL_MEMBERS"
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _CORE = (AssetCategory.CORE_AUTHORITATIVE,
@@ -428,6 +431,33 @@ def load_daily_manifest_document(
             (actual_size, actual_sha) == (entry.get("bytes"), entry.get("sha256")),
             f"daily manifest 产物 {name} 字节/SHA 不符: "
             f"{(actual_size, actual_sha)} != {(entry.get('bytes'), entry.get('sha256'))}",
+        )
+    if "theme_fund_snapshot_artifact" in doc and doc.get("theme_fund_snapshot_artifact") is not None:
+        tf_name = doc.get("theme_fund_snapshot_artifact")
+        _require(
+            isinstance(tf_name, str) and bool(tf_name.strip()),
+            "daily manifest theme_fund_snapshot_artifact 须为非空字符串",
+        )
+        _require(
+            tf_name in artifacts,
+            f"daily manifest theme_fund_snapshot_artifact={tf_name!r} 未在 artifacts 钉版登记",
+        )
+        tf_scope = doc.get("theme_fund_scope")
+        _require(
+            tf_scope == THEME_FUND_SCOPE_ID,
+            f"daily manifest theme_fund_scope={tf_scope!r} != {THEME_FUND_SCOPE_ID!r}",
+        )
+        tf_schema = doc.get("theme_fund_snapshot_schema_version")
+        _require(
+            tf_schema == THEME_FUND_SNAPSHOT_SCHEMA,
+            f"daily manifest theme_fund_snapshot_schema_version={tf_schema!r} "
+            f"!= {THEME_FUND_SNAPSHOT_SCHEMA!r}",
+        )
+        tf_universe = doc.get("theme_fund_ranking_universe")
+        _require(
+            tf_universe == THEME_FUND_RANKING_UNIVERSE_ID,
+            f"daily manifest theme_fund_ranking_universe={tf_universe!r} "
+            f"!= {THEME_FUND_RANKING_UNIVERSE_ID!r}",
         )
     return doc, size, sha
 

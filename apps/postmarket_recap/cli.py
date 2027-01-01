@@ -63,6 +63,8 @@ def run_postmarket_recap(
     correlation_id = correlation_id or run_id
 
     index_kline_path: Path | None = None
+    theme_fund_snapshot_path: Path | None = None
+    theme_fund_snapshot_sha256: str | None = None
     connect_params = dict(M12_CONNECT_PARAMS)
     if daily_manifest_path is not None:
         manifest_doc, _m_bytes, manifest_sha = load_daily_manifest_document(
@@ -79,6 +81,31 @@ def run_postmarket_recap(
             candidate_kline = daily_manifest_path.parent / kline_rel
             if candidate_kline.is_file():
                 index_kline_path = candidate_kline
+
+        # Fail-closed on legacy daily manifests missing theme-fund-snapshot artifact
+        # so customer recap never silently mixes or reverts to M07 narrowed scopes.
+        theme_fund_rel = manifest_doc.get("theme_fund_snapshot_artifact")
+        if not isinstance(theme_fund_rel, str) or not theme_fund_rel.strip():
+            raise Stage4Blocked(
+                "daily manifest missing required 'theme_fund_snapshot_artifact' "
+                "(fail-closed: regenerate daily manifest via runtime.recap_daily_supply "
+                "so customer recap uses full-member snapshot scope without silent scope drift)"
+            )
+        artifacts_map = manifest_doc.get("artifacts")
+        tf_entry = artifacts_map.get(theme_fund_rel) if isinstance(artifacts_map, Mapping) else None
+        if not isinstance(tf_entry, Mapping) or not isinstance(tf_entry.get("sha256"), str):
+            raise Stage4Blocked(
+                f"daily manifest missing pinned artifacts SHA-256 entry for {theme_fund_rel!r}"
+            )
+        theme_fund_snapshot_sha256 = tf_entry["sha256"]
+        rel_or_abs = Path(tf_entry.get("path", theme_fund_rel))
+        theme_fund_snapshot_path = (
+            rel_or_abs if rel_or_abs.is_absolute() else (daily_manifest_path.parent / rel_or_abs)
+        )
+        if not theme_fund_snapshot_path.is_file():
+            raise Stage4Blocked(
+                f"pinned theme fund snapshot artifact missing: {theme_fund_snapshot_path}"
+            )
     else:
         manifest_sha = None
         trade_date = TRADE_DATE
@@ -126,6 +153,8 @@ def run_postmarket_recap(
         correlation_id=correlation_id,
         purpose=purpose,
         index_kline_series_path=index_kline_path,
+        theme_fund_snapshot_path=theme_fund_snapshot_path,
+        expected_theme_fund_snapshot_sha256=theme_fund_snapshot_sha256,
         mainline_rulings_path=mainline_rulings_path,
     )
     rendered = render_client_recap_html(
@@ -133,6 +162,7 @@ def run_postmarket_recap(
         top_n_themes=top_n_themes,
         extra_redaction_terms=extra_redaction_terms,
     )
+    provenance["display_redacted_themes"] = list(rendered.redacted_theme_labels)
 
     render_after = side_effect_snapshot(repository, pgpassfile=pgpassfile)
     render_side_effects = check_side_effects(
@@ -211,7 +241,61 @@ def run_postmarket_recap(
             },
             "candidate_count": vm.candidate_overview.candidate_root_count,
             "evaluated_count": vm.candidate_overview.evaluated_root_count,
+            "theme_fund_scope": vm.theme_fund_scope,
+            "theme_fund_ranking_universe": vm.theme_fund_ranking_universe,
+            "theme_fund_subject_count": vm.theme_fund_subject_count,
+            "theme_fund_snapshot_total_subject_count": vm.theme_fund_snapshot_total_subject_count,
+            "top_themes_by_capital": [
+                {
+                    "subject_key": t.root_code,
+                    "theme_name": t.theme_name,
+                    "member_count": t.member_count,
+                    "tushare_large_net_yi": (
+                        str(t.tushare_large_net_yi)
+                        if t.tushare_large_net_yi is not None
+                        else None
+                    ),
+                    "mean_pct_chg": (
+                        str(t.mean_pct_chg) if t.mean_pct_chg is not None else None
+                    ),
+                    "limit_up_count": t.limit_up_count,
+                }
+                for t in vm.themes_by_capital[:top_n_themes]
+            ],
+            "top_themes_by_return": [
+                {
+                    "subject_key": t.root_code,
+                    "theme_name": t.theme_name,
+                    "member_count": t.member_count,
+                    "adv_ratio_pct": (
+                        str(t.adv_ratio_pct) if t.adv_ratio_pct is not None else None
+                    ),
+                    "mean_pct_chg": (
+                        str(t.mean_pct_chg) if t.mean_pct_chg is not None else None
+                    ),
+                }
+                for t in vm.themes_by_return[:top_n_themes]
+            ],
             "live_mainlines": [ml.mainline_name for ml in vm.live_mainlines],
+            "live_mainlines_detail": [
+                {
+                    "root_code": ml.root_code,
+                    "mainline_name": ml.mainline_name,
+                    "valid_from": ml.valid_from,
+                    "tushare_large_net_yi": (
+                        str(ml.tushare_large_net_yi)
+                        if ml.tushare_large_net_yi is not None
+                        else None
+                    ),
+                    "adv_ratio_pct": (
+                        str(ml.adv_ratio_pct) if ml.adv_ratio_pct is not None else None
+                    ),
+                    "mean_pct_chg": (
+                        str(ml.mean_pct_chg) if ml.mean_pct_chg is not None else None
+                    ),
+                }
+                for ml in vm.live_mainlines
+            ],
             "active_mainline_ruling": (
                 {
                     "ruling_id": vm.active_mainline_ruling.ruling_id,

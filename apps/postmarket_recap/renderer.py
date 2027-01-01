@@ -34,7 +34,9 @@ from apps.postmarket_recap.consumer import M14RecapViewModel
 from apps.postmarket_recap.redaction import (
     RedactionAuditResult,
     assert_client_html_clean,
+    audit_client_html,
 )
+from runtime.e2e_stage4_adapters import THEME_FUND_SCOPE_ID
 
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -45,6 +47,27 @@ class RenderedClientRecap:
     html_bytes: bytes
     html_sha256: str
     audit: RedactionAuditResult
+    redacted_theme_labels: tuple[dict[str, str], ...] = ()
+
+
+def _safe_theme_display_label(
+    theme_name: str,
+    root_code: str,
+    redacted_sink: dict[str, dict[str, str]],
+) -> str:
+    """Keep redaction gate unrelaxed while preventing false-positive market concept collisions."""
+    check = audit_client_html(f"<svg></svg><p>{theme_name}</p>", require_charts=True)
+    if not check.passed and all(
+        v.startswith("internal_pattern:internal_repo_or_agent:") for v in check.violations
+    ):
+        safe_label = f"题材 {root_code}"
+        redacted_sink[root_code] = {
+            "subject_key": root_code,
+            "display_label": safe_label,
+            "matched_rule": "internal_pattern:internal_repo_or_agent",
+        }
+        return safe_label
+    return theme_name
 
 
 def _esc(val: object) -> str:
@@ -231,23 +254,32 @@ def render_client_recap_html(
         big_loss_threshold_pct=b.big_loss_threshold_pct,
     )
 
+    redacted_themes_map: dict[str, dict[str, str]] = {}
+    is_snapshot_full = vm.theme_fund_scope == THEME_FUND_SCOPE_ID
+
     top_cap = vm.themes_by_capital[:top_n_themes]
     cap_bar_svg = render_theme_capital_bar_svg(
         [
             ThemeBarItem(
-                label=t.theme_name,
+                label=_safe_theme_display_label(t.theme_name, t.root_code, redacted_themes_map),
                 member_count=t.member_count,
                 value=t.tushare_large_net_yi if t.tushare_large_net_yi is not None else Decimal("0"),
             )
             for t in top_cap
-        ]
+        ],
+        footer_note=(
+            "口径：官方一级题材 · 当日题材全成员 · Tushare 大单资金净额（元折亿元，保留两位小数）"
+            if is_snapshot_full
+            else "口径：Tushare 大单资金净额（元折亿元，保留两位小数）"
+        ),
     )
     cap_table_rows: list[str] = []
     for t in top_cap:
         c_cls = _cls_sign(t.tushare_large_net_yi)
         r_cls = _cls_sign(t.mean_pct_chg)
+        disp_name = _safe_theme_display_label(t.theme_name, t.root_code, redacted_themes_map)
         cap_table_rows.append(
-            f"<tr><td>{_esc(t.theme_name)}</td>"
+            f"<tr><td>{_esc(disp_name)}</td>"
             f"<td class='num'>{t.member_count}</td>"
             f"<td class='num {c_cls}'>{_fmt_dec(t.tushare_large_net_yi, 2, signed=True)}</td>"
             f"<td class='num'>{_fmt_dec(t.inflow_stock_ratio_pct, 1, suffix='%')}</td>"
@@ -260,7 +292,7 @@ def render_client_recap_html(
     ret_svg = render_theme_breadth_return_svg(
         [
             ThemeBreadthReturnItem(
-                label=t.theme_name,
+                label=_safe_theme_display_label(t.theme_name, t.root_code, redacted_themes_map),
                 adv_ratio_pct=t.adv_ratio_pct if t.adv_ratio_pct is not None else Decimal("0"),
                 mean_pct_chg=t.mean_pct_chg if t.mean_pct_chg is not None else Decimal("0"),
             )
@@ -380,6 +412,31 @@ def render_client_recap_html(
         else "当前已确认在位主线列表"
     )
 
+    capital_sec_note = (
+        "官方一级题材口径，成员为当日题材全成员，按当日 Tushare 大单资金净额排序，前 15 名"
+        if is_snapshot_full
+        else "按当日 Tushare 大单资金净额排序，前 15 名"
+    )
+    capital_note_box = (
+        "口径说明：排行范围为官方一级题材，成员为当日题材全成员；资金指标为 Tushare 大单资金净额（元折亿元，保留两位小数）；"
+        "各题材成分股存在重叠，跨题材不可加总。"
+        if is_snapshot_full
+        else "口径说明：资金指标为 Tushare 大单资金净额（元折亿元，保留两位小数）；"
+        "各题材成分股存在重叠，跨题材不可加总。"
+    )
+    themes_sec_note = (
+        "官方一级题材口径，成员为当日题材全成员（成员数不少于 5 只），按当日均涨幅排序前 15 名"
+        if is_snapshot_full
+        else "成员数不少于 5 只的活跃题材，按当日均涨幅排序前 15 名"
+    )
+    mainlines_note_box = (
+        "说明：主线成立、延续与退潮裁决由投研负责人统一确认；在位主线资金与涨幅按当日题材全成员 "
+        "Tushare 大单资金净额口径统计（各题材成分股存在重叠，跨题材不可加总），"
+        "本页仅客观呈现当日行情与资金事实，不构成投资建议。"
+        if (is_snapshot_full and has_live_metrics)
+        else "说明：主线成立、延续与退潮裁决由投研负责人统一确认，本页仅客观呈现当日行情与资金事实，不构成投资建议。"
+    )
+
     html_text = (
         "<!doctype html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8" />\n'
@@ -423,16 +480,16 @@ def render_client_recap_html(
         "</section>\n"
         '<section id="capital">\n'
         '<div class="sec-head"><span class="sec-no">03</span><h2>活跃题材资金排行（Tushare 大单资金净额）</h2>'
-        '<span class="sec-note">按当日 Tushare 大单资金净额排序，前 15 名</span></div>\n'
+        f'<span class="sec-note">{_esc(capital_sec_note)}</span></div>\n'
         f'<div class="chart-box">{cap_bar_svg}</div>\n'
         '<div class="table-scroll"><table class="data"><thead><tr>'
         "<th>题材</th><th>成员数</th><th>Tushare 大单资金净额（亿）</th><th>净流入个股占比</th><th>涨 / 跌</th><th>当日均涨幅</th><th>涨停家数</th>"
         f"</tr></thead><tbody>{''.join(cap_table_rows)}</tbody></table></div>\n"
-        '<div class="note-box">口径说明：资金指标为 Tushare 大单资金净额（元折亿元，保留两位小数）；各题材成分股存在重叠，跨题材不可加总。</div>\n'
+        f'<div class="note-box">{_esc(capital_note_box)}</div>\n'
         "</section>\n"
         '<section id="themes">\n'
         '<div class="sec-head"><span class="sec-no">04</span><h2>活跃题材宽度与表现结构</h2>'
-        '<span class="sec-note">成员数不少于 5 只的活跃题材，按当日均涨幅排序前 15 名</span></div>\n'
+        f'<span class="sec-note">{_esc(themes_sec_note)}</span></div>\n'
         f'<div class="chart-box">{ret_svg}</div>\n'
         "</section>\n"
         '<section id="mainlines">\n'
@@ -442,7 +499,7 @@ def render_client_recap_html(
         '<div class="table-scroll"><table class="data"><thead><tr>'
         f"{live_thead}"
         f"</tr></thead><tbody>{''.join(live_rows_html)}</tbody></table></div>\n"
-        '<div class="note-box">说明：主线成立、延续与退潮裁决由投研负责人统一确认，本页仅客观呈现当日行情与资金事实，不构成投资建议。</div>\n'
+        f'<div class="note-box">{_esc(mainlines_note_box)}</div>\n'
         "</section>\n"
         "<footer>\n"
         f"<p>盘后复盘 · {td.isoformat()} · 数据口径严格对齐当日收盘行情与 Tushare 大单资金净额，不构成买卖建议。</p>\n"
@@ -461,4 +518,7 @@ def render_client_recap_html(
         html_bytes=html_bytes,
         html_sha256=hashlib.sha256(html_bytes).hexdigest(),
         audit=audit,
+        redacted_theme_labels=tuple(
+            redacted_themes_map[k] for k in sorted(redacted_themes_map)
+        ),
     )

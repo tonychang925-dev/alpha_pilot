@@ -26,7 +26,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 import hashlib
 import json
@@ -120,6 +120,9 @@ from runtime.e2e_stage3_m08 import (
 from runtime.e2e_stage4_adapters import (
     DAILY_MANIFEST_SCHEMA,
     SideEffectCheckFailed,
+    THEME_FUND_RANKING_UNIVERSE_ID,
+    THEME_FUND_SCOPE_ID,
+    THEME_FUND_SNAPSHOT_SCHEMA,
 )
 from runtime.e2e_stage5b_seed import (
     ensure_isolated_seed_database,
@@ -158,6 +161,19 @@ STAGE5B_1207_DISPOSITION = (
 )
 INDEX_KLINE_LOOKBACK_CALENDAR_DAYS = 55
 INDEX_KLINE_BAR_LIMIT = 30
+THEME_FUND_FORMULA = (
+    "buy_elg_amount_yuan + buy_lg_amount_yuan "
+    "- sell_elg_amount_yuan - sell_lg_amount_yuan"
+)
+THEME_NAME_SOURCE_PRECEDENCE: tuple[str, ...] = (
+    "snapshot_subject_name",
+    "official_l1_catalog",
+    "subject_node_staging",
+    "theme_master",
+    "jyhf_subject_node_staging",
+    "subject_key_id",
+)
+_MEAN_PCT_QUANTUM = Decimal("0.000001")
 
 
 class DailySupplyBlocked(RuntimeError):
@@ -536,6 +552,453 @@ def build_pinned_index_kline_series(
     }
 
 
+def _to_finite_decimal(value: Any, *, field_name: str) -> Decimal | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise DailySupplyBlocked(f"{field_name} must not be bool")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, str)):
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            dec = Decimal(text)
+        except InvalidOperation as exc:
+            raise DailySupplyBlocked(f"{field_name} invalid Decimal: {value!r}") from exc
+    else:
+        raise DailySupplyBlocked(
+            f"{field_name} unsupported numeric type: {type(value).__name__}"
+        )
+    if not dec.is_finite():
+        raise DailySupplyBlocked(f"{field_name} must be finite Decimal: {value!r}")
+    return dec
+
+
+def _usable_theme_name(raw_name: Any, subject_key: str) -> str | None:
+    if not isinstance(raw_name, str):
+        return None
+    cleaned = raw_name.strip()
+    if not cleaned or cleaned == subject_key:
+        return None
+    return cleaned
+
+
+def _resolve_theme_name(
+    *,
+    subject_key: str,
+    snapshot_subject_name: str | None,
+    catalog_names: Mapping[str, str],
+    staging_names: Mapping[str, str],
+    theme_master_names: Mapping[str, str],
+    jyhf_node_names: Mapping[str, str],
+) -> tuple[str, str]:
+    candidates: tuple[tuple[str, Any], ...] = (
+        ("snapshot_subject_name", snapshot_subject_name),
+        ("official_l1_catalog", catalog_names.get(subject_key)),
+        ("subject_node_staging", staging_names.get(subject_key)),
+        ("theme_master", theme_master_names.get(subject_key)),
+        ("jyhf_subject_node_staging", jyhf_node_names.get(subject_key)),
+    )
+    for source_tag, raw in candidates:
+        usable = _usable_theme_name(raw, subject_key)
+        if usable is not None:
+            return usable, source_tag
+    return subject_key, "subject_key_id"
+
+
+def aggregate_theme_fund_snapshot(
+    *,
+    trade_date: date,
+    snapshot_rows: Sequence[Mapping[str, Any]],
+    fund_flow_rows: Sequence[Mapping[str, Any]],
+    official_l1_subject_keys: Sequence[str] | frozenset[str] | set[str] | None = None,
+    official_l1_catalog_identity: Mapping[str, Any] | None = None,
+    catalog_names: Mapping[str, str] = (),  # type: ignore[assignment]
+    staging_names: Mapping[str, str] = (),  # type: ignore[assignment]
+    theme_master_names: Mapping[str, str] = (),  # type: ignore[assignment]
+    jyhf_node_names: Mapping[str, str] = (),  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Pure full-member theme capital & breadth aggregation matching client recap scope.
+
+    Members = distinct ``stock_id`` per ``subject_key`` from T-day
+    ``subject_stock_daily_snapshot``.
+    Capital = Tushare large-order net amount in exact ``Decimal`` yuan:
+    ``buy_elg_amount_yuan + buy_lg_amount_yuan - sell_elg_amount_yuan - sell_lg_amount_yuan``.
+    Official-L1 marker ``in_official_l1_catalog`` is derived strictly from the
+    pinned official L1 catalog ``subject_key`` set (never from name-source tags).
+    Cross-theme member sets overlap and are NEVER summable across themes.
+    """
+    if type(trade_date) is not date:
+        raise DailySupplyBlocked("trade_date must be exact date")
+    if not snapshot_rows:
+        raise DailySupplyBlocked(
+            f"empty subject_stock_daily_snapshot rows for {trade_date.isoformat()}"
+        )
+    if not fund_flow_rows:
+        raise DailySupplyBlocked(
+            f"empty stock_fund_flow_daily rows for {trade_date.isoformat()}"
+        )
+
+    cat_map: Mapping[str, str] = catalog_names if isinstance(catalog_names, Mapping) else {}
+    stg_map: Mapping[str, str] = staging_names if isinstance(staging_names, Mapping) else {}
+    tm_map: Mapping[str, str] = theme_master_names if isinstance(theme_master_names, Mapping) else {}
+    jyhf_map: Mapping[str, str] = jyhf_node_names if isinstance(jyhf_node_names, Mapping) else {}
+
+    if official_l1_subject_keys is not None:
+        normalized_l1: set[str] = set()
+        for raw_key in official_l1_subject_keys:
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                raise DailySupplyBlocked(
+                    "official_l1_subject_keys must contain only non-empty strings"
+                )
+            normalized_l1.add(raw_key.strip())
+        official_l1_set = frozenset(normalized_l1)
+    else:
+        official_l1_set = frozenset(
+            k.strip() for k in cat_map.keys() if isinstance(k, str) and k.strip()
+        )
+    if not official_l1_set:
+        raise DailySupplyBlocked(
+            "pinned official L1 catalog subject_keys must be non-empty"
+        )
+
+    # 1. Index Tushare large-order net amount by exact ts_code and unique 6-digit code.
+    fund_by_ts_code: dict[str, Decimal | None] = {}
+    fund_by_code6: dict[str, tuple[str, Decimal | None]] = {}
+    valid_fund_stock_count = 0
+    for row in fund_flow_rows:
+        raw_ts = row.get("ts_code")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            raise DailySupplyBlocked("stock_fund_flow_daily row missing non-empty ts_code")
+        ts_code = raw_ts.strip()
+        if ts_code in fund_by_ts_code:
+            raise DailySupplyBlocked(f"duplicate ts_code in stock_fund_flow_daily: {ts_code}")
+        code6 = ts_code.split(".", 1)[0].strip()
+        if not code6:
+            raise DailySupplyBlocked(f"invalid ts_code prefix in stock_fund_flow_daily: {ts_code}")
+        if code6 in fund_by_code6:
+            prev_ts = fund_by_code6[code6][0]
+            raise DailySupplyBlocked(
+                f"ambiguous 6-digit stock code {code6} in stock_fund_flow_daily: "
+                f"{prev_ts} vs {ts_code}"
+            )
+        buy_elg = _to_finite_decimal(row.get("buy_elg_amount_yuan"), field_name="buy_elg_amount_yuan")
+        buy_lg = _to_finite_decimal(row.get("buy_lg_amount_yuan"), field_name="buy_lg_amount_yuan")
+        sell_elg = _to_finite_decimal(row.get("sell_elg_amount_yuan"), field_name="sell_elg_amount_yuan")
+        sell_lg = _to_finite_decimal(row.get("sell_lg_amount_yuan"), field_name="sell_lg_amount_yuan")
+        if None not in (buy_elg, buy_lg, sell_elg, sell_lg):
+            large_net: Decimal | None = buy_elg + buy_lg - sell_elg - sell_lg
+            valid_fund_stock_count += 1
+        else:
+            large_net = None
+        fund_by_ts_code[ts_code] = large_net
+        fund_by_code6[code6] = (ts_code, large_net)
+
+    # 2. Deduplicate snapshot rows by (subject_key, stock_id) deterministically.
+    by_subject: dict[str, dict[str, dict[str, Any]]] = {}
+    snapshot_names: dict[str, str] = {}
+    distinct_stocks: set[str] = set()
+    duplicate_pair_count = 0
+
+    for row in snapshot_rows:
+        raw_sk = row.get("subject_key")
+        raw_sid = row.get("stock_id")
+        if not isinstance(raw_sk, str) or not raw_sk.strip():
+            raise DailySupplyBlocked("subject_stock_daily_snapshot row missing subject_key")
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            raise DailySupplyBlocked("subject_stock_daily_snapshot row missing stock_id")
+        subject_key = raw_sk.strip()
+        stock_id = raw_sid.strip()
+        distinct_stocks.add(stock_id)
+
+        sname = _usable_theme_name(row.get("subject_name"), subject_key)
+        if sname is not None and subject_key not in snapshot_names:
+            snapshot_names[subject_key] = sname
+
+        subj_bucket = by_subject.setdefault(subject_key, {})
+        if stock_id in subj_bucket:
+            duplicate_pair_count += 1
+            prev_id = subj_bucket[stock_id].get("id")
+            curr_id = row.get("id")
+            if isinstance(prev_id, int) and isinstance(curr_id, int) and curr_id < prev_id:
+                continue
+        subj_bucket[stock_id] = {
+            "id": row.get("id"),
+            "pct_chg": _to_finite_decimal(row.get("pct_chg"), field_name="pct_chg"),
+            "limit_up": row.get("limit_up") is True,
+        }
+
+    # 3. Aggregate per subject_key in deterministic key order.
+    themes_out: dict[str, dict[str, Any]] = {}
+    name_source_counts: Counter[str] = Counter()
+    official_l1_count = 0
+
+    for subject_key in sorted(by_subject):
+        members = by_subject[subject_key]
+        member_count = len(members)
+        fund_covered_count = 0
+        net_sum = Decimal("0")
+        inflow_stock_count = 0
+        adv_count = 0
+        dec_count = 0
+        flat_count = 0
+        pct_valid_count = 0
+        pct_sum = Decimal("0")
+        limit_up_count = 0
+
+        for stock_id in sorted(members):
+            entry = members[stock_id]
+            large_net = fund_by_ts_code.get(stock_id)
+            if large_net is None and stock_id not in fund_by_ts_code:
+                code6 = stock_id.split(".", 1)[0].strip()
+                pair = fund_by_code6.get(code6)
+                if pair is not None:
+                    large_net = pair[1]
+            if large_net is not None:
+                fund_covered_count += 1
+                net_sum += large_net
+                if large_net > 0:
+                    inflow_stock_count += 1
+
+            pct = entry["pct_chg"]
+            if pct is not None:
+                pct_valid_count += 1
+                pct_sum += pct
+                if pct > 0:
+                    adv_count += 1
+                elif pct < 0:
+                    dec_count += 1
+                else:
+                    flat_count += 1
+
+            if entry["limit_up"]:
+                limit_up_count += 1
+
+        theme_name, name_source = _resolve_theme_name(
+            subject_key=subject_key,
+            snapshot_subject_name=snapshot_names.get(subject_key),
+            catalog_names=cat_map,
+            staging_names=stg_map,
+            theme_master_names=tm_map,
+            jyhf_node_names=jyhf_map,
+        )
+        name_source_counts[name_source] += 1
+        in_catalog = subject_key in official_l1_set
+        if in_catalog:
+            official_l1_count += 1
+
+        mean_pct_str: str | None = None
+        if pct_valid_count > 0:
+            mean_pct = (pct_sum / Decimal(pct_valid_count)).quantize(
+                _MEAN_PCT_QUANTUM, rounding=ROUND_HALF_UP
+            )
+            mean_pct_str = str(mean_pct)
+
+        themes_out[subject_key] = {
+            "subject_key": subject_key,
+            "theme_name": theme_name,
+            "theme_name_source": name_source,
+            "in_official_l1_catalog": in_catalog,
+            "member_count": member_count,
+            "fund_covered_count": fund_covered_count,
+            "tushare_large_net_yuan": str(net_sum) if fund_covered_count > 0 else None,
+            "inflow_stock_count": inflow_stock_count,
+            "adv_count": adv_count,
+            "dec_count": dec_count,
+            "flat_count": flat_count,
+            "pct_chg_valid_count": pct_valid_count,
+            "mean_pct_chg": mean_pct_str,
+            "limit_up_count": limit_up_count,
+        }
+
+    if official_l1_count <= 0:
+        raise DailySupplyBlocked(
+            "no snapshot subjects matched pinned official L1 catalog subject_keys"
+        )
+
+    catalog_pin_meta: dict[str, Any] = {
+        "marker_field": "in_official_l1_catalog",
+        "source": "pinned_official_l1_catalog",
+        "catalog_subject_count": len(official_l1_set),
+    }
+    if official_l1_catalog_identity is not None:
+        for field_key in ("snapshot_kind", "snapshot_version", "content_hash", "row_count"):
+            val = official_l1_catalog_identity.get(field_key)
+            if val is not None:
+                catalog_pin_meta[field_key] = val
+        if (
+            "row_count" in catalog_pin_meta
+            and catalog_pin_meta["row_count"] != len(official_l1_set)
+        ):
+            raise DailySupplyBlocked(
+                f"official L1 catalog row_count ({catalog_pin_meta['row_count']}) "
+                f"!= unique official_l1_subject_keys ({len(official_l1_set)})"
+            )
+
+    return {
+        "schema_version": THEME_FUND_SNAPSHOT_SCHEMA,
+        "trade_date": trade_date.isoformat(),
+        "read_semantics": "CURRENT_READ",
+        "scope_id": THEME_FUND_SCOPE_ID,
+        "ranking_universe": THEME_FUND_RANKING_UNIVERSE_ID,
+        "official_l1_catalog": catalog_pin_meta,
+        "fund_formula": THEME_FUND_FORMULA,
+        "source": (
+            "subject_stock_daily_snapshot + stock_fund_flow_daily "
+            "(5432 SET TRANSACTION READ ONLY)"
+        ),
+        "name_source_precedence": list(THEME_NAME_SOURCE_PRECEDENCE),
+        "cross_theme_summable": False,
+        "summary": {
+            "subject_count": len(themes_out),
+            "official_l1_catalog_subject_count": official_l1_count,
+            "non_official_l1_subject_count": len(themes_out) - official_l1_count,
+            "snapshot_row_count": len(snapshot_rows),
+            "dedup_pair_count": sum(t["member_count"] for t in themes_out.values()),
+            "duplicate_pair_count": duplicate_pair_count,
+            "distinct_stock_count": len(distinct_stocks),
+            "fund_flow_row_count": len(fund_flow_rows),
+            "fund_flow_valid_stock_count": valid_fund_stock_count,
+            "name_source_counts": dict(sorted(name_source_counts.items())),
+        },
+        "themes": themes_out,
+    }
+
+
+def build_pinned_theme_fund_snapshot(
+    *,
+    trade_date: date,
+    source_dsn: str,
+    catalog_rows: Sequence[Any],
+    catalog_content_identity: Any | None = None,
+) -> dict[str, Any]:
+    """Read-only 5432 query + pure full-member aggregation for theme fund snapshot."""
+    import psycopg2
+
+    official_l1_subject_keys: list[str] = []
+    seen_catalog_keys: set[str] = set()
+    catalog_names: dict[str, str] = {}
+    for row in catalog_rows:
+        sk = getattr(row, "subject_key", None)
+        sn = getattr(row, "subject_name", None)
+        if not isinstance(sk, str) or not sk.strip():
+            raise DailySupplyBlocked("pinned official L1 catalog row missing subject_key")
+        sk_clean = sk.strip()
+        if sk_clean in seen_catalog_keys:
+            raise DailySupplyBlocked(f"duplicate subject_key in pinned official L1 catalog: {sk_clean}")
+        seen_catalog_keys.add(sk_clean)
+        official_l1_subject_keys.append(sk_clean)
+        if isinstance(sn, str) and sn.strip():
+            catalog_names[sk_clean] = sn.strip()
+    if not official_l1_subject_keys:
+        raise DailySupplyBlocked("pinned official L1 catalog_rows must be non-empty")
+
+    identity_meta: dict[str, Any] | None = None
+    if catalog_content_identity is not None:
+        identity_meta = {
+            "snapshot_kind": getattr(catalog_content_identity, "snapshot_kind", None),
+            "snapshot_version": getattr(catalog_content_identity, "snapshot_version", None),
+            "content_hash": getattr(catalog_content_identity, "content_hash", None),
+            "row_count": getattr(catalog_content_identity, "row_count", None),
+        }
+
+    src_conn = psycopg2.connect(
+        source_dsn,
+        options="-c statement_timeout=30000 -c lock_timeout=10000",
+    )
+    src_conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+    try:
+        with src_conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(
+                "SELECT DISTINCT ON (subject_key, stock_id) "
+                "id, subject_key::text AS subject_key, "
+                "subject_name::text AS subject_name, "
+                "stock_id::text AS stock_id, pct_chg, limit_up "
+                "FROM subject_stock_daily_snapshot "
+                "WHERE trade_date = %s "
+                "ORDER BY subject_key, stock_id, id DESC",
+                (trade_date,),
+            )
+            snapshot_rows = _dicts(cur)
+
+            cur.execute(
+                "SELECT ts_code::text AS ts_code, "
+                "buy_elg_amount_yuan, buy_lg_amount_yuan, "
+                "sell_elg_amount_yuan, sell_lg_amount_yuan "
+                "FROM stock_fund_flow_daily "
+                "WHERE trade_date = %s "
+                "ORDER BY ts_code",
+                (trade_date,),
+            )
+            fund_flow_rows = _dicts(cur)
+
+            subject_keys = sorted({
+                str(r["subject_key"]).strip()
+                for r in snapshot_rows
+                if isinstance(r.get("subject_key"), str) and r["subject_key"].strip()
+            })
+            staging_names: dict[str, str] = {}
+            theme_master_names: dict[str, str] = {}
+            jyhf_node_names: dict[str, str] = {}
+
+            if subject_keys:
+                cur.execute(
+                    "SELECT DISTINCT ON (subject_key) "
+                    "subject_key::text AS subject_key, "
+                    "subject_name::text AS subject_name "
+                    "FROM subject_node_staging "
+                    "WHERE subject_key = ANY(%s) "
+                    "  AND subject_name IS NOT NULL AND btrim(subject_name) <> '' "
+                    "ORDER BY subject_key, (ingest_batch_id = %s) DESC, "
+                    "node_level ASC NULLS LAST, id DESC",
+                    (subject_keys, VERIFIED_BATCH_ID),
+                )
+                for r in _dicts(cur):
+                    staging_names[r["subject_key"].strip()] = r["subject_name"].strip()
+
+                cur.execute(
+                    "SELECT DISTINCT ON (source_id) "
+                    "source_id::text AS subject_key, name::text AS name "
+                    "FROM theme_master "
+                    "WHERE source_id = ANY(%s) "
+                    "  AND name IS NOT NULL AND btrim(name) <> '' "
+                    "ORDER BY source_id, id DESC",
+                    (subject_keys,),
+                )
+                for r in _dicts(cur):
+                    theme_master_names[r["subject_key"].strip()] = r["name"].strip()
+
+                cur.execute(
+                    "SELECT DISTINCT ON (subject_key) "
+                    "subject_key::text AS subject_key, name::text AS name "
+                    "FROM jyhf_subject_node_staging "
+                    "WHERE subject_key = ANY(%s) "
+                    "  AND name IS NOT NULL AND btrim(name) <> '' "
+                    "ORDER BY subject_key, id DESC",
+                    (subject_keys,),
+                )
+                for r in _dicts(cur):
+                    jyhf_node_names[r["subject_key"].strip()] = r["name"].strip()
+        src_conn.rollback()
+    finally:
+        src_conn.close()
+
+    return aggregate_theme_fund_snapshot(
+        trade_date=trade_date,
+        snapshot_rows=snapshot_rows,
+        fund_flow_rows=fund_flow_rows,
+        official_l1_subject_keys=official_l1_subject_keys,
+        official_l1_catalog_identity=identity_meta,
+        catalog_names=catalog_names,
+        staging_names=staging_names,
+        theme_master_names=theme_master_names,
+        jyhf_node_names=jyhf_node_names,
+    )
+
+
 def run_daily_supply(
     *,
     trade_date: date,
@@ -853,6 +1316,17 @@ def run_daily_supply(
     kline_path = output_dir / kline_name
     kline_bytes, kline_sha = _write_json_pinned(kline_path, kline_doc)
 
+    # 7b. Pinned Full-Member Theme Fund & Breadth Snapshot (5432 READ ONLY)
+    theme_fund_doc = build_pinned_theme_fund_snapshot(
+        trade_date=spec.trade_date,
+        source_dsn=source_dsn,
+        catalog_rows=catalog.rows,
+        catalog_content_identity=catalog.content_identity,
+    )
+    theme_fund_name = f"theme-fund-snapshot-{spec.trade_date.isoformat()}.json"
+    theme_fund_path = output_dir / theme_fund_name
+    theme_fund_bytes, theme_fund_sha = _write_json_pinned(theme_fund_path, theme_fund_doc)
+
     # 8. Supply Summary Artifact
     summary_doc = {
         "trade_date": spec.trade_date.isoformat(),
@@ -903,6 +1377,16 @@ def run_daily_supply(
         },
         "jiuyan_batch_id": t_header.batch_id,
         "jiuyan_source_sha256": t_header.source_sha256,
+        "theme_fund_snapshot": {
+            "artifact": theme_fund_name,
+            "schema_version": THEME_FUND_SNAPSHOT_SCHEMA,
+            "scope_id": THEME_FUND_SCOPE_ID,
+            "ranking_universe": THEME_FUND_RANKING_UNIVERSE_ID,
+            "official_l1_catalog": theme_fund_doc["official_l1_catalog"],
+            "bytes": theme_fund_bytes,
+            "sha256": theme_fund_sha,
+            "summary": theme_fund_doc["summary"],
+        },
         "timings_seconds": {"total": round(time.monotonic() - started, 3)},
     }
     summary_name = f"supply-summary-{spec.trade_date.isoformat()}.json"
@@ -960,9 +1444,18 @@ def run_daily_supply(
         "m07_count": len(m07_bound),
         "artifacts": {
             kline_name: {"path": kline_name, "bytes": kline_bytes, "sha256": kline_sha},
+            theme_fund_name: {
+                "path": theme_fund_name,
+                "bytes": theme_fund_bytes,
+                "sha256": theme_fund_sha,
+            },
             summary_name: {"path": summary_name, "bytes": summary_bytes, "sha256": summary_sha},
         },
         "index_kline_series_artifact": kline_name,
+        "theme_fund_snapshot_artifact": theme_fund_name,
+        "theme_fund_snapshot_schema_version": THEME_FUND_SNAPSHOT_SCHEMA,
+        "theme_fund_scope": THEME_FUND_SCOPE_ID,
+        "theme_fund_ranking_universe": THEME_FUND_RANKING_UNIVERSE_ID,
         "formal_db_invariant_check": {
             "status": SideEffectFailureKind.OK.value,
             "baseline_tag": FORMAL_DB_BASELINE_20261228.baseline_tag,
@@ -990,6 +1483,12 @@ def run_daily_supply(
         "m06_f5_unsaved_count": len(m06_f5_unsaved_roots),
         "m06_f5_reason": m06_f5_reason,
         "m07_count": len(m07_bound),
+        "theme_fund_snapshot_artifact": theme_fund_name,
+        "theme_fund_snapshot_sha256": theme_fund_sha,
+        "theme_fund_scope": THEME_FUND_SCOPE_ID,
+        "theme_fund_ranking_universe": THEME_FUND_RANKING_UNIVERSE_ID,
+        "theme_fund_subject_count": theme_fund_doc["summary"]["subject_count"],
+        "theme_fund_official_l1_subject_count": theme_fund_doc["summary"]["official_l1_catalog_subject_count"],
         "formal_db_status": SideEffectFailureKind.OK.value,
         "timings_seconds": round(time.monotonic() - started, 3),
     }
