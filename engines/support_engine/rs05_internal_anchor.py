@@ -66,12 +66,21 @@ def _nonempty(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def validate_internal_anchor_row(row: Mapping[str, Any]) -> str | None:
+def validate_internal_anchor_row(
+    row: Mapping[str, Any],
+    *,
+    expected_trade_date: date | None = None,
+    expected_cutoff_at: datetime | None = None,
+    expected_snapshot_version: str | None = None,
+) -> str | None:
     """Return one violation message, or None.  Any violation blocks all."""
+    exp_date = ANCHOR_TRADE_DATE if expected_trade_date is None else expected_trade_date
+    exp_cutoff = ANCHOR_CUTOFF_AT if expected_cutoff_at is None else expected_cutoff_at
+    exp_version = ANCHOR_SNAPSHOT_VERSION if expected_snapshot_version is None else expected_snapshot_version
     expected = {
         "snapshot_domain": ANCHOR_DOMAIN,
-        "snapshot_version": ANCHOR_SNAPSHOT_VERSION,
-        "trade_date": ANCHOR_TRADE_DATE,
+        "snapshot_version": exp_version,
+        "trade_date": exp_date,
         "snapshot_as_of_basis": ANCHOR_BASIS,
         "coverage_status": "VERIFIED",
     }
@@ -79,7 +88,7 @@ def validate_internal_anchor_row(row: Mapping[str, Any]) -> str | None:
         if row.get(key) != value:
             return f"{key} must be {value!r}, got {row.get(key)!r}"
     cutoff = aware_moment(row.get("cutoff_at"))
-    if cutoff is None or cutoff != ANCHOR_CUTOFF_AT:
+    if cutoff is None or cutoff != exp_cutoff:
         return f"cutoff_at must be the unique aware F-10 cutoff, got {row.get('cutoff_at')!r}"
     if row.get("contains_same_day_t_cmd_changes") is not False:
         return "contains_same_day_t_cmd_changes must be exact False"

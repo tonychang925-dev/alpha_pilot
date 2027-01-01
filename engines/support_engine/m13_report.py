@@ -266,7 +266,8 @@ from engines.support_engine.m14_assembly import (
     opt_axis,
 )
 from engines.support_engine.stage4_identity import (
-    derive_report_version, result_set_version_from_payload, validate_plain_any,
+    derive_report_version, result_set_version_from_payload,
+    rs05_snapshot_version_for_date, validate_plain_any,
 )
 from runtime import e2e_stage4_registry as registry
 
@@ -1979,7 +1980,8 @@ def root_binding_problems(
          == {"recipe_digest": registry.RECIPE_DIGEST}, "RECIPE_DIGEST"),
         (proj.snapshot_domain is SnapshotDomain.REGISTRY_LIVE_IDENTITY
          and proj.filter_scope == FULL_MARKET_UNFILTERED_SCOPE
-         and proj.requested_snapshot_version == registry.RS05_SNAPSHOT_VERSION
+         and proj.requested_snapshot_version
+         == rs05_snapshot_version_for_date(trade_date)
          and proj.echoed_snapshot_version == proj.requested_snapshot_version
          and proj.expected_trade_date == trade_date
          and proj.echoed_trade_date == trade_date

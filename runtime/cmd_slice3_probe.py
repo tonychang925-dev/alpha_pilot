@@ -114,6 +114,12 @@ def _count_as(dbname: str, principal_id: str, table: str) -> int:
 
 def run_probe(dbname: str = identity.DELIVERY_DB,
               run_scope: str = identity.DELIVERY_RUN_SCOPE) -> dict:
+    from runtime.formal_db_invariants import (
+        FORMAL_DB_BASELINE_20261228,
+        read_formal_db_state,
+    )
+    formal_before = read_formal_db_state()
+    counts_before = identity.public_counts()
     steps: list = []
 
     def step(name: str, ok: bool, detail: str) -> None:
@@ -3069,26 +3075,42 @@ def run_probe(dbname: str = identity.DELIVERY_DB,
          f"no other cmd_core table is readable by the owner")
 
     # Terminal formal-database check, sampled live at the end of
-    # the run (audit fix M-02 -- never a stale batch-1 snapshot).
+    # the run (aligned to the 2026-12-28 narrow first-order formal
+    # baseline: 47 cmd_core tables / 94 policies / 17 login roles /
+    # 6 seed snapshots, 0 assets, 0 audits, 2 formal schemas
+    # (cmd_core + cmd_sec), 3 PR #32 public audit tables, zero
+    # mutation before->after).
     counts = identity.public_counts()
+    formal_after = read_formal_db_state()
+    baseline = FORMAL_DB_BASELINE_20261228
     step("public_counts_zero",
-         counts["m12_assets"] == 0
-         and counts["m12_audit_records"] == 0
-         and counts["m12_formal_history_snapshots"] == 0
+         counts == counts_before
+         and counts["m12_assets"] == baseline.public_m12_assets
+         and counts["m12_audit_records"] == baseline.public_m12_audit_records
+         and counts["m12_formal_history_snapshots"]
+         == baseline.public_m12_formal_history_snapshots
          and counts["identity_tables_in_public"] == 0
-         and counts["extra_tables_in_public"] == 0
-         and counts["cmd_schemas_in_formal"] == 0,
-         f"alphapilot_m12.public sampled live at the terminal "
-         f"step: m12_assets={counts['m12_assets']} "
+         and counts["extra_tables_in_public"] == 3
+         and counts["cmd_schemas_in_formal"] == 2
+         and formal_after == formal_before
+         and formal_after["cmd_core_tables"] == baseline.cmd_core_tables
+         and formal_after["cmd_core_policies"] == baseline.cmd_core_policies
+         and formal_after["formal_login_roles"] == baseline.formal_login_roles,
+         f"alphapilot_m12 sampled live at the terminal step against "
+         f"baseline {baseline.baseline_tag}: "
+         f"m12_assets={counts['m12_assets']} "
          f"m12_audit_records={counts['m12_audit_records']} "
          f"m12_formal_history_snapshots="
          f"{counts['m12_formal_history_snapshots']} "
          f"identity_tables_in_public="
          f"{counts['identity_tables_in_public']} "
          f"extra_tables_in_public="
-         f"{counts['extra_tables_in_public']} (public table set "
-         f"is exactly the three pre-existing tables) "
-         f"cmd_schemas_in_formal={counts['cmd_schemas_in_formal']}")
+         f"{counts['extra_tables_in_public']} "
+         f"cmd_schemas_in_formal={counts['cmd_schemas_in_formal']} "
+         f"cmd_core_tables={formal_after['cmd_core_tables']} "
+         f"cmd_core_policies={formal_after['cmd_core_policies']} "
+         f"formal_login_roles={formal_after['formal_login_roles']} "
+         f"before_eq_after={formal_after == formal_before}")
 
     assert len(steps) == EXPECTED_PROBE_STEPS, (
         f"probe produced {len(steps)} steps, "

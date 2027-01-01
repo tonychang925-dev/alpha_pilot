@@ -915,9 +915,34 @@ def validate_manifest(specs: tuple[ApprovedRecipeNodeSpec, ...],
                             DC.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,) \
                         or (r.node_id, scope) in pinned_keys:
                     codes.append(man)
+            eligible_m06_all_unsaved = (
+                s.node_id == "M06_INDUSTRY_LOGIC"
+                and bool(verified.eligible_ids)
+                and all(
+                    (by_scope.get(sc) is not None
+                     and by_scope[sc].node_assembly_disposition is ND.NODE_UNSAVED_NOT_PUBLISHED)
+                    for sc in verified.eligible_ids
+                )
+            )
             for scope in verified.eligible_ids:
                 r = by_scope.get(scope)
-                if r is None or is_blank(r.pinned_version_ref) \
+                if eligible_m06_all_unsaved:
+                    if (r is None
+                            or r.node_assembly_disposition is not ND.NODE_UNSAVED_NOT_PUBLISHED
+                            or r.node_status is not AS.BLOCKED
+                            or r.declared_role is not DeclaredNodeRole.REQUIRED_IN_RECIPE
+                            or r.forward_consumable is not False
+                            or r.rw_save_status is not SaveStatus.NOT_ATTEMPTED
+                            or any(x is not None for x in (
+                                r.pinned_version_ref, r.upstream_artifact_status,
+                                r.upstream_publish_eligibility,
+                                r.upstream_has_coexisting_not_evaluable,
+                                r.upstream_content_digest))
+                            or r.semantic_handover_edge_refs
+                            or r.diagnostic_codes != (DC.M14_NODE_UNSAVED_NOT_PUBLISHED,)
+                            or (r.node_id, scope) in pinned_keys):
+                        codes.append(man)
+                elif r is None or is_blank(r.pinned_version_ref) \
                         or not is_sha256(r.upstream_content_digest) \
                         or r.rw_save_status is not SaveStatus.SAVED \
                         or r.node_assembly_disposition is \
@@ -1563,12 +1588,27 @@ def skipped_record(node: ApprovedRecipeNodeSpec, target_scope_key: str,
         diagnostics=(_record_diag(code),))
 
 
+def unsaved_blocked_record(node: ApprovedRecipeNodeSpec, target_scope_key: str,
+                           capability: CapabilityVersionSpec
+                           ) -> AssemblyNodeExecutionRecord:
+    """合同附表 A.2-a2 Cell N5：核心节点阻断未保存（如 M06 F5）显式记录。"""
+    code = DC.M14_NODE_UNSAVED_NOT_PUBLISHED
+    return AssemblyNodeExecutionRecord(
+        node.node_id, node.slot_id, node.track_id, node.producer_module,
+        node.entry_kind, target_scope_key, DeclaredNodeRole.REQUIRED_IN_RECIPE,
+        AS.BLOCKED, ND.NODE_UNSAVED_NOT_PUBLISHED, False,
+        SaveStatus.NOT_ATTEMPTED, None, None, None, None, None,
+        capability.contract_version, capability.rule_version,
+        semantic_handover_edge_refs=(), diagnostic_codes=(code,),
+        diagnostics=(_record_diag(code),))
+
+
 def stage4_gaps(records: tuple[AssemblyNodeExecutionRecord, ...]
                 ) -> tuple[ExplicitGapDisclosureEntry, ...]:
-    """skipped/R4/R5/R6 + 硬锚 + optional 四模块 + 龙虎榜（规格包 B）。
+    """skipped/R4/R5/R6/N5 + 硬锚 + optional 四模块 + 龙虎榜（规格包 B）。
 
     R7 只进 record diagnostic、不进 gaps；reason_text 全取登记人话表。
-    样本无 R4 时恰为规格清单；R4 在场如实披露，不藏失败。
+    样本无 R4 时恰为规格清单；R4/N5 在场如实披露，不藏失败。
     """
     downstream = {"M05_FIXED_CANDIDATES": ("M06_INDUSTRY_LOGIC",
                                            "M07_MARKET_RECOGNITION",
@@ -1578,7 +1618,8 @@ def stage4_gaps(records: tuple[AssemblyNodeExecutionRecord, ...]
     gap_codes = {DC.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,
                  DC.M14_REUSED_PINNED_BLOCKED_AUDIT,
                  DC.M14_REUSED_PINNED_UNKNOWN_OR_NE,
-                 DC.M14_UPSTREAM_DEPENDENCY_FAILED}
+                 DC.M14_UPSTREAM_DEPENDENCY_FAILED,
+                 DC.M14_NODE_UNSAVED_NOT_PUBLISHED}
     gaps = [ExplicitGapDisclosureEntry(
                 code, r.node_id, r.target_scope_key,
                 REG.DIAGNOSTIC_REASON_TEXT[code],
@@ -2093,11 +2134,15 @@ class M14WorkshopAssemblyService:
     @staticmethod
     def _stage4_request_code(req, recipe):
         """登记面封闭核（硬门后、读上游前）；不扩 recipe/槽位/受限口。"""
+        from engines.support_engine.stage4_identity import (
+            rs05_snapshot_version_for_date,
+        )
+        expected_rs05_version = rs05_snapshot_version_for_date(req.trade_date)
         anchor = req.restricted_disclosure_refs
         if recipe != REG.RECIPE \
                 or req.rs05_snapshot_versions != (
                     (SnapshotDomain.REGISTRY_LIVE_IDENTITY,
-                     REG.RS05_SNAPSHOT_VERSION),) \
+                     expected_rs05_version),) \
                 or req.explicit_input_batches != () \
                 or req.parent_result_set_version_ref is not None \
                 or tuple(req.filter_rationale_refs) != REG.FILTER_RATIONALE_REFS \
@@ -2481,19 +2526,36 @@ class M14WorkshopAssemblyService:
                 evaluation=evaluation):
             return blocked((
                 DC.M14_SUBJECT_UNIVERSE_SOURCE_INCOMPLETE_OR_INVALID,))
-        expected = {(n, MARKET_WIDE_SCOPE_KEY) for n in (
+        from engines.support_engine.stage4_identity import LEGACY_RS05_TRADE_DATE
+        expected_full = {(n, MARKET_WIDE_SCOPE_KEY) for n in (
             "M02_MARKET_ENVIRONMENT", "M05_FIXED_CANDIDATES",
             "M08_MAINLINE_ADJUDICATION")} | {
             (n, t) for n in ("M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION")
             for t in verified.eligible_ids}
-        if set(reused) != expected:
+        expected_m06_unsaved = {(n, MARKET_WIDE_SCOPE_KEY) for n in (
+            "M02_MARKET_ENVIRONMENT", "M05_FIXED_CANDIDATES",
+            "M08_MAINLINE_ADJUDICATION")} | {
+            ("M07_MARKET_RECOGNITION", t) for t in verified.eligible_ids}
+        m06_all_unsaved = (
+            req.trade_date != LEGACY_RS05_TRADE_DATE
+            and set(reused) == expected_m06_unsaved
+        )
+        if set(reused) != expected_full and not m06_all_unsaved:
             return blocked((
                 DC.M14_MANIFEST_COMPLETENESS_OR_UNIQUENESS_VIOLATION,))
 
-        # 4) M06 全集（eligible 逐槽读后即核边 + skipped），节点完成
+        # 4) M06 全集（eligible 逐槽读后即核边 + skipped；非 12-03 日全集
+        #    F5 未保存则如实记 N5 NODE_UNSAVED_NOT_PUBLISHED），节点完成
         #    立即聚合；再 M07 同法。1024 登记下不许先全读后核边。
         for node_id in ("M06_INDUSTRY_LOGIC", "M07_MARKET_RECOGNITION"):
             node = nodes[node_id]
+            capability = REG.CAPABILITY_VERSION_BY_MODULE[node.producer_module]
+            if node_id == "M06_INDUSTRY_LOGIC" and m06_all_unsaved:
+                records += [unsaved_blocked_record(node, t, capability)
+                            for t in verified.eligible_ids]
+                records += [skipped_record(node, t, capability)
+                            for t in verified.skipped_live_existing_ids]
+                continue
             before = len(edges)
             for target in verified.eligible_ids:
                 code = consume(node, target)
@@ -2502,7 +2564,6 @@ class M14WorkshopAssemblyService:
                 if assets[(node_id, target)][0].scope_version \
                         != m05.candidate_set_version:
                     return blocked((DC.M14_REUSED_PINNED_REJECTED,))
-            capability = REG.CAPABILITY_VERSION_BY_MODULE[node.producer_module]
             records += [skipped_record(node, t, capability)
                         for t in verified.skipped_live_existing_ids]
             node_edges = tuple(edges[before:])

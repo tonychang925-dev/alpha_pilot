@@ -1886,13 +1886,17 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
                     "只认全市场主锚一束、涉案锚恒空"))
         return out
     a = anchors.full_market_live_anchor
+    from engines.support_engine.stage4_identity import (
+        rs05_snapshot_version_for_date,
+    )
+    expected_rs05_version = rs05_snapshot_version_for_date(p.trade_date)
     rs05_key = f"rs05:{SnapshotDomain.REGISTRY_LIVE_IDENTITY.value}:" \
-               f"{R.RS05_SNAPSHOT_VERSION}"
+               f"{expected_rs05_version}"
     check("snapshot_domain", a.snapshot_domain,
           SnapshotDomain.REGISTRY_LIVE_IDENTITY)
     check("filter_scope", a.filter_scope, "FULL_MARKET_UNFILTERED")
     check("requested_snapshot_version", a.requested_snapshot_version,
-          R.RS05_SNAPSHOT_VERSION)
+          expected_rs05_version)
     check("expected_trade_date", a.expected_trade_date, p.trade_date)
     check("anchor.cutoff_at", a.cutoff_at, p.cutoff_at)
     check("anchor.read_semantics", a.read_semantics, "CURRENT_READ")
@@ -1910,7 +1914,7 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
     if a.live_anchor_verdict not in anchor_shapes.get(a.read_status, ()):
         out.append(("live_anchor_verdict", "read_status 与 verdict 不自洽"))
     if a.read_status is ArtifactStatus.COMPLETE:
-        if a.echoed_snapshot_version != R.RS05_SNAPSHOT_VERSION \
+        if a.echoed_snapshot_version != expected_rs05_version \
                 or a.echoed_trade_date != p.trade_date \
                 or a.version_and_date_binding_verified is not True \
                 or type(a.is_verified_legal_empty) is not bool \
@@ -2012,6 +2016,22 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
                     != (DC.M14_SKIPPED_LIVE_EXISTING_AUTHORITATIVE,):
                 out.append(("result_set_manifest",
                             f"skipped 形不符 {r.node_id}/{r.target_scope_key}"))
+            continue
+        from engines.support_engine.stage4_identity import LEGACY_RS05_TRADE_DATE
+        if (r.node_assembly_disposition is ND.NODE_UNSAVED_NOT_PUBLISHED
+                and r.node_id == "M06_INDUSTRY_LOGIC"
+                and p.trade_date != LEGACY_RS05_TRADE_DATE):
+            if (r.node_status is not ArtifactStatus.BLOCKED
+                    or r.forward_consumable is not False
+                    or r.rw_save_status is not SaveStatus.NOT_ATTEMPTED
+                    or (r.pinned_version_ref, r.upstream_artifact_status,
+                        r.upstream_publish_eligibility,
+                        r.upstream_has_coexisting_not_evaluable,
+                        r.upstream_content_digest) != (None,) * 5
+                    or r.semantic_handover_edge_refs != ()
+                    or r.diagnostic_codes != (DC.M14_NODE_UNSAVED_NOT_PUBLISHED,)):
+                out.append(("result_set_manifest",
+                            f"unsaved N5 形不符 {r.node_id}/{r.target_scope_key}"))
             continue
         shape = reused_shapes.get(r.node_assembly_disposition)
         if shape is None:
@@ -2175,7 +2195,7 @@ def _m14_result_set_problems(req: ArtifactSaveRequest,
             if t.source_channel != "RS05_SNAPSHOT" or t.producer_module != "M12_RS05" \
                     or (t.asset_category, t.authority_class,
                         t.upstream_content_digest) != (None, None, None) \
-                    or t.echoed_ref != (R.RS05_SNAPSHOT_VERSION
+                    or t.echoed_ref != (expected_rs05_version
                                         if a.read_status is ArtifactStatus.COMPLETE
                                         else t.echoed_ref) \
                     or t.read_status is not a.read_status:
@@ -2513,11 +2533,15 @@ def _m13_draft_problems(req: ArtifactSaveRequest, p: ReportDraftSavePayload,
             out.append(("handover_edges",
                         f"pinned 真边绑定/来源拒或摘要不符 {e.requested_ref}"))
     if len(rs05_edges) == 1:
+        from engines.support_engine.stage4_identity import (
+            rs05_snapshot_version_for_date,
+        )
+        expected_rs05_version = rs05_snapshot_version_for_date(p.trade_date)
         e = rs05_edges[0]
         if e.producer_module != "M12_RS05" \
                 or e.artifact_kind != SnapshotDomain.REGISTRY_LIVE_IDENTITY.value \
-                or e.requested_ref != R.RS05_SNAPSHOT_VERSION \
-                or e.echoed_ref != R.RS05_SNAPSHOT_VERSION \
+                or e.requested_ref != expected_rs05_version \
+                or e.echoed_ref != expected_rs05_version \
                 or (e.asset_category, e.authority_class,
                     e.upstream_content_digest) != (None, None, None) \
                 or e.read_status is not ArtifactStatus.COMPLETE \
@@ -3029,13 +3053,29 @@ def determine_snapshot_truth(req: FormalHistorySnapshotRequest, row: dict | None
             or row.get("snapshot_domain") != req.snapshot_domain.value
             or row.get("trade_date") != req.trade_date):
         return st5(M12_RS05_SNAPSHOT_NOT_FOUND, "版本/域/日期回显错配")
+    from engines.support_engine.stage4_identity import (
+        is_registered_rs05_snapshot_version,
+    )
     if (row.get("snapshot_domain") == ANCHOR_DOMAIN
-            and row.get("snapshot_version") == ANCHOR_SNAPSHOT_VERSION):
-        # Closed section 6.5.1 branch.  Identity命中后只走这里；违例整批
-        # ST5/零透传，绝不回落 CMD 分支让伪造 CMD 形绕过。
+            and is_registered_rs05_snapshot_version(
+                row.get("snapshot_version"), req.trade_date)):
+        # Closed section 6.5.1 branch (legacy 12-03 + registered daily pinned
+        # internal anchor).  Identity命中后只走这里；违例整批 ST5/零透传，绝不
+        # 回落 CMD 分支让伪造 CMD 形绕过。
         if req.expected_as_of_basis is not None and row.get("snapshot_as_of_basis") != req.expected_as_of_basis:
             return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT, "internal anchor basis expectation mismatch")
-        violation = validate_internal_anchor_row(row)
+        if row.get("snapshot_version") == ANCHOR_SNAPSHOT_VERSION:
+            violation = validate_internal_anchor_row(row)
+        else:
+            expected_cutoff = datetime(
+                req.trade_date.year, req.trade_date.month, req.trade_date.day,
+                23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
+            violation = validate_internal_anchor_row(
+                row,
+                expected_trade_date=req.trade_date,
+                expected_cutoff_at=expected_cutoff,
+                expected_snapshot_version=row.get("snapshot_version"),
+            )
         if violation is not None:
             return st5(M12_RS05_BOUNDARY_POLLUTION_OR_CONFLICT,
                        f"RS05 internal anchor closed predicate violation: {violation}")
