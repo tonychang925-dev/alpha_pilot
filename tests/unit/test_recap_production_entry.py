@@ -71,6 +71,7 @@ from runtime.e2e_stage4_adapters import (
     DAILY_MANIFEST_SCHEMA,
     SideEffectCheckFailed,
     Stage4Blocked,
+    THEME_FUND_RANKING_UNIVERSE_ID,
     THEME_FUND_SCOPE_ID,
     THEME_FUND_SNAPSHOT_SCHEMA,
     check_side_effects,
@@ -1001,7 +1002,14 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             trade_date=DAY_1231,
             snapshot_rows=snapshot_rows,
             fund_flow_rows=fund_flow_rows,
-            catalog_names={"9028133": "华为昇腾", "9014001": "AI硬件"},
+            official_l1_subject_keys=("9028133", "9014001", "9099991"),
+            official_l1_catalog_identity={
+                "snapshot_kind": "official_root_catalog_v1",
+                "snapshot_version": "cat:1",
+                "content_hash": "1" * 64,
+                "row_count": 3,
+            },
+            catalog_names={"9028133": "华为昇腾", "9014001": "AI硬件", "9099991": "目录名备选"},
             staging_names={"9074843": "量子密码安全"},
             theme_master_names={"9056423": "有色金属涨价"},
             jyhf_node_names={"9099992": "子节点题材"},
@@ -1011,10 +1019,16 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
         doc = self._synthetic_snapshot_doc()
         self.assertEqual(doc["schema_version"], THEME_FUND_SNAPSHOT_SCHEMA)
         self.assertEqual(doc["scope_id"], THEME_FUND_SCOPE_ID)
+        self.assertEqual(doc["ranking_universe"], THEME_FUND_RANKING_UNIVERSE_ID)
         self.assertEqual(doc["trade_date"], "2026-12-31")
         self.assertIs(doc["cross_theme_summable"], False)
+        self.assertEqual(doc["official_l1_catalog"]["marker_field"], "in_official_l1_catalog")
+        self.assertEqual(doc["official_l1_catalog"]["source"], "pinned_official_l1_catalog")
+        self.assertEqual(doc["official_l1_catalog"]["catalog_subject_count"], 3)
+        self.assertEqual(doc["official_l1_catalog"]["content_hash"], "1" * 64)
         self.assertEqual(doc["summary"]["subject_count"], 7)
-        self.assertEqual(doc["summary"]["official_l1_catalog_subject_count"], 2)
+        self.assertEqual(doc["summary"]["official_l1_catalog_subject_count"], 3)
+        self.assertEqual(doc["summary"]["non_official_l1_subject_count"], 4)
         self.assertEqual(doc["summary"]["duplicate_pair_count"], 1)
 
         t_hw = doc["themes"]["9028133"]
@@ -1041,17 +1055,22 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
         self.assertEqual(t_ai["mean_pct_chg"], "1.000000")
         self.assertEqual(t_ai["limit_up_count"], 0)
 
-        # Name source precedence checks
+        # Name source precedence checks & official-L1 marker decoupled from name_source
         self.assertEqual(doc["themes"]["9099991"]["theme_name"], "直取快照名题材")
         self.assertEqual(doc["themes"]["9099991"]["theme_name_source"], "snapshot_subject_name")
+        self.assertIs(doc["themes"]["9099991"]["in_official_l1_catalog"], True)
         self.assertEqual(doc["themes"]["9074843"]["theme_name"], "量子密码安全")
         self.assertEqual(doc["themes"]["9074843"]["theme_name_source"], "subject_node_staging")
+        self.assertIs(doc["themes"]["9074843"]["in_official_l1_catalog"], False)
         self.assertEqual(doc["themes"]["9056423"]["theme_name"], "有色金属涨价")
         self.assertEqual(doc["themes"]["9056423"]["theme_name_source"], "theme_master")
+        self.assertIs(doc["themes"]["9056423"]["in_official_l1_catalog"], False)
         self.assertEqual(doc["themes"]["9099992"]["theme_name"], "子节点题材")
         self.assertEqual(doc["themes"]["9099992"]["theme_name_source"], "jyhf_subject_node_staging")
+        self.assertIs(doc["themes"]["9099992"]["in_official_l1_catalog"], False)
         self.assertEqual(doc["themes"]["9099993"]["theme_name"], "9099993")
         self.assertEqual(doc["themes"]["9099993"]["theme_name_source"], "subject_key_id")
+        self.assertIs(doc["themes"]["9099993"]["in_official_l1_catalog"], False)
         self.assertIsNone(doc["themes"]["9099993"]["tushare_large_net_yuan"])
         self.assertIsNone(doc["themes"]["9099993"]["mean_pct_chg"])
 
@@ -1065,18 +1084,47 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             "sell_lg_amount_yuan": Decimal("5"),
         }]
         with self.assertRaises(DailySupplyBlocked):
-            aggregate_theme_fund_snapshot(trade_date=DAY_1231, snapshot_rows=[], fund_flow_rows=one_ff)
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231, snapshot_rows=[], fund_flow_rows=one_ff,
+                official_l1_subject_keys=("9014001",),
+            )
         with self.assertRaises(DailySupplyBlocked):
-            aggregate_theme_fund_snapshot(trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=[])
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=[],
+                official_l1_subject_keys=("9014001",),
+            )
+        # Empty official_l1_subject_keys fails closed
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=one_ff,
+                official_l1_subject_keys=(),
+            )
+        # Zero snapshot subjects matching pinned official L1 catalog fails closed
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=one_ff,
+                official_l1_subject_keys=("9999999",),
+            )
+        # Catalog row_count mismatch fails closed
+        with self.assertRaises(DailySupplyBlocked):
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=one_ff,
+                official_l1_subject_keys=("9014001",),
+                official_l1_catalog_identity={"row_count": 99},
+            )
         # Duplicate ts_code
         with self.assertRaises(DailySupplyBlocked):
-            aggregate_theme_fund_snapshot(trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=[one_ff[0], one_ff[0]])
+            aggregate_theme_fund_snapshot(
+                trade_date=DAY_1231, snapshot_rows=one_snap, fund_flow_rows=[one_ff[0], one_ff[0]],
+                official_l1_subject_keys=("9014001",),
+            )
         # Ambiguous 6-digit prefix across exchanges
         with self.assertRaises(DailySupplyBlocked):
             aggregate_theme_fund_snapshot(
                 trade_date=DAY_1231,
                 snapshot_rows=one_snap,
                 fund_flow_rows=[one_ff[0], {**one_ff[0], "ts_code": "000001.SH"}],
+                official_l1_subject_keys=("9014001",),
             )
 
     def test_snapshot_loader_sha_trade_date_and_schema_fail_closed(self):
@@ -1110,22 +1158,61 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
                     root / "missing.json", expected_trade_date=DAY_1231
                 )
 
-            # Structural violations fail closed
+            # Structural & official-L1 marker violations fail closed
             bad_docs = [
                 {**doc, "schema_version": "WRONG-v0"},
                 {**doc, "scope_id": "WRONG_SCOPE"},
+                {**doc, "ranking_universe": "ALL_SNAPSHOT_SUBJECTS"},
+                {k: v for k, v in doc.items() if k != "ranking_universe"},
                 {**doc, "cross_theme_summable": True},
+                {k: v for k, v in doc.items() if k != "official_l1_catalog"},
+                {**doc, "official_l1_catalog": {**doc["official_l1_catalog"], "marker_field": "theme_name_source"}},
+                {**doc, "official_l1_catalog": {**doc["official_l1_catalog"], "source": "name_guess"}},
+                {**doc, "official_l1_catalog": {**doc["official_l1_catalog"], "catalog_subject_count": 0}},
+                {**doc, "official_l1_catalog": {**doc["official_l1_catalog"], "content_hash": "not-a-sha"}},
                 {**doc, "themes": {}},
+                # Missing explicit boolean marker
                 {
                     **doc,
                     "themes": {
-                        "9028133": {**doc["themes"]["9028133"], "fund_covered_count": 99}
+                        **doc["themes"],
+                        "9028133": {k: v for k, v in doc["themes"]["9028133"].items() if k != "in_official_l1_catalog"},
+                    },
+                },
+                # Non-bool marker (int/str) fails closed
+                {
+                    **doc,
+                    "themes": {
+                        **doc["themes"],
+                        "9028133": {**doc["themes"]["9028133"], "in_official_l1_catalog": 1},
+                    },
+                },
+                # Zero official L1 subjects fails closed
+                {
+                    **doc,
+                    "summary": {**doc["summary"], "official_l1_catalog_subject_count": 0, "non_official_l1_subject_count": 7},
+                    "themes": {
+                        k: {**v, "in_official_l1_catalog": False}
+                        for k, v in doc["themes"].items()
+                    },
+                },
+                # Summary official_l1_catalog_subject_count mismatch fails closed
+                {
+                    **doc,
+                    "summary": {**doc["summary"], "official_l1_catalog_subject_count": 99},
+                },
+                {
+                    **doc,
+                    "themes": {
+                        **doc["themes"],
+                        "9028133": {**doc["themes"]["9028133"], "fund_covered_count": 99},
                     },
                 },
                 {
                     **doc,
                     "themes": {
-                        "9028133": {**doc["themes"]["9028133"], "tushare_large_net_yuan": None}
+                        **doc["themes"],
+                        "9028133": {**doc["themes"]["9028133"], "tushare_large_net_yuan": None},
                     },
                 },
             ]
@@ -1134,7 +1221,35 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
                     with self.assertRaises(Stage4Blocked):
                         validate_theme_fund_snapshot_doc(bad, expected_trade_date=DAY_1231)
 
-            # Manifest declaring theme_fund_snapshot_artifact checks scope/schema/artifacts
+            # Pinned catalog hash mismatch / missing when required fails closed
+            m05_sample = _sample_m05()
+            with self.assertRaises(Stage4Blocked):
+                validate_theme_fund_snapshot_doc(
+                    {
+                        **doc,
+                        "official_l1_catalog": {
+                            **doc["official_l1_catalog"],
+                            "content_hash": "9" * 64,
+                            "row_count": 3,
+                        },
+                    },
+                    expected_trade_date=DAY_1231,
+                    expected_catalog_identity=m05_sample.directory_view.catalog,
+                )
+            with self.assertRaises(Stage4Blocked):
+                validate_theme_fund_snapshot_doc(
+                    {
+                        **doc,
+                        "official_l1_catalog": {
+                            k: v for k, v in doc["official_l1_catalog"].items()
+                            if k != "content_hash"
+                        },
+                    },
+                    expected_trade_date=DAY_1231,
+                    require_pinned_catalog_hash=True,
+                )
+
+            # Manifest declaring theme_fund_snapshot_artifact checks scope/schema/ranking_universe/artifacts
             manifest = {
                 "schema_version": DAILY_MANIFEST_SCHEMA,
                 "trade_date": "2026-12-31",
@@ -1147,6 +1262,7 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
                 "theme_fund_snapshot_artifact": snap_path.name,
                 "theme_fund_snapshot_schema_version": THEME_FUND_SNAPSHOT_SCHEMA,
                 "theme_fund_scope": THEME_FUND_SCOPE_ID,
+                "theme_fund_ranking_universe": THEME_FUND_RANKING_UNIVERSE_ID,
                 "artifacts": {
                     snap_path.name: {"path": snap_path.name, "bytes": len(raw), "sha256": sha},
                 },
@@ -1155,16 +1271,28 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             mpath.write_text(json.dumps(manifest), encoding="utf-8")
             mdoc, _, _ = load_daily_manifest_document(mpath)
             self.assertEqual(mdoc["theme_fund_scope"], THEME_FUND_SCOPE_ID)
+            self.assertEqual(mdoc["theme_fund_ranking_universe"], THEME_FUND_RANKING_UNIVERSE_ID)
 
-            # Wrong theme_fund_scope in manifest fails closed
+            # Wrong theme_fund_scope or missing theme_fund_ranking_universe in manifest fails closed
             mpath.write_text(json.dumps({**manifest, "theme_fund_scope": "M07_ONLY"}), encoding="utf-8")
+            with self.assertRaises(Stage4Blocked):
+                load_daily_manifest_document(mpath)
+            mpath.write_text(
+                json.dumps({k: v for k, v in manifest.items() if k != "theme_fund_ranking_universe"}),
+                encoding="utf-8",
+            )
             with self.assertRaises(Stage4Blocked):
                 load_daily_manifest_document(mpath)
 
             # Old daily manifest WITHOUT theme_fund_snapshot_artifact fails closed in CLI before DB connect
             legacy_manifest = {
                 k: v for k, v in manifest.items()
-                if k not in ("theme_fund_snapshot_artifact", "theme_fund_snapshot_schema_version", "theme_fund_scope")
+                if k not in (
+                    "theme_fund_snapshot_artifact",
+                    "theme_fund_snapshot_schema_version",
+                    "theme_fund_scope",
+                    "theme_fund_ranking_universe",
+                )
             }
             legacy_mpath = root / "legacy-daily-manifest-2026-12-31.json"
             legacy_mpath.write_text(json.dumps(legacy_manifest), encoding="utf-8")
@@ -1188,12 +1316,64 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             "trade_date": "2026-12-31",
             "read_semantics": "CURRENT_READ",
             "scope_id": THEME_FUND_SCOPE_ID,
+            "ranking_universe": THEME_FUND_RANKING_UNIVERSE_ID,
+            "official_l1_catalog": {
+                "marker_field": "in_official_l1_catalog",
+                "source": "pinned_official_l1_catalog",
+                "catalog_subject_count": 778,
+                "snapshot_kind": "official_root_catalog_v1",
+                "snapshot_version": "cat:1",
+                "content_hash": "1" * 64,
+                "row_count": 778,
+            },
             "cross_theme_summable": False,
+            "summary": {
+                "subject_count": 5,
+                "official_l1_catalog_subject_count": 3,
+                "non_official_l1_subject_count": 2,
+            },
             "themes": {
+                # Non-L1 mixed-level subject with huge capital & high return MUST BE EXCLUDED
+                # even if theme_name_source were misleadingly set to "official_l1_catalog"
+                "9056423": {
+                    "subject_key": "9056423",
+                    "theme_name": "非一级高资金题材",
+                    "theme_name_source": "official_l1_catalog",
+                    "in_official_l1_catalog": False,
+                    "member_count": 577,
+                    "fund_covered_count": 577,
+                    "tushare_large_net_yuan": "10152000000.00",
+                    "inflow_stock_count": 400,
+                    "adv_count": 550,
+                    "dec_count": 20,
+                    "flat_count": 7,
+                    "pct_chg_valid_count": 577,
+                    "mean_pct_chg": "12.500000",
+                    "limit_up_count": 21,
+                },
+                # Non-L1 subject matching a live mainline root_code MUST NOT leak into live_mainlines
+                "9099888": {
+                    "subject_key": "9099888",
+                    "theme_name": "非一级伪主线节点",
+                    "theme_name_source": "theme_master",
+                    "in_official_l1_catalog": False,
+                    "member_count": 30,
+                    "fund_covered_count": 30,
+                    "tushare_large_net_yuan": "2000000000.00",
+                    "inflow_stock_count": 25,
+                    "adv_count": 28,
+                    "dec_count": 2,
+                    "flat_count": 0,
+                    "pct_chg_valid_count": 30,
+                    "mean_pct_chg": "9.000000",
+                    "limit_up_count": 5,
+                },
+                # Official L1 theme whose name came from snapshot_subject_name (NOT "official_l1_catalog")
+                # MUST BE INCLUDED because selection checks explicit boolean marker, never name_source
                 "9028133": {
                     "subject_key": "9028133",
                     "theme_name": "华为昇腾",
-                    "theme_name_source": "official_l1_catalog",
+                    "theme_name_source": "snapshot_subject_name",
                     "in_official_l1_catalog": True,
                     "member_count": 134,
                     "fund_covered_count": 134,
@@ -1244,6 +1424,8 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
         rs05_records = [
             {"mainline_id": "ml_9014001_202606", "root_id": "9014001", "mainline_name": "人工智能硬件",
              "is_live": True, "valid_from": "2026-06-18"},
+            {"mainline_id": "ml_9099888_202609", "root_id": "9099888", "mainline_name": "非一级测试主线",
+             "is_live": True, "valid_from": "2026-09-01"},
         ]
 
         vm = build_view_model_from_assets(
@@ -1253,19 +1435,31 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             theme_fund_snapshot=snap_doc,
         )
         self.assertEqual(vm.theme_fund_scope, THEME_FUND_SCOPE_ID)
-        # Zero mixing: M07-only root 9999999 MUST NOT appear in snapshot-scoped ViewModel
-        codes = [t.root_code for t in vm.themes_by_capital]
-        self.assertEqual(codes, ["9028133", "9063236", "9014001"])
-        self.assertNotIn("9999999", codes)
+        self.assertEqual(vm.theme_fund_ranking_universe, THEME_FUND_RANKING_UNIVERSE_ID)
+        self.assertEqual(vm.theme_fund_subject_count, 3)
+        self.assertEqual(vm.theme_fund_snapshot_total_subject_count, 5)
+        # Zero mixing: M07-only 9999999 AND non-L1 subjects 9056423/9099888 MUST NOT appear
+        cap_codes = [t.root_code for t in vm.themes_by_capital]
+        ret_codes = [t.root_code for t in vm.themes_by_return]
+        self.assertEqual(cap_codes, ["9028133", "9063236", "9014001"])
+        self.assertEqual(ret_codes, ["9063236", "9028133", "9014001"])
+        for excluded in ("9999999", "9056423", "9099888"):
+            self.assertNotIn(excluded, cap_codes)
+            self.assertNotIn(excluded, ret_codes)
         # Snapshot full-member numbers used (not M07 narrowed +9.16亿 / 19只)
         self.assertEqual(vm.themes_by_capital[0].member_count, 134)
         self.assertEqual(vm.themes_by_capital[0].tushare_large_net_yi, Decimal("55.55"))
-        # Live mainline 9014001 gets exact snapshot full-member metrics
-        self.assertEqual(vm.live_mainlines[0].tushare_large_net_yi, Decimal("37.35"))
-        self.assertEqual(vm.live_mainlines[0].mean_pct_chg, Decimal("3.08"))
+        # Live mainline 9014001 (official L1) gets exact snapshot full-member metrics;
+        # non-L1 live mainline 9099888 gets None metrics (never pulls non-L1 snapshot row)
+        live_by_code = {ml.root_code: ml for ml in vm.live_mainlines}
+        self.assertEqual(live_by_code["9014001"].tushare_large_net_yi, Decimal("37.35"))
+        self.assertEqual(live_by_code["9014001"].mean_pct_chg, Decimal("3.08"))
+        self.assertIsNone(live_by_code["9099888"].tushare_large_net_yi)
+        self.assertIsNone(live_by_code["9099888"].mean_pct_chg)
 
         rendered = render_client_recap_html(vm)
         self.assertTrue(rendered.audit.passed, rendered.audit.violations)
+        self.assertIn("官方一级题材", rendered.html_text)
         self.assertIn("成员为当日题材全成员", rendered.html_text)
         self.assertIn("各题材成分股存在重叠，跨题材不可加总", rendered.html_text)
         self.assertIn("Tushare 大单资金净额", rendered.html_text)
@@ -1274,14 +1468,20 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
         self.assertIn("题材 9063236", rendered.html_text)
         self.assertNotIn("OpenClaw", rendered.html_text)
         self.assertNotIn("仅M07存在题材", rendered.html_text)
+        self.assertNotIn("非一级高资金题材", rendered.html_text)
         self.assertEqual(
             rendered.redacted_theme_labels,
             ({"subject_key": "9063236", "display_label": "题材 9063236", "matched_rule": "internal_pattern:internal_repo_or_agent"},),
         )
 
-        # Genuine internal leak (e.g. M14) in theme name MUST STILL fail closed
+        # Genuine internal leak (e.g. NOT_APPROVED) in theme name MUST STILL fail closed
         leak_doc = {
             **snap_doc,
+            "summary": {
+                "subject_count": 1,
+                "official_l1_catalog_subject_count": 1,
+                "non_official_l1_subject_count": 0,
+            },
             "themes": {
                 "9028133": {**snap_doc["themes"]["9028133"], "theme_name": "非法泄露M14术语"},
             },
@@ -1291,9 +1491,14 @@ class ThemeFundSnapshotScopeTest(unittest.TestCase):
             m07_by_scope={}, m08=_sample_m08(), rs05_live_records=(),
             theme_fund_snapshot=leak_doc,
         )
-        # Note: \bM14\b requires ASCII boundary; test space-separated M14 and NOT_APPROVED
+        # Note: \bM14\b requires ASCII boundary; test space-separated NOT_APPROVED
         leak_doc_2 = {
             **snap_doc,
+            "summary": {
+                "subject_count": 1,
+                "official_l1_catalog_subject_count": 1,
+                "non_official_l1_subject_count": 0,
+            },
             "themes": {
                 "9028133": {**snap_doc["themes"]["9028133"], "theme_name": "NOT_APPROVED 泄露"},
             },

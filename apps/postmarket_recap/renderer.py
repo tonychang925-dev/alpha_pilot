@@ -268,7 +268,7 @@ def render_client_recap_html(
             for t in top_cap
         ],
         footer_note=(
-            "口径：当日题材全成员 · Tushare 大单资金净额（元折亿元，保留两位小数）"
+            "口径：官方一级题材 · 当日题材全成员 · Tushare 大单资金净额（元折亿元，保留两位小数）"
             if is_snapshot_full
             else "口径：Tushare 大单资金净额（元折亿元，保留两位小数）"
         ),
@@ -413,19 +413,19 @@ def render_client_recap_html(
     )
 
     capital_sec_note = (
-        "成员为当日题材全成员，按当日 Tushare 大单资金净额排序，前 15 名"
+        "官方一级题材口径，成员为当日题材全成员，按当日 Tushare 大单资金净额排序，前 15 名"
         if is_snapshot_full
         else "按当日 Tushare 大单资金净额排序，前 15 名"
     )
     capital_note_box = (
-        "口径说明：成员为当日题材全成员；资金指标为 Tushare 大单资金净额（元折亿元，保留两位小数）；"
+        "口径说明：排行范围为官方一级题材，成员为当日题材全成员；资金指标为 Tushare 大单资金净额（元折亿元，保留两位小数）；"
         "各题材成分股存在重叠，跨题材不可加总。"
         if is_snapshot_full
         else "口径说明：资金指标为 Tushare 大单资金净额（元折亿元，保留两位小数）；"
         "各题材成分股存在重叠，跨题材不可加总。"
     )
     themes_sec_note = (
-        "成员为当日题材全成员（成员数不少于 5 只），按当日均涨幅排序前 15 名"
+        "官方一级题材口径，成员为当日题材全成员（成员数不少于 5 只），按当日均涨幅排序前 15 名"
         if is_snapshot_full
         else "成员数不少于 5 只的活跃题材，按当日均涨幅排序前 15 名"
     )

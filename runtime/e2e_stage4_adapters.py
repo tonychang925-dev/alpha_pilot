@@ -86,6 +86,7 @@ FORMAL_SCHEMA = "e2e_20261203_internal"
 DAILY_MANIFEST_SCHEMA = "AP-RECAP-DAILY-MANIFEST-v1"
 THEME_FUND_SNAPSHOT_SCHEMA = "AP-RECAP-THEME-FUND-SNAPSHOT-v1"
 THEME_FUND_SCOPE_ID = "SUBJECT_STOCK_DAILY_SNAPSHOT_FULL_MEMBERS"
+THEME_FUND_RANKING_UNIVERSE_ID = "OFFICIAL_L1_CATALOG_SNAPSHOT_FULL_MEMBERS"
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _CORE = (AssetCategory.CORE_AUTHORITATIVE,
@@ -451,6 +452,12 @@ def load_daily_manifest_document(
             tf_schema == THEME_FUND_SNAPSHOT_SCHEMA,
             f"daily manifest theme_fund_snapshot_schema_version={tf_schema!r} "
             f"!= {THEME_FUND_SNAPSHOT_SCHEMA!r}",
+        )
+        tf_universe = doc.get("theme_fund_ranking_universe")
+        _require(
+            tf_universe == THEME_FUND_RANKING_UNIVERSE_ID,
+            f"daily manifest theme_fund_ranking_universe={tf_universe!r} "
+            f"!= {THEME_FUND_RANKING_UNIVERSE_ID!r}",
         )
     return doc, size, sha
 

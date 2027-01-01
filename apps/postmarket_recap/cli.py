@@ -242,7 +242,9 @@ def run_postmarket_recap(
             "candidate_count": vm.candidate_overview.candidate_root_count,
             "evaluated_count": vm.candidate_overview.evaluated_root_count,
             "theme_fund_scope": vm.theme_fund_scope,
+            "theme_fund_ranking_universe": vm.theme_fund_ranking_universe,
             "theme_fund_subject_count": vm.theme_fund_subject_count,
+            "theme_fund_snapshot_total_subject_count": vm.theme_fund_snapshot_total_subject_count,
             "top_themes_by_capital": [
                 {
                     "subject_key": t.root_code,
@@ -259,6 +261,20 @@ def run_postmarket_recap(
                     "limit_up_count": t.limit_up_count,
                 }
                 for t in vm.themes_by_capital[:top_n_themes]
+            ],
+            "top_themes_by_return": [
+                {
+                    "subject_key": t.root_code,
+                    "theme_name": t.theme_name,
+                    "member_count": t.member_count,
+                    "adv_ratio_pct": (
+                        str(t.adv_ratio_pct) if t.adv_ratio_pct is not None else None
+                    ),
+                    "mean_pct_chg": (
+                        str(t.mean_pct_chg) if t.mean_pct_chg is not None else None
+                    ),
+                }
+                for t in vm.themes_by_return[:top_n_themes]
             ],
             "live_mainlines": [ml.mainline_name for ml in vm.live_mainlines],
             "live_mainlines_detail": [
